@@ -2030,6 +2030,25 @@ impl SourceRegistry {
                     observed: total_records,
                 });
             }
+            if non_modules.len() == non_modules.capacity() {
+                non_modules.try_reserve(1).map_err(|_| {
+                    SourceRegistrationError::AllocationFailed {
+                        field: "non-module source registrations",
+                    }
+                })?;
+            }
+            non_modules.push(source);
+        }
+        non_modules.sort_unstable_by(|left, right| {
+            left.kind()
+                .cmp(&right.kind())
+                .then_with(|| left.key.as_bytes().cmp(right.key.as_bytes()))
+                .then_with(|| left.digest.bytes().cmp(&right.digest.bytes()))
+                .then_with(|| left.bytes().cmp(right.bytes()))
+        });
+        // Canonical-order preflight: equivalent source sets produce the same
+        // first limit error independent of caller insertion/transport order.
+        for source in &non_modules {
             let key_len = source.key().len();
             if key_len > limits.max_key_bytes {
                 return Err(SourceRegistrationError::LimitExceeded {
@@ -2058,22 +2077,7 @@ impl SourceRegistry {
                     observed: total_source_bytes,
                 });
             }
-            if non_modules.len() == non_modules.capacity() {
-                non_modules.try_reserve(1).map_err(|_| {
-                    SourceRegistrationError::AllocationFailed {
-                        field: "non-module source registrations",
-                    }
-                })?;
-            }
-            non_modules.push(source);
         }
-        non_modules.sort_unstable_by(|left, right| {
-            left.kind()
-                .cmp(&right.kind())
-                .then_with(|| left.key.as_bytes().cmp(right.key.as_bytes()))
-                .then_with(|| left.digest.bytes().cmp(&right.digest.bytes()))
-                .then_with(|| left.bytes().cmp(right.bytes()))
-        });
         let mut start = 0;
         while start < non_modules.len() {
             let mut end = start + 1;

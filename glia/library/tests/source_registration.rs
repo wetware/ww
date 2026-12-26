@@ -661,3 +661,106 @@ fn ab_snapshots_keep_distinct_identity_while_retaining_evidence_and_non_modules(
         b"let main () = ()\n"
     );
 }
+
+#[test]
+fn limit_failures_are_deterministic_across_input_permutations() {
+    let snapshot = Snapshot::new(
+        identity("root-permutation-limits"),
+        "Prelude",
+        vec![
+            (
+                "Leaf".into(),
+                vec![file("lib/leaf.glia", b"let value = 1\n")],
+            ),
+            (
+                "Prelude".into(),
+                vec![file("lib/prelude.glia", b"let identity x = x\n")],
+            ),
+        ],
+    )
+    .unwrap();
+    let graph = snapshot.resolve(PROFILE, &[]).unwrap();
+    let snapshot_records = graph.evidence_records(table_limits()).unwrap();
+    let snapshot_len: usize = snapshot_records
+        .iter()
+        .map(|record| record.source().len())
+        .sum();
+    let snapshot_max = snapshot_records
+        .iter()
+        .map(|record| record.source().len())
+        .max()
+        .unwrap();
+    let permutations = [
+        [0usize, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+
+    let entries = [
+        non(NonModuleKind::Entry, "a", b"aaa"),
+        non(NonModuleKind::Entry, "b", b"bbbb"),
+        non(NonModuleKind::Entry, "c", b"c"),
+    ];
+    let aggregate_limit = snapshot_len + 5;
+    let aggregate_limits = SourceRegistrationLimits::new(8, 32, aggregate_limit, 32);
+    for permutation in permutations {
+        let input: Vec<_> = permutation
+            .iter()
+            .map(|&index| entries[index].clone())
+            .collect();
+        assert_eq!(
+            SourceRegistry::new(&graph, input, aggregate_limits).unwrap_err(),
+            SourceRegistrationError::LimitExceeded {
+                field: "total source bytes",
+                limit: aggregate_limit,
+                observed: snapshot_len + 7,
+            }
+        );
+    }
+
+    let record_entries = [
+        non(NonModuleKind::Entry, "a", &vec![b'x'; snapshot_max + 1]),
+        non(NonModuleKind::Entry, "b", &vec![b'y'; snapshot_max + 3]),
+    ];
+    let record_limits =
+        SourceRegistrationLimits::new(8, snapshot_max, snapshot_len + snapshot_max + 4, 32);
+    let expected_record = SourceRegistrationError::LimitExceeded {
+        field: "source bytes",
+        limit: snapshot_max,
+        observed: snapshot_max + 1,
+    };
+    for permutation in [[0usize, 1], [1, 0]] {
+        let input: Vec<_> = permutation
+            .iter()
+            .map(|&index| record_entries[index].clone())
+            .collect();
+        assert_eq!(
+            SourceRegistry::new(&graph, input, record_limits).unwrap_err(),
+            expected_record
+        );
+    }
+
+    let key_entries = [
+        non(NonModuleKind::Entry, "aaaa", b"x"),
+        non(NonModuleKind::Entry, "bbbbbb", b"y"),
+    ];
+    let key_limits = SourceRegistrationLimits::new(8, 32, 128, 3);
+    let expected_key = SourceRegistrationError::LimitExceeded {
+        field: "source key bytes",
+        limit: 3,
+        observed: 4,
+    };
+    for permutation in [[0usize, 1], [1, 0]] {
+        let input: Vec<_> = permutation
+            .iter()
+            .map(|&index| key_entries[index].clone())
+            .collect();
+        assert_eq!(
+            SourceRegistry::new(&graph, input, key_limits).unwrap_err(),
+            expected_key
+        );
+    }
+}

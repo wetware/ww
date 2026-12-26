@@ -65,10 +65,13 @@ per-record source bytes (`max_source_bytes`), aggregate source bytes
 (`max_total_source_bytes`) and non-module key bytes (`max_key_bytes`). The
 snapshot portion uses the corresponding `SourceTableLimits` through the bounded
 projection API; non-module records share the same UTF-8/digest/exact-bytes
-validation. Counts, per-record bytes, keys and checked aggregate arithmetic are
-applied before registration output allocation; non-module collection and
-registry records use fallible `try_reserve`, reject early oversized size hints,
-sort in place with `sort_unstable_by`, and return deterministic
+validation. Counts and snapshot byte totals are checked during bounded collection;
+non-module per-record bytes, key bytes and checked aggregate prefix totals are
+preflighted after canonical sorting so equivalent source sets return the same
+first limit violation independent of insertion/transport order, before
+registration output allocation. Non-module collection and registry records use
+fallible `try_reserve`, reject early oversized size hints, sort in place with
+`sort_unstable_by`, and return deterministic
 `Projection`, `LimitExceeded`, `LengthOverflow` or `AllocationFailed` errors
 without a partial registry. No stable-sort scratch allocation or source-byte
 copying occurs in registration.
