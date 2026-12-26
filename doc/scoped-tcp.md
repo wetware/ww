@@ -20,7 +20,9 @@ connection grants no application authority.
   Connection limits run first for the same reason. Keep polling the Swarm
   after denial so the pool can close the rejected muxer.
 - The provisional budget counts four pending scoped attempts per Host
-  within the existing limit of 16 outbound attempts. Cancelled IDs still
+  within the existing limit of 16 outbound attempts; scoped stock QUIC
+  discovery attempts share this budget and admission map (see
+  [discovery transport](discovery-transport.md)). Cancelled IDs still
   count until the Swarm reports an outcome. Retirement leaves admitted
   connections intact.
 - A peer with only a pending scoped dial can accept one independent

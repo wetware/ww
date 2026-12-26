@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Implement production `CandidateSink` admission for scoped TCP and stock
+  libp2p QUIC discovery dialing. Scoped TCP preserves interface binding; stock
+  QUIC uses OS routing and expected PeerID verification with shared bounded
+  pending admission, duplicate suppression and stale-generation rejection.
+  Strict interface-scoped QUIC dialing remains deferred to
+  [#1338](https://github.com/wetware/ww/issues/1338); stock discovery remains
+  inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Promote the qualified Survey v1 fixture into the production discovery Cell
   in `std/discovery`. The shared schema carries the packed `Packet` and
   `Advertisement` wire structs; the Cell uses production `Interfaces`,
