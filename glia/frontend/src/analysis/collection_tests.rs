@@ -1294,6 +1294,7 @@ fn analyze_with_fault<'s>(
                 Analysis {
                     source,
                     revision: 1,
+                    meta: None,
                     prelude: Some(Prelude {
                         source: PRELUDE,
                         revision: 9,

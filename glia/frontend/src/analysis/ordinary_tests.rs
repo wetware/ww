@@ -707,6 +707,7 @@ fn abort_then_retry_does_not_revalidate_ordinary_ids() {
         let a = Analysis {
             source: c.source,
             revision: 1,
+            meta: None,
             prelude: None,
             file,
             entry,

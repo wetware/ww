@@ -6,7 +6,9 @@ publish = false
 
 [dependencies]
 glia-lex = { path = "../lex" }
+glia-library = { path = "../library" }
 lalrpop-util = { version = "=0.23.2", default-features = false }
+sha2 = "0.10"
 
 [build-dependencies]
 lalrpop = { version = "=0.23.2", default-features = false }

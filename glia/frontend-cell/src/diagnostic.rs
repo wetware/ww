@@ -85,6 +85,10 @@ pub(super) fn check(error: Failure) -> Vec<u8> {
         ),
         InfiniteType(o) => at(o.source, format_args!("check InfiniteType {:?}", o.span)),
         Unsupported(o) => at(o.source, format_args!("check Unsupported {:?}", o.span)),
+        InconsistentAnalysis(o) => at(
+            o.source,
+            format_args!("check InconsistentAnalysis {:?}", o.span),
+        ),
         InvalidHandle => message(format_args!("check InvalidHandle")),
     }
 }

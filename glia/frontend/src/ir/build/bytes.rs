@@ -24,7 +24,7 @@ pub(super) fn append<T>(v: &mut Vec<T>, entry: T, work: &mut u32) -> Result<(), 
 
 pub(super) fn ordinary<'a>(a: &'a Analysis<'_>, id: BindingId) -> Option<Ordinary<'a>> {
     let d = a.ordinary(id)?;
-    (a.revision() != sites::ORDINARY_REVISION
+    (a.source_key() != sites::ORDINARY_REVISION
         && sites::declarations()
             .iter()
             .any(|site| site.kind == d.kind && &site.origin == d.origin))
@@ -61,7 +61,7 @@ impl Operations {
             sites::BYTE_OPERATIONS
         };
         if prelude.revision != expected.revision
-            || a.revision() == expected.revision
+            || a.source_key() == expected.revision
             || prelude.source.len() != expected.source.len()
         {
             return Err(Failure::Unsupported(site));
@@ -94,7 +94,7 @@ impl Operations {
         result: Judgment,
     ) -> Result<Op<'a>, Failure> {
         let site = Origin {
-            source: a.revision(),
+            source: a.source_key(),
             span: expr.span(),
         };
         let invalid = || Failure::InconsistentAnalysis(site.clone());
@@ -139,7 +139,7 @@ pub(super) fn callback<'a>(
     body: Expr<'_>,
 ) -> Result<Op<'a>, Failure> {
     let site = Origin {
-        source: a.revision(),
+        source: a.source_key(),
         span: expr.span(),
     };
     let [param] = params else {
@@ -159,7 +159,7 @@ pub(super) fn callback<'a>(
             };
             if binding.kind != BindingKind::Parameter
                 || binding.span != b.span
-                || origin.source != a.revision()
+                || origin.source != a.source_key()
                 || origin.span != b.span
                 || judgment.ty != formal.ty
             {
@@ -193,7 +193,7 @@ pub(super) fn fold<'a>(
     work: &mut u32,
 ) -> Result<(BindingId, [Stage<'a>; 3]), Failure> {
     let site = Origin {
-        source: a.revision(),
+        source: a.source_key(),
         span: expr.span(),
     };
     let invalid = || Failure::InconsistentAnalysis(site.clone());
@@ -221,7 +221,7 @@ pub(super) fn fold<'a>(
     let mut next = || {
         let (arg, call) = stages.next().ok_or_else(invalid)?;
         let prefix = Origin {
-            source: a.revision(),
+            source: a.source_key(),
             span: site.span.start..arg.span().end,
         };
         let invoke = join(a.graph(), call.effect, &prefix).ok_or_else(invalid)?;
