@@ -215,6 +215,9 @@ impl candidate_sink::Server for DiscoverySink {
         params: candidate_sink::SubmitParams,
         _: candidate_sink::SubmitResults,
     ) -> capnp::Result<()> {
+        if !self.generation.is_live() {
+            return Err(revoked());
+        }
         let admission = {
             let proposal = params.get()?;
             self.admission(proposal)?

@@ -865,3 +865,49 @@ async fn discovery_dialer_admits_tcp_and_stock_quic_through_host_run() {
     .await
     .expect("discovery dialer integration stalled");
 }
+
+#[tokio::test]
+async fn discovery_dialer_maps_shared_pending_limit_to_overloaded() {
+    timeout(Duration::from_secs(15), async {
+        let silent = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+        let target = std::net::SocketAddrV4::new(LOCAL, silent.local_addr().unwrap().port());
+        let client = host();
+        let local = client.local_peer_id();
+        let dialer = client.discovery_dialer();
+        let state = rpc::NetworkState::from_peer_id(local.to_bytes());
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
+        let run = tokio::spawn(client.run(state, cmd_rx));
+        for _ in 0..4 {
+            dialer
+                .submit(
+                    PeerId::random(),
+                    target,
+                    index(),
+                    LOCAL,
+                    DiscoveryTransport::QuicV1,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+        }
+        let error = dialer
+            .submit(
+                PeerId::random(),
+                target,
+                index(),
+                LOCAL,
+                DiscoveryTransport::QuicV1,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, DiscoveryDialError::Overloaded(_)),
+            "{error:?}"
+        );
+        drop(cmd_tx);
+        run.abort();
+    })
+    .await
+    .expect("pending-limit mapping stalled");
+}
