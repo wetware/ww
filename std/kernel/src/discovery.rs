@@ -83,8 +83,11 @@ fn load_component(fhs: &str) -> capnp::Result<Option<Vec<u8>>> {
 pub(super) async fn activate(
     root: sys::membrane::graft_results::Reader<'_>,
 ) -> capnp::Result<Option<Supervisor>> {
-    let fhs = std::env::var("WW_ROOT")
-        .map_err(|error| capnp::Error::failed(format!("WW_ROOT: {error}")))?;
+    let fhs = match std::env::var("WW_ROOT") {
+        Ok(fhs) if !fhs.is_empty() => fhs,
+        // Without an FHS root there is no operator-selected component.
+        _ => return Ok(None),
+    };
     let discover = std::env::var("WW_DISCOVER").ok();
     activate_from(root, &fhs, discover.as_deref()).await
 }

@@ -1,8 +1,10 @@
 //! Rust PID0 for the shipped Wetware production composition.
 //!
 //! One PID0 instance grafts the capabilities it needs, installs the status
-//! component at `/status`, and supervises the selected policy Cell. The Host
-//! owns deployment replacement and PID0 generation lifetime.
+//! component at `/status`, and supervises the selected policy Cell. When
+//! `/boot/discovery.wasm` exists under `WW_ROOT`, it also composes and
+//! supervises one operator-selected discovery Cell. The Host owns deployment
+//! replacement and PID0 generation lifetime.
 
 use std::sync::Mutex;
 
