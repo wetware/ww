@@ -11,10 +11,11 @@ this document makes no physical or NAT acceptance claim.
 The [schema and bindings](../capnp/discovery.capnp) define a single-transport
 `CandidateSink.submit(peerId, destination, transport)` and
 `Interface.listenSuffixes`. This slice wires the native Host sink and stock
-QUIC dial path; Host listener-suffix and `Connectivity.watch` event producers, production
-`CandidateSink` capability delivery through root/PID0, and stock discovery
-activation remain separate checkpoints; the production Survey v1 Cell and
-PID0 composition belong to the discovery Cell slice.
+QUIC dial path. Host listener-suffix and `Connectivity.watch` event production
+is implemented in the Host event-producer slice; production `CandidateSink`
+capability delivery through root/PID0 and stock discovery activation remain
+separate checkpoints. The production Survey v1 Cell and PID0 composition belong
+to the discovery Cell slice.
 
 ## CandidateSink admission
 

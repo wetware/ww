@@ -288,3 +288,99 @@ async fn independent_confirmations_survive_listener_loss() {
     ])
     .await;
 }
+
+#[tokio::test]
+async fn discovery_listener_suffixes_follow_reconciled_listener_events() {
+    use authority::discovery_capnp::Transport;
+    use authority::discovery_types::encode_listen_suffix;
+    use std::net::Ipv4Addr;
+
+    let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+    let mut swarm = Swarm::new(
+        Script(events).boxed(),
+        Recorder::default(),
+        PeerId::random(),
+        Config::with_tokio_executor(),
+    );
+    let state = NetworkState::new();
+    let mut logs = SwarmListeners::default();
+    let mut confirmed = Default::default();
+    let mut changes = state.subscribe_listeners();
+    let local = Ipv4Addr::new(192, 0, 2, 1);
+    let other = Ipv4Addr::new(192, 0, 2, 2);
+    let tcp = |port| encode_listen_suffix(Transport::Tcp, port).unwrap();
+    let quic = |port| encode_listen_suffix(Transport::QuicV1, port).unwrap();
+    let listener = ListenerId::next();
+    let add = |address: &str| Event::NewAddress {
+        listener_id: listener,
+        listen_addr: address.parse().unwrap(),
+    };
+    let both = vec![tcp(2025), quic(2026)];
+    let local_specific = vec![tcp(2025), tcp(2027), quic(2026)];
+    let other_specific = vec![tcp(2025), tcp(2028), quic(2026)];
+    let steps = vec![
+        (
+            add("/ip4/0.0.0.0/tcp/2025"),
+            vec![tcp(2025)],
+            vec![tcp(2025)],
+        ),
+        (
+            add("/ip4/0.0.0.0/udp/2026/quic-v1"),
+            both.clone(),
+            both.clone(),
+        ),
+        (
+            add("/ip4/192.0.2.1/tcp/2027"),
+            local_specific.clone(),
+            both.clone(),
+        ),
+        (
+            add("/ip4/192.0.2.2/tcp/2028"),
+            local_specific.clone(),
+            other_specific.clone(),
+        ),
+        (
+            add("/ip6/::/udp/2029/quic-v1"),
+            local_specific.clone(),
+            other_specific.clone(),
+        ),
+        (
+            add("/ip4/0.0.0.0/tcp/2030/ws"),
+            local_specific.clone(),
+            other_specific.clone(),
+        ),
+        (
+            add("/ip4/0.0.0.0/udp/2031"),
+            local_specific.clone(),
+            other_specific.clone(),
+        ),
+        (
+            Event::ListenerClosed {
+                listener_id: listener,
+                reason: Ok(()),
+            },
+            vec![],
+            vec![],
+        ),
+    ];
+    for (i, (event, expected_local, expected_other)) in steps.into_iter().enumerate() {
+        tx.send(event).unwrap();
+        let event = swarm
+            .select_next_some()
+            .now_or_never()
+            .expect("missing scripted listener event");
+        reconcile_listener_event(&mut swarm, &state, &mut logs, &mut confirmed, event).await;
+        assert_eq!(
+            state.listen_suffixes(local).await,
+            expected_local,
+            "local step {i}"
+        );
+        assert_eq!(
+            state.listen_suffixes(other).await,
+            expected_other,
+            "other step {i}"
+        );
+        assert!(changes.has_changed().unwrap(), "revision step {i}");
+        changes.borrow_and_update();
+    }
+}

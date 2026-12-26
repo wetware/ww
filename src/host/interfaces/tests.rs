@@ -565,7 +565,7 @@ async fn listener_metadata_updates_preserve_grants_and_cancel_on_retirement() {
         );
         assert_eq!(
             grants
-                .update_listeners(a.interface.index, &[tcp.clone(), quic.clone()])
+                .update_listeners(&ga, &[tcp.clone(), quic.clone()])
                 .unwrap(),
             4
         );
@@ -581,13 +581,13 @@ async fn listener_metadata_updates_preserve_grants_and_cancel_on_retirement() {
         );
         assert_eq!(
             grants
-                .update_listeners(a.interface.index, &[tcp.clone(), quic.clone()])
+                .update_listeners(&ga, &[tcp.clone(), quic.clone()])
                 .unwrap(),
             4
         );
         assert_eq!(
             grants
-                .update_listeners(a.interface.index, &[vec![0x06, 0, 0]])
+                .update_listeners(&ga, &[vec![0x06, 0, 0]])
                 .unwrap_err()
                 .kind,
             capnp::ErrorKind::Failed
@@ -595,18 +595,18 @@ async fn listener_metadata_updates_preserve_grants_and_cancel_on_retirement() {
         assert_eq!(read().await.0, 4);
         m.observe(&observer, Change::Link(a.interface.index));
         let error = grants
-            .update_listeners(a.interface.index, &[vec![0x06, 0, 0]])
+            .update_listeners(&ga, &[vec![0x06, 0, 0]])
             .unwrap_err();
         assert_eq!(
             call_failure_code(&error),
             Some(CallFailureCode::TargetRevoked)
         );
         assert_eq!(read().await, (5, vec![(3, vec![quic.clone()])]));
-        assert_eq!(grants.update_listeners(b.interface.index, &[]).unwrap(), 6);
+        assert_eq!(grants.update_listeners(&gb, &[]).unwrap(), 6);
         assert_eq!(read().await, (6, vec![(3, vec![])]));
         epochs.send_modify(|epoch| epoch.seq += 1);
         let error = grants
-            .update_listeners(b.interface.index, &[vec![0x06, 0, 0]])
+            .update_listeners(&gb, &[vec![0x06, 0, 0]])
             .unwrap_err();
         assert_eq!(call_failure_code(&error), Some(CallFailureCode::StaleEpoch));
         active_a.await.unwrap();
@@ -614,6 +614,245 @@ async fn listener_metadata_updates_preserve_grants_and_cancel_on_retirement() {
         ta.shutdown().await;
         assert!(tb.port().check().is_err());
         tb.shutdown().await;
+        m.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn host_listener_events_refresh_metadata_without_replacing_generations() {
+    use authority::discovery_capnp::Transport;
+    use authority::discovery_types::encode_listen_suffix;
+    use libp2p::Multiaddr;
+    use membrane::{call_failure_code, CallFailureCode};
+    use rpc::topic::{
+        datagram::{DatagramLimits, DatagramTopic, InterfaceView},
+        TopicLimits,
+    };
+    use rpc::NetworkState;
+    struct Sink;
+    impl authority::discovery_capnp::candidate_sink::Server for Sink {}
+
+    fn sorted(mut suffixes: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        suffixes.sort();
+        suffixes
+    }
+
+    async fn read_rows(view: &Rc<InterfaceView>) -> capnp::Result<(u64, Vec<(u64, Vec<Vec<u8>>)>)> {
+        let reply = view.client().watch_request().send().promise.await?;
+        let snapshot = reply.get()?;
+        let mut rows = Vec::new();
+        for row in snapshot.get_interfaces()? {
+            rows.push((row.get_generation(), row.validated_listen_suffixes()?));
+        }
+        Ok((snapshot.get_revision(), rows))
+    }
+
+    async fn wait_rows(
+        view: &Rc<InterfaceView>,
+        expected: &[(u64, Vec<Vec<u8>>)],
+    ) -> capnp::Result<u64> {
+        loop {
+            let (revision, rows) = read_rows(view).await?;
+            if rows == expected {
+                return Ok(revision);
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    check(async {
+        let state = NetworkState::new();
+        let addr = |value: &str| value.parse::<Multiaddr>().unwrap().to_vec();
+        let tcp2025 = addr("/ip4/0.0.0.0/tcp/2025");
+        let tcp2027 = addr("/ip4/192.0.2.1/tcp/2027");
+        let tcp2028 = addr("/ip4/0.0.0.0/tcp/2028");
+        let quic2026 = addr("/ip4/0.0.0.0/udp/2026/quic-v1");
+        let quic2031 = addr("/ip4/0.0.0.0/udp/2031/quic-v1");
+        for listener in [&tcp2025, &quic2026, &tcp2027] {
+            assert!(state.add_listen_addr(listener.clone()).await);
+        }
+        let (epochs, receiver) = watch::channel(Epoch::zero());
+        let epoch = EpochGuard {
+            issued_seq: 0,
+            receiver,
+        };
+        let view = InterfaceView::new(epoch.clone(), 2.try_into().unwrap());
+        let mut m = manager(epoch.clone());
+        let observer = m.subscribed();
+        let grants = m.grants();
+        let a = row(7, 1);
+        let b = row(8, 2);
+        assert_eq!(apply(&mut m, &observer, &[a, b]), Reconciled::Current);
+        let ga = current(&m, a);
+        let gb = current(&m, b);
+        let topic = || {
+            DatagramTopic::new(
+                "test",
+                "239.1.2.3:44000".parse().unwrap(),
+                epoch.clone(),
+                DatagramLimits {
+                    ingress: TopicLimits {
+                        payload_bytes: 1,
+                        publications_per_second: 1,
+                        registrations: 1,
+                        queue_messages: 1,
+                        queue_bytes: 7,
+                    },
+                    egress_per_second: 1,
+                    egress_messages: 1,
+                    egress_bytes: 1,
+                },
+            )
+            .unwrap()
+        };
+        let spawn = |generation: Arc<Generation>, topic: DatagramTopic, state: NetworkState| {
+            let grants = grants.clone();
+            let view = view.clone();
+            tokio::task::spawn_local(async move {
+                let result = grants
+                    .serve_host(generation, view, &topic, Rc::new(Sink), &state)
+                    .await;
+                (topic, result)
+            })
+        };
+        let serve_a = spawn(ga.clone(), topic(), state.clone());
+        let serve_b = spawn(gb.clone(), topic(), state.clone());
+        let expected_a = sorted(vec![
+            encode_listen_suffix(Transport::Tcp, 2025).unwrap(),
+            encode_listen_suffix(Transport::Tcp, 2027).unwrap(),
+            encode_listen_suffix(Transport::QuicV1, 2026).unwrap(),
+        ]);
+        let expected_b = sorted(vec![
+            encode_listen_suffix(Transport::Tcp, 2025).unwrap(),
+            encode_listen_suffix(Transport::QuicV1, 2026).unwrap(),
+        ]);
+        let initial = wait_rows(&view, &[(2, expected_a.clone()), (3, expected_b.clone())])
+            .await
+            .unwrap();
+
+        assert!(state.add_listen_addr(tcp2028.clone()).await);
+        let expected_a = sorted(
+            [
+                expected_a,
+                vec![encode_listen_suffix(Transport::Tcp, 2028).unwrap()],
+            ]
+            .concat(),
+        );
+        let expected_b = sorted(
+            [
+                expected_b,
+                vec![encode_listen_suffix(Transport::Tcp, 2028).unwrap()],
+            ]
+            .concat(),
+        );
+        let added = wait_rows(&view, &[(2, expected_a.clone()), (3, expected_b.clone())])
+            .await
+            .unwrap();
+        assert!(added > initial);
+
+        assert!(state.remove_listen_addr(&tcp2025).await);
+        let expected_a = sorted(vec![
+            encode_listen_suffix(Transport::Tcp, 2027).unwrap(),
+            encode_listen_suffix(Transport::Tcp, 2028).unwrap(),
+            encode_listen_suffix(Transport::QuicV1, 2026).unwrap(),
+        ]);
+        let expected_b = sorted(vec![
+            encode_listen_suffix(Transport::Tcp, 2028).unwrap(),
+            encode_listen_suffix(Transport::QuicV1, 2026).unwrap(),
+        ]);
+        let removed = wait_rows(&view, &[(2, expected_a.clone()), (3, expected_b.clone())])
+            .await
+            .unwrap();
+        assert!(removed > added);
+
+        m.observe(&observer, Change::Link(a.interface.index));
+        let (retired_topic, result) = tokio::time::timeout(Duration::from_secs(1), serve_a)
+            .await
+            .unwrap()
+            .unwrap();
+        result.unwrap();
+        retired_topic.shutdown().await;
+        joined(&mut m, a).await;
+        assert_eq!(apply(&mut m, &observer, &[a, b]), Reconciled::Current);
+        let ga2 = current(&m, a);
+        assert!(!Arc::ptr_eq(&ga, &ga2));
+        let serve_a2 = spawn(ga2.clone(), topic(), state.clone());
+        let (replacement_revision, replacement_id) = loop {
+            let (revision, rows) = read_rows(&view).await.unwrap();
+            let new_row = rows.iter().find(|(generation, _)| *generation != 3);
+            let stable = rows
+                .iter()
+                .any(|(generation, suffixes)| *generation == 3 && suffixes == &expected_b);
+            if let Some((generation, suffixes)) = new_row {
+                if stable && suffixes == &expected_a {
+                    break (revision, *generation);
+                }
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_ne!(replacement_id, 2);
+        let error = grants
+            .update_listeners(&ga, &[vec![0x06, 0, 0]])
+            .unwrap_err();
+        assert_eq!(
+            call_failure_code(&error),
+            Some(CallFailureCode::TargetRevoked)
+        );
+        assert_eq!(
+            read_rows(&view).await.unwrap(),
+            (
+                replacement_revision,
+                vec![
+                    (3, expected_b.clone()),
+                    (replacement_id, expected_a.clone())
+                ]
+            )
+        );
+
+        assert!(state.add_listen_addr(quic2031.clone()).await);
+        let expected_a = sorted(
+            [
+                expected_a,
+                vec![encode_listen_suffix(Transport::QuicV1, 2031).unwrap()],
+            ]
+            .concat(),
+        );
+        let expected_b = sorted(
+            [
+                expected_b,
+                vec![encode_listen_suffix(Transport::QuicV1, 2031).unwrap()],
+            ]
+            .concat(),
+        );
+        let refreshed = wait_rows(
+            &view,
+            &[(3, expected_b.clone()), (replacement_id, expected_a)],
+        )
+        .await
+        .unwrap();
+        assert!(refreshed > replacement_revision);
+        let error = grants
+            .update_listeners(&ga, &[vec![0x06, 0, 0]])
+            .unwrap_err();
+        assert_eq!(
+            call_failure_code(&error),
+            Some(CallFailureCode::TargetRevoked)
+        );
+
+        epochs.send_modify(|epoch| epoch.seq += 1);
+        let (topic_b, result_b) = tokio::time::timeout(Duration::from_secs(1), serve_b)
+            .await
+            .unwrap()
+            .unwrap();
+        result_b.unwrap();
+        topic_b.shutdown().await;
+        let (topic_a2, result_a2) = tokio::time::timeout(Duration::from_secs(1), serve_a2)
+            .await
+            .unwrap()
+            .unwrap();
+        result_a2.unwrap();
+        topic_a2.shutdown().await;
         m.shutdown().await.unwrap();
     })
     .await;

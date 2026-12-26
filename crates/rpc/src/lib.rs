@@ -186,6 +186,8 @@ pub struct NetworkState {
     local_peer_id: Arc<[u8]>,
     inner: Arc<RwLock<NetworkSnapshot>>,
     listen_addr_notify: Arc<Notify>,
+    listen_revision: Arc<watch::Sender<u64>>,
+    connectivity: Arc<watch::Sender<bool>>,
 }
 
 impl Default for NetworkState {
@@ -211,6 +213,8 @@ impl NetworkState {
             nat_status: NatReachability::Unknown,
             nat_probe_events: Vec::new(),
         };
+        let (listen_revision, _) = watch::channel(0u64);
+        let (connectivity, _) = watch::channel(false);
         Self {
             vat_budget: connection_budget::VatBudget::new(
                 inbound_connection_budget(),
@@ -219,12 +223,51 @@ impl NetworkState {
             local_peer_id: peer_id.into(),
             inner: Arc::new(RwLock::new(snapshot)),
             listen_addr_notify: Arc::new(Notify::new()),
+            listen_revision: Arc::new(listen_revision),
+            connectivity: Arc::new(connectivity),
         }
     }
 
     /// Application and aggregate live VAT counts, sampled independently.
     pub fn vat_usage(&self) -> (usize, usize) {
         self.vat_budget.usage()
+    }
+
+    /// Subscribe to Host listener-add/remove revisions. A changed revision
+    /// invalidates the listener snapshot; consecutive changes may coalesce.
+    pub fn subscribe_listeners(&self) -> watch::Receiver<u64> {
+        self.listen_revision.subscribe()
+    }
+
+    /// Canonical bounded listener suffixes for one interface-local IPv4
+    /// address, derived from the Host's actual bound listeners.
+    pub async fn listen_suffixes(&self, local: std::net::Ipv4Addr) -> Vec<Vec<u8>> {
+        let listen_addrs = self.inner.read().await.listen_addrs.clone();
+        crate::discovery::listen_suffixes(&listen_addrs, local)
+    }
+
+    /// True while at least one authenticated, protocol-compatible Wetware
+    /// connection is established according to Host connection events.
+    pub fn connected_compatible(&self) -> bool {
+        *self.connectivity.borrow()
+    }
+
+    /// Subscribe to the Host-wide compatible-connectivity Boolean.
+    pub fn subscribe_connectivity(&self) -> watch::Receiver<bool> {
+        self.connectivity.subscribe()
+    }
+
+    /// Update compatible connectivity from Host connection events. Repeated
+    /// values do not wake subscribers.
+    pub fn set_connected_compatible(&self, connected: bool) {
+        if *self.connectivity.borrow() != connected {
+            self.connectivity.send_replace(connected);
+        }
+    }
+
+    fn bump_listen_revision(&self) {
+        self.listen_revision
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
     pub async fn snapshot(&self) -> NetworkSnapshot {
@@ -242,6 +285,7 @@ impl NetworkState {
             guard.listen_addrs.push(addr);
             drop(guard);
             self.listen_addr_notify.notify_waiters();
+            self.bump_listen_revision();
             true
         } else {
             false
@@ -272,6 +316,8 @@ impl NetworkState {
             return false;
         };
         guard.listen_addrs.remove(index);
+        drop(guard);
+        self.bump_listen_revision();
         true
     }
 
@@ -946,6 +992,73 @@ mod tests {
             .expect("listen-address waiter task");
         assert_eq!(addr, vec![10, 20]);
         assert_eq!(state.wait_for_listen_addr().await, vec![10, 20]);
+    }
+
+    #[tokio::test]
+    async fn test_network_state_listener_suffixes_and_revisions() {
+        let state = NetworkState::from_peer_id(vec![1]);
+        let mut changes = state.subscribe_listeners();
+        let local = std::net::Ipv4Addr::new(192, 0, 2, 1);
+        let tcp = "/ip4/0.0.0.0/tcp/2025"
+            .parse::<Multiaddr>()
+            .unwrap()
+            .to_vec();
+        let quic = "/ip4/0.0.0.0/udp/2026/quic-v1"
+            .parse::<Multiaddr>()
+            .unwrap()
+            .to_vec();
+        let tcp_suffix = authority::discovery_types::encode_listen_suffix(
+            authority::discovery_capnp::Transport::Tcp,
+            2025,
+        )
+        .unwrap();
+        let quic_suffix = authority::discovery_types::encode_listen_suffix(
+            authority::discovery_capnp::Transport::QuicV1,
+            2026,
+        )
+        .unwrap();
+
+        assert!(!changes.has_changed().unwrap());
+        assert!(state.listen_suffixes(local).await.is_empty());
+        assert!(state.add_listen_addr(tcp.clone()).await);
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        assert_eq!(state.listen_suffixes(local).await, vec![tcp_suffix.clone()]);
+        assert!(!state.add_listen_addr(tcp.clone()).await);
+        assert!(!changes.has_changed().unwrap());
+
+        assert!(state.add_listen_addr(quic.clone()).await);
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        assert_eq!(
+            state.listen_suffixes(local).await,
+            vec![tcp_suffix.clone(), quic_suffix.clone()]
+        );
+        assert!(state.remove_listen_addr(&tcp).await);
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        assert_eq!(state.listen_suffixes(local).await, vec![quic_suffix]);
+        assert!(state.remove_listen_addr(&quic).await);
+        assert!(changes.has_changed().unwrap());
+        assert!(state.listen_suffixes(local).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_network_state_compatible_connectivity_changes() {
+        let state = NetworkState::from_peer_id(vec![1]);
+        let mut changes = state.subscribe_connectivity();
+        assert!(!*changes.borrow());
+        assert!(!state.connected_compatible());
+        state.set_connected_compatible(true);
+        assert!(changes.has_changed().unwrap());
+        assert!(*changes.borrow_and_update());
+        assert!(state.connected_compatible());
+        state.set_connected_compatible(true);
+        assert!(!changes.has_changed().unwrap());
+        state.set_connected_compatible(false);
+        assert!(changes.changed().await.is_ok());
+        assert!(!*changes.borrow_and_update());
+        assert!(!state.connected_compatible());
     }
 
     #[tokio::test]

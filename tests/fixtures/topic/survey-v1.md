@@ -3,8 +3,9 @@
 This fixture implements the ratified Survey v1 wire contract and ordinary P3
 Cell behavior. It supersedes the wiring comparison in [survey-wire-review.md](survey-wire-review.md)
 for the protocol contract; the compact framing experiment remains as
-comparative research evidence. No stock discovery activation, Host
-integration, interface-scoped QUIC dialing or PeerStore changes are included.
+comparative research evidence. No stock discovery activation, root/PID0
+discovery-extra delivery, interface-scoped QUIC dialing or PeerStore changes
+are included.
 
 ## Wire contract
 
@@ -95,8 +96,9 @@ routing, identity or stat capability. `interfaces.watch()` supplies complete
 revisioned snapshots with generation, `Topic(Datagram)`, `SurveySink`, and
 `listenSuffixes`; `connectivity.watch()` supplies the Host-wide connected
 Boolean. The fixture's `SurveySink` submits PeerID, transport (TCP or QUIC
-v1), and destination socket address; production `CandidateSink` transport
-extension belongs to the Host integration slice.
+v1), and destination socket address. The production Cell uses the production
+`CandidateSink` contract; the Host `DiscoverySink` implements it with native
+TCP and stock QUIC discovery dialing.
 
 | Event or input | Behavior |
 | --- | --- |
@@ -246,14 +248,15 @@ peer metadata, `WW_ROOT` and forwarded `WW_DISCOVER`.
 ## Deferred slices and qualification gaps
 
 - Production `Packet`/`Advertisement` schema, the `std/discovery` production
-  Cell and PID0 launch/composition of an operator-selected
-  `/boot/discovery.wasm` are implemented as inactive production code. Stock
-  Host event producers, native `CandidateSink` admission and root
-  `discovery.interfaces`/`discovery.connectivity` extras remain separate
-  slices.
-- Interface-scoped TCP and QUIC v1 dialing, QUIC preference/fallback timing,
-  overlapping physical networks and transport isolation are deferred to the
-  transport integration slice. This fixture verifies both suffixes are
+  Cell, PID0 launch/composition of an operator-selected `/boot/discovery.wasm`,
+  native `CandidateSink` admission, and stock QUIC discovery dialing are
+  implemented as inactive production code. Host listener-suffix and
+  connectivity event production is implemented; root/PID0 capability delivery
+  remains a separate slice.
+- Interface-scoped TCP and stock QUIC v1 discovery dialing are implemented;
+  strict interface-scoped QUIC dialing is deferred to #1338. QUIC
+  preference/fallback timing, overlapping physical networks and transport
+  isolation remain qualification gaps. This fixture verifies both suffixes are
   advertised and nominated; it does not dial either transport.
 - Stock `/boot/discovery.wasm` installation, `WW_DISCOVER`/`--discover`
   resolution, default activation and opt-out are deferred to the activation

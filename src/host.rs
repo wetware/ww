@@ -18,6 +18,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use rpc::{NatReachability, NetworkState, PeerInfo};
 
+use connectivity::{ConnectivityTracker, WETWARE_PROTOCOL_VERSION};
+
 // ---------------------------------------------------------------------------
 // NAT traversal constants
 // ---------------------------------------------------------------------------
@@ -459,6 +461,7 @@ fn is_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
+mod connectivity;
 #[cfg(test)]
 mod delayed_dial_tests;
 pub mod discovery;
@@ -722,7 +725,7 @@ impl Net {
         }
 
         let identify_config =
-            libp2p::identify::Config::new("wetware/0.1.0".to_string(), keypair.public());
+            libp2p::identify::Config::new(WETWARE_PROTOCOL_VERSION.to_string(), keypair.public());
         let local_peer_id = peer_id;
 
         let tcp = scoped_tcp::transport(
@@ -797,6 +800,7 @@ impl Net {
             .take()
             .expect("Net::run may only be called once");
         let mut connected_peers: HashSet<PeerId> = HashSet::new();
+        let mut compatibility = ConnectivityTracker::default();
         struct PendingConnect {
             peer: PeerId,
             reply: oneshot::Sender<Result<(), String>>,
@@ -944,6 +948,8 @@ impl Net {
                         }
                         SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
                             connected_peers.insert(peer_id);
+                            compatibility.established(connection_id, peer_id);
+                            network_state.set_connected_compatible(compatibility.connected());
                             network_state
                                 .set_connected_peer_count(connected_peers.len())
                                 .await;
@@ -958,12 +964,15 @@ impl Net {
                         }
                         SwarmEvent::ConnectionClosed {
                             peer_id,
+                            connection_id,
                             num_established,
                             ..
                         } => {
                             if num_established == 0 {
                                 connected_peers.remove(&peer_id);
                             }
+                            compatibility.closed(connection_id);
+                            network_state.set_connected_compatible(compatibility.connected());
                             network_state
                                 .set_connected_peer_count(connected_peers.len())
                                 .await;
@@ -978,10 +987,17 @@ impl Net {
                             }
                         }
                         SwarmEvent::Behaviour(BehaviourEvent::Identify(
-                            libp2p::identify::Event::Received { peer_id, info, .. },
+                            libp2p::identify::Event::Received {
+                                peer_id,
+                                connection_id,
+                                info,
+                                ..
+                            },
                         )) => {
                             self.swarm.behaviour_mut().stream.store_mut()
                                 .identify(peer_id, &info.listen_addrs);
+                            compatibility.identify(connection_id, peer_id, &info);
+                            network_state.set_connected_compatible(compatibility.connected());
                         }
                         // Generic reports seed Kad but cannot refresh source evidence.
                         SwarmEvent::NewExternalAddrOfPeer { peer_id, address } => {

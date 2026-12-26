@@ -45,6 +45,6 @@ PID0 composes one operator-selected `/boot/discovery.wasm` when that file exists
 in `WW_ROOT`, forwards `discovery.interfaces` and
 `discovery.connectivity` directly through the child bootstrap extras, forwards
 `WW_DISCOVER` when set, and supervises the child Process. Stock installations
-do not include `/boot/discovery.wasm`. Host event producers, native
-`CandidateSink` admission, scoped QUIC dialing, CLI/default activation and
-physical LAN acceptance remain separate slices.
+do not include `/boot/discovery.wasm`. Host event production is implemented;
+root/PID0 capability delivery, CLI/default activation and physical LAN
+acceptance remain separate slices.

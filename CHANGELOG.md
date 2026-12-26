@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Produce discovery listener suffixes and Host-wide connectivity from
+  actual Host swarm events. Listener-only changes refresh metadata without
+  replacing generations; only authenticated protocol-compatible Wetware
+  connections set connectivity. Reconcile with production `DiscoverySink`
+  and stock QUIC discovery dialing; stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Accept newly added `changelog.d/` fragments as an alternative to direct
   CHANGELOG.md updates in the required changelog check and the pre-push
   hook, with shared fail-closed enforcement, fragment guidance in

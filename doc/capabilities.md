@@ -262,8 +262,17 @@ the snapshot revision and preserves the generation key, both grant
 clients and established subscriptions. Invalid metadata fails with
 `Failed`; capacity exhaustion fails with `Overloaded`; a withdrawn or
 stale generation fails with `TargetRevoked` or `StaleEpoch`.
-`InterfaceGrants::update_listeners` refreshes one live interface by index
-and prunes retired generations before reporting revocation.
+`InterfaceGrants::update_listeners` requires the live generation and
+refuses an older generation at a reused interface index.
+
+`InterfaceGrants::serve_host` derives the initial suffix list from
+`NetworkState`, which records the Host's actual bound listen addresses.
+Only exact IPv4 `/tcp/<port>` and `/udp/<port>/quic-v1` listeners bound to
+the interface-local address or unspecified IPv4 are eligible. The Host
+sorts, deduplicates and bounds the projected suffixes to eight entries.
+Listener add/remove revisions refresh metadata through
+`update_listeners`; they never replace a healthy generation or its
+grants. An empty list stays request-only.
 
 The view retains only the current inventory up to a configurable limit
 and one pending call across aliases. The fixture uses two entries.
@@ -286,13 +295,23 @@ closes the view without reusing a revision.
 changes. Repeating the current value is a no-op and does not wake a
 pending watch. The Boolean is true while the Host has at least one
 authenticated, protocol-compatible Wetware connection. A nomination or
-pending dial does not qualify. The Host event producer that updates this
-view from authenticated compatible connections is not yet wired in the
-stock Host. Stock PID0 forwards `discovery.connectivity` when it launches
-an operator-selected discovery Cell, but stock installations do not include
+pending dial does not qualify.
+
+`Net::run` records `ConnectionEstablished`, `Identify::Received` and
+`ConnectionClosed` in a bounded tracker keyed by active connection ID.
+Only Identify `protocol_version` equal to `wetware/0.1.0` marks an active
+connection compatible; a connection is authenticated at establishment
+but does not qualify until compatible Identify arrives. Closing a
+compatible connection recomputes the Boolean across remaining
+connections. `NetworkState` publishes the Boolean through a watch channel
+and `ConnectivityView::drive` attaches one epoch-scoped view to it,
+exiting on epoch retirement, owner release or a closed source. Stock PID0
+forwards `discovery.connectivity` when it launches an operator-selected
+discovery Cell, but stock installations do not include
 `/boot/discovery.wasm`. The
 [fixture](../tests/fixtures/topic/interfaces.md) exercises transitions
-and watch cancellation through PID0.
+and watch cancellation through PID0. Root/PID0 capability delivery remains
+separate; stock discovery remains inactive.
 
 ### Production discovery Cell
 
@@ -305,8 +324,8 @@ pin the published wire vectors and deterministic state transitions. The
 [controlled P3 tests](../tests/fixtures/topic/host/datagram/tests/discovery_cell.rs)
 run the compiled component with production `InterfaceView`,
 `ConnectivityView`, `DatagramTopic` and native `CandidateSink` servers.
-Host event producers, CLI/default activation and physical LAN qualification
-remain separate slices. Native `CandidateSink` admission and stock QUIC
+Root/PID0 capability delivery, CLI/default activation and physical LAN
+qualification remain separate slices. Native `CandidateSink` admission and stock QUIC
 discovery dialing are implemented by the Host (`DiscoverySink`); strict
 interface-scoped QUIC dialing is tracked in #1338.
 
