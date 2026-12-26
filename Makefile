@@ -30,7 +30,7 @@ P3_INSECURE_SEED := --allow-import wasi:random/insecure-seed@0.3.0
 P3_TRANSPORT := --allow-import wetware:transport/connection@0.2.0
 P3_ROUTING := --allow-import wetware:routing/key@0.1.0
 
-.PHONY: all host install-dev std kernel status examples chess echo counter dictionary discovery oracle snap-hello-rs clean run-kernel
+.PHONY: all host install-dev std kernel status discovery-cell examples chess echo counter dictionary discovery oracle snap-hello-rs clean run-kernel
 .PHONY: publish-std test-deps test
 .PHONY: p3-chess p3-counter p3-dictionary p3-discovery p3-echo p3-oracle p3-snap-hello-rs
 .PHONY: dictionary-demo dictionary-test
@@ -58,7 +58,7 @@ test: test-deps
 
 # --- Std components ----------------------------------------------------------
 
-std: kernel status owner-policy
+std: kernel status owner-policy discovery-cell
 
 # Every consumer receives these exact validated bytes, not a home-directory copy.
 fhs: $(shell python3 -c 'import json,sys; print(" ".join(f["build"] for f in json.load(open(sys.argv[1]))["files"] if "build" in f))' "$(FHS_SOURCES)")
@@ -99,6 +99,17 @@ status:
 		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
 		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) \
 		$(P3_SYSTEM_CLOCK) $(P3_INSECURE_SEED) $(P3_TRANSPORT)
+
+discovery-cell:
+	$(P3_BUILD) \
+		--name discovery-cell \
+		--manifest std/discovery/Cargo.toml \
+		--artifact discovery_cell \
+		--target-dir $(P3_TARGET_DIR) \
+		--output std/discovery/bin/discovery.wasm \
+		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) \
+		$(P3_SYSTEM_CLOCK) $(P3_RANDOM) $(P3_TRANSPORT)
 
 # --- Examples ----------------------------------------------------------------
 
@@ -257,6 +268,7 @@ clean:
 	cargo clean
 	rm -f std/kernel/bin/main.wasm
 	rm -f std/status/bin/status.wasm
+	rm -f std/discovery/bin/discovery.wasm
 	rm -f target/owner-policy.wasm
 	rm -f examples/welcome/bin/welcome.wasm
 	$(MAKE) -C examples/chess clean

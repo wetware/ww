@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use system::{system_capnp, Guest};
 use wit_bindgen::StreamResult;
 
+mod discovery;
 mod policy;
 
 #[allow(
@@ -146,9 +147,31 @@ async fn install_services(membrane: &Membrane) -> capnp::Result<Option<policy::S
         install_status_route(peer_id.clone(), stat, listener, &runtime).await?;
     }
     // Reserve the kernel's own services before delegating listeners.
-    policy::activate(graft).await.map_err(|error| {
+    let policy = policy::activate(graft).await.map_err(|error| {
         capnp::Error::failed(format!("failed to activate /boot/auth.wasm: {error}"))
-    })
+    })?;
+    let discovery = discovery::activate(graft).await.map_err(|error| {
+        capnp::Error::failed(format!("failed to activate /boot/discovery.wasm: {error}"))
+    })?;
+    Ok(combine_supervisors(policy, discovery))
+}
+
+fn combine_supervisors(
+    policy: Option<policy::Supervisor>,
+    discovery: Option<discovery::Supervisor>,
+) -> Option<policy::Supervisor> {
+    use futures::FutureExt;
+    match (policy, discovery) {
+        (None, None) => None,
+        (Some(policy), None) => Some(policy),
+        (None, Some(discovery)) => Some(discovery),
+        (Some(policy), Some(discovery)) => Some(Box::pin(async move {
+            futures::select_biased! {
+                error = policy.fuse() => error,
+                error = discovery.fuse() => error,
+            }
+        })),
+    }
 }
 
 async fn wait_for_tty_exit() {

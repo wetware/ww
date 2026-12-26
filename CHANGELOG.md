@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Promote the qualified Survey v1 fixture into the production discovery Cell
+  in `std/discovery`. The shared schema carries the packed `Packet` and
+  `Advertisement` wire structs; the Cell uses production `Interfaces`,
+  `Connectivity`, `Topic(Datagram)` and `CandidateSink` contracts with WASI
+  randomness and monotonic clock timing. It preserves the ratified 0–20 ms
+  startup jitter, active/passive scheduling, suppression, bounded retries,
+  overload rejection, binary listen suffixes and lifecycle invariants. PID0
+  composes one operator-selected `/boot/discovery.wasm` when present,
+  forwards `discovery.interfaces`, `discovery.connectivity` and `WW_DISCOVER`
+  through a narrow bootstrap membrane, and supervises the child. Production
+  code remains inactive: stock FHS installations do not include the
+  component, while Host event producers, native `CandidateSink` admission,
+  scoped QUIC dialing, CLI/default activation and physical acceptance remain
+  separate slices ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Run Fast P3 component tests in three matrix shards for direct pull
   requests while keeping one serial cache-producing job on base pushes under
   the existing `fast-p3` identity. Matrix/serial inventories and event

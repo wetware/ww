@@ -94,6 +94,7 @@ jobs:
       run: |
         cargo fmt --all -- --check
         cargo fmt --manifest-path std/kernel/Cargo.toml -- --check
+        cargo fmt --manifest-path std/discovery/Cargo.toml -- --check
         cargo fmt --manifest-path tests/fixtures/native-p3/Cargo.toml -- --check
         cargo fmt --manifest-path tests/fixtures/stream-lifecycle-probe/Cargo.toml -- --check
         cargo fmt --manifest-path tests/fixtures/gate2b-root/Cargo.toml -- --check
@@ -281,6 +282,7 @@ jobs:
           crates/wagi-guest -> target
           std/kernel -> target
           std/status -> target
+          std/discovery -> target
         save-if: ${{ github.event_name != 'pull_request' }}
 
     # The cache retains system as a dependency of these standalone workspaces.
@@ -289,12 +291,14 @@ jobs:
       run: |
         cargo clean --locked -p system --manifest-path std/kernel/Cargo.toml
         cargo clean --locked -p system --manifest-path std/status/Cargo.toml
+        cargo clean --locked -p system --manifest-path std/discovery/Cargo.toml
 
     - name: Run standalone standard-library tests
       run: |
         cargo test --locked --manifest-path crates/wagi-guest/Cargo.toml
         cargo test --locked --manifest-path std/kernel/Cargo.toml
         cargo test --locked --manifest-path std/status/Cargo.toml
+        cargo test --locked --manifest-path std/discovery/Cargo.toml
 
   fast-rust:
     name: Fast Rust tests
@@ -503,6 +507,11 @@ jobs:
           datagram::tests::interfaces::observed::observer_recovery_keeps_one_cell_and_joins_owners \
           datagram::tests::interfaces::custom_pid0_filters_the_same_view \
           datagram::tests::interfaces::listeners_and_connectivity_through_pid0 \
+          datagram::tests::discovery_cell::production_cell_active_startup_retries_and_epoch_retirement \
+          datagram::tests::discovery_cell::production_cell_passive_advertisement_nominates_tcp_and_quic \
+          datagram::tests::discovery_cell::production_cell_listener_updates_and_withdrawal \
+          datagram::tests::discovery_cell::production_cell_recovers_after_publish_overload \
+          datagram::tests::discovery_cell::production_cells_source_independent_random_origins \
           datagram::tests::candidate_submission_distinguishes_tcp_and_quic_v1 \
           datagram::tests::independent_grants_and_source_metadata \
           datagram::tests::bounded_fanout_and_independent_revocation \
