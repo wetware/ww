@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Run Fast P3 component tests in three matrix shards for direct pull
+  requests while keeping one serial cache-producing job on base pushes under
+  the existing `fast-p3` identity. Matrix/serial inventories and event
+  validation fail closed, and pull request caches remain restore-only
+  ([#1253](https://github.com/wetware/ww/issues/1253)).
+
 - Retire legacy command publication, installer-generated welcome grants and
   `WW_EXECUTOR_FD`. `ww run`, `ww auth`, `ww stat` and `ww boot` authenticate
   through the active `/boot/auth.wasm` user Terminal and reject obsolete
