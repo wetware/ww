@@ -4,14 +4,14 @@ use glia_frontend::analysis::{
     RegisteredAnalysis, RegisteredSelection, Retention,
 };
 use glia_frontend::source::{
-    evidence_record, Dependency, Digest, ResolvedGraph, Snapshot, SnapshotIdentity, SourceFile,
-    SourceSite, SourceTable, SourceTableLimits,
+    Dependency, Digest, NonModuleKind, NonModuleSource, RegisteredSource, ResolvedGraph, Snapshot,
+    SnapshotIdentity, SourceFile, SourceRegistrationLimits, SourceRegistry, SourceSite,
 };
 use glia_frontend::types::{Origin, Planning};
 use sha2::{Digest as _, Sha256};
 
-fn limits() -> SourceTableLimits {
-    SourceTableLimits::new(64, 4096, 32768)
+fn limits() -> SourceRegistrationLimits {
+    SourceRegistrationLimits::new(64, 4096, 32768, 256)
 }
 
 fn source_file(path: &str, source: &str) -> SourceFile {
@@ -89,16 +89,34 @@ fn resolved(snapshot: &Snapshot) -> ResolvedGraph<'_> {
         .unwrap()
 }
 
-fn table_for(graph: &ResolvedGraph<'_>) -> SourceTable {
-    let records = graph.evidence_records(limits()).unwrap();
-    SourceTable::new(
-        records
-            .into_iter()
-            .enumerate()
-            .map(|(slot, record)| (slot as u32, record)),
-        limits(),
-    )
-    .unwrap()
+fn registry_for(graph: &ResolvedGraph<'_>) -> SourceRegistry {
+    SourceRegistry::new(graph, [], limits()).unwrap()
+}
+
+fn non_module_slot(registry: &SourceRegistry, kind: NonModuleKind, key: &str) -> u32 {
+    registry
+        .iter()
+        .find_map(|(id, source)| match source {
+            RegisteredSource::NonModule(source) if source.kind() == kind && source.key() == key => {
+                Some(id.get())
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn snapshot_slot(registry: &SourceRegistry, module: &str, path: &str) -> u32 {
+    registry
+        .iter()
+        .find_map(|(id, source)| match source {
+            RegisteredSource::Snapshot(record)
+                if record.module() == module && record.path() == path =>
+            {
+                Some(id.get())
+            }
+            _ => None,
+        })
+        .unwrap()
 }
 
 fn config(selection: RegisteredSelection<'_>) -> ModuleAnalysisConfig<'_> {
@@ -115,10 +133,10 @@ fn config(selection: RegisteredSelection<'_>) -> ModuleAnalysisConfig<'_> {
 fn dependency_order_links_modules_and_retains_unused_provenance() {
     let snapshot = snapshot("root-modules");
     let graph = resolved(&snapshot);
-    let table = table_for(&graph);
+    let registry = registry_for(&graph);
     let mut work = 1 << 20;
     let set = analyze_with_modules(
-        &table,
+        &registry,
         &graph,
         ModuleSelection {
             entry: "Consumer",
@@ -210,10 +228,10 @@ fn equal_offset_modules_remain_distinct_sources() {
     )
     .unwrap();
     let graph = snapshot.resolve("synthetic-v1", &[]).unwrap();
-    let table = table_for(&graph);
+    let registry = registry_for(&graph);
     let mut work = 1 << 20;
     let set = analyze_with_modules(
-        &table,
+        &registry,
         &graph,
         ModuleSelection {
             entry: "Alpha",
@@ -281,29 +299,18 @@ fn imported_effectful_initializer_fails_with_exact_source_origin() {
             )],
         )
         .unwrap();
-    let records = graph.evidence_records(limits()).unwrap();
-    let prelude_record = evidence_record(
-        &identity("root-purity"),
-        "PreludeOps",
-        "ops/prelude.glia",
+    let prelude_record = NonModuleSource::new(
+        NonModuleKind::Prelude,
+        "ops",
         "operation emit : i32 -> unit !{output}",
     )
     .unwrap();
-    let mut entries: Vec<_> = records
-        .into_iter()
-        .enumerate()
-        .map(|(slot, record)| (slot as u32, record))
-        .collect();
-    let prelude_slot = entries.len() as u32;
-    entries.push((prelude_slot, prelude_record));
-    let table = SourceTable::new(entries, limits()).unwrap();
-    let bad_slot = table
-        .iter()
-        .find_map(|(id, ev)| (ev.module == "Bad").then_some(id.get()))
-        .unwrap();
+    let registry = SourceRegistry::new(&graph, [prelude_record], limits()).unwrap();
+    let prelude_slot = non_module_slot(&registry, NonModuleKind::Prelude, "ops");
+    let bad_slot = snapshot_slot(&registry, "Bad", "lib/bad.glia");
     let mut work = 1 << 20;
     let failure = analyze_with_modules(
-        &table,
+        &registry,
         &graph,
         ModuleSelection {
             entry: "Entry",
@@ -324,9 +331,12 @@ fn imported_effectful_initializer_fails_with_exact_source_origin() {
     };
     assert_eq!(origin.source, bad_slot);
     assert_eq!(&bad_source[origin.span.clone()], "x");
-    let source_origin = table.get_slot(origin.source).unwrap();
-    assert_eq!(source_origin.module, "Bad");
-    assert_eq!(source_origin.path, "lib/bad.glia");
+    let RegisteredSource::Snapshot(source_origin) = registry.get_slot(origin.source).unwrap()
+    else {
+        panic!("expected snapshot evidence")
+    };
+    assert_eq!(source_origin.module(), "Bad");
+    assert_eq!(source_origin.path(), "lib/bad.glia");
 }
 
 #[test]
@@ -363,25 +373,17 @@ fn latent_effect_functions_are_pure_initializers_and_entry_effects_remain() {
             )],
         )
         .unwrap();
-    let records = graph.evidence_records(limits()).unwrap();
-    let prelude_record = evidence_record(
-        &identity("root-latent"),
-        "PreludeOps",
-        "ops/prelude.glia",
+    let prelude_record = NonModuleSource::new(
+        NonModuleKind::Prelude,
+        "ops",
         "operation emit : i32 -> unit !{output}",
     )
     .unwrap();
-    let mut entries: Vec<_> = records
-        .into_iter()
-        .enumerate()
-        .map(|(slot, record)| (slot as u32, record))
-        .collect();
-    let prelude_slot = entries.len() as u32;
-    entries.push((prelude_slot, prelude_record));
-    let table = SourceTable::new(entries, limits()).unwrap();
+    let registry = SourceRegistry::new(&graph, [prelude_record], limits()).unwrap();
+    let prelude_slot = non_module_slot(&registry, NonModuleKind::Prelude, "ops");
     let mut work = 1 << 20;
     let set = analyze_with_modules(
-        &table,
+        &registry,
         &graph,
         ModuleSelection {
             entry: "Entry",
@@ -427,10 +429,10 @@ fn duplicate_exports_and_foreign_interfaces_reject_deterministically() {
     )
     .unwrap();
     let graph = snapshot.resolve("synthetic-v1", &[]).unwrap();
-    let table = table_for(&graph);
+    let registry = registry_for(&graph);
     let mut work = 1 << 20;
     let set = analyze_with_modules(
-        &table,
+        &registry,
         &graph,
         ModuleSelection {
             entry: "Duplicate",
@@ -474,14 +476,14 @@ fn duplicate_exports_and_foreign_interfaces_reject_deterministically() {
     };
     let snap_a = make("root-a");
     let graph_a = snap_a.resolve("synthetic-v1", &[]).unwrap();
-    let table_a = table_for(&graph_a);
+    let registry_a = registry_for(&graph_a);
     let snap_b = make("root-b");
     let graph_b = snap_b.resolve("synthetic-v1", &[]).unwrap();
-    let table_b = table_for(&graph_b);
+    let registry_b = registry_for(&graph_b);
     let leaf_a = graph_a.module("Leaf").unwrap();
     let mut work = 1 << 20;
     let analysis_a = analyze_module(
-        &table_a,
+        &registry_a,
         leaf_a,
         &[],
         config(RegisteredSelection::Empty),
@@ -494,7 +496,7 @@ fn duplicate_exports_and_foreign_interfaces_reject_deterministically() {
     let leaf_b = graph_b.module("Leaf").unwrap();
     let mut work = 1 << 20;
     let failure = analyze_module(
-        &table_b,
+        &registry_b,
         leaf_b,
         &[interface_a],
         config(RegisteredSelection::Empty),
@@ -538,10 +540,10 @@ fn imported_polymorphic_scheme_is_freshened_per_use() {
             )],
         )
         .unwrap();
-    let table = table_for(&graph);
+    let registry = registry_for(&graph);
     let mut work = 1 << 20;
     let set = analyze_with_modules(
-        &table,
+        &registry,
         &graph,
         ModuleSelection {
             entry: "Entry",
@@ -576,31 +578,22 @@ fn command_entry_links_modules_without_extending_ordinary_prefix() {
     )
     .unwrap();
     let graph = snapshot.resolve("synthetic-v1", &[]).unwrap();
-    let mut records = graph.evidence_records(limits()).unwrap();
-    let prelude_record = records.pop().unwrap();
-    let command_record = evidence_record(
-        &identity("root-command-link"),
-        "Command",
-        "command.glia",
-        command,
-    )
-    .unwrap();
-    let scheme_record = evidence_record(
-        &identity("root-command-link"),
-        "Scheme",
-        "schemes.glia",
-        schemes,
-    )
-    .unwrap();
-    let table = SourceTable::new(
-        [(1, command_record), (2, prelude_record), (3, scheme_record)],
+    let registry = SourceRegistry::new(
+        &graph,
+        [
+            NonModuleSource::new(NonModuleKind::Entry, "main", command).unwrap(),
+            NonModuleSource::new(NonModuleKind::OrdinaryBootstrap, "schemes", schemes).unwrap(),
+        ],
         limits(),
     )
     .unwrap();
+    let command_slot = non_module_slot(&registry, NonModuleKind::Entry, "main");
+    let scheme_slot = non_module_slot(&registry, NonModuleKind::OrdinaryBootstrap, "schemes");
+    let prelude_slot = snapshot_slot(&registry, "Prelude", "lib/prelude.glia");
     let prelude_module = graph.module("Prelude").unwrap();
     let mut work = 1 << 20;
     let prelude_analysis = analyze_module(
-        &table,
+        &registry,
         prelude_module,
         &[],
         config(RegisteredSelection::Empty),
@@ -613,15 +606,15 @@ fn command_entry_links_modules_without_extending_ordinary_prefix() {
     let ordinary = [OrdinaryDeclaration {
         kind: OrdinaryKind::OptionFold,
         origin: Origin {
-            source: 3,
+            source: scheme_slot,
             span: 0..12,
         },
     }];
     let mut work = 1 << 20;
     let analysis = analyze_registered_with_modules(
-        &table,
+        &registry,
         RegisteredAnalysis {
-            command: 1,
+            command: command_slot,
             prelude: None,
             revision: 9,
             planning: Planning::Guarded,
@@ -633,7 +626,7 @@ fn command_entry_links_modules_without_extending_ordinary_prefix() {
     )
     .unwrap();
     assert_eq!(analysis.revision(), 9);
-    assert_eq!(analysis.origin_source(), 1);
+    assert_eq!(analysis.origin_source(), command_slot);
     let ordinary_item = analysis.ordinaries().next().unwrap();
     assert_eq!(analysis.ordinaries().len(), 1);
     assert!(analysis.ordinary(ordinary_item.id).is_some());
@@ -643,10 +636,10 @@ fn command_entry_links_modules_without_extending_ordinary_prefix() {
     assert!(analysis.ordinary(imported.binding).is_none());
     assert!(analysis.binding(imported.binding).is_none());
     let (_, origin, _) = analysis.graph().initializer(imported.binding).unwrap();
-    assert_eq!(origin.source, 2);
+    assert_eq!(origin.source, prelude_slot);
     let main = analysis.file().definitions().next_back().unwrap();
     let (_, main_origin, _) = analysis.graph().initializer(analysis.entry()).unwrap();
-    assert_eq!(main_origin.source, 1);
+    assert_eq!(main_origin.source, command_slot);
     assert_eq!(main_origin.span, main.binder.span);
 }
 
@@ -681,10 +674,10 @@ fn imported_apply_scheme_copies_arrow_and_effect_structure() {
             )],
         )
         .unwrap();
-    let table = table_for(&graph);
+    let registry = registry_for(&graph);
     let mut work = 1 << 20;
     let set = analyze_with_modules(
-        &table,
+        &registry,
         &graph,
         ModuleSelection {
             entry: "Entry",
@@ -716,25 +709,17 @@ fn entry_effectful_roots_are_allowed_and_keep_definition_order() {
     )
     .unwrap();
     let graph = snapshot.resolve("synthetic-v1", &[]).unwrap();
-    let records = graph.evidence_records(limits()).unwrap();
-    let prelude_record = evidence_record(
-        &identity("root-entry-effect"),
-        "PreludeOps",
-        "ops/prelude.glia",
+    let prelude_record = NonModuleSource::new(
+        NonModuleKind::Prelude,
+        "ops",
         "operation emit : i32 -> unit !{output}",
     )
     .unwrap();
-    let mut entries: Vec<_> = records
-        .into_iter()
-        .enumerate()
-        .map(|(slot, record)| (slot as u32, record))
-        .collect();
-    let prelude_slot = entries.len() as u32;
-    entries.push((prelude_slot, prelude_record));
-    let table = SourceTable::new(entries, limits()).unwrap();
+    let registry = SourceRegistry::new(&graph, [prelude_record], limits()).unwrap();
+    let prelude_slot = non_module_slot(&registry, NonModuleKind::Prelude, "ops");
     let mut work = 1 << 20;
     let set = analyze_with_modules(
-        &table,
+        &registry,
         &graph,
         ModuleSelection {
             entry: "Entry",
@@ -766,10 +751,10 @@ fn entry_effectful_roots_are_allowed_and_keep_definition_order() {
 fn module_exports_and_interface_work_cutoffs_retry_exactly() {
     let snapshot = snapshot("root-cutoff");
     let graph = resolved(&snapshot);
-    let table = table_for(&graph);
+    let registry = registry_for(&graph);
     let mut work = 1 << 20;
     let analysis = analyze_module(
-        &table,
+        &registry,
         graph.module("Prelude").unwrap(),
         &[],
         config(RegisteredSelection::Empty),
@@ -849,10 +834,10 @@ fn module_exports_and_interface_work_cutoffs_retry_exactly() {
 fn module_analysis_work_cutoff_and_retry_are_exact() {
     let snapshot = snapshot("root-analyze-cutoff");
     let graph = resolved(&snapshot);
-    let table = table_for(&graph);
+    let registry = registry_for(&graph);
     let mut work = 1 << 20;
     let prelude_analysis = analyze_module(
-        &table,
+        &registry,
         graph.module("Prelude").unwrap(),
         &[],
         config(RegisteredSelection::Empty),
@@ -866,7 +851,7 @@ fn module_analysis_work_cutoff_and_retry_are_exact() {
     let check = |budget: u32| {
         let mut work = budget;
         analyze_module(
-            &table,
+            &registry,
             leaf,
             std::slice::from_ref(&interface),
             config(RegisteredSelection::Empty),
@@ -914,7 +899,7 @@ fn module_analysis_work_cutoff_and_retry_are_exact() {
     let exports_b = prelude_analysis.module_exports(&mut work).unwrap();
     let interface_b = ModuleInterface::new(&exports_b, &mut work).unwrap();
     let duplicate = analyze_module(
-        &table,
+        &registry,
         leaf,
         &[interface_a, interface_b],
         config(RegisteredSelection::Empty),
@@ -925,8 +910,8 @@ fn module_analysis_work_cutoff_and_retry_are_exact() {
 
 #[test]
 fn cross_snapshot_interface_and_zero_export_evidence_reject() {
-    // Same table holds A and B evidence; a B consumer cannot link an A
-    // interface even though both records are valid in the table.
+    // A and B registries keep distinct snapshot identities; a B consumer
+    // cannot link an A interface even with identical source bytes.
     let make = |root: &str| {
         Snapshot::new(
             identity(root),
@@ -950,33 +935,13 @@ fn cross_snapshot_interface_and_zero_export_evidence_reject() {
     };
     let snap_a = make("root-zero-a");
     let graph_a = snap_a.resolve("synthetic-v1", &[]).unwrap();
+    let registry_a = registry_for(&graph_a);
     let snap_b = make("root-zero-b");
     let graph_b = snap_b.resolve("synthetic-v1", &[]).unwrap();
-    let records_a = graph_a.evidence_records(limits()).unwrap();
-    let records_b = graph_b.evidence_records(limits()).unwrap();
-    let empty_a = records_a
-        .iter()
-        .find(|record| record.module() == "Empty")
-        .unwrap()
-        .clone();
-    let entry_b = records_b
-        .iter()
-        .find(|record| record.module() == "Entry")
-        .unwrap()
-        .clone();
-    let prelude_b = records_b
-        .iter()
-        .find(|record| record.module() == "Prelude")
-        .unwrap()
-        .clone();
-    let mixed = SourceTable::new(
-        [(0, empty_a), (1, entry_b), (2, prelude_b.clone())],
-        limits(),
-    )
-    .unwrap();
+    let registry_b = registry_for(&graph_b);
     let mut work = 1 << 20;
     let empty_analysis = analyze_module(
-        &mixed,
+        &registry_a,
         graph_a.module("Empty").unwrap(),
         &[],
         config(RegisteredSelection::Empty),
@@ -989,7 +954,7 @@ fn cross_snapshot_interface_and_zero_export_evidence_reject() {
     let interface = ModuleInterface::new(&exports, &mut work).unwrap();
     let mut work = 1 << 20;
     let failure = analyze_module(
-        &mixed,
+        &registry_b,
         graph_b.module("Entry").unwrap(),
         &[interface],
         config(RegisteredSelection::Empty),
@@ -1001,27 +966,48 @@ fn cross_snapshot_interface_and_zero_export_evidence_reject() {
 
     // Same snapshot identity but missing producer evidence: an empty export
     // interface still validates its module file evidence.
-    let records_a = graph_a.evidence_records(limits()).unwrap();
-    let empty_producer = records_a
-        .iter()
-        .find(|record| record.module() == "Empty")
-        .unwrap()
-        .clone();
-    let entry_a = records_a
-        .iter()
-        .find(|record| record.module() == "Entry")
-        .unwrap()
-        .clone();
-    let producer = SourceTable::new(
-        [(0, empty_producer.clone()), (1, entry_a.clone())],
-        limits(),
+    let producer_snapshot = Snapshot::new(
+        identity("root-zero-missing"),
+        "Prelude",
+        vec![
+            (
+                "Empty".into(),
+                vec![source_file("lib/empty.glia", "let _ = 1\n")],
+            ),
+            (
+                "Entry".into(),
+                vec![source_file("lib/entry.glia", "let main () = ()\n")],
+            ),
+            (
+                "Prelude".into(),
+                vec![source_file("lib/prelude.glia", "let id x = x\n")],
+            ),
+        ],
     )
     .unwrap();
-    let missing = SourceTable::new([(1, entry_a), (2, prelude_b)], limits()).unwrap();
+    let producer_graph = producer_snapshot.resolve("synthetic-v1", &[]).unwrap();
+    let producer = registry_for(&producer_graph);
+    let missing_snapshot = Snapshot::new(
+        identity("root-zero-missing"),
+        "Prelude",
+        vec![
+            (
+                "Entry".into(),
+                vec![source_file("lib/entry.glia", "let main () = ()\n")],
+            ),
+            (
+                "Prelude".into(),
+                vec![source_file("lib/prelude.glia", "let id x = x\n")],
+            ),
+        ],
+    )
+    .unwrap();
+    let missing_graph = missing_snapshot.resolve("synthetic-v1", &[]).unwrap();
+    let missing = registry_for(&missing_graph);
     let mut work = 1 << 20;
     let empty_analysis = analyze_module(
         &producer,
-        graph_a.module("Empty").unwrap(),
+        producer_graph.module("Empty").unwrap(),
         &[],
         config(RegisteredSelection::Empty),
         &mut work,
@@ -1030,11 +1016,10 @@ fn cross_snapshot_interface_and_zero_export_evidence_reject() {
     let mut work = 1 << 16;
     let exports = empty_analysis.module_exports(&mut work).unwrap();
     let interface = ModuleInterface::new(&exports, &mut work).unwrap();
-    // Entry evidence is in the missing table, but the Empty module record is not.
     let mut work = 1 << 20;
     let failure = analyze_module(
         &missing,
-        graph_a.module("Entry").unwrap(),
+        missing_graph.module("Entry").unwrap(),
         &[interface],
         config(RegisteredSelection::Empty),
         &mut work,
@@ -1075,10 +1060,10 @@ fn imported_weak_exports_share_one_type_handle_across_exports() {
             )],
         )
         .unwrap();
-    let table = table_for(&graph);
+    let registry = registry_for(&graph);
     let mut work = 1 << 20;
     let failure = analyze_with_modules(
-        &table,
+        &registry,
         &graph,
         ModuleSelection {
             entry: "Entry",

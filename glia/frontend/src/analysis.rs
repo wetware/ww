@@ -1,8 +1,9 @@
 //! Check a source revision once. Syntax and immutable facts live as long as
 //! the result. Solver scratch and tentative refinements never escape.
 use crate::source::{
-    evidence_text, resolve_origin, span_in_bounds, EvidenceOrigin, EvidenceRecord, SourceEvidence,
-    SourceTable,
+    non_module, registered_text, resolve_origin, resolve_snapshot, resolve_source, span_in_bounds,
+    EvidenceOrigin, EvidenceRecord, NonModuleKind, NonModuleSource, RegisteredSource,
+    SourceEvidence, SourceOrigin, SourceRegistry,
 };
 use crate::types::{
     BindingId, Conflict, Constructor, Error, Graph, InstanceId, JoinOperand, Judgment, Origin,
@@ -518,7 +519,7 @@ pub struct Imported<'a> {
 
 pub(crate) struct AnalysisMeta<'s> {
     pub(crate) origin_source: u32,
-    pub(crate) table: Option<&'s SourceTable>,
+    pub(crate) registry: Option<&'s SourceRegistry>,
     pub(crate) module: Option<modules::AnalysisModule>,
     pub(crate) linked: Option<Vec<modules::LinkedModule>>,
 }
@@ -580,34 +581,54 @@ impl<'s> Analysis<'s> {
     pub(crate) fn source_key(&self) -> u32 {
         self.origin_source()
     }
-    /// Registered source table for multi-source analyses; legacy entry points
-    /// retain opaque origins and return `None`.
-    pub fn table(&self) -> Option<&'s SourceTable> {
-        self.meta.as_ref().and_then(|meta| meta.table)
+    /// Registered source registry for multi-source analyses; legacy entry
+    /// points retain opaque origins and return `None`.
+    pub fn registry(&self) -> Option<&'s SourceRegistry> {
+        self.meta.as_ref().and_then(|meta| meta.registry)
     }
-    /// Exact table-bound evidence for an origin, validating half-open bounds.
+    /// Exact registered source for an origin, validating half-open bounds.
+    pub fn registered_source(&self, origin: &Origin) -> Option<RegisteredSource<'s>> {
+        let registry = self.registry()?;
+        resolve_source(registry, origin)
+    }
+    /// Deterministic provenance summary without source bytes or table tokens.
+    pub fn source_origin(&self, origin: &Origin) -> Option<SourceOrigin> {
+        let registry = self.registry()?;
+        resolve_origin(registry, origin)
+    }
+    /// Exact table-bound snapshot evidence for an origin.
     pub fn source_evidence(&self, origin: &Origin) -> Option<SourceEvidence<'s>> {
-        let table = self.table()?;
-        resolve_origin(table, origin)
+        let registry = self.registry()?;
+        resolve_snapshot(registry, origin)
     }
-    /// Deterministic provenance summary without source bytes or SourceId tokens.
+    /// Snapshot provenance summary without source bytes or SourceId tokens.
     pub fn evidence_origin(&self, origin: &Origin) -> Option<EvidenceOrigin> {
-        let table = self.table()?;
-        resolve_origin(table, origin)?;
-        let id = table.id(origin.source)?;
-        table.record(id).map(EvidenceRecord::origin)
+        let registry = self.registry()?;
+        match resolve_source(registry, origin)? {
+            RegisteredSource::Snapshot(record) => Some(record.origin()),
+            RegisteredSource::NonModule(_) => None,
+        }
     }
-    /// Exact owned canonical record for an origin; legacy always returns None.
+    /// Exact owned canonical snapshot record for an origin.
     pub fn record(&self, origin: &Origin) -> Option<&'s EvidenceRecord> {
-        let table = self.table()?;
-        resolve_origin(table, origin)?;
-        let id = table.id(origin.source)?;
-        table.record(id)
+        let registry = self.registry()?;
+        match resolve_source(registry, origin)? {
+            RegisteredSource::Snapshot(record) => Some(record),
+            RegisteredSource::NonModule(_) => None,
+        }
+    }
+    /// Exact validated non-module source record for an origin.
+    pub fn non_module(&self, origin: &Origin) -> Option<&'s NonModuleSource> {
+        let registry = self.registry()?;
+        match resolve_source(registry, origin)? {
+            RegisteredSource::NonModule(source) => Some(source),
+            RegisteredSource::Snapshot(_) => None,
+        }
     }
     /// Borrow exact source text for a half-open origin span.
     pub fn source_text(&self, origin: &Origin) -> Option<&'s str> {
-        let evidence = self.source_evidence(origin)?;
-        evidence_text(&evidence)?.get(origin.span.clone())
+        let source = self.registered_source(origin)?;
+        registered_text(source)?.get(origin.span.clone())
     }
     pub fn file(&self) -> &File {
         &self.file
@@ -1017,7 +1038,7 @@ fn run_with_links<'s>(
     prelude: Option<Prelude<'s>>,
     selection: Selection<'_>,
     retention: Retention,
-    table: Option<&'s SourceTable>,
+    registry: Option<&'s SourceRegistry>,
     links: &[modules::LinkedModuleSpec<'_>],
 ) -> Result<Analysis<'s>, Failure> {
     let file = parse_file(source).map_err(|diagnostic| Failure::Parse {
@@ -1065,10 +1086,10 @@ fn run_with_links<'s>(
             span,
         })
     })?;
-    let meta = table.map(|table| {
+    let meta = registry.map(|registry| {
         Box::new(AnalysisMeta {
             origin_source,
-            table: Some(table),
+            registry: Some(registry),
             module: None,
             linked,
         })
@@ -1121,15 +1142,14 @@ impl<'a> RegisteredSelection<'a> {
 }
 
 fn validate_scheme_spelling(
-    table: &SourceTable,
+    registry: &SourceRegistry,
+    kind: NonModuleKind,
     origin: &Origin,
     namespace: &str,
     member: &str,
 ) -> Result<(), Failure> {
-    let evidence = table
-        .get_slot(origin.source)
-        .ok_or(Failure::InvalidHandle)?;
-    let text = evidence_text(&evidence).ok_or(Failure::InvalidHandle)?;
+    let source = non_module(registry, origin.source, kind).ok_or(Failure::InvalidHandle)?;
+    let text = std::str::from_utf8(source.bytes()).map_err(|_| Failure::InvalidHandle)?;
     if !span_in_bounds(text, &origin.span) {
         return Err(Failure::InvalidHandle);
     }
@@ -1153,7 +1173,7 @@ fn validate_scheme_spelling(
 }
 
 fn validate_registered_selection(
-    table: &SourceTable,
+    registry: &SourceRegistry,
     selection: RegisteredSelection<'_>,
 ) -> Result<(), Failure> {
     match selection {
@@ -1162,21 +1182,39 @@ fn validate_registered_selection(
             for item in items {
                 let declaration = OrdinaryDeclaration::from(item);
                 let (namespace, member) = declaration.kind.name();
-                validate_scheme_spelling(table, &declaration.origin, namespace, member)?;
+                validate_scheme_spelling(
+                    registry,
+                    NonModuleKind::OrdinaryBootstrap,
+                    &declaration.origin,
+                    namespace,
+                    member,
+                )?;
             }
             Ok(())
         }
         RegisteredSelection::Ordinary(items) => {
             for declaration in items {
                 let (namespace, member) = declaration.kind.name();
-                validate_scheme_spelling(table, &declaration.origin, namespace, member)?;
+                validate_scheme_spelling(
+                    registry,
+                    NonModuleKind::OrdinaryBootstrap,
+                    &declaration.origin,
+                    namespace,
+                    member,
+                )?;
             }
             Ok(())
         }
         RegisteredSelection::Pinned(items) => {
             for declaration in items {
                 let (namespace, member) = declaration.kind.name();
-                validate_scheme_spelling(table, &declaration.origin, namespace, member)?;
+                validate_scheme_spelling(
+                    registry,
+                    NonModuleKind::PinnedScheme,
+                    &declaration.origin,
+                    namespace,
+                    member,
+                )?;
             }
             Ok(())
         }
@@ -1269,18 +1307,20 @@ fn validate_registered_observation<'a>(
 /// Legacy entry points keep opaque revision origins and no table lookup.
 #[allow(clippy::result_large_err)]
 pub fn analyze_registered<'s>(
-    table: &'s SourceTable,
+    registry: &'s SourceRegistry,
     config: RegisteredAnalysis<'_>,
     work: &mut u32,
 ) -> Result<Analysis<'s>, Failure> {
-    let command = table
-        .get_slot(config.command)
-        .ok_or(Failure::InvalidHandle)?;
-    let command_source = evidence_text(&command).ok_or(Failure::InvalidHandle)?;
+    let command =
+        non_module(registry, config.command, NonModuleKind::Entry).ok_or(Failure::InvalidHandle)?;
+    let command_source =
+        std::str::from_utf8(command.bytes()).map_err(|_| Failure::InvalidHandle)?;
     let prelude = match config.prelude {
         Some(slot) => {
-            let evidence = table.get_slot(slot).ok_or(Failure::InvalidHandle)?;
-            let source = evidence_text(&evidence).ok_or(Failure::InvalidHandle)?;
+            let evidence =
+                non_module(registry, slot, NonModuleKind::Prelude).ok_or(Failure::InvalidHandle)?;
+            let source =
+                std::str::from_utf8(evidence.bytes()).map_err(|_| Failure::InvalidHandle)?;
             Some(Prelude {
                 source,
                 revision: slot,
@@ -1288,7 +1328,7 @@ pub fn analyze_registered<'s>(
         }
         None => None,
     };
-    validate_registered_selection(table, config.selection)?;
+    validate_registered_selection(registry, config.selection)?;
     let analysis = run_with_links(
         command_source,
         config.revision,
@@ -1298,7 +1338,7 @@ pub fn analyze_registered<'s>(
         prelude,
         config.selection.selection(),
         config.retention,
-        Some(table),
+        Some(registry),
         &[],
     )?;
     validate_registered_observation(&analysis, config.selection)?;
@@ -1309,19 +1349,21 @@ pub fn analyze_registered<'s>(
 /// interfaces. Imported top-level initializers are checked for purity.
 #[allow(clippy::result_large_err)]
 pub fn analyze_registered_with_modules<'s>(
-    table: &'s SourceTable,
+    registry: &'s SourceRegistry,
     config: RegisteredAnalysis<'_>,
     imports: &[ModuleInterface<'_>],
     work: &mut u32,
 ) -> Result<Analysis<'s>, Failure> {
-    let command = table
-        .get_slot(config.command)
-        .ok_or(Failure::InvalidHandle)?;
-    let command_source = evidence_text(&command).ok_or(Failure::InvalidHandle)?;
+    let command =
+        non_module(registry, config.command, NonModuleKind::Entry).ok_or(Failure::InvalidHandle)?;
+    let command_source =
+        std::str::from_utf8(command.bytes()).map_err(|_| Failure::InvalidHandle)?;
     let prelude = match config.prelude {
         Some(slot) => {
-            let evidence = table.get_slot(slot).ok_or(Failure::InvalidHandle)?;
-            let source = evidence_text(&evidence).ok_or(Failure::InvalidHandle)?;
+            let evidence =
+                non_module(registry, slot, NonModuleKind::Prelude).ok_or(Failure::InvalidHandle)?;
+            let source =
+                std::str::from_utf8(evidence.bytes()).map_err(|_| Failure::InvalidHandle)?;
             Some(Prelude {
                 source,
                 revision: slot,
@@ -1329,8 +1371,12 @@ pub fn analyze_registered_with_modules<'s>(
         }
         None => None,
     };
-    validate_registered_selection(table, config.selection)?;
-    let links = modules::build_link_specs(table, command.identity, imports, true, work)?;
+    validate_registered_selection(registry, config.selection)?;
+    let expected_snapshot = registry.iter().find_map(|(_, source)| match source {
+        RegisteredSource::Snapshot(record) => Some(record.identity()),
+        RegisteredSource::NonModule(_) => None,
+    });
+    let links = modules::build_link_specs(registry, expected_snapshot, imports, true, work)?;
     let analysis = run_with_links(
         command_source,
         config.revision,
@@ -1340,7 +1386,7 @@ pub fn analyze_registered_with_modules<'s>(
         prelude,
         config.selection.selection(),
         config.retention,
-        Some(table),
+        Some(registry),
         &links,
     )?;
     validate_registered_observation(&analysis, config.selection)?;

@@ -2,9 +2,13 @@ use glia_frontend::analysis::{
     analyze, analyze_registered, analyze_with_ordinary, Failure, OrdinaryDeclaration, OrdinaryKind,
     PinnedDeclaration, PinnedKind, Prelude, RegisteredAnalysis, RegisteredSelection, Retention,
 };
-use glia_frontend::source::{evidence_record, SnapshotIdentity, SourceTable, SourceTableLimits};
+use glia_frontend::source::{
+    resolve_source, Digest, NonModuleKind, NonModuleSource, RegisteredSource, Snapshot,
+    SnapshotIdentity, SourceFile, SourceOrigin, SourceRegistrationLimits, SourceRegistry,
+};
 use glia_frontend::types::{Origin, Planning};
 use glia_frontend::Expression;
+use sha2::{Digest as _, Sha256};
 
 fn identity(root: &str) -> SnapshotIdentity {
     SnapshotIdentity {
@@ -15,8 +19,59 @@ fn identity(root: &str) -> SnapshotIdentity {
     }
 }
 
-fn limits() -> SourceTableLimits {
-    SourceTableLimits::new(16, 4096, 16384)
+fn limits() -> SourceRegistrationLimits {
+    SourceRegistrationLimits::new(32, 4096, 16384, 256)
+}
+
+fn source_file(path: &str, source: &str) -> SourceFile {
+    SourceFile::new(
+        path,
+        Digest::sha256(Sha256::digest(source.as_bytes()).into()),
+        source.as_bytes().to_vec(),
+    )
+}
+
+fn registry_with(
+    id: &SnapshotIdentity,
+    non_modules: impl IntoIterator<Item = NonModuleSource>,
+) -> SourceRegistry {
+    let snapshot = Snapshot::new(
+        id.clone(),
+        "Prelude",
+        vec![(
+            "Prelude".into(),
+            vec![source_file("lib/prelude.glia", "let identity x = x\n")],
+        )],
+    )
+    .unwrap();
+    let graph = snapshot.resolve("synthetic-v1", &[]).unwrap();
+    SourceRegistry::new(&graph, non_modules, limits()).unwrap()
+}
+
+fn non_module_slot(registry: &SourceRegistry, kind: NonModuleKind, key: &str) -> u32 {
+    registry
+        .iter()
+        .find_map(|(id, source)| match source {
+            RegisteredSource::NonModule(source) if source.kind() == kind && source.key() == key => {
+                Some(id.get())
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn snapshot_slot(registry: &SourceRegistry, module: &str, path: &str) -> u32 {
+    registry
+        .iter()
+        .find_map(|(id, source)| match source {
+            RegisteredSource::Snapshot(record)
+                if record.module() == module && record.path() == path =>
+            {
+                Some(id.get())
+            }
+            _ => None,
+        })
+        .unwrap()
 }
 
 const PRELUDE: &str = "operation emit : i32 -> unit !{output}";
@@ -26,31 +81,42 @@ const PINNED_SCHEMES: &str = "List::map\nList::fold\nMap::get\nMap::update\n";
 #[test]
 fn registered_sources_preserve_exact_spans_and_provenance() {
     let id = identity("root-sources");
-    let command = "let main () = let _ = perform emit 1 in ()";
-    let command = evidence_record(&id, "Command", "command.glia", command).unwrap();
-    let prelude = evidence_record(&id, "Prelude", "prelude.glia", PRELUDE).unwrap();
-    let schemes = evidence_record(&id, "Scheme", "schemes.glia", SCHEMES).unwrap();
-    let pinned = evidence_record(&id, "Pinned", "pinned.glia", PINNED_SCHEMES).unwrap();
-    let table = SourceTable::new(
-        [(1, command), (2, prelude), (3, schemes), (4, pinned)],
-        limits(),
-    )
-    .unwrap();
-
+    let command_text = "let main () = let _ = perform emit 1 in ()";
+    let collection_text = "collection scheme evidence\n";
+    let registry = registry_with(
+        &id,
+        [
+            NonModuleSource::new(NonModuleKind::Entry, "main", command_text).unwrap(),
+            NonModuleSource::new(NonModuleKind::Prelude, "ops", PRELUDE).unwrap(),
+            NonModuleSource::new(NonModuleKind::OrdinaryBootstrap, "ordinary", SCHEMES).unwrap(),
+            NonModuleSource::new(NonModuleKind::PinnedScheme, "pinned", PINNED_SCHEMES).unwrap(),
+            NonModuleSource::new(
+                NonModuleKind::CollectionScheme,
+                "collections",
+                collection_text,
+            )
+            .unwrap(),
+        ],
+    );
+    let command = non_module_slot(&registry, NonModuleKind::Entry, "main");
+    let prelude = non_module_slot(&registry, NonModuleKind::Prelude, "ops");
+    let schemes = non_module_slot(&registry, NonModuleKind::OrdinaryBootstrap, "ordinary");
+    let collections = non_module_slot(&registry, NonModuleKind::CollectionScheme, "collections");
+    let prelude_file = snapshot_slot(&registry, "Prelude", "lib/prelude.glia");
+    let fold = SCHEMES.find("Option::fold").unwrap();
     let ordinary = [OrdinaryDeclaration {
         kind: OrdinaryKind::OptionFold,
         origin: Origin {
-            source: 3,
-            span: SCHEMES.find("Option::fold").unwrap()
-                ..SCHEMES.find("Option::fold").unwrap() + "Option::fold".len(),
+            source: schemes,
+            span: fold..fold + "Option::fold".len(),
         },
     }];
     let mut work = 1 << 16;
     let analysis = analyze_registered(
-        &table,
+        &registry,
         RegisteredAnalysis {
-            command: 1,
-            prelude: Some(2),
+            command,
+            prelude: Some(prelude),
             revision: 7,
             planning: Planning::Guarded,
             retention: Retention::Conservative,
@@ -60,30 +126,28 @@ fn registered_sources_preserve_exact_spans_and_provenance() {
     )
     .unwrap();
     assert_eq!(analysis.revision(), 7);
-    assert_eq!(analysis.origin_source(), 1);
-    assert!(analysis.table().is_some());
+    assert_eq!(analysis.origin_source(), command);
+    assert!(analysis.registry().is_some());
 
-    // Command evidence spans are exact and distinct from the prelude slot.
-    let (entry, origin, _) = analysis.graph().initializer(analysis.entry()).unwrap();
-    assert_eq!(origin.source, 1);
+    // Command evidence spans are exact and resolve as non-module Entry evidence.
+    let (_, origin, _) = analysis.graph().initializer(analysis.entry()).unwrap();
+    assert_eq!(origin.source, command);
     let decl = analysis.file().definitions().next_back().unwrap();
     assert_eq!(origin.span, decl.binder.span);
     assert_eq!(analysis.source_text(origin), Some("main"));
-    let ev = analysis.source_evidence(origin).unwrap();
-    assert_eq!(ev.identity, &id);
-    assert_eq!(ev.module, "Command");
-    assert_eq!(ev.path, "command.glia");
-    assert_eq!(analysis.evidence_origin(origin).unwrap().module, "Command");
+    let SourceOrigin::NonModule(evidence) = analysis.source_origin(origin).unwrap() else {
+        panic!("expected non-module command evidence")
+    };
+    assert_eq!(evidence.kind, NonModuleKind::Entry);
+    assert_eq!(evidence.key, "main");
+    assert_eq!(evidence.length, command_text.len());
     assert_eq!(
-        analysis.record(origin).unwrap().encode_canonical().unwrap(),
-        analysis
-            .table()
-            .unwrap()
-            .record(analysis.table().unwrap().id(1).unwrap())
-            .unwrap()
-            .encode_canonical()
-            .unwrap()
+        analysis.registered_source(origin).unwrap().bytes(),
+        command_text.as_bytes()
     );
+    assert_eq!(analysis.non_module(origin).unwrap().key(), "main");
+    assert!(analysis.source_evidence(origin).is_none());
+    assert!(analysis.evidence_origin(origin).is_none());
 
     // Prelude operation spans retain the prelude slot and evidence.
     let main = analysis.file().definitions().next_back().unwrap();
@@ -96,32 +160,80 @@ fn registered_sources_preserve_exact_spans_and_provenance() {
         analysis.operations().next().unwrap().0
     );
     let prelude_decl = analysis.operations().next().unwrap().1;
-    assert_eq!(analysis.prelude().unwrap().revision, 2);
+    assert_eq!(analysis.prelude().unwrap().revision, prelude);
     let prelude_origin = Origin {
-        source: 2,
+        source: prelude,
         span: prelude_decl.span.clone(),
     };
     assert_eq!(analysis.source_text(&prelude_origin), Some(PRELUDE));
-    assert_eq!(
-        analysis.evidence_origin(&prelude_origin).unwrap().module,
-        "Prelude"
-    );
-    let _ = entry;
+    assert!(matches!(
+        analysis.source_origin(&prelude_origin).unwrap(),
+        SourceOrigin::NonModule(evidence) if evidence.kind == NonModuleKind::Prelude && evidence.key == "ops"
+    ));
 
-    // Ordinary declaration keeps its scheme evidence slot and spelling.
+    // Ordinary declaration keeps its bootstrap scheme evidence slot and spelling.
     let item = analysis.ordinaries().next().unwrap();
     assert_eq!(item.kind, OrdinaryKind::OptionFold);
-    assert_eq!(item.origin.source, 3);
-    assert_eq!(analysis.record(item.origin).unwrap().module(), "Scheme");
+    assert_eq!(item.origin.source, schemes);
     assert_eq!(analysis.source_text(item.origin), Some("Option::fold"));
+    assert!(matches!(
+        analysis.source_origin(item.origin).unwrap(),
+        SourceOrigin::NonModule(evidence)
+            if evidence.kind == NonModuleKind::OrdinaryBootstrap && evidence.key == "ordinary"
+    ));
+
+    // Registered collection scheme evidence is also consumable unchanged.
+    let collection_origin = Origin {
+        source: collections,
+        span: 0..collection_text.len(),
+    };
+    assert_eq!(
+        analysis.source_text(&collection_origin),
+        Some(collection_text)
+    );
+    assert!(matches!(
+        analysis.source_origin(&collection_origin).unwrap(),
+        SourceOrigin::NonModule(evidence)
+            if evidence.kind == NonModuleKind::CollectionScheme && evidence.key == "collections"
+    ));
+
+    // Snapshot module evidence retains its exact snapshot identity and path.
+    let module_origin = Origin {
+        source: prelude_file,
+        span: 0.."let identity".len(),
+    };
+    let SourceOrigin::Snapshot(evidence) = analysis.source_origin(&module_origin).unwrap() else {
+        panic!("expected snapshot evidence")
+    };
+    assert_eq!(evidence.identity, id);
+    assert_eq!(evidence.module, "Prelude");
+    assert_eq!(evidence.path, "lib/prelude.glia");
+    assert_eq!(analysis.source_text(&module_origin), Some("let identity"));
+    assert_eq!(analysis.record(&module_origin).unwrap().module(), "Prelude");
+    assert_eq!(
+        analysis.evidence_origin(&module_origin).unwrap().path,
+        "lib/prelude.glia"
+    );
+    assert!(analysis
+        .source_evidence(&module_origin)
+        .unwrap()
+        .bytes
+        .starts_with(b"let identity"));
+    assert!(analysis.non_module(&module_origin).is_none());
 }
 
 #[test]
 fn registered_pinned_and_all_declaration_origins_resolve() {
     let id = identity("root-pinned");
-    let command = evidence_record(&id, "Command", "command.glia", "let main () = ()").unwrap();
-    let schemes = evidence_record(&id, "Scheme", "schemes.glia", PINNED_SCHEMES).unwrap();
-    let table = SourceTable::new([(1, command), (7, schemes)], limits()).unwrap();
+    let registry = registry_with(
+        &id,
+        [
+            NonModuleSource::new(NonModuleKind::Entry, "main", "let main () = ()").unwrap(),
+            NonModuleSource::new(NonModuleKind::PinnedScheme, "pinned", PINNED_SCHEMES).unwrap(),
+        ],
+    );
+    let command = non_module_slot(&registry, NonModuleKind::Entry, "main");
+    let schemes = non_module_slot(&registry, NonModuleKind::PinnedScheme, "pinned");
     let declarations = [
         PinnedKind::ListMap,
         PinnedKind::ListFold,
@@ -139,16 +251,16 @@ fn registered_pinned_and_all_declaration_origins_resolve() {
         PinnedDeclaration {
             kind,
             origin: Origin {
-                source: 7,
+                source: schemes,
                 span: start..start + name.len(),
             },
         }
     });
     let mut work = 1 << 16;
     let analysis = analyze_registered(
-        &table,
+        &registry,
         RegisteredAnalysis {
-            command: 1,
+            command,
             prelude: None,
             revision: 1,
             planning: Planning::Guarded,
@@ -162,25 +274,35 @@ fn registered_pinned_and_all_declaration_origins_resolve() {
     for (item, decl) in analysis.pinneds().zip(&declarations) {
         assert_eq!(item.kind, decl.kind);
         assert_eq!(item.origin, &decl.origin);
-        assert_eq!(
-            analysis.evidence_origin(item.origin).unwrap().module,
-            "Scheme"
-        );
+        assert!(matches!(
+            analysis.source_origin(item.origin).unwrap(),
+            SourceOrigin::NonModule(evidence)
+                if evidence.kind == NonModuleKind::PinnedScheme && evidence.key == "pinned"
+        ));
     }
 }
 
 #[test]
-fn registered_validation_rejects_missing_slots_and_wrong_scheme_spans() {
+fn registered_validation_rejects_missing_slots_wrong_kinds_and_wrong_spans() {
     let id = identity("root-reject");
-    let command = evidence_record(&id, "Command", "command.glia", "let main () = ()").unwrap();
-    let schemes = evidence_record(&id, "Scheme", "schemes.glia", SCHEMES).unwrap();
-    let table = SourceTable::new([(1, command), (3, schemes)], limits()).unwrap();
+    let command_text = "let main () = ()";
+    let registry = registry_with(
+        &id,
+        [
+            NonModuleSource::new(NonModuleKind::Entry, "main", command_text).unwrap(),
+            NonModuleSource::new(NonModuleKind::Prelude, "ops", PRELUDE).unwrap(),
+            NonModuleSource::new(NonModuleKind::OrdinaryBootstrap, "ordinary", SCHEMES).unwrap(),
+        ],
+    );
+    let command = non_module_slot(&registry, NonModuleKind::Entry, "main");
+    let prelude = non_module_slot(&registry, NonModuleKind::Prelude, "ops");
+    let schemes = non_module_slot(&registry, NonModuleKind::OrdinaryBootstrap, "ordinary");
+    let start = SCHEMES.find("Byte::of_i32").unwrap();
     let valid = OrdinaryDeclaration {
         kind: OrdinaryKind::ByteOfI32,
         origin: Origin {
-            source: 3,
-            span: SCHEMES.find("Byte::of_i32").unwrap()
-                ..SCHEMES.find("Byte::of_i32").unwrap() + "Byte::of_i32".len(),
+            source: schemes,
+            span: start..start + "Byte::of_i32".len(),
         },
     };
     let wrong_name = OrdinaryDeclaration {
@@ -194,26 +316,39 @@ fn registered_validation_rejects_missing_slots_and_wrong_scheme_spans() {
             span: valid.origin.span.clone(),
         },
     };
+    let wrong_kind = OrdinaryDeclaration {
+        kind: OrdinaryKind::ByteOfI32,
+        origin: Origin {
+            source: command,
+            span: 0..1,
+        },
+    };
     let reversed = OrdinaryDeclaration {
         kind: OrdinaryKind::ByteOfI32,
         origin: Origin {
-            source: 3,
+            source: schemes,
             span: std::ops::Range { start: 5, end: 4 },
         },
     };
     let out_of_bounds = OrdinaryDeclaration {
         kind: OrdinaryKind::ByteOfI32,
         origin: Origin {
-            source: 3,
+            source: schemes,
             span: 0..999,
         },
     };
-    for bad in [wrong_name, missing_slot, reversed, out_of_bounds] {
+    for bad in [
+        wrong_name,
+        missing_slot,
+        wrong_kind,
+        reversed,
+        out_of_bounds,
+    ] {
         let mut work = 1 << 16;
         let result = analyze_registered(
-            &table,
+            &registry,
             RegisteredAnalysis {
-                command: 1,
+                command,
                 prelude: None,
                 revision: 1,
                 planning: Planning::Guarded,
@@ -224,9 +359,7 @@ fn registered_validation_rejects_missing_slots_and_wrong_scheme_spans() {
         );
         assert!(matches!(result, Err(Failure::InvalidHandle)));
     }
-    let mut work = 1 << 16;
-    let missing_command = analyze_registered(
-        &table,
+    for config in [
         RegisteredAnalysis {
             command: 42,
             prelude: None,
@@ -235,16 +368,43 @@ fn registered_validation_rejects_missing_slots_and_wrong_scheme_spans() {
             retention: Retention::Conservative,
             selection: RegisteredSelection::Empty,
         },
-        &mut work,
-    );
-    assert!(matches!(missing_command, Err(Failure::InvalidHandle)));
+        RegisteredAnalysis {
+            command: prelude,
+            prelude: None,
+            revision: 1,
+            planning: Planning::Guarded,
+            retention: Retention::Conservative,
+            selection: RegisteredSelection::Empty,
+        },
+        RegisteredAnalysis {
+            command,
+            prelude: Some(command),
+            revision: 1,
+            planning: Planning::Guarded,
+            retention: Retention::Conservative,
+            selection: RegisteredSelection::Empty,
+        },
+        RegisteredAnalysis {
+            command,
+            prelude: Some(42),
+            revision: 1,
+            planning: Planning::Guarded,
+            retention: Retention::Conservative,
+            selection: RegisteredSelection::Empty,
+        },
+    ] {
+        let mut work = 1 << 16;
+        assert!(matches!(
+            analyze_registered(&registry, config, &mut work),
+            Err(Failure::InvalidHandle)
+        ));
+    }
 
-    // valid still succeeds
     let mut work = 1 << 16;
     analyze_registered(
-        &table,
+        &registry,
         RegisteredAnalysis {
-            command: 1,
+            command,
             prelude: None,
             revision: 1,
             planning: Planning::Guarded,
@@ -257,7 +417,7 @@ fn registered_validation_rejects_missing_slots_and_wrong_scheme_spans() {
 }
 
 #[test]
-fn legacy_mixed_opaque_origins_are_preserved_without_a_table() {
+fn legacy_mixed_opaque_origins_are_preserved_without_a_registry() {
     let src = "let main () = ()";
     let ordinary = [OrdinaryDeclaration {
         kind: OrdinaryKind::ByteOfI32,
@@ -282,35 +442,40 @@ fn legacy_mixed_opaque_origins_are_preserved_without_a_table() {
     .unwrap();
     assert_eq!(a.revision(), 1);
     assert_eq!(a.origin_source(), 1);
-    assert!(a.table().is_none());
+    assert!(a.registry().is_none());
     let (_, origin, _) = a.graph().initializer(a.entry()).unwrap();
     assert_eq!(origin.source, 1);
+    assert!(a.registered_source(origin).is_none());
+    assert!(a.source_origin(origin).is_none());
     assert!(a.source_evidence(origin).is_none());
     assert!(a.evidence_origin(origin).is_none());
     assert!(a.record(origin).is_none());
+    assert!(a.non_module(origin).is_none());
     assert!(a.source_text(origin).is_none());
     let item = a.ordinaries().next().unwrap();
     assert_eq!(item.origin.source, 2);
+    assert!(a.source_origin(item.origin).is_none());
     assert!(a.source_evidence(item.origin).is_none());
-    assert!(a.evidence_origin(item.origin).is_none());
     assert_eq!(a.prelude().unwrap().revision, 9);
-    // Legacy analyze remains opaque and unchanged.
     let mut work = 1 << 16;
     let b = analyze(src, 1, &mut work).unwrap();
-    assert!(b.table().is_none());
+    assert!(b.registry().is_none());
 }
 
 #[test]
 fn registered_parse_failures_report_the_registered_source_slot() {
     let id = identity("root-parse-registered");
     let bad = "let main () = ";
-    let command = evidence_record(&id, "Command", "command.glia", bad).unwrap();
-    let table = SourceTable::new([(5, command)], limits()).unwrap();
+    let registry = registry_with(
+        &id,
+        [NonModuleSource::new(NonModuleKind::Entry, "main", bad).unwrap()],
+    );
+    let command = non_module_slot(&registry, NonModuleKind::Entry, "main");
     let mut work = 1 << 16;
     let failure = analyze_registered(
-        &table,
+        &registry,
         RegisteredAnalysis {
-            command: 5,
+            command,
             prelude: None,
             revision: 9,
             planning: Planning::Guarded,
@@ -324,8 +489,7 @@ fn registered_parse_failures_report_the_registered_source_slot() {
     let observation = failure.observation();
     assert_eq!(observation.stage, glia_frontend::diagnostic::Stage::Parse);
     let origin = observation.primary.unwrap();
-    assert_eq!(origin.source, 5);
-    let evidence = glia_frontend::source::resolve_origin(&table, &origin).unwrap();
-    assert_eq!(evidence.module, "Command");
-    assert_eq!(evidence.bytes, bad.as_bytes());
+    assert_eq!(origin.source, command);
+    let evidence = resolve_source(&registry, &origin).unwrap();
+    assert_eq!(evidence.bytes(), bad.as_bytes());
 }

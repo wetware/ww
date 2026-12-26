@@ -8,6 +8,8 @@ publish = false
 glia-lex = { path = "../lex" }
 glia-library = { path = "../library" }
 lalrpop-util = { version = "=0.23.2", default-features = false }
+
+[dev-dependencies]
 sha2 = "0.10"
 
 [build-dependencies]

@@ -6,8 +6,9 @@ use super::{
     BindingKind, Failure, Problem, RegisteredSelection, Retention,
 };
 use crate::source::{
-    copy_evidence_origin, evidence_text, span_in_bounds, EvidenceOrigin, Module as LibraryModule,
-    ModuleIdentity, SnapshotIdentity, SourceEvidence, SourceTable,
+    copy_evidence_origin, non_module, snapshot_record_at, span_in_bounds, EvidenceOrigin,
+    Module as LibraryModule, ModuleIdentity, NonModuleKind, RegisteredSource, SnapshotIdentity,
+    SourceRegistry,
 };
 use crate::types::{self, BindingId, Error, Graph, Initializer, Judgment, Origin, Planning};
 use crate::{Definition, Expr, Expression, Span};
@@ -63,7 +64,7 @@ pub(crate) struct AnalysisModule {
 pub struct ModuleExports<'a> {
     module: ModuleIdentity,
     source: &'a Graph,
-    table: &'a SourceTable,
+    registry: &'a SourceRegistry,
     files: Vec<ModuleFile>,
     exports: Vec<ModuleExport>,
     initializers: Vec<ModuleInitializer>,
@@ -238,33 +239,29 @@ fn binding_initializer(kind: BindingKind) -> Initializer {
     }
 }
 
-fn evidence_matches(evidence: &SourceEvidence<'_>, expected: &EvidenceOrigin) -> bool {
-    evidence.identity == &expected.identity
-        && evidence.module == expected.module
-        && evidence.path == expected.path
-        && evidence.digest == expected.digest
-}
-
 impl<'s> Analysis<'s> {
     /// Build a bounded, validated, source-ordered export observation for one
     /// module analysis over its shared SourceTable.
     pub fn module_exports(&self, work: &mut u32) -> Result<ModuleExports<'_>, Failure> {
         let meta = self.meta.as_ref().ok_or(Failure::InvalidHandle)?;
         let module = meta.module.as_ref().ok_or(Failure::InvalidHandle)?;
-        let table = meta.table.ok_or(Failure::InvalidHandle)?;
+        let registry = meta.registry.ok_or(Failure::InvalidHandle)?;
         let file = module.files.first().ok_or(Failure::InvalidHandle)?;
         if module.files.len() != 1 {
             return Err(Failure::InvalidHandle);
         }
-        let evidence = table.get_slot(file.slot).ok_or(Failure::InvalidHandle)?;
-        let id = table.id(file.slot).ok_or(Failure::InvalidHandle)?;
-        let record = table.record(id).ok_or(Failure::InvalidHandle)?;
-        if record.origin() != file.evidence || !evidence_matches(&evidence, &file.evidence) {
-            return Err(Failure::InconsistentAnalysis(Origin {
+        let record = snapshot_record_at(registry, file.slot, &file.evidence).ok_or(
+            Failure::InconsistentAnalysis(Origin {
                 source: file.slot,
                 span: 0..0,
-            }));
-        }
+            }),
+        )?;
+        let source = std::str::from_utf8(record.source()).map_err(|_| {
+            Failure::InconsistentAnalysis(Origin {
+                source: file.slot,
+                span: 0..0,
+            })
+        })?;
         let defs = self.file.definitions();
         let count = defs.len();
         let mut name_bytes = 0usize;
@@ -283,7 +280,6 @@ impl<'s> Analysis<'s> {
         let mut exports = reserve(count)?;
         let mut initializers = reserve(count)?;
         let mut bindings = self.tables.bindings.iter().filter(|b| b.top_level);
-        let source = self.source;
         let graph = &self.graph;
         for def in self.file.definitions() {
             let binding = bindings
@@ -371,7 +367,7 @@ impl<'s> Analysis<'s> {
         Ok(ModuleExports {
             module: module.identity.clone(),
             source: graph,
-            table,
+            registry,
             files,
             exports,
             initializers,
@@ -405,25 +401,16 @@ impl<'a> ModuleInterface<'a> {
             return Err(inconsistent(fallback_origin));
         }
         let file = &exports.files[0];
-        let table = exports.table;
-        let evidence = table
-            .get_slot(file.slot)
+        let registry = exports.registry;
+        let record = snapshot_record_at(registry, file.slot, &file.evidence)
             .ok_or_else(|| inconsistent(fallback_origin.clone()))?;
-        let id = table
-            .id(file.slot)
-            .ok_or_else(|| inconsistent(fallback_origin.clone()))?;
-        let record = table
-            .record(id)
-            .ok_or_else(|| inconsistent(fallback_origin.clone()))?;
-        if record.origin() != file.evidence || !evidence_matches(&evidence, &file.evidence) {
-            return Err(inconsistent(fallback_origin));
-        }
         if file.evidence.identity != *exports.module.snapshot()
             || file.evidence.module != exports.module.name()
         {
             return Err(inconsistent(fallback_origin));
         }
-        let text = evidence_text(&evidence).ok_or_else(|| inconsistent(fallback_origin.clone()))?;
+        let text = std::str::from_utf8(record.source())
+            .map_err(|_| inconsistent(fallback_origin.clone()))?;
         charge(
             work,
             text.len()
@@ -545,8 +532,8 @@ impl<'a> ModuleInterface<'a> {
 const BUILTIN_NAMESPACES: [&str; 5] = ["Pair", "Byte", "Option", "List", "Map"];
 
 pub(super) fn build_link_specs<'g>(
-    table: &SourceTable,
-    expected: &SnapshotIdentity,
+    registry: &SourceRegistry,
+    expected: Option<&SnapshotIdentity>,
     interfaces: &[ModuleInterface<'g>],
     enforce_purity: bool,
     work: &mut u32,
@@ -576,7 +563,7 @@ pub(super) fn build_link_specs<'g>(
             return Err(Failure::InvalidHandle);
         }
         names.push(module_name);
-        if interface.module.snapshot() != expected {
+        if expected.is_none_or(|expected| interface.module.snapshot() != expected) {
             let origin = Origin {
                 source: interface.files.first().map_or(0, |file| file.slot),
                 span: 0..0,
@@ -593,17 +580,14 @@ pub(super) fn build_link_specs<'g>(
                     span: 0..0,
                 })
             };
-            let evidence = table.get_slot(file.slot).ok_or_else(inconsistent)?;
-            let id = table.id(file.slot).ok_or_else(inconsistent)?;
-            let record = table.record(id).ok_or_else(inconsistent)?;
-            if record.origin() != file.evidence
-                || !evidence_matches(&evidence, &file.evidence)
-                || file.evidence.identity != *interface.module.snapshot()
+            let record =
+                snapshot_record_at(registry, file.slot, &file.evidence).ok_or_else(inconsistent)?;
+            if file.evidence.identity != *interface.module.snapshot()
                 || file.evidence.module != interface.module.name()
             {
                 return Err(inconsistent());
             }
-            let text = evidence_text(&evidence).ok_or_else(inconsistent)?;
+            let text = std::str::from_utf8(record.source()).map_err(|_| inconsistent())?;
             if !span_in_bounds(text, &(0..0)) {
                 return Err(inconsistent());
             }
@@ -611,16 +595,9 @@ pub(super) fn build_link_specs<'g>(
         let mut exports = reserve(interface.exports.len())?;
         for export in &interface.exports {
             let inconsistent = || Failure::InconsistentAnalysis(export.origin.clone());
-            let evidence = table
-                .get_slot(export.origin.source)
+            let record = snapshot_record_at(registry, export.origin.source, &export.evidence)
                 .ok_or_else(inconsistent)?;
-            let id = table.id(export.origin.source).ok_or_else(inconsistent)?;
-            let record = table.record(id).ok_or_else(inconsistent)?;
-            if record.origin() != export.evidence || !evidence_matches(&evidence, &export.evidence)
-            {
-                return Err(inconsistent());
-            }
-            let text = evidence_text(&evidence).ok_or_else(inconsistent)?;
+            let text = std::str::from_utf8(record.source()).map_err(|_| inconsistent())?;
             if !span_in_bounds(text, &export.origin.span)
                 || text[export.origin.span.clone()] != export.name
                 || !span_in_bounds(text, &export.declaration)
@@ -649,13 +626,9 @@ pub(super) fn build_link_specs<'g>(
         for interface in interfaces {
             if let Some((origin, expected)) = &interface.impure {
                 let inconsistent = || Failure::InconsistentAnalysis(origin.clone());
-                let evidence = table.get_slot(origin.source).ok_or_else(inconsistent)?;
-                let id = table.id(origin.source).ok_or_else(inconsistent)?;
-                let record = table.record(id).ok_or_else(inconsistent)?;
-                if record.origin() != *expected || !evidence_matches(&evidence, expected) {
-                    return Err(inconsistent());
-                }
-                let text = evidence_text(&evidence).ok_or_else(inconsistent)?;
+                let record = snapshot_record_at(registry, origin.source, expected)
+                    .ok_or_else(inconsistent)?;
+                let text = std::str::from_utf8(record.source()).map_err(|_| inconsistent())?;
                 if !span_in_bounds(text, &origin.span) {
                     return Err(inconsistent());
                 }
@@ -674,23 +647,23 @@ pub struct ModuleAnalysisConfig<'a> {
     pub selection: RegisteredSelection<'a>,
 }
 
-/// Analyze one module independently over the shared SourceTable. Explicit
+/// Analyze one module independently over the shared SourceRegistry. Explicit
 /// interfaces are validated and linked; imported top-level initializers must
 /// have proved-empty evaluation rows, while latent effects remain permitted.
 #[allow(clippy::result_large_err)]
 pub fn analyze_module<'s>(
-    table: &'s SourceTable,
+    registry: &'s SourceRegistry,
     module: &LibraryModule,
     imports: &[ModuleInterface<'_>],
     config: ModuleAnalysisConfig<'_>,
     work: &mut u32,
 ) -> Result<Analysis<'s>, Failure> {
-    analyze_module_with_purity(table, module, imports, config, true, work)
+    analyze_module_with_purity(registry, module, imports, config, true, work)
 }
 
 #[allow(clippy::too_many_arguments, clippy::result_large_err)]
 fn analyze_module_with_purity<'s>(
-    table: &'s SourceTable,
+    registry: &'s SourceRegistry,
     module: &LibraryModule,
     imports: &[ModuleInterface<'_>],
     config: ModuleAnalysisConfig<'_>,
@@ -702,28 +675,32 @@ fn analyze_module_with_purity<'s>(
         return Err(Failure::InvalidHandle);
     }
     let file = &files[0];
-    charge(work, table.len().max(1))?;
+    charge(work, registry.len().max(1))?;
     let mut found = None;
     let identity = module.identity().snapshot();
-    for (id, evidence) in table.iter() {
-        if evidence.identity == identity
-            && evidence.module == module.name()
-            && evidence.path == file.path()
-            && evidence.digest == file.digest()
-            && evidence.bytes == file.bytes()
-        {
-            let record = table.record(id).ok_or(Failure::InvalidHandle)?;
-            found = Some((id.get(), record.origin()));
-            break;
+    for (id, source) in registry.iter() {
+        if let RegisteredSource::Snapshot(record) = source {
+            if record.identity() == identity
+                && record.module() == module.name()
+                && record.path() == file.path()
+                && record.digest() == file.digest()
+                && record.source() == file.bytes()
+            {
+                found = Some((id.get(), record.origin()));
+                break;
+            }
         }
     }
     let (slot, module_evidence) = found.ok_or(Failure::InvalidHandle)?;
-    let evidence = table.get_slot(slot).ok_or(Failure::InvalidHandle)?;
-    let source = evidence_text(&evidence).ok_or(Failure::InvalidHandle)?;
+    let module_record =
+        snapshot_record_at(registry, slot, &module_evidence).ok_or(Failure::InvalidHandle)?;
+    let source = std::str::from_utf8(module_record.source()).map_err(|_| Failure::InvalidHandle)?;
     let prelude = match config.prelude {
         Some(prelude_slot) => {
-            let prelude_evidence = table.get_slot(prelude_slot).ok_or(Failure::InvalidHandle)?;
-            let prelude_source = evidence_text(&prelude_evidence).ok_or(Failure::InvalidHandle)?;
+            let prelude_evidence = non_module(registry, prelude_slot, NonModuleKind::Prelude)
+                .ok_or(Failure::InvalidHandle)?;
+            let prelude_source = std::str::from_utf8(prelude_evidence.bytes())
+                .map_err(|_| Failure::InvalidHandle)?;
             Some(super::Prelude {
                 source: prelude_source,
                 revision: prelude_slot,
@@ -731,10 +708,10 @@ fn analyze_module_with_purity<'s>(
         }
         None => None,
     };
-    validate_registered_selection(table, config.selection)?;
+    validate_registered_selection(registry, config.selection)?;
     let links = build_link_specs(
-        table,
-        module.identity().snapshot(),
+        registry,
+        Some(module.identity().snapshot()),
         imports,
         enforce_purity,
         work,
@@ -782,7 +759,7 @@ fn analyze_module_with_purity<'s>(
         revision: config.revision,
         meta: Some(Box::new(AnalysisMeta {
             origin_source: slot,
-            table: Some(table),
+            registry: Some(registry),
             module: Some(AnalysisModule {
                 identity: module.identity().clone(),
                 files: vec![ModuleFile {
@@ -809,7 +786,7 @@ pub struct ModuleSelection<'a> {
     pub config: ModuleAnalysisConfig<'a>,
 }
 
-/// Result of checking every module in dependency-first order over one table.
+/// Result of checking every module in dependency-first order over one registry.
 pub struct ModuleSet<'s> {
     analyses: Vec<Analysis<'s>>,
     entry: usize,
@@ -850,7 +827,7 @@ impl<'s> ModuleSet<'s> {
 /// linking each direct dependency through a validated ModuleInterface.
 #[allow(clippy::result_large_err)]
 pub fn analyze_with_modules<'s>(
-    table: &'s SourceTable,
+    registry: &'s SourceRegistry,
     graph: &ResolvedGraph<'_>,
     selection: ModuleSelection<'_>,
     work: &mut u32,
@@ -937,7 +914,7 @@ pub fn analyze_with_modules<'s>(
                 interfaces.push(interface);
             }
             analyze_module_with_purity(
-                table,
+                registry,
                 module,
                 &interfaces,
                 ModuleAnalysisConfig {

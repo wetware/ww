@@ -1,15 +1,16 @@
 use glia_frontend::analysis::session::{Rejected, Session};
 use glia_frontend::analysis::Failure;
+use glia_frontend::parse_phrase;
 use glia_frontend::source::{
-    Digest, Snapshot, SnapshotIdentity, SourceFile, SourceTable, SourceTableLimits,
+    Digest, NonModuleKind, RegisteredSource, Snapshot, SnapshotIdentity, SourceFile, SourceOrigin,
+    SourceRegistrationLimits,
 };
-use glia_frontend::types::BindingId;
-use glia_frontend::types::{Error, Origin};
-use glia_frontend::{parse_phrase, Expression, Phrase};
+use glia_frontend::types::{BindingId, Error, Origin};
+use glia_frontend::{Expression, Phrase};
 use sha2::{Digest as _, Sha256};
 
-fn limits() -> SourceTableLimits {
-    SourceTableLimits::new(32, 4096, 32768)
+fn limits() -> SourceRegistrationLimits {
+    SourceRegistrationLimits::new(32, 4096, 32768, 256)
 }
 
 fn identity(root: &str) -> SnapshotIdentity {
@@ -38,17 +39,16 @@ fn snapshot(root: &str) -> Snapshot {
     .unwrap()
 }
 
-fn table(snapshot: &Snapshot) -> SourceTable {
-    SourceTable::new(
-        snapshot
-            .evidence_records(limits())
-            .unwrap()
-            .into_iter()
-            .enumerate()
-            .map(|(slot, record)| (slot as u32, record)),
-        limits(),
-    )
-    .unwrap()
+fn retained_snapshot_identity(session: &Session<u32>) -> SnapshotIdentity {
+    session
+        .registry()
+        .unwrap()
+        .iter()
+        .find_map(|(_, source)| match source {
+            RegisteredSource::Snapshot(record) => Some(record.identity().clone()),
+            RegisteredSource::NonModule(_) => None,
+        })
+        .unwrap()
 }
 
 fn publish(
@@ -73,33 +73,37 @@ fn publish(
 #[test]
 fn retained_snapshot_evidence_survives_upgrade_and_new_expressions() {
     let a = snapshot("root-a");
-    let table_a = table(&a);
-    let mut session: Session<u32> =
-        Session::with_sources(&table_a, a.identity().clone(), limits()).unwrap();
-    drop(table_a);
+    let mut session: Session<u32> = Session::with_snapshot(&a, &[], limits()).unwrap();
+    drop(a);
     let mut x_origin = None;
     let mut x_evidence = None;
     let x = publish(&mut session, "let x = 21", 1, |view| {
         let target = view.target.unwrap();
         let (_, origin, _) = view.graph.initializer(target).unwrap();
         assert_eq!(origin.source, 1);
-        assert_eq!(view.source_evidence(origin).unwrap().module, "Shell");
+        let source = view.source_origin(origin).unwrap();
+        let SourceOrigin::NonModule(evidence) = &source else {
+            panic!("expected non-module entry evidence")
+        };
+        assert_eq!(evidence.kind, NonModuleKind::Entry);
+        assert_eq!(evidence.key, "shell/0000000000");
+        assert_eq!(evidence.length, "let x = 21".len());
         assert_eq!(
-            &view.source_evidence(origin).unwrap().bytes[origin.span.clone()],
+            &view.registered_source(origin).unwrap().bytes()[origin.span.clone()],
             b"x"
         );
         x_origin = Some(origin.clone());
-        x_evidence = Some(view.evidence_origin(origin).unwrap());
+        x_evidence = Some(source);
         Ok(())
     })
     .unwrap();
     assert_eq!(x_origin.as_ref().unwrap().span, 4..5);
-    assert_eq!(x_evidence.as_ref().unwrap().module, "Shell");
-    assert_eq!(x_evidence.as_ref().unwrap().identity, identity("root-a"));
+    assert_eq!(retained_snapshot_identity(&session), identity("root-a"));
 
-    // An ordinary software upgrade creates B while the existing session keeps A.
+    // A separate upgraded snapshot uses a separate session; this session
+    // keeps A for new expressions.
     let b = snapshot("root-b");
-    let table_b = table(&b);
+    let mut session_b: Session<u32> = Session::with_snapshot(&b, &[], limits()).unwrap();
     let mut y_origin = None;
     let y = publish(&mut session, "let y = x", 2, |view| {
         let Phrase::Definition(def) = view.parsed.root() else {
@@ -117,16 +121,18 @@ fn retained_snapshot_evidence_survives_upgrade_and_new_expressions() {
         let origin = view.graph.initializer(view.target.unwrap()).unwrap().1;
         assert_eq!(origin.source, 2);
         y_origin = Some(origin.clone());
-        assert_eq!(
-            view.evidence_origin(origin).unwrap().identity,
-            identity("root-a")
-        );
+        assert!(matches!(
+            view.source_origin(origin).unwrap(),
+            SourceOrigin::NonModule(_)
+        ));
         Ok(())
     })
     .unwrap();
     assert_ne!(x, y);
     assert_eq!(y_origin.as_ref().unwrap().source, 2);
+    assert_eq!(retained_snapshot_identity(&session), identity("root-a"));
 
+    // A new expression after the upgrade still uses the retained A snapshot.
     let mut work = 1 << 20;
     let prepared = session
         .prepare_source("x", 3, &mut work, |view, _| {
@@ -147,52 +153,29 @@ fn retained_snapshot_evidence_survives_upgrade_and_new_expressions() {
     let (_, evaluation) = prepared.begin_evaluation();
     assert_eq!(evaluation.publish(3), Err(3));
 
-    // A fresh session for B uses B's evidence and cannot resolve A's binding.
-    let mut session_b: Session<u32> =
-        Session::with_sources(&table_b, b.identity().clone(), limits()).unwrap();
     let mut stale = None;
     let b_id = publish(&mut session_b, "let z = 1", 1, |view| {
         let mut work = 1000;
         stale = Some(view.published(x, &mut work).unwrap().is_none());
         let origin = view.graph.initializer(view.target.unwrap()).unwrap().1;
-        assert_eq!(
-            view.evidence_origin(origin).unwrap().identity,
-            identity("root-b")
-        );
+        assert!(matches!(
+            view.source_origin(origin).unwrap(),
+            SourceOrigin::NonModule(_)
+        ));
         Ok(())
     })
     .unwrap();
     assert_eq!(stale, Some(true));
     assert_ne!(b_id, x);
-    assert_eq!(
-        session_b
-            .evidence_origin(&Origin {
-                source: 1,
-                span: 0..1
-            })
-            .unwrap()
-            .identity,
-        identity("root-b")
-    );
-    assert_eq!(
-        session
-            .evidence_origin(&Origin {
-                source: 1,
-                span: 0..1
-            })
-            .unwrap()
-            .identity,
-        identity("root-a")
-    );
+    assert_eq!(retained_snapshot_identity(&session_b), identity("root-b"));
+    assert_eq!(retained_snapshot_identity(&session), identity("root-a"));
 }
 
 #[test]
 fn parse_failures_retain_exact_shell_evidence_and_resource_limits_are_explicit() {
     let a = snapshot("root-parse");
-    let table_a = table(&a);
-    let strict = SourceTableLimits::new(2, 4096, 32768);
-    let mut session: Session<u32> =
-        Session::with_sources(&table_a, a.identity().clone(), strict).unwrap();
+    let strict = SourceRegistrationLimits::new(2, 4096, 32768, 256);
+    let mut session: Session<u32> = Session::with_snapshot(&a, &[], strict).unwrap();
     let mut work = 1 << 20;
     let failure = session
         .prepare_source::<(), ()>("let x = ", 1, &mut work, |_, _| unreachable!())
@@ -211,10 +194,24 @@ fn parse_failures_retain_exact_shell_evidence_and_resource_limits_are_explicit()
         source: revision,
         span: diagnostic.span.clone(),
     };
-    let evidence = session.source_evidence(&origin).unwrap();
-    assert_eq!(evidence.module, "Shell");
-    assert_eq!(evidence.bytes, b"let x = ");
-    assert_eq!(session.evidence_origin(&origin).unwrap().module, "Shell");
+    let source = session.registered_source(&origin).unwrap();
+    assert_eq!(source.bytes(), b"let x = ");
+    let SourceOrigin::NonModule(evidence) = session.source_origin(&origin).unwrap() else {
+        panic!("expected non-module evidence")
+    };
+    assert_eq!(evidence.kind, NonModuleKind::Entry);
+    assert_eq!(evidence.key, "shell/0000000000");
+    assert!(session.source_evidence(&origin).is_none());
+
+    // Snapshot evidence remains exactly resolvable too.
+    let snapshot_origin = Origin {
+        source: 0,
+        span: 0..3,
+    };
+    assert_eq!(
+        session.evidence_origin(&snapshot_origin).unwrap().module,
+        "Prelude"
+    );
 
     let mut work = 1 << 20;
     let rejected = session
@@ -226,7 +223,7 @@ fn parse_failures_retain_exact_shell_evidence_and_resource_limits_are_explicit()
         Rejected::Check(Failure::Resource(Error::SchemeLimit | Error::Allocation))
     ));
 
-    // A legacy session rejects registered preparation and vice versa.
+    // Legacy and registered session preparation stay separate.
     let mut legacy: Session<u32> = Session::default();
     let mut work = 1000;
     assert!(matches!(
@@ -236,13 +233,8 @@ fn parse_failures_retain_exact_shell_evidence_and_resource_limits_are_explicit()
         Some(Rejected::Check(Failure::InvalidHandle))
     ));
     let registered_snapshot = snapshot("root-legacy-check");
-    let registered_table = table(&registered_snapshot);
-    let mut registered: Session<u32> = Session::with_sources(
-        &registered_table,
-        registered_snapshot.identity().clone(),
-        limits(),
-    )
-    .unwrap();
+    let mut registered: Session<u32> =
+        Session::with_snapshot(&registered_snapshot, &[], limits()).unwrap();
     let parsed = parse_phrase("let x = 1").unwrap();
     let mut work = 1000;
     assert!(matches!(
@@ -251,12 +243,4 @@ fn parse_failures_retain_exact_shell_evidence_and_resource_limits_are_explicit()
             .err(),
         Some(Rejected::Check(Failure::InvalidHandle))
     ));
-}
-
-#[test]
-fn session_rejects_mismatched_snapshot_identity_for_retained_records() {
-    let a = snapshot("root-session-a");
-    let table = table(&a);
-    let mismatch = Session::<u32>::with_sources(&table, identity("root-session-b"), limits());
-    assert!(matches!(mismatch, Err(Failure::InvalidHandle)));
 }

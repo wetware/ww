@@ -1,50 +1,53 @@
 # Glia frontend multi-source consumption
 
-`glia-frontend` consumes the canonical `glia-library` source-evidence and
-`SourceTable` contracts defined in [source-evidence.md](source-evidence.md).
-The frontend does not encode evidence, resolve module graphs, or serialize
-`SourceId` handles. Each frontend source occurrence retains a half-open span in
-its own source; sources are never concatenated or spliced.
+`glia-frontend` consumes the canonical `glia-library` source-evidence,
+non-module source-registration and `SourceRegistry` contracts defined in
+[source-evidence.md](source-evidence.md) and
+[source-registration.md](source-registration.md). The frontend does not encode
+evidence, assign synthetic snapshot coordinates, resolve module graphs or
+serialize `SourceId` handles. Each frontend source occurrence retains a
+half-open span in its own source; sources are never concatenated or spliced.
 
 ## M1: Registered command sources
 
 `analysis::analyze_registered` checks one command over a caller-supplied
-`SourceTable`. `RegisteredAnalysis` selects the command slot, optional
-operation-prelude slot, and optional ordinary or pinned declaration origins.
-Every source (command, prelude, scheme and module evidence) is resolved through
-that immutable table.
+`SourceRegistry`. `RegisteredAnalysis` selects the dense command slot, optional
+operation-prelude slot and optional ordinary or pinned declaration origins.
+Every source is consumed through the registry: command text is ranked as
+non-module `Entry` evidence, prelude text as `Prelude`, ordinary/projection
+declarations as `OrdinaryBootstrap`, pinned declarations as `PinnedScheme`,
+and module files as snapshot evidence. `CollectionScheme` evidence remains
+directly resolvable through the same registry views.
 
 Validation order is deterministic:
 
-1. Resolve required table slots and source bytes (`InvalidHandle` for missing
-   or malformed registrations).
-2. Resolve declaration origins through the table and validate half-open
+1. Resolve required registry slots and roles (`InvalidHandle` for missing or
+   wrong-kind registrations).
+2. Resolve declaration origins through the registry and validate half-open
    in-bounds spans against their exact declaration spelling
    (`namespace::member`).
 3. Parse the command and prelude source bytes using the same spans.
 4. Check declarations and validate post-check binding/origin provenance
    (`InconsistentAnalysis` for mismatched provenance).
 
-`Origin.source` is the registered `SourceId` slot in registered analyses.
-Legacy entry points keep opaque revision origins and return `None` for all
-new source-evidence lookups. Legacy mixed origins (for example command revision
-1, prelude revision 9 and declaration scheme origin 7) remain valid.
+`Origin.source` is the registered dense `SourceId` slot in registered
+analyses. Legacy entry points keep opaque revision origins and return `None`
+for all new source-evidence lookups. Legacy mixed origins (for example command
+revision 1, prelude revision 9 and declaration scheme origin 7) remain valid.
 
-`Analysis` exposes exact source lookup without leaking table tokens:
+`Analysis` exposes exact source lookup without leaking registry tokens:
 
-- `source_evidence(&Origin)` returns borrowed `SourceEvidence` for a registered
-  slot and in-bounds span.
-- `evidence_origin(&Origin)` returns the owned `EvidenceOrigin` provenance
-  summary (snapshot identity, module, path and digest).
-- `record(&Origin)` and `source_text(&Origin)` expose the retained canonical
-  record or exact slice.
+- `registered_source(&Origin)` returns the validated `RegisteredSource`
+  snapshot record or non-module source for a registered slot and in-bounds span.
+- `source_origin(&Origin)` returns the owned deterministic `SourceOrigin`
+  summary: either an `EvidenceOrigin` snapshot identity or a `NonModuleOrigin`
+  kind/key/digest/length.
+- `source_evidence(&Origin)`, `evidence_origin(&Origin)` and `record(&Origin)`
+  expose exact snapshot evidence. `non_module(&Origin)` exposes exact
+  non-module evidence. `source_text(&Origin)` returns the exact slice for either.
 
-`Checked` and `Session` expose `source_evidence(&Origin)` and
-`evidence_origin(&Origin)` for the same provenance rules.
-
-`source::evidence_record` builds one validated record for non-module source
-text using caller-supplied coordinates. Digest validation and canonical encoding
-remain in `glia-library`.
+`Checked` and `Session` expose the same lookup family for the retained registry
+used by the current phrase.
 
 ## M2: Per-module checking and interface linking
 
@@ -91,16 +94,19 @@ appear in `Analysis::bindings`.
 
 ## Retained shell sessions
 
-`Session::with_sources` copies and retains the immutable table records owned by
-the session. `Session::prepare_source` parses and checks each phrase against
-those retained records, assigns deterministic new slots for phrase evidence,
-and keeps published binding provenance with its exact evidence origin. Old
-bindings remain valid for new expressions while their evidence is retained,
-even after a software upgrade creates a separate snapshot session. A session
-retains its original snapshot; a different snapshot uses a separate session.
-Published lookups validate stored evidence against the current retained table
-and return `None` when evidence is stale or foreign. `Session::source_evidence`
-and `Session::evidence_origin` also resolve retained rejected-phrase evidence.
+`Session::with_snapshot` retains an owned immutable `Snapshot` and its module
+dependency edges for all future phrases. Ordinary software upgrades do not
+mutate this retained snapshot; a different snapshot uses a separate session.
+`Session::prepare_source` registers each phrase as deterministic non-module
+`Entry` evidence (monotonic zero-padded `shell/` key), builds a bounded
+`SourceRegistry` through `glia-library`, and keeps published binding provenance
+with its exact `SourceOrigin`. Snapshot evidence records and non-module keys
+remain stable across phrases, so old bindings stay valid for new expressions
+while their evidence is retained. Published lookups validate stored provenance
+against the current registry and return `None` when evidence is stale, wrong
+kind, foreign or absent. `Session::registered_source`, `source_origin`,
+`source_evidence`, `evidence_origin` and `SourceRegistry` lookup also resolve
+retained rejected-phrase evidence.
 
 Retained evidence is provenance only. It confers no authority, grants no
 capability and does not implement Host snapshot-retirement machinery.
