@@ -52,13 +52,17 @@ Compiler admission and compilation failures are written only to standard error. 
 
 ## ww glia compile
 
-**R3 preview.** To keep a reusable component, save a complete command as `copy.glia`. The [CLI target](https://github.com/wetware/ww/issues/868) compiles Glia source; WebAssembly text input is a separate follow-up.
+**R3 preview.** To keep a reusable component, save a complete command as `copy.glia` (or WebAssembly text as `copy.wat`). The [CLI target](https://github.com/wetware/ww/issues/868) compiles Glia source and, with `--from-wat`, WebAssembly text.
 
 ```sh
 ww glia compile copy.glia -o copy.wasm
+ww glia compile --from-wat copy.wat -o copy.wasm
+cat copy.wat | ww glia compile --from-wat -o copy.wasm
 ```
 
-A successful build replaces the destination atomically only after final component validation. Earlier failure or cancellation preserves the previous output and removes the temporary file. Omit the input file to read source from standard input; omit `-o` to write the component to binary standard output. Compiler diagnostics stay on standard error.
+Glia source is limited to 1 MiB and uses the installed driver, frontend and assembler. With `--from-wat`, the file or standard input is passed unchanged to the driver, which distinguishes core-module WAT from complete component WAT and reports malformed input on standard error; WAT input is limited to 8 MiB and uses only the installed driver and assembler.
+
+A successful build replaces the destination atomically only after final component validation. Earlier failure or cancellation preserves the previous output and removes the temporary file. Omit the input file to read source or WAT from standard input; omit `-o` to write the component to binary standard output. Compiler diagnostics stay on standard error.
 
 `ww glia compile` follows the same stderr-only admission diagnostics, bounded missing-tool path and cleanup-uncertainty warning rules described under [Run a local source file](#run-a-local-source-file).
 
