@@ -737,6 +737,7 @@ async fn execute_with_service(
         )
         .await?;
         if installed.native.generation().artifact() == candidate.native.generation().artifact() {
+            ww::installation_state::ensure_glia_shim(home, !args.check)?;
             return completed(
                 Outcome::AlreadyInstalled,
                 Some(candidate.native.generation().artifact().clone()),
@@ -766,6 +767,7 @@ async fn execute_with_service(
     )
     .await?;
     if !local && installed.artifact() == candidate.native.generation().artifact() {
+        ww::installation_state::ensure_glia_shim(home, !args.check)?;
         return completed(
             Outcome::AlreadyInstalled,
             Some(candidate.native.generation().artifact().clone()),

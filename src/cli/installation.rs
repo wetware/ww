@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use ww::installation_state::{FhsGuard, MutationLock, Receipt};
+use ww::installation_state::{
+    ensure_glia_shim, glia_shim_bytes, shim_present, shim_requires_write, write_glia_shim,
+    FhsGuard, MutationLock, Receipt, GLIA_SHIM,
+};
 use ww::release::descriptor::{AUTH_PATH, KERNEL_PATH, STATUS_PATH, WELCOME_PATH as WELCOME};
 use ww::upgrade::storage as durable;
 
@@ -16,60 +19,6 @@ pub(super) mod startup;
 use proof::Baseline;
 
 const EXECUTABLE: &str = "bin/ww";
-const GLIA_SHIM: &str = "bin/glia";
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-/// The installer owns a regular executable forwarder beside the installed Host.
-/// It embeds the absolute Host path so it never consults PATH or another `glia`.
-fn glia_shim(home: &Path) -> Result<Vec<u8>> {
-    let root = home.join(".ww");
-    ensure!(
-        home.is_absolute() && root.is_absolute(),
-        "installation HOME must be absolute"
-    );
-    let ww = root
-        .join(EXECUTABLE)
-        .to_str()
-        .context("installed Host path is not UTF-8")?
-        .to_owned();
-    Ok(format!(
-        "#!/bin/sh\n\
-# Installer-owned forwarder to the installed Wetware CLI.\n\
-ww={}\n\
-if [ ! -f \"$ww\" ] || [ ! -x \"$ww\" ]; then\n\
-    printf '%s\\n' \"glia: installed ww is missing or not executable: $ww\" >&2\n\
-    exit 127\n\
-fi\n\
-exec \"$ww\" glia \"$@\"\n",
-        shell_quote(&ww)
-    )
-    .into_bytes())
-}
-
-fn shim_requires_write(path: &Path, expected: &[u8]) -> Result<bool> {
-    use std::os::unix::fs::PermissionsExt;
-    match read_regular(path)? {
-        None => Ok(true),
-        Some(bytes) => {
-            ensure!(bytes == expected, "{}", incompatible(path));
-            Ok(std::fs::symlink_metadata(path)?.permissions().mode() & 0o7777 != 0o755)
-        }
-    }
-}
-
-fn shim_present(path: &Path, expected: &[u8]) -> Result<bool> {
-    match read_regular(path)? {
-        None => Ok(false),
-        Some(bytes) => {
-            ensure!(bytes == expected, "{}", incompatible(path));
-            Ok(true)
-        }
-    }
-}
-
 #[cfg(test)]
 const SOFTWARE: [&str; 5] = ["bin/ww", KERNEL_PATH, STATUS_PATH, WELCOME, AUTH_PATH];
 
@@ -670,7 +619,7 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
             ensure!(same_running_exe || owned, "{}", incompatible(&path));
         }
     }
-    let shim = glia_shim(&home)?;
+    let shim = glia_shim_bytes(&home)?;
     let shim_path = root.join(GLIA_SHIM);
     parents(&home, &shim_path)?;
     let shim_changed = shim_requires_write(&shim_path, &shim)?;
@@ -749,7 +698,7 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
             }
         }
         if shim_changed {
-            atomic_write(&shim_path, &shim, true)?;
+            write_glia_shim(&shim_path, &shim)?;
         }
         // Publish the binding before completing ownership. A crash here
         // leaves startup closed until the exact package has been restored.
@@ -1280,11 +1229,19 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
         !durable::exists(&root.join("host-upgrade.json"))?,
         "pending Host upgrade; recover it with ww upgrade first"
     );
+    let mut shim_changed = ensure_glia_shim(&home, false)?;
     if let Some(recovered) = recover_image(&root, args.check, &args.release)? {
+        if !args.check {
+            shim_changed = ensure_glia_shim(&home, true)?;
+        }
+        let mut changed_paths = recovered.changed_paths;
+        if shim_changed {
+            changed_paths.push(root.join(GLIA_SHIM));
+        }
         return Report {
             version: 1,
             operation: if args.json { IMAGE_UPGRADE_OPERATION } else { "image upgrade" },
-            changed_paths: recovered.changed_paths,
+            changed_paths,
             target: root.join("fhs"),
             release: recovered.release,
             fhs: Some(recovered.fhs),
@@ -1416,6 +1373,9 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
             "target FHS unavailable; restored previous FHS baseline"
         );
     }
+    if !args.check {
+        shim_changed = ensure_glia_shim(&home, true)?;
+    }
     if !args.json {
         let (heading, lines) = image_summary(&before, &after, args.check);
         use std::io::IsTerminal;
@@ -1436,17 +1396,21 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
         }
         return Ok(());
     }
+    let mut changed_paths: Vec<PathBuf> = if changed {
+        transaction_paths(&before, &after)
+            .iter()
+            .map(|name| root.join(name))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if shim_changed {
+        changed_paths.push(root.join(GLIA_SHIM));
+    }
     Report {
         version: 1,
         operation: IMAGE_UPGRADE_OPERATION,
-        changed_paths: if changed {
-            transaction_paths(&before, &after)
-                .iter()
-                .map(|name| root.join(name))
-                .collect()
-        } else {
-            Vec::new()
-        },
+        changed_paths,
         target: root.join("fhs"),
         release: Some(selected.root.to_string()),
         fhs: Some((&after).into()),
@@ -1498,7 +1462,7 @@ fn uninstall_with(
             paths.push(path);
         }
     }
-    let shim = glia_shim(home)?;
+    let shim = glia_shim_bytes(home)?;
     let shim_path = root.join(GLIA_SHIM);
     parents(home, &shim_path)?;
     if shim_present(&shim_path, &shim)? {
@@ -2298,7 +2262,7 @@ mod tests {
     #[test]
     fn glia_shim_is_absolute_regular_forwarder_without_path_lookup() {
         let home = Path::new("/tmp/home 'quote\" $space");
-        let bytes = glia_shim(home).unwrap();
+        let bytes = glia_shim_bytes(home).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         assert!(text.starts_with("#!/bin/sh\n"));
         assert!(
@@ -2306,8 +2270,69 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("exec \"$ww\" glia \"$@\"\n"), "{text}");
+        assert!(text.contains(">&2\n"), "{text}");
         assert!(!text.contains("PATH"));
         assert!(!text.contains("command -v"));
+        let unusual = glia_shim_bytes(Path::new("/tmp/home\nline\u{1}")).unwrap();
+        let unusual = std::str::from_utf8(&unusual).unwrap();
+        let diagnostic = unusual
+            .lines()
+            .find(|line| line.contains("glia: installed ww is missing"))
+            .unwrap();
+        assert!(diagnostic.contains("\\nline\\u{1}"), "{diagnostic}");
+        assert!(!diagnostic.chars().any(char::is_control), "{diagnostic}");
+        let long = glia_shim_bytes(Path::new(&format!("/tmp/{}", "a".repeat(4096)))).unwrap();
+        let long = std::str::from_utf8(&long).unwrap();
+        let diagnostic = long
+            .lines()
+            .find(|line| line.contains("glia: installed ww is missing"))
+            .unwrap();
+        assert!(diagnostic.contains("..."), "{diagnostic}");
+        assert!(diagnostic.len() <= 600, "{}", diagnostic.len());
+        assert!(!diagnostic.chars().any(char::is_control), "{diagnostic}");
+    }
+
+    #[test]
+    fn glia_shim_missing_host_diagnostic_is_single_line_and_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let home = temporary.path().join("home\nwith\u{1}control");
+        std::fs::create_dir(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        ensure_glia_shim(&home, true).unwrap();
+        let shim = home.join(".ww/bin/glia");
+        assert_eq!(
+            std::fs::metadata(&shim).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let output = std::process::Command::new(&shim)
+            .args(["compile", "--help"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(127));
+        assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr.matches('\n').count(), 1, "{stderr:?}");
+        let line = stderr.strip_suffix('\n').unwrap();
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(line.contains("\\nwith\\u{1}control"), "{line:?}");
+        assert!(line.len() <= 600, "{}", line.len());
+    }
+
+    #[test]
+    fn shim_ownership_rejects_hardlinks() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let path = home.join(".ww/bin/glia");
+        let expected = glia_shim_bytes(&home).unwrap();
+        atomic_write(&path, &expected, true).unwrap();
+        let alias = home.join(".ww/bin/glia-alias");
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(shim_requires_write(&path, &expected).is_err());
+        assert!(shim_present(&path, &expected).is_err());
+        assert_eq!(std::fs::read(&alias).unwrap(), expected);
+        std::fs::remove_file(&alias).unwrap();
+        assert!(!shim_requires_write(&path, &expected).unwrap());
     }
 
     #[test]
@@ -2316,7 +2341,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let home = home.path().canonicalize().unwrap();
         let path = home.join(".ww/bin/glia");
-        let expected = glia_shim(&home).unwrap();
+        let expected = glia_shim_bytes(&home).unwrap();
         assert!(shim_requires_write(&path, &expected).unwrap());
         assert!(!shim_present(&path, &expected).unwrap());
         atomic_write(&path, &expected, true).unwrap();
@@ -2350,7 +2375,7 @@ mod tests {
         let root = home.path().join(".ww");
         recover_image(&root, false).unwrap();
         atomic_write(&root.join(EXECUTABLE), b"legacy", true).unwrap();
-        let expected = glia_shim(home.path()).unwrap();
+        let expected = glia_shim_bytes(home.path()).unwrap();
         atomic_write(&root.join(GLIA_SHIM), &expected, true).unwrap();
         let unrelated = root.join("bin/other");
         atomic_write(&unrelated, b"operator data", false).unwrap();

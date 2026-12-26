@@ -448,6 +448,19 @@ class HostInstall(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)['changed_paths'], [])
         self.assert_installed()
 
+    def test_hardlinked_owned_glia_shim_is_refused_and_preserved(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        alias = self.home / '.ww/bin/glia-alias'
+        os.link(self.shim, alias)
+        before = self.snapshot()
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('hardlinks', result.stderr)
+        self.assertIn(str(self.shim), result.stderr)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(alias.read_bytes(), self.shim.read_bytes())
+
     def test_altered_owned_glia_shim_is_refused(self):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)

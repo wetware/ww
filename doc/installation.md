@@ -60,8 +60,9 @@ identity or missing identity in a recorded installation causes refusal.
 `~/.ww/bin/glia` is an installer-generated regular executable forwarder to the
 absolute installed `~/.ww/bin/ww glia ...` path. It performs no PATH lookup or
 fallback and preserves caller arguments, streams, signals and exit status. An
-unrelated file or symlink at that path is refused and preserved. Reinstall
-repairs a missing or non-executable shim; uninstall removes only the expected
+unrelated, symlinked, hardlinked or altered file at that path is refused and
+preserved. Reinstall, Host upgrade or rollback, and image upgrade or recovery
+repair a missing or non-executable shim; uninstall removes only the expected
 shim. The shim is installer-owned software rather than an FHS release artifact.
 
 The R3 preview bootstrap offers optional OS PATH setup when you run the

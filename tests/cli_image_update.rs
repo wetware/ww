@@ -7,7 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use ww::installation_state::Receipt;
+use ww::installation_state::{glia_shim_bytes, Receipt};
 use ww::release::descriptor::{
     platform_path, Artifact, DeploymentArtifact, Descriptor, HostArtifact, Provenance,
     COMPATIBILITY_PROFILE, SOURCE_REPOSITORY,
@@ -541,6 +541,10 @@ async fn signed_image_update_adds_welcome_without_replacing_the_installed_host()
     let unmanaged = root.join("fhs/bin/local.wasm");
     std::fs::write(&unmanaged, b"local").unwrap();
     let receipt = std::fs::read(root.join("installation.json")).unwrap();
+    let shim = root.join("bin/glia");
+    let expected_shim = glia_shim_bytes(home.path()).unwrap();
+    assert_eq!(std::fs::read(&shim).unwrap(), expected_shim);
+    std::fs::remove_file(&shim).unwrap();
 
     // Corrupt a same-length payload while retaining the signed descriptor and manifest.
     let mut corrupted = expanded.routes.clone();
@@ -568,6 +572,7 @@ async fn signed_image_update_adds_welcome_without_replacing_the_installed_host()
         std::fs::read(root.join("installation.json")).unwrap(),
         receipt
     );
+    assert!(!shim.exists());
 
     let checked = update(home.path(), &server, &expanded, true).await;
     assert_eq!(checked["operation"], "image update");
@@ -578,7 +583,17 @@ async fn signed_image_update_adds_welcome_without_replacing_the_installed_host()
         receipt
     );
     assert!(!root.join("fhs-release.json").exists());
+    assert!(checked["changed_paths"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(shim.to_string_lossy())));
+    assert!(!shim.exists());
     let applied = update(home.path(), &server, &expanded, false).await;
+    assert_eq!(std::fs::read(&shim).unwrap(), expected_shim);
+    assert_eq!(
+        std::fs::metadata(&shim).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
     assert_eq!(applied["activation"], false);
     assert_eq!(applied["fhs"], checked["fhs"]);
     assert_eq!(
@@ -724,6 +739,12 @@ async fn signed_image_update_changes_only_baseline_and_retains_complete_recovery
     let preflight = update(home.path(), &server, &fixture, true).await;
     assert_eq!(preflight["check"], true);
     assert_eq!(preflight["activation"], false);
+    let shim = root.join("bin/glia");
+    assert!(preflight["changed_paths"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(shim.to_string_lossy())));
+    assert!(!shim.exists());
     assert_eq!(std::fs::read(root.join(software[2])).unwrap(), status);
     assert_eq!(
         std::fs::read(root.join("installation.json")).unwrap(),
@@ -732,6 +753,12 @@ async fn signed_image_update_changes_only_baseline_and_retains_complete_recovery
     assert!(!root.join("image-update.json").exists());
 
     let applied = update(home.path(), &server, &fixture, false).await;
+    let expected_shim = glia_shim_bytes(home.path()).unwrap();
+    assert_eq!(std::fs::read(&shim).unwrap(), expected_shim);
+    assert_eq!(
+        std::fs::metadata(&shim).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
     assert_eq!(applied["activation"], false);
     assert_eq!(applied["release"], fixture.root.to_string());
     assert_eq!(applied["previous_fhs"]["status_blake3"], receipt.hashes[2]);
@@ -777,6 +804,15 @@ async fn signed_image_update_changes_only_baseline_and_retains_complete_recovery
         fixture.descriptor.hosts[0].artifact.root
     )));
     assert!(root.join("fhs-release.json").is_file());
+    let alias = root.join("bin/glia-alias");
+    std::fs::hard_link(&shim, &alias).unwrap();
+    let error = try_update(home.path(), &server, &fixture, true)
+        .await
+        .unwrap_err();
+    assert!(error.contains("hardlinks"), "{error}");
+    assert_eq!(std::fs::read(&shim).unwrap(), expected_shim);
+    assert_eq!(std::fs::read(&alias).unwrap(), expected_shim);
+    std::fs::remove_file(&alias).unwrap();
     let repeated = update(home.path(), &server, &fixture, false).await;
     assert_eq!(repeated["changed_paths"], serde_json::json!([]));
 
@@ -790,11 +826,26 @@ async fn signed_image_update_changes_only_baseline_and_retains_complete_recovery
     .unwrap();
     std::fs::remove_file(root.join(".fhs-recovery").join(&after.hashes[2])).unwrap();
     let requests_before = server.requests.lock().unwrap().len();
+    std::fs::remove_file(&shim).unwrap();
     let recovery_check = update(home.path(), &server, &fixture, true).await;
+    assert!(recovery_check["changed_paths"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(shim.to_string_lossy())));
+    assert!(!shim.exists());
     assert!(recovery_check["release"].is_null());
     assert_eq!(recovery_check["fhs"]["status_blake3"], receipt.hashes[2]);
     assert_eq!(std::fs::read(root.join(software[2])).unwrap(), next_status);
     let recovered = update(home.path(), &server, &fixture, false).await;
+    assert_eq!(std::fs::read(&shim).unwrap(), expected_shim);
+    assert_eq!(
+        std::fs::metadata(&shim).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(recovered["changed_paths"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(shim.to_string_lossy())));
     assert!(recovered["release"].is_null());
     assert_eq!(recovered["fhs"]["status_blake3"], receipt.hashes[2]);
     assert_eq!(recovered["recovery"], "restored previous FHS baseline");
