@@ -31,6 +31,8 @@ const ORIGINAL: &[u8] = b"old\0\xff";
 const DRIVER: &str = "bin/glia/driver.wasm";
 const FRONTEND: &str = "bin/glia/frontend.wasm";
 const ASSEMBLER: &str = "bin/glia/assembler.wasm";
+const WAT_CORE: &[u8] = include_bytes!("abi/copy-byte.wat");
+const WAT_COMPONENT: &[u8] = include_bytes!("../fixtures/counted-start-component.wat");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Package {
@@ -85,6 +87,11 @@ async fn install(home: &Path, kubo: &Kubo, package: Package) -> Result<Descripto
     let files = manifest["files"]
         .as_array_mut()
         .context("missing stock FHS")?;
+    // Schema-2 FHS sources may already carry boot/auth.wasm; replace our
+    // controlled copies instead of appending duplicate paths.
+    for path in ["boot/auth.wasm", DRIVER, FRONTEND, ASSEMBLER] {
+        files.retain(|entry| entry["path"].as_str() != Some(path));
+    }
     for (path, source) in [
         ("boot/auth.wasm", policy),
         (DRIVER, "target/glia/command-driver.wasm"),
@@ -295,6 +302,52 @@ async fn file(home: &Path, port: &str) -> Result<Output> {
     .await??)
 }
 
+fn wat_compile(home: &Path, port: &str) -> Command {
+    let mut command = compile(home, port);
+    command.arg("--from-wat");
+    command
+}
+
+async fn wat_stdin(
+    home: &Path,
+    port: &str,
+    input: &[u8],
+    destination: Option<&str>,
+) -> Result<Output> {
+    let mut command = wat_compile(home, port);
+    if let Some(path) = destination {
+        command.args(["-o", path]);
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("missing WAT stdin")?;
+    tokio::io::AsyncWriteExt::write_all(&mut stdin, input).await?;
+    drop(stdin);
+    Ok(timeout(LIMIT, child.wait_with_output()).await??)
+}
+
+fn validate_component(bytes: &[u8]) -> Result<()> {
+    ensure!(
+        !bytes.is_empty()
+            && bytes.len() <= cell::sched::MAX_COMPONENT_BYTES
+            && wasmparser::Parser::is_component(bytes),
+        "expected a bounded WebAssembly component"
+    );
+    use wasmparser::WasmFeatures as Features;
+    wasmparser::Validator::new_with_features(
+        Features::WASM3
+            | Features::COMPONENT_MODEL
+            | Features::CM_ASYNC
+            | Features::CM_ASYNC_STACKFUL
+            | Features::CM_THREADING,
+    )
+    .validate_all(bytes)?;
+    Ok(())
+}
+
 async fn compile_stdin(
     home: &Path,
     port: &str,
@@ -317,8 +370,20 @@ async fn compile_stdin(
 }
 
 async fn cancel_input(home: &Path, port: &str, expected: &[u8]) -> Result<()> {
+    cancel_input_mode(home, port, false, expected).await
+}
+
+async fn cancel_wat_input(home: &Path, port: &str, expected: &[u8]) -> Result<()> {
+    cancel_input_mode(home, port, true, expected).await
+}
+
+async fn cancel_input_mode(home: &Path, port: &str, from_wat: bool, expected: &[u8]) -> Result<()> {
     let (reader, _keep_open) = std::io::pipe()?;
-    let mut child = compile(home, port)
+    let mut command = compile(home, port);
+    if from_wat {
+        command.arg("--from-wat");
+    }
+    let mut child = command
         .args(["-o", "hello.wasm"])
         .stdin(reader.try_clone()?)
         .stdout(Stdio::piped())
@@ -1027,5 +1092,366 @@ async fn shortcut_cancellation() -> Result<()> {
     eprintln!("execution interruption stderr={message}");
     intact()?;
     host.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires signed source installation and free loopback port 2025"]
+async fn authorized_wat() -> Result<()> {
+    let _port = DEFAULT_PORT.lock().await;
+    let (dir, _kubo, mut host, port) = setup(Package::Source).await?;
+    let home = dir.path().canonicalize()?;
+    let work = home.join("work");
+
+    // Both core-module and complete-component WAT are opaque inputs to the driver.
+    let mut core_output = None;
+    for (label, wat) in [("core", WAT_CORE), ("component", WAT_COMPONENT)] {
+        let path = home.join(format!("{label}.wat"));
+        fs::write(&path, wat)?;
+        fs::write(work.join("hello.wasm"), ORIGINAL)?;
+        let out = timeout(
+            LIMIT,
+            compile(&home, &port)
+                .args([
+                    "--from-wat",
+                    path.to_str().context("wat path")?,
+                    "-o",
+                    "hello.wasm",
+                ])
+                .output(),
+        )
+        .await??;
+        ensure!(
+            out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
+            "{label} WAT file compile failed: {} stdout={} stderr={}",
+            out.status,
+            out.stdout.len(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bytes = fs::read(work.join("hello.wasm"))?;
+        validate_component(&bytes)?;
+        ensure!(
+            bytes != ORIGINAL
+                && fs::read(work.join("hello.wasm"))? == bytes
+                && fs::read_dir(&work)?.count() == 2
+        );
+        eprintln!(
+            "installed {label} WAT file bytes={} cid={} sha256={}",
+            bytes.len(),
+            cell::routing_key::derive(&bytes),
+            hex::encode(Sha256::digest(&bytes))
+        );
+        if label == "core" {
+            core_output = Some(bytes.clone());
+        }
+
+        // Binary stdout via stdin matches file output and leaves destination untouched.
+        fs::write(work.join("hello.wasm"), ORIGINAL)?;
+        let stdout = wat_stdin(&home, &port, wat, None).await?;
+        ensure!(
+            stdout.status.success() && stdout.stdout == bytes && stdout.stderr.is_empty(),
+            "{label} WAT stdin binary stdout mismatch: {} stdout={} stderr={}",
+            stdout.status,
+            stdout.stdout.len(),
+            String::from_utf8_lossy(&stdout.stderr)
+        );
+        ensure!(
+            fs::read(work.join("hello.wasm"))? == ORIGINAL && fs::read_dir(&work)?.count() == 2
+        );
+
+        // Stdin to -o matches file output atomically.
+        let file_out = wat_stdin(&home, &port, wat, Some("hello.wasm")).await?;
+        ensure!(
+            file_out.status.success() && file_out.stdout.is_empty() && file_out.stderr.is_empty(),
+            "{label} WAT stdin file output mismatch: {} stdout={} stderr={}",
+            file_out.status,
+            file_out.stdout.len(),
+            String::from_utf8_lossy(&file_out.stderr)
+        );
+        ensure!(fs::read(work.join("hello.wasm"))? == bytes && fs::read_dir(&work)?.count() == 2);
+        eprintln!("installed {label} WAT stdin matches file and binary stdout");
+    }
+
+    // Malformed WAT stays bounded on stderr, does not warn, and preserves -o.
+    let malformed = home.join("malformed.wat");
+    fs::write(&malformed, b"(component")?;
+    fs::write(work.join("hello.wasm"), ORIGINAL)?;
+    let bad = timeout(
+        LIMIT,
+        compile(&home, &port)
+            .args([
+                "--from-wat",
+                malformed.to_str().context("malformed path")?,
+                "-o",
+                "hello.wasm",
+            ])
+            .output(),
+    )
+    .await??;
+    let bad_text = String::from_utf8_lossy(&bad.stderr);
+    ensure!(
+        !bad.status.success()
+            && bad.stdout.is_empty()
+            && bad_text.contains("WAT compilation failed")
+            && bad_text.contains("cleanup Confirmed")
+            && !bad_text.contains("Warning:")
+            && bad_text.len() < 4096,
+        "unexpected malformed WAT result: {} stdout={} stderr={bad_text}",
+        bad.status,
+        bad.stdout.len()
+    );
+    preserved(&home, &bad, "WAT compilation failed", ORIGINAL)?;
+    eprintln!("malformed WAT stderr={bad_text}");
+
+    // Oversized file and stdin are rejected before dispatch and preserve -o.
+    let oversized = home.join("oversized.wat");
+    fs::File::create(&oversized)?.set_len(cell::sched::MAX_COMPONENT_BYTES as u64 + 1)?;
+    let oversized_stdin = vec![0u8; cell::sched::MAX_COMPONENT_BYTES + 1];
+    for (label, result) in [
+        (
+            "file",
+            timeout(
+                LIMIT,
+                compile(&home, &port)
+                    .args([
+                        "--from-wat",
+                        oversized.to_str().context("oversized path")?,
+                        "-o",
+                        "hello.wasm",
+                    ])
+                    .output(),
+            )
+            .await??,
+        ),
+        (
+            "stdin",
+            wat_stdin(&home, &port, &oversized_stdin, Some("hello.wasm")).await?,
+        ),
+    ] {
+        let text = String::from_utf8_lossy(&result.stderr);
+        let limit = cell::sched::MAX_COMPONENT_BYTES;
+        let reason = format!("exceeds {limit} bytes");
+        ensure!(
+            result.status.code() == Some(1)
+                && result.stdout.is_empty()
+                && text.contains(&reason)
+                && !text.contains("Warning:"),
+            "oversized WAT {label} mismatch: {} stdout={} stderr={text}",
+            result.status,
+            result.stdout.len()
+        );
+        preserved(&home, &result, &reason, ORIGINAL)?;
+    }
+    eprintln!("oversized WAT file and stdin rejected before dispatch");
+
+    // Pre-send cancellation preserves the destination and emits no warning.
+    cancel_wat_input(&home, &port, ORIGINAL).await?;
+    eprintln!("WAT pre-send cancellation preserved destination without warning");
+
+    // Compilation grants no execution authority: a separate run attempt is refused.
+    let core_output = core_output.context("missing core WAT output")?;
+    fs::write(work.join("hello.wasm"), &core_output)?;
+    let run = run_operands(&home, &["hello.wasm"], &[0x00]).await?;
+    ensure!(
+        !run.status.success() && run.stdout.is_empty() && !run.stderr.is_empty(),
+        "WAT output unexpectedly executed without separate authorization: {} stdout={:02x?} stderr={}",
+        run.status,
+        run.stdout,
+        String::from_utf8_lossy(&run.stderr)
+    );
+    ensure!(fs::read(work.join("hello.wasm"))? == core_output && fs::read_dir(&work)?.count() == 2);
+    eprintln!(
+        "WAT output refused without separate authorization: {}",
+        String::from_utf8_lossy(&run.stderr).trim()
+    );
+
+    fs::write(work.join("hello.wasm"), ORIGINAL)?;
+    host.kill().await?;
+    let unavailable = timeout(
+        LIMIT,
+        compile(&home, &port)
+            .args([
+                "--from-wat",
+                oversized.to_str().context("oversized path")?,
+                "-o",
+                "hello.wasm",
+            ])
+            .output(),
+    )
+    .await??;
+    preserved(&home, &unavailable, "Host unavailable", ORIGINAL)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires paired source policy/Host missing frontend and isolated Kubo"]
+async fn wat_missing_frontend() -> Result<()> {
+    let (dir, _kubo, mut host, port) = setup(Package::MissingFrontend).await?;
+    let home = dir.path().canonicalize()?;
+    let work = home.join("work");
+    let source = file(&home, &port).await?;
+    preserved(
+        &home,
+        &source,
+        "session lacks installed source grant: the installed generation lacks bin/glia/frontend.wasm",
+        ORIGINAL,
+    )?;
+
+    let path = home.join("route.wat");
+    fs::write(&path, WAT_CORE)?;
+    let out = timeout(
+        LIMIT,
+        compile(&home, &port)
+            .args([
+                "--from-wat",
+                path.to_str().context("wat path")?,
+                "-o",
+                "hello.wasm",
+            ])
+            .output(),
+    )
+    .await??;
+    ensure!(
+        out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
+        "WAT compile failed without frontend: {} stdout={} stderr={}",
+        out.status,
+        out.stdout.len(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = fs::read(work.join("hello.wasm"))?;
+    validate_component(&bytes)?;
+    let stdout = wat_stdin(&home, &port, WAT_CORE, None).await?;
+    ensure!(
+        stdout.status.success() && stdout.stdout == bytes && stdout.stderr.is_empty(),
+        "WAT stdin mismatch without frontend: {} stdout={} stderr={}",
+        stdout.status,
+        stdout.stdout.len(),
+        String::from_utf8_lossy(&stdout.stderr)
+    );
+    ensure!(fs::read_dir(&work)?.count() == 2);
+    eprintln!("WAT succeeded without installed frontend while source missing-frontend was denied");
+    host.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Kubo and disposable signed owner/source-policy installations with omitted roles"]
+async fn wat_grant_denials() -> Result<()> {
+    const UNCERTAINTY: &str =
+        "Warning: The compiler process may still be running; cleanup could not be confirmed.";
+    for package in [
+        Package::Owner,
+        Package::MissingDriver,
+        Package::MissingAssembler,
+    ] {
+        let (dir, _kubo, mut host, port, admin) = setup_admin(package).await?;
+        let home = dir.path().canonicalize()?;
+        let input = home.join("input.wat");
+        fs::write(&input, WAT_CORE)?;
+        let missing = omitted_tool(package);
+        let expected = match missing {
+            None => "session lacks installed WAT grant".to_owned(),
+            Some(path) => {
+                format!("session lacks installed WAT grant: the installed generation lacks {path}")
+            }
+        };
+        let http = reqwest::Client::builder().no_proxy().build()?;
+        let before = scrape_metrics(&http, admin).await?;
+        let denied = timeout(
+            LIMIT,
+            compile(&home, &port)
+                .args([
+                    "--from-wat",
+                    input.to_str().context("input path")?,
+                    "-o",
+                    "hello.wasm",
+                ])
+                .output(),
+        )
+        .await??;
+        let after = scrape_metrics(&http, admin).await?;
+        assert_no_compiler_process(&before, &after, "withheld WAT invocation")?;
+        preserved(&home, &denied, &expected, ORIGINAL)?;
+        let stderr = String::from_utf8_lossy(&denied.stderr);
+        ensure!(
+            !stderr.contains("remote exception") && !stderr.contains("Failed:"),
+            "{stderr}"
+        );
+        if missing.is_none() {
+            ensure!(
+                stderr.contains(&format!(
+                    "Error: compilation failed before driver (exit unknown, cleanup NotDispatched): {expected}"
+                )),
+                "{stderr}"
+            );
+            ensure!(!stderr.contains("Warning:"), "{stderr}");
+            for role in [DRIVER, FRONTEND, ASSEMBLER] {
+                ensure!(!stderr.contains(role), "inventory disclosure: {stderr}");
+            }
+            ensure!(
+                !stderr.contains("the installed generation lacks"),
+                "{stderr}"
+            );
+        } else {
+            ensure!(
+                stderr.contains(&format!("Error: {expected}\n{UNCERTAINTY}")),
+                "{stderr}"
+            );
+            for forbidden in [
+                "before driver",
+                "without a confirmed driver process",
+                "exit unknown",
+                "cleanup Unconfirmed",
+                "compilation failed",
+            ] {
+                ensure!(!stderr.contains(forbidden), "{forbidden}: {stderr}");
+            }
+            for role in [DRIVER, FRONTEND, ASSEMBLER] {
+                if Some(role) != missing {
+                    ensure!(!stderr.contains(role), "unexpected role {role}: {stderr}");
+                }
+            }
+            ensure!(
+                stderr.contains(": the installed generation lacks"),
+                "{stderr}"
+            );
+        }
+
+        let repeated = timeout(
+            LIMIT,
+            compile(&home, &port)
+                .args([
+                    "--from-wat",
+                    input.to_str().context("input path")?,
+                    "-o",
+                    "hello.wasm",
+                ])
+                .output(),
+        )
+        .await??;
+        let repeated_metrics = scrape_metrics(&http, admin).await?;
+        assert_no_compiler_process(
+            &after,
+            &repeated_metrics,
+            "repeated withheld WAT invocation",
+        )?;
+        preserved(&home, &repeated, &expected, ORIGINAL)?;
+
+        host.kill().await?;
+        let unavailable = timeout(
+            LIMIT,
+            compile(&home, &port)
+                .args([
+                    "--from-wat",
+                    input.to_str().context("input path")?,
+                    "-o",
+                    "hello.wasm",
+                ])
+                .output(),
+        )
+        .await??;
+        preserved(&home, &unavailable, "Host unavailable", ORIGINAL)?;
+        eprintln!("withheld WAT {package:?} preserved destination with bounded denial");
+    }
     Ok(())
 }
