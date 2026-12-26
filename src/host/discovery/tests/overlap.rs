@@ -203,7 +203,21 @@ async fn hub() {
 
     // OS route prefers pathb. A patha generation hint for peer A reaches B
     // and is rejected by expected PeerID verification; packets still traversed
-    // pathb (recorded by the driver).
+    // pathb (recorded by the driver). Await the terminal failure before
+    // proceeding so duplicate dial conditions cannot race the next step.
+    let mut wrong = host();
+    let wrong_generation = CancellationToken::new();
+    let wrong_id = wrong
+        .dial_discovered_quic(pa, SERVICE, &wrong_generation)
+        .unwrap();
+    match outcome(&mut wrong, wrong_id).await {
+        Err(libp2p::swarm::DialError::WrongPeerId { obtained, .. }) => assert_eq!(obtained, pb),
+        other => panic!("expected wrong-peer rejection through pathb, got {other:?}"),
+    }
+    assert!(!wrong.swarm.is_connected(&pb));
+    assert_eq!(step("wrong-peer").await, "routed");
+
+    // OS route now prefers patha; a fresh sink generation reaches peer A.
     let client = RunningClient::start();
     let local = PeerId::from_bytes(client.state.local_peer_id()).unwrap();
     let mut old = GenerationSetup::new(
@@ -216,12 +230,6 @@ async fn hub() {
         local,
     )
     .await;
-    submit_quic(&old.client, pa, SERVICE).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(client.state.snapshot().await.connected_peer_count, 0);
-    assert_eq!(step("wrong-peer").await, "routed");
-
-    // OS route now prefers patha; the same generation reaches peer A.
     submit_quic(&old.client, pa, SERVICE).await.unwrap();
     wait_connected(&client.state, 1, Duration::from_secs(3)).await;
     assert_eq!(step("via-a").await, "ok");
@@ -304,14 +312,13 @@ async fn hub() {
     submit_quic(&reused.client, PeerId::random(), QUIET)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(step("quiet-sent").await, "quiet-seen");
     reused.retire(Change::Address(ip));
     assert_eq!(client4.state.snapshot().await.connected_peer_count, 1);
     expect_revoked(submit_quic(&reused.client, pa, PROBE).await);
     assert_eq!(step("cancel").await, "hold");
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(step("retransmit").await, "done");
     assert_eq!(client4.state.snapshot().await.connected_peer_count, 1);
-    assert_eq!(step("after-cancel").await, "done");
     setups.push(reused);
 
     for setup in setups {

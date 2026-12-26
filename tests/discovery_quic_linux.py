@@ -169,13 +169,23 @@ def qualify(stack, binary, image):
     reply(client, pc)
 
     expect(client, "STEP stale-reuse")
-    assert counts(c) == [0, 0, 0], counts(c)
+    # Earlier established connections may have been rerouted to C and emit
+    # stock keepalive/identify traffic on the service port; only the retired
+    # generation's probe destination must remain untouched.
+    assert counts(c)[2] == 0, counts(c)
     reply(client, "fresh")
 
     expect(client, "STEP via-c")
     assert counts(c)[0] > 0, counts(c)
     assert counts(c)[2] == 0, counts(c)
     reply(client, "cancel")
+
+    expect(client, "STEP quiet-sent")
+    deadline = time.time() + 3
+    while counts(c)[1] == 0:
+        assert time.time() < deadline, "quiet destination received no QUIC packet"
+        time.sleep(0.02)
+    reply(client, "quiet-seen")
 
     expect(client, "STEP cancel")
     quiet_before = counts(c)[1]
@@ -184,9 +194,12 @@ def qualify(stack, binary, image):
 
     # Retiring the generation cannot abort the stock QUIC handshake already
     # in flight; the dropped destination records continuing retransmissions.
-    expect(client, "STEP after-cancel")
-    quiet_after = counts(c)[1]
-    assert quiet_after > quiet_before, (quiet_before, quiet_after)
+    expect(client, "STEP retransmit")
+    deadline = time.time() + 6
+    while counts(c)[1] <= quiet_before:
+        assert time.time() < deadline, (quiet_before, counts(c))
+        time.sleep(0.02)
+    assert counts(c)[1] > quiet_before, (quiet_before, counts(c))
     reply(client, "done")
     expect(client, "PASS overlap")
     assert client.wait(timeout=10) == 0

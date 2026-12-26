@@ -153,6 +153,16 @@ async fn outcome(n: &mut Net, id: ConnectionId) -> std::result::Result<PeerId, D
     }
 }
 
+async fn poll_client_once(n: &mut Net) {
+    let mut next = std::pin::pin!(n.swarm.select_next_some());
+    match futures::poll!(&mut next) {
+        std::task::Poll::Pending | std::task::Poll::Ready(SwarmEvent::Dialing { .. }) => {}
+        std::task::Poll::Ready(other) => {
+            panic!("unexpected client event before handshake: {other:?}")
+        }
+    }
+}
+
 fn assert_drained(n: &Net) {
     let stream = &n.swarm.behaviour().stream;
     assert_eq!(stream.pending_dials(), (0, 0));
@@ -363,6 +373,20 @@ async fn discovery_sink_enforces_contract_eligibility_and_stale_generation() {
                 .await
                 .unwrap_err();
             assert!(matches!(error, DiscoveryDialError::Overloaded(_)));
+            let canceled = CancellationToken::new();
+            canceled.cancel();
+            let error = full
+                .submit(
+                    candidate,
+                    std::net::SocketAddrV4::new(target, 43144),
+                    row.interface.index,
+                    row.interface.local,
+                    DiscoveryTransport::QuicV1,
+                    canceled,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error, DiscoveryDialError::Retired);
             assert!(full_rx.try_recv().is_ok());
 
             // Exercise the actual CandidateSink server decode and error mapping.
@@ -397,6 +421,34 @@ async fn discovery_sink_enforces_contract_eligibility_and_stale_generation() {
                 .unwrap();
             let error = rpc.await.unwrap().unwrap_err();
             assert_eq!(error.kind, capnp::ErrorKind::Overloaded);
+
+            // Omitted transport is admitted as TCP through the RPC server path.
+            let mut call = client.submit_request();
+            {
+                let mut proposal = call.get();
+                proposal.set_peer_id(candidate.to_bytes().as_slice());
+                let mut destination = proposal.init_destination();
+                destination.set_ipv4(target.into());
+                destination.set_port(43147);
+            }
+            let rpc =
+                tokio::task::spawn_local(async move { call.send().promise.await.map(|_| ()) });
+            let request = timeout(Duration::from_secs(1), dial_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let DiscoveryDial::Dial {
+                peer: rpc_peer,
+                target: rpc_target,
+                transport: rpc_transport,
+                reply: rpc_reply,
+                ..
+            } = request;
+            assert_eq!(rpc_peer, candidate);
+            assert_eq!(rpc_target.port(), 43147);
+            assert_eq!(rpc_transport, DiscoveryTransport::Tcp);
+            rpc_reply.send(Ok(())).unwrap();
+            rpc.await.unwrap().unwrap();
 
             // Admission awaits the Host reply and maps errors.
             let submit_token = generation.child_token();
@@ -455,6 +507,20 @@ async fn discovery_sink_enforces_contract_eligibility_and_stale_generation() {
                 membrane::call_failure_code(&error),
                 Some(membrane::CallFailureCode::TargetRevoked)
             );
+            let mut call = client.submit_request();
+            {
+                let mut proposal = call.get();
+                proposal.set_peer_id(candidate.to_bytes().as_slice());
+                proposal.set_transport(Transport::QuicV1);
+                let mut destination = proposal.init_destination();
+                destination.set_ipv4(target.into());
+                destination.set_port(43144);
+            }
+            let error = call.send().promise.await.map(|_| ()).unwrap_err();
+            assert_eq!(
+                membrane::call_failure_code(&error),
+                Some(membrane::CallFailureCode::TargetRevoked)
+            );
             assert!(!generation.is_live());
             manager.shutdown().await.unwrap();
         })
@@ -477,26 +543,51 @@ async fn stock_quic_discovery_authenticates_and_preserves_established_lifetime()
         assert_eq!(outcome(&mut n, id).await.unwrap(), peer);
         assert_drained(&n);
 
-        let mut control = n.stream_control();
-        let probe = async {
-            let mut out = control.open_stream(peer, TEST_PROTOCOL).await.unwrap();
-            out.write_all(b"ok").await.unwrap();
-            out.flush().await.unwrap();
-            let (sender, mut input) = incoming.next().await.unwrap();
-            assert_eq!(sender, local);
-            let mut bytes = [0; 2];
-            input.read_exact(&mut bytes).await.unwrap();
-            assert_eq!(&bytes, b"ok");
-        };
-        tokio::pin!(probe);
-        while futures::poll!(&mut probe).is_pending() {
-            n.swarm.select_next_some().await;
+        {
+            let mut control = n.stream_control();
+            let probe = async {
+                let mut out = control.open_stream(peer, TEST_PROTOCOL).await.unwrap();
+                out.write_all(b"ok").await.unwrap();
+                out.flush().await.unwrap();
+                let (sender, mut input) = incoming.next().await.unwrap();
+                assert_eq!(sender, local);
+                let mut bytes = [0; 2];
+                input.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(&bytes, b"ok");
+            };
+            tokio::pin!(probe);
+            loop {
+                tokio::select! {
+                    () = &mut probe => break,
+                    _ = n.swarm.select_next_some() => {},
+                }
+            }
         }
 
         // Generation retirement must not disturb an established connection.
         generation.cancel();
         assert!(n.swarm.is_connected(&peer));
         assert!(n.dial_discovered_quic(peer, target, &generation).is_err());
+        {
+            let mut control = n.stream_control();
+            let probe_after = async {
+                let mut out = control.open_stream(peer, TEST_PROTOCOL).await.unwrap();
+                out.write_all(b"after").await.unwrap();
+                out.flush().await.unwrap();
+                let (sender, mut input) = incoming.next().await.unwrap();
+                assert_eq!(sender, local);
+                let mut bytes = [0; 5];
+                input.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(&bytes, b"after");
+            };
+            tokio::pin!(probe_after);
+            loop {
+                tokio::select! {
+                    () = &mut probe_after => break,
+                    _ = n.swarm.select_next_some() => {},
+                }
+            }
+        }
         assert!(n.swarm.close_connection(id));
         let closed = async {
             loop {
@@ -733,8 +824,9 @@ async fn stock_quic_discovery_rejects_late_admission_after_generation_retirement
         let mut n = host();
         let generation = CancellationToken::new();
         let id = n.dial_discovered_quic(peer, target, &generation).unwrap();
-        // Let the pool complete the handshake without polling the client
-        // Swarm's queued ConnectionEstablished event, then retire.
+        // Start the lazy stock QUIC dial future without consuming the queued
+        // ConnectionEstablished event, then let the pool complete the handshake.
+        poll_client_once(&mut n).await;
         let (client_peer, _) = timeout(Duration::from_secs(2), established.recv())
             .await
             .expect("server did not observe handshake")
@@ -910,4 +1002,36 @@ async fn discovery_dialer_maps_shared_pending_limit_to_overloaded() {
     })
     .await
     .expect("pending-limit mapping stalled");
+}
+
+#[tokio::test]
+async fn stock_quic_discovery_releases_pending_budget_after_handshake_timeout() {
+    timeout(Duration::from_secs(15), async {
+        let silent = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+        let target = std::net::SocketAddrV4::new(LOCAL, silent.local_addr().unwrap().port());
+        let mut n = host();
+        let generation = CancellationToken::new();
+        let id = n
+            .dial_discovered_quic(PeerId::random(), target, &generation)
+            .unwrap();
+        assert_eq!(n.swarm.behaviour().stream.pending_dials(), (1, 0));
+        generation.cancel();
+        poll_client_once(&mut n).await;
+        let result = timeout(Duration::from_secs(10), outcome(&mut n, id))
+            .await
+            .expect("stock QUIC handshake timeout did not settle");
+        assert!(
+            matches!(result, Err(DialError::Transport(_))),
+            "unexpected timeout outcome: {result:?}"
+        );
+        assert_eq!(n.swarm.behaviour().stream.pending_dials(), (0, 0));
+        assert_drained(&n);
+        let next = CancellationToken::new();
+        assert!(n
+            .dial_discovered_quic(PeerId::random(), target, &next)
+            .is_ok());
+        assert_eq!(n.swarm.behaviour().stream.pending_dials(), (1, 0));
+    })
+    .await
+    .expect("timeout cleanup check stalled");
 }

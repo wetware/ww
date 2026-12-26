@@ -21,10 +21,7 @@ use libp2p::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    interfaces::{Generation, Interface},
-    streams, Net,
-};
+use super::{interfaces::Generation, streams, Net};
 
 /// One shared pending budget covers scoped TCP and stock QUIC attempts.
 pub(super) const DISCOVERY_DIAL_QUEUE: usize = super::scoped_tcp::MAX_PENDING;
@@ -86,6 +83,10 @@ impl DiscoveryDialer {
         transport: DiscoveryTransport,
         generation: CancellationToken,
     ) -> std::result::Result<(), DiscoveryDialError> {
+        if generation.is_cancelled() {
+            return Err(DiscoveryDialError::Retired);
+        }
+        let canceled = generation.clone();
         let (reply, result) = oneshot::channel();
         let request = DiscoveryDial::Dial {
             peer,
@@ -99,12 +100,18 @@ impl DiscoveryDialer {
         match self.tx.try_send(request) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
-                return Err(DiscoveryDialError::Overloaded(
-                    "discovery dial queue full".into(),
-                ));
+                return Err(if canceled.is_cancelled() {
+                    DiscoveryDialError::Retired
+                } else {
+                    DiscoveryDialError::Overloaded("discovery dial queue full".into())
+                });
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Err(DiscoveryDialError::Failed("host unavailable".into()));
+                return Err(if canceled.is_cancelled() {
+                    DiscoveryDialError::Retired
+                } else {
+                    DiscoveryDialError::Failed("host unavailable".into())
+                });
             }
         }
         result
@@ -160,7 +167,7 @@ impl DiscoverySink {
         let ip = destination.require_ipv4()?;
         let port = destination.get_port();
         let interface = self.generation.interface();
-        if port == 0 || !on_link(interface, ip) {
+        if port == 0 || !interface.on_link(ip) {
             return Err(invalid("ineligible destination"));
         }
         let transport = match transport {
@@ -188,25 +195,6 @@ fn revoked() -> capnp::Error {
 
 fn invalid(message: &str) -> capnp::Error {
     capnp::Error::failed(message.into())
-}
-
-// Mirrors Interface::on_link so discovery admission keeps the same eligibility
-// rules as the interface observer without widening internal interfaces API.
-fn on_link(interface: Interface, ip: Ipv4Addr) -> bool {
-    if interface.prefix_len > 32
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_loopback() != interface.local.is_loopback()
-    {
-        return false;
-    }
-    let mask = u32::MAX
-        .checked_shl(32 - u32::from(interface.prefix_len))
-        .unwrap_or(0);
-    let host = u32::from(ip) & !mask;
-    u32::from(ip) & mask == u32::from(interface.local) & mask
-        && (interface.prefix_len >= 31 || (host != 0 && host != !mask))
 }
 
 impl candidate_sink::Server for DiscoverySink {

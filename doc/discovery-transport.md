@@ -146,12 +146,14 @@ Observed passing behavior:
    generation authenticates A again. Deleting patha and moving the address to
    pathb routes a fresh generation to B at the overlapping address; stale
    probes remain zero.
-4. Reusing patha's index and moved address for peer C: the retired generation
-   sends zero packets to C, while a fresh generation authenticates C.
-5. A pending stock QUIC handshake to a dropped destination keeps retransmitting
-   after generation retirement; the established C connection survives. New
-   and stale submissions through the retired generation are rejected
-   synchronously.
+4. Reusing patha's index and moved address for peer C: the retired generation's
+   probe sends zero packets to C, while a fresh generation authenticates C.
+   Service/quiet counters are not used for this assertion because earlier
+   established connections can be rerouted to C after the route change.
+5. A pending stock QUIC handshake to a dropped destination is confirmed by the
+   driver before retirement and keeps retransmitting after generation
+   retirement; the established C connection survives. New and stale
+   submissions through the retired generation are rejected synchronously.
 
 Example passing-run counters (cumulative ingress matches; established
 connection protocol traffic can also raise the service counter): the initial
@@ -160,10 +162,10 @@ prefer patha carried the next attempt to A (service 16, B unchanged 7); after
 address replacement A progressed to 31 with both probe counters still 0;
 after deleting patha and moving the address to pathb, the next attempt carried
 B from 7 to 24 and stale-delete probe counters remained 0; the reused-index C
-stale generation recorded `[0, 0, 0]` and the fresh C connection service
-counter reached 20; after retiring the C generation, the dropped quiet-dest
-counter advanced from 2 to 4 while the established C connection remained
-connected (service traffic continued).
+stale generation retained a zero probe counter and the fresh C connection
+service counter reached 20; after retiring the C generation, the dropped
+quiet-dest counter advanced from 2 to 4 while the established C connection
+remained connected (loopback separately verifies post-retirement stream bytes).
 
 The driver fails on unexpected outcomes/timeouts and removes its containers.
 It is container-routing evidence, not physical two-machine acceptance.
