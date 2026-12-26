@@ -11,7 +11,7 @@
 
 **Build AI swarms across machines you don't own.**
 
-[Get started](doc/tutorials/first-host.md) · [Documentation](https://docs.wetware.run/) · [Architecture map](https://wetware.github.io/ww/) · [Changelog](CHANGELOG.md)
+[Get started](doc/tutorials/first-host.md) · [Documentation](https://docs.wetware.run/) · [Architecture map](https://wetware.github.io/ww/) · [Changelog](CHANGELOG.md) · [Changelog guide](doc/changelog.md)
 
 Wetware is a peer-to-peer operating system for AI agents and their tools.
 It runs programs in WebAssembly processes called **Cells**. A Cell can call

@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Accept newly added `changelog.d/` fragments as an alternative to direct
+  CHANGELOG.md updates in the required changelog check and the pre-push
+  hook, with shared fail-closed enforcement, fragment guidance in
+  `doc/changelog.md`, and regression coverage. Direct CHANGELOG.md edits
+  remain valid during migration
+  ([#1311](https://github.com/wetware/ww/issues/1311)).
+
 - Add `scripts/render_changelog.py`, a deterministic renderer for `changelog.d/`
   fragments used by release curation, with regression fixtures and tests. CI
   fragment acceptance and contributor guidance remain deferred until the
