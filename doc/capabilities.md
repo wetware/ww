@@ -627,9 +627,11 @@ Deployment retires the generation without automatically restarting the policy.
 
 #### Personal owner policy
 
-For development, `make owner-policy` builds the [Rust owner policy](../std/owner-policy/src/lib.rs)
-as `target/owner-policy.wasm`. The [stock PID0 tests](../tests/fixtures/policy-cell/README.md)
-mount this file at `/boot/auth.wasm`. The installed FHS remains unchanged.
+Signed R3 packages bundle the [Rust owner policy](../std/owner-policy/src/lib.rs)
+at `/boot/auth.wasm`. For development, `make owner-policy` builds the same
+policy as `target/owner-policy.wasm`; the [stock PID0 tests](../tests/fixtures/policy-cell/README.md)
+mount it at `/boot/auth.wasm` over a development image. The development target
+does not modify an installed FHS.
 
 The principal uses the same persistent Ed25519 key for Host identity and
 Terminal login. The policy derives a PeerID from the verified login key and

@@ -686,6 +686,7 @@ else:
     if set(deployment) != {"root", "compatibility", "files"} or not isinstance(files, list) or not 2 <= len(files) <= 128:
         sys.exit("Invalid FHS inventory")
     paths = [f["path"] for f in files]
+    required.add("fhs/boot/auth.wasm")
     if paths != sorted(paths) or not required.issubset(paths):
         sys.exit("Unsorted or incomplete FHS inventory")
 
@@ -1227,10 +1228,6 @@ import sys
 
 with open(sys.argv[1], encoding="utf-8") as report:
     result = json.load(report)
-    # Older pinned verifiers do not provision command callers.
-    public = result.get("caller_verifying_key")
-    if public:
-        print(f"Caller verifying key: {public}")
     for warning in result["warnings"]:
         # R1 includes the routine installation scope in its warnings array.
         if warning != "Host, baseline FHS, and identity only. Register a daemon separately with ww daemon install.":

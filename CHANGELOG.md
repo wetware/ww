@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Install the bundled owner authorization policy at `/boot/auth.wasm` in signed
+  FHS packages, and stop creating installer-generated command caller keys or
+  welcome grants. Fresh personal installations use the single persistent
+  `~/.ww/identity` with the authenticated user Terminal; custom or incompatible
+  installed policies are preserved and refused fail closed
+  ([#1152](https://github.com/wetware/ww/issues/1152)).
+
 - Promote the discovery interface schema and bindings: bounded listener
   suffixes, TCP/QUIC v1 candidate transports and a watchable Host-wide
   connectivity Boolean. CandidateSink uses a fresh interface ID instead of

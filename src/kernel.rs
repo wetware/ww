@@ -211,14 +211,6 @@ pub struct Bootstrap {
     stream_control: libp2p_stream::Control,
     route_registry: Option<crate::dispatcher::server::RouteRegistry>,
     http_dial: rpc::http_client::HttpDialGrants,
-    welcome: Option<Welcome>,
-}
-
-#[derive(Clone)]
-struct Welcome {
-    root: Cid,
-    kernel_blake3: String,
-    recipient: ed25519_dalek::VerifyingKey,
 }
 
 impl Bootstrap {
@@ -236,23 +228,7 @@ impl Bootstrap {
             stream_control,
             route_registry: None,
             http_dial: http_dial.into(),
-            welcome: None,
         }
-    }
-
-    /// Bind the installer grant to the verified image root and packaged PID0.
-    pub fn with_welcome(
-        mut self,
-        root: Cid,
-        kernel_blake3: String,
-        recipient: ed25519_dalek::VerifyingKey,
-    ) -> Self {
-        self.welcome = Some(Welcome {
-            root,
-            kernel_blake3,
-            recipient,
-        });
-        self
     }
 
     pub fn with_route_registry(
@@ -553,16 +529,7 @@ impl Generation {
             bytes = identity.size,
             "Loaded selected kernel artifact"
         );
-        let mut guest_env = prepare_guest_env(&root.path, &prepared.runtime_cid())?;
-        if let Some(grant) = &bootstrap.welcome {
-            if grant.root == root.cid && grant.kernel_blake3 == identity.wasm_blake3 {
-                guest_env.push(format!(
-                    "WW_COMMAND_RECIPIENT={}",
-                    hex::encode(grant.recipient.as_bytes())
-                ));
-                guest_env.push("WW_COMMAND_IMAGE=/bin/welcome.wasm".into());
-            }
-        }
+        let guest_env = prepare_guest_env(&root.path, &prepared.runtime_cid())?;
         let readiness_gate =
             Arc::new(readiness_gate.for_generation(guard.issued_seq, prepared.auth_required()));
         let stdin = kernel_stdin(stdio);

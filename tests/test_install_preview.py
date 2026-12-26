@@ -46,6 +46,7 @@ if test -x "$HOME/.ww/bin/ww"; then
     echo installed
     "$HOME/.ww/bin/ww" --version || exit 79
     test -s "$HOME/.ww/fhs/bin/welcome.wasm" || exit 80
+    test -s "$HOME/.ww/fhs/boot/auth.wasm" || exit 81
 fi
 exit "$rc"
 '''
@@ -286,9 +287,15 @@ class Preview(unittest.TestCase):
         self.assertIn('Wetware installed successfully!', output)
         return output
 
+    def assert_no_legacy_command_files(self, home):
+        for name in ('command-recipient', 'command-identity', 'command-host',
+                     'welcome-grant.json'):
+            self.assertFalse((home / '.ww' / name).exists(), name)
+
     def assert_no_shell_files(self, home):
         self.assertEqual({p.name for p in home.iterdir()},
                          {'.ww', '.ww-fhs.lock', '.ww-installation.lock'})
+        self.assert_no_legacy_command_files(home)
 
     def assert_path_prompt(self, output, config):
         prompt = output.index(R3_PROMPT.decode())
@@ -319,6 +326,8 @@ class Preview(unittest.TestCase):
                 self.assertEqual(edited.count(b'# Wetware PATH'), 1)
                 self.assertIn(PATH_LINE, edited)
                 self.assertNotIn(b'WW_PATH', edited)
+                self.assertTrue((home / '.ww/fhs/boot/auth.wasm').is_file())
+                self.assert_no_legacy_command_files(home)
                 repeated = self.install_at_terminal(dict(env, WW_CONFIGURE_PATH='1'), answer=b'y\n')
                 self.assertIn(R3_PROMPT.decode(), repeated)
                 self.assert_path_prompt(repeated, config)

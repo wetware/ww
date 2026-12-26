@@ -58,13 +58,13 @@ test: test-deps
 
 # --- Std components ----------------------------------------------------------
 
-std: kernel status
+std: kernel status owner-policy
 
 # Every consumer receives these exact validated bytes, not a home-directory copy.
 fhs: $(shell python3 -c 'import json,sys; print(" ".join(f["build"] for f in json.load(open(sys.argv[1]))["files"] if "build" in f))' "$(FHS_SOURCES)")
 	cargo run --locked --example stage_fhs -- stage "$(FHS_SOURCES)" "$(FHS_INVENTORY)" "$(FHS_DIR)"
 
-# Explicit development mount only. Keep the installed FHS inventory unchanged.
+# Build the bundled owner policy for FHS staging and development mounts.
 .PHONY: owner-policy
 owner-policy:
 	$(P3_BUILD) \
@@ -257,6 +257,7 @@ clean:
 	cargo clean
 	rm -f std/kernel/bin/main.wasm
 	rm -f std/status/bin/status.wasm
+	rm -f target/owner-policy.wasm
 	rm -f examples/welcome/bin/welcome.wasm
 	$(MAKE) -C examples/chess clean
 	$(MAKE) -C examples/dictionary clean

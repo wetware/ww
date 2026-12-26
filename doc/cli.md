@@ -74,10 +74,12 @@ verifies the Host before presenting a signer and closes the session on exit.
 Ctrl-C cancels a pending RPC and closes the session without retrying.
 The commands ignore command grants and require no HTTP admin endpoint.
 
-The effective FHS must select a policy at `/boot/auth.wasm`. The installer
-does not enable the [personal owner policy](capabilities.md#personal-owner-policy).
-For a development Host with an existing identity and installed FHS, build
-and mount the policy from the repository root.
+The effective FHS must select a policy at `/boot/auth.wasm`. Signed R3
+installations bundle the [personal owner policy](capabilities.md#personal-owner-policy)
+there, so a fresh personal installation works with `~/.ww/identity` without
+manual enrollment or grants. An absent policy leaves the user Terminal
+disabled. For development, `make owner-policy` builds `target/owner-policy.wasm`;
+it can be mounted over a development root or installed FHS.
 
 ```sh
 make owner-policy
@@ -161,13 +163,13 @@ retained for older clients during migration. Current `ww run` does not use
 `WW_COMMAND_RECIPIENT`, `WW_COMMAND_IMAGE` or a caller credential for ordinary
 admission. Without that legacy grant the old service stays disabled.
 
-The following steps configure an explicit grant. Setting either grant variable
-disables the default. Supply both variables together.
+The retained legacy service is used only for explicit legacy calls; fresh
+installations use the active owner policy above.
 
-**Identify the caller.** The preview installer creates a separate caller key
-and prints its public **Caller verifying key**. To see the public key again,
-run `ww install --check` on the invoking machine. Send only the public key
-to the Host operator through a trusted channel. Keep the key file private.
+**Identify the caller.** The retained legacy command service requires an
+operator-provisioned caller key. R3 installers no longer create or print one.
+Generate a key explicitly only for legacy compatibility; fresh installations
+use the active owner policy above. Keep the key file private.
 
 **Start the Host.** Set `WW_COMMAND_RECIPIENT` to the 64 hex digits from
 the recipient. Set `WW_COMMAND_IMAGE` to an absolute file path in the final
@@ -187,8 +189,9 @@ restart the Host with the new configuration.
 
 **Invoke the command.** Obtain the Host PeerID from trusted operator
 configuration, such as the PeerID recorded when the Host identity was created.
-Use a reachable address for that Host. Save the default Host once. The installer
-already saved the caller key path. This example uses a loopback listener.
+Use a reachable address for that Host. Save the default Host once and configure
+a caller key path explicitly for the legacy service. This example uses a
+loopback listener.
 
 ```sh
 umask 077
@@ -199,8 +202,8 @@ Both `command-host` and `command-identity` contain one line of UTF-8 text.
 `command-identity` stores only the key path. These settings grant no access to a Cell. The operator
 must provision the recipient and image on the Host. For a single invocation,
 `WW_COMMAND_HOST` and `WW_COMMAND_IDENTITY` each override the corresponding
-file. The CLI uses the installer pin only if both `WW_COMMAND_HOST` and
-`~/.ww/command-host` are absent. An invalid setting fails without fallback.
+file. Both the Host pin and caller key path must be configured for the retained
+legacy service. An invalid or missing setting fails without fallback.
 
 ```sh
 printf 'input' | ww run ./program.wasm --verbose
