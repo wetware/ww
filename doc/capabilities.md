@@ -154,9 +154,11 @@ after `peerId` and `destination`. An omitted transport field reads as
 `0x903644046d2ae01c` is retired. The sink fixes the interface generation.
 Acknowledgement means local admission only. A nomination establishes no
 authenticated identity, membership or execution authority. The
-[fixture](../tests/fixtures/topic/datagram.md) supplies a recording sink;
-production transport dialing belongs to the interface-scoped QUIC
-integration.
+[fixture](../tests/fixtures/topic/datagram.md) supplies a recording sink.
+The production Host `DiscoverySink` admits candidates and dials scoped TCP or
+stock libp2p QUIC; scoped TCP remains interface-bound, while stock QUIC uses OS
+routing and does not pin the outbound interface in R3
+(see [discovery transport](discovery-transport.md) and #1338).
 
 Alpha has no deployed `CandidateSink` consumers. Reusing the
 pre-transport interface ID would have shared one dispatch method between
@@ -303,9 +305,10 @@ pin the published wire vectors and deterministic state transitions. The
 [controlled P3 tests](../tests/fixtures/topic/host/datagram/tests/discovery_cell.rs)
 run the compiled component with production `InterfaceView`,
 `ConnectivityView`, `DatagramTopic` and native `CandidateSink` servers.
-Host event producers, native `CandidateSink` admission, scoped QUIC dialing,
-CLI/default activation and physical LAN qualification remain separate
-slices.
+Host event producers, CLI/default activation and physical LAN qualification
+remain separate slices. Native `CandidateSink` admission and stock QUIC
+discovery dialing are implemented by the Host (`DiscoverySink`); strict
+interface-scoped QUIC dialing is tracked in #1338.
 
 ### Publication
 

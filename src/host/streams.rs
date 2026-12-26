@@ -43,6 +43,7 @@ pub struct Streams {
     pub(super) dispatch: scoped_tcp::Dispatch,
     // Both maps contain pending attempts only. Keep cancelled IDs until
     // the terminal event so late results cannot affect another attempt.
+    // One shared budget and admission map cover scoped TCP and stock QUIC.
     scoped: HashMap<ConnectionId, (PeerId, CancellationToken)>,
     ordinary: HashMap<ConnectionId, PeerId>,
     inner: libp2p_stream::Behaviour,
@@ -61,6 +62,19 @@ impl Default for Streams {
     }
 }
 
+/// Shared pending budget for interface-scoped discovery attempts (TCP and
+/// stock QUIC). Reject synchronously; never wait for capacity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ScopedDialLimit;
+
+impl std::fmt::Display for ScopedDialLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("scoped dial limit reached")
+    }
+}
+
+impl std::error::Error for ScopedDialLimit {}
+
 impl Streams {
     /// Open or accept streams through the existing libp2p control API.
     pub fn new_control(&self) -> libp2p_stream::Control {
@@ -77,11 +91,10 @@ impl Streams {
         id: ConnectionId,
         peer: PeerId,
         stop: CancellationToken,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.scoped.len() < scoped_tcp::MAX_PENDING,
-            "scoped TCP dial limit reached"
-        );
+    ) -> Result<(), ScopedDialLimit> {
+        if self.scoped.len() >= scoped_tcp::MAX_PENDING {
+            return Err(ScopedDialLimit);
+        }
         self.scoped.insert(id, (peer, stop));
         Ok(())
     }
@@ -180,7 +193,7 @@ impl NetworkBehaviour for Streams {
         if let Some((expected, stop)) = self.scoped.get(&id) {
             if *expected != peer || stop.is_cancelled() {
                 return Err(ConnectionDenied::new(std::io::Error::other(
-                    "stale scoped TCP dial",
+                    "stale scoped dial",
                 )));
             }
         }
