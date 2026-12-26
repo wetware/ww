@@ -49,6 +49,18 @@ async fn source_never_reinterprets_wat() {
 }
 
 #[tokio::test]
+async fn wat_dispatch_requires_from_wat_flag() {
+    let error = wat::<Artifact>(
+        LocalHost::default(),
+        args(&["hello.glia"]),
+        async |_, _, _| panic!("dispatched source through WAT"),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("requires --from-wat"));
+}
+
+#[tokio::test]
 async fn file_commit_consumes_once_and_separates_opaque_diagnostics() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("hello.wasm");

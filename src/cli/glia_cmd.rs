@@ -44,7 +44,12 @@ impl Action {
         match self {
             Self::Shell(host) => shell::run(host).await,
             Self::Compile { host, source } => {
-                dispatch::source(host, source.into(), compile::source).await
+                let args: input::CompileArgs = source.into();
+                if args.from_wat {
+                    dispatch::wat(host, args, compile::wat).await
+                } else {
+                    dispatch::source(host, args, compile::source).await
+                }
             }
         }
     }

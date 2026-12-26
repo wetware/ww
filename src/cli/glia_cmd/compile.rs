@@ -11,9 +11,57 @@ use tokio::sync::Semaphore;
 use unicode_segmentation::UnicodeSegmentation;
 use ww::system_capnp::{auth_policy, executor};
 
+/// Compilation mode and its distinct installed grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    Source,
+    Wat,
+}
+
+impl Mode {
+    pub(super) const fn grant(self) -> admission::Grant {
+        match self {
+            Self::Source => admission::Grant::Source,
+            Self::Wat => admission::Grant::Wat,
+        }
+    }
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Wat => "WAT",
+        }
+    }
+
+    pub(super) const fn input_limit(self) -> usize {
+        match self {
+            Self::Source => SOURCE_LIMIT,
+            Self::Wat => cell::sched::MAX_COMPONENT_BYTES,
+        }
+    }
+
+    pub(super) const fn driver_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Source => &["command-driver", "source"],
+            Self::Wat => &["command-driver", "wat"],
+        }
+    }
+
+    pub(super) const fn roles(self) -> usize {
+        match self {
+            Self::Source => 3,
+            Self::Wat => 2,
+        }
+    }
+}
+
 const PATHS: [&str; 3] = [
     admission::ToolRole::Driver.path(),
     admission::ToolRole::Frontend.path(),
+    admission::ToolRole::Assembler.path(),
+];
+const WAT_PATHS: [&str; 2] = [
+    admission::ToolRole::Driver.path(),
     admission::ToolRole::Assembler.path(),
 ];
 const FUEL: u64 = 10_000_000_000;
@@ -22,9 +70,10 @@ const FUEL: u64 = 10_000_000_000;
 // allowance with overlapping logins, including during replacement.
 static ACQUISITION: Semaphore = Semaphore::const_new(1);
 
-/// One explicit grant, scoped to source and all three roles. No WAT or
-/// generated-command grant follows. Only trusted policy configuration can
-/// construct this value. Never populate it from a client-supplied locator.
+/// One explicit grant, scoped to source and all three roles, or to WAT and only
+/// its driver and assembler. No execution or generated-command grant follows.
+/// Only trusted policy configuration can construct this value. Never populate
+/// it from a client-supplied locator.
 struct SourcePolicy {
     installed: Arc<Installed>,
     guard: EpochGuard,
@@ -40,8 +89,9 @@ struct Tool {
 
 struct Tools {
     generation: Generation,
+    mode: Mode,
     driver: Tool,
-    frontend: Tool,
+    frontend: Option<Tool>,
     assembler: Tool,
 }
 
@@ -69,49 +119,102 @@ impl SourcePolicy {
         &self,
         params: auth_policy::authorize_params::Reader<'_>,
     ) -> Result<binding::Bound> {
+        self.bind_mode(params, Mode::Source).await
+    }
+
+    async fn bind_wat(
+        &self,
+        params: auth_policy::authorize_params::Reader<'_>,
+    ) -> Result<binding::Bound> {
+        self.bind_mode(params, Mode::Wat).await
+    }
+
+    async fn bind_mode(
+        &self,
+        params: auth_policy::authorize_params::Reader<'_>,
+        mode: Mode,
+    ) -> Result<binding::Bound> {
         Ok(binding::Bound(
-            Rc::new(self.stage(params).await?),
+            Rc::new(self.stage(params, mode).await?),
             Default::default(),
         ))
     }
 
     /// Called within AuthPolicy.authorize. Terminal supplies both the
     /// verified credential and offer. It seals that offer before commitment.
-    async fn stage(&self, params: auth_policy::authorize_params::Reader<'_>) -> Result<Tools> {
+    async fn stage(
+        &self,
+        params: auth_policy::authorize_params::Reader<'_>,
+        mode: Mode,
+    ) -> Result<Tools> {
         ensure!(params.has_execution(), "execution withheld");
         let verified = VerifyingKey::from_bytes(params.get_verifying_key()?.try_into()?)?;
         ensure!(
             verified == self.recipient && !verified.is_weak(),
-            "source grant denied"
+            "{} grant denied",
+            mode.label()
         );
         let offer = params.get_execution()?;
         let _slot = ACQUISITION.try_acquire().context("image selection busy")?;
-        let selected = self
-            .installed
-            .select(
-                Approval {
-                    guard: &self.guard,
-                    root: self.root,
-                    descriptor: self.descriptor,
-                    recipient: self.recipient,
-                    paths: PATHS,
-                },
-                &verified,
-            )
-            .await?;
-        let generation = selected.generation;
-        let stage = async |bytes| stage_image(&generation, &offer, bytes).await;
-        let [driver, frontend, assembler] = selected.images;
-        let driver = stage(driver).await?;
-        let frontend = stage(frontend).await?;
-        let assembler = stage(assembler).await?;
-        generation.live()?;
-        Ok(Tools {
-            generation,
-            driver,
-            frontend,
-            assembler,
-        })
+        match mode {
+            Mode::Source => {
+                let selected = self
+                    .installed
+                    .select(
+                        Approval {
+                            guard: &self.guard,
+                            root: self.root,
+                            descriptor: self.descriptor,
+                            recipient: self.recipient,
+                            paths: PATHS,
+                        },
+                        &verified,
+                    )
+                    .await?;
+                let generation = selected.generation;
+                let stage = async |bytes| stage_image(&generation, &offer, bytes).await;
+                let [driver, frontend, assembler] = selected.images;
+                let driver = stage(driver).await?;
+                let frontend = stage(frontend).await?;
+                let assembler = stage(assembler).await?;
+                generation.live()?;
+                Ok(Tools {
+                    generation,
+                    mode,
+                    driver,
+                    frontend: Some(frontend),
+                    assembler,
+                })
+            }
+            Mode::Wat => {
+                let selected = self
+                    .installed
+                    .select(
+                        Approval {
+                            guard: &self.guard,
+                            root: self.root,
+                            descriptor: self.descriptor,
+                            recipient: self.recipient,
+                            paths: WAT_PATHS,
+                        },
+                        &verified,
+                    )
+                    .await?;
+                let generation = selected.generation;
+                let stage = async |bytes| stage_image(&generation, &offer, bytes).await;
+                let [driver, assembler] = selected.images;
+                let driver = stage(driver).await?;
+                let assembler = stage(assembler).await?;
+                generation.live()?;
+                Ok(Tools {
+                    generation,
+                    mode,
+                    driver,
+                    frontend: None,
+                    assembler,
+                })
+            }
+        }
     }
 }
 
@@ -133,12 +236,16 @@ impl Tool {
 }
 
 impl Tools {
-    // All three are pending during authorize. Check only on first use
-    // after user commitment and before any launch.
+    // Pending during authorize. Check only on first use after user commitment
+    // and before any launch. WAT never verifies or dispatches a frontend.
     async fn verify(&self) -> Result<()> {
-        for tool in [&self.driver, &self.frontend, &self.assembler] {
-            tool.verify(&self.generation).await?;
+        self.driver.verify(&self.generation).await?;
+        if self.mode == Mode::Source {
+            if let Some(frontend) = &self.frontend {
+                frontend.verify(&self.generation).await?;
+            }
         }
+        self.assembler.verify(&self.generation).await?;
         Ok(())
     }
 }
@@ -216,6 +323,7 @@ use std::time::Duration;
 use ww::system_capnp::{membrane, process};
 
 const GRANT: &str = "glia.source";
+const WAT_GRANT: &str = "glia.wat";
 pub(super) struct Accepted(Vec<u8>);
 impl super::output::AcceptedArtifact for Accepted {
     fn into_bytes(self) -> Vec<u8> {
@@ -229,15 +337,32 @@ pub(super) async fn source(
     input: Vec<u8>,
     interrupt: Interrupt<'_>,
 ) -> Report {
+    compile_mode(Mode::Source, grant, input, interrupt).await
+}
+
+pub(super) async fn wat(
+    grant: membrane::graft_results::Reader<'_>,
+    input: Vec<u8>,
+    interrupt: Interrupt<'_>,
+) -> Report {
+    compile_mode(Mode::Wat, grant, input, interrupt).await
+}
+
+async fn compile_mode(
+    mode: Mode,
+    grant: membrane::graft_results::Reader<'_>,
+    input: Vec<u8>,
+    interrupt: Interrupt<'_>,
+) -> Report {
     let mut report = Report {
-        result: Err(anyhow::anyhow!("source compilation denied")),
+        result: Err(anyhow::anyhow!("{} compilation denied", mode.label())),
         diagnostics: Vec::new(),
         truncated: false,
         stage: BEFORE_DRIVER,
         exit: None,
         cleanup: Cleanup::NotDispatched,
     };
-    report.result = invoke(grant, input, interrupt, &mut report).await;
+    report.result = invoke(mode, grant, input, interrupt, &mut report).await;
     report.truncated = report.diagnostics.len() > DIAGNOSTICS;
     report.diagnostics.truncate(DIAGNOSTICS);
     report
@@ -318,17 +443,23 @@ fn sanitize_diagnostic(text: &str) -> Option<String> {
 /// lifecycle evidence. Only absent, empty, whitespace-only or otherwise
 /// undisplayable prose falls back to the exact generic denial. Structured
 /// call-guard and RPC classes map to fixed safe phrases.
+#[cfg(test)]
 fn present_failure(error: capnp::Error) -> anyhow::Error {
+    present_failure_for(admission::Grant::Source, error)
+}
+
+fn present_failure_for(grant: admission::Grant, error: capnp::Error) -> anyhow::Error {
     if let Some(code) = authority::call_failure_code(&error) {
         return match code {
-            authority::CallFailureCode::PermissionDenied => {
-                anyhow::anyhow!("Source access was denied.")
-            }
+            authority::CallFailureCode::PermissionDenied => match grant {
+                admission::Grant::Source => anyhow::anyhow!("Source access was denied."),
+                admission::Grant::Wat => anyhow::anyhow!("WAT access was denied."),
+            },
             authority::CallFailureCode::TargetRevoked => {
-                anyhow::anyhow!("The source grant was revoked.")
+                anyhow::anyhow!("The {} grant was revoked.", grant.label())
             }
             authority::CallFailureCode::StaleEpoch => {
-                anyhow::anyhow!("The source session was retired.")
+                anyhow::anyhow!("The {} session was retired.", grant.label())
             }
         };
     }
@@ -341,7 +472,7 @@ fn present_failure(error: capnp::Error) -> anyhow::Error {
             Some(diagnostic) => anyhow::anyhow!("{diagnostic}"),
             None => anyhow::anyhow!(
                 "{}",
-                admission::message(admission::AdmissionCause::Unavailable)
+                admission::message_for(grant, admission::AdmissionCause::Unavailable)
             ),
         },
         capnp::ErrorKind::Overloaded => anyhow::anyhow!("The compiler is busy."),
@@ -349,24 +480,40 @@ fn present_failure(error: capnp::Error) -> anyhow::Error {
             anyhow::anyhow!("Lost connection while starting the compiler.")
         }
         capnp::ErrorKind::Unimplemented => {
-            anyhow::anyhow!("The installed compiler does not support source compilation.")
+            anyhow::anyhow!(
+                "The installed compiler does not support {} compilation.",
+                grant.label()
+            )
         }
         _ => anyhow::anyhow!("An unexpected error occurred while starting the compiler."),
     }
 }
 
 async fn invoke(
+    mode: Mode,
     grant: membrane::graft_results::Reader<'_>,
     input: Vec<u8>,
     mut interrupt: Interrupt<'_>,
     report: &mut Report,
 ) -> Result<Accepted> {
-    ensure!(input.len() <= SOURCE_LIMIT, "source exceeds 1 MiB");
+    ensure!(
+        input.len() <= mode.input_limit(),
+        "{}",
+        match mode {
+            Mode::Source => "source exceeds 1 MiB".to_owned(),
+            Mode::Wat => format!("WAT exceeds {} bytes", cell::sched::MAX_COMPONENT_BYTES),
+        }
+    );
+    let grant_name = mode.grant().name();
     let extras = grant.get_extras()?;
     let mut found = None;
     for entry in extras.iter() {
-        if entry.get_name()?.to_str()? == GRANT {
-            ensure!(found.is_none(), "ambiguous installed source grant");
+        if entry.get_name()?.to_str()? == grant_name {
+            ensure!(
+                found.is_none(),
+                "ambiguous installed {} grant",
+                mode.label()
+            );
             found = Some(entry.get_cap().get_as_capability::<executor::Client>()?);
         }
     }
@@ -374,13 +521,17 @@ async fn invoke(
         // No grant capability was issued (for example the stock owner policy
         // or an unauthorized policy). Absence is not issuer evidence, so the
         // generic denial is preserved exactly and dispatch never starts.
-        return Err(admission::denial(admission::AdmissionCause::resolve(None)));
+        return Err(admission::denial_for(
+            mode.grant(),
+            admission::AdmissionCause::resolve(None),
+        ));
     };
     let mut request = executor.spawn_request();
     request.get().set_pipe_stderr(true);
+    let driver_args = mode.driver_args();
     let mut args = request.get().init_args(2);
-    args.set(0, "command-driver");
-    args.set(1, "source");
+    args.set(0, driver_args[0]);
+    args.set(1, driver_args[1]);
     if futures::FutureExt::now_or_never(interrupt.as_mut()).is_some() {
         anyhow::bail!("compilation interrupted");
     }
@@ -388,16 +539,23 @@ async fn invoke(
     // A spawn request has been issued. Until a Process is obtained, the
     // client cannot establish whether the driver started.
     report.stage = UNCONFIRMED_DRIVER;
+    let selected_grant = mode.grant();
     let sent = request.send().promise;
     let reply = async move {
-        let response = sent.await.map_err(present_failure)?;
-        let result = response.get().map_err(present_failure)?;
-        result.get_process().map_err(present_failure)
+        let response = sent
+            .await
+            .map_err(|error| present_failure_for(selected_grant, error))?;
+        let result = response
+            .get()
+            .map_err(|error| present_failure_for(selected_grant, error))?;
+        result
+            .get_process()
+            .map_err(|error| present_failure_for(selected_grant, error))
     };
     tokio::pin!(reply);
     let owner = tokio::select! {
         biased;
-        _=interrupt.as_mut()=>return interrupt_build(reply,report).await,
+        _=interrupt.as_mut()=>return interrupt_build(mode, reply, report).await,
         result=&mut reply=>result?,
     };
     report.stage = "driver";
@@ -407,15 +565,20 @@ async fn invoke(
         result=transfer(&owner,&input,&mut report.diagnostics)=>Some(result),
     };
     let Some(Ok((code, bytes))) = result else {
-        return interrupt_build(std::future::ready(Ok(owner)), report).await;
+        return interrupt_build(mode, std::future::ready(Ok(owner)), report).await;
     };
     report.exit = Some(code);
     report.cleanup = Cleanup::Confirmed;
-    ensure!(code == 0 && !bytes.is_empty(), "source compilation failed");
+    ensure!(
+        code == 0 && !bytes.is_empty(),
+        "{} compilation failed",
+        mode.label()
+    );
     Ok(Accepted(bytes))
 }
 
 async fn interrupt_build(
+    mode: Mode,
     owner: impl std::future::Future<Output = Result<process::Client>>,
     report: &mut Report,
 ) -> Result<Accepted> {
@@ -436,7 +599,10 @@ async fn interrupt_build(
         report.exit = Some(code);
         report.cleanup = Cleanup::Confirmed;
     }
-    anyhow::bail!("source compilation interrupted or transfer failed")
+    anyhow::bail!(
+        "{} compilation interrupted or transfer failed",
+        mode.label()
+    )
 }
 
 #[cfg(test)]
