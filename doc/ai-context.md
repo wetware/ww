@@ -40,8 +40,11 @@ Architecture (three layers):
   `$WW_ROOT/bin/status.wasm`, passes a narrow status `Membrane`, installs `/status`, returns
   `ok` from `initialize`, and normally remains alive until Host termination.
   When the operator provisions a command recipient and image, PID0 also registers
-  the authenticated `command` vat before readiness. Interactive `WW_TTY`
-  execution can end on stdin EOF.
+  the authenticated `command` vat before readiness. When
+  `/boot/discovery.wasm` exists under `WW_ROOT`, PID0 also composes one
+  operator-selected discovery Cell with only `peerId` metadata and directly
+  forwarded `discovery.interfaces` and `discovery.connectivity` extras; absence
+  disables launch. Interactive `WW_TTY` execution can end on stdin EOF.
 - **Ordinary children**: spawned with the `Membrane` reference selected by the
   parent. The host forwards that object as the child bootstrap.
 

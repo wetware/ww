@@ -10,9 +10,10 @@ integration, interface-scoped QUIC dialing or PeerStore changes are included.
 
 Full packed Cap'n Proto uses the standard bounded decoder
 (`traversal_limit_in_words = 128`, `nesting_limit = 4`, maximum frame 512
-bytes, trailing data and truncation rejected). The schema is also recorded in
-[survey_v1_fixture.capnp](survey_v1_fixture.capnp) for this fixture; promotion
-to the production schema occurs with the Host integration slice.
+bytes, trailing data and truncation rejected). The fixture records the schema in
+[survey_v1_fixture.capnp](survey_v1_fixture.capnp). The ratified wire structs
+are promoted to the shared [discovery schema](../../../capnp/discovery.capnp)
+and the ordinary production Cell lives in [std/discovery](../../../std/discovery/).
 
 ```capnp
 struct Advertisement {
@@ -225,17 +226,38 @@ recorded 2026-12-24 under the same three-run protocol; its jitter
 percentiles are deterministic (virtual clock, fixed seed), while its
 absolute wall values reflect that session's host load.
 
+## Production Cell qualification
+
+The production component in `std/discovery` runs the same packed wire contract
+with shared discovery bindings and WASI-clock/random runtime inputs. Its
+native tests pin the three published wire vectors, layout, bounds, eligibility,
+active/passive startup, suppression, retries, refresh, overload and revocation.
+Controlled P3 tests in
+[discovery_cell.rs](host/datagram/tests/discovery_cell.rs) launch the compiled
+production component against the production `InterfaceView`,
+`ConnectivityView`, `DatagramTopic` and native `CandidateSink` servers. They
+verify active startup retries and compatible-contact stop, passive
+advertisement and TCP/QUIC v1 nomination, listener updates and withdrawal,
+immediate overload recovery and independent runtime origins. PID0 composition
+tests in `std/kernel` verify absence disables discovery without requiring
+authority and that activation spawns with only the two discovery extras,
+peer metadata, `WW_ROOT` and forwarded `WW_DISCOVER`.
+
 ## Deferred slices and qualification gaps
 
-- Production schema promotion, Host `Interfaces.watch` listener suffixes,
-  `CandidateSink` transport field, connectivity capability wiring and PID0
-  delegation are deferred to the Host integration slice.
+- Production `Packet`/`Advertisement` schema, the `std/discovery` production
+  Cell and PID0 launch/composition of an operator-selected
+  `/boot/discovery.wasm` are implemented as inactive production code. Stock
+  Host event producers, native `CandidateSink` admission and root
+  `discovery.interfaces`/`discovery.connectivity` extras remain separate
+  slices.
 - Interface-scoped TCP and QUIC v1 dialing, QUIC preference/fallback timing,
   overlapping physical networks and transport isolation are deferred to the
   transport integration slice. This fixture verifies both suffixes are
   advertised and nominated; it does not dial either transport.
-- Stock `/boot/discovery.wasm`, `WW_DISCOVER`/`--discover` resolution,
-  default activation and opt-out are deferred to the activation slice.
+- Stock `/boot/discovery.wasm` installation, `WW_DISCOVER`/`--discover`
+  resolution, default activation and opt-out are deferred to the activation
+  slice. Stock FHS installations do not include the production component.
 - Physical disconnected-LAN acceptance remains open under #1050. This
   fixture's controlled Topics and loopback tests are not physical evidence.
 - Numerical limits and timings remain provisional. Application counters
@@ -244,12 +266,16 @@ absolute wall values reflect that session's host load.
 ## Reproduction
 
 ```sh
-make -f Makefile -f tests/fixtures/topic/probe.mk topic-probe
+make -f Makefile -f tests/fixtures/topic/probe.mk topic-probe discovery-cell
 cargo test --locked --manifest-path tests/fixtures/topic/Cargo.toml --lib
-TOPIC_WASM="$PWD/target/wasip3/wasm32-wasip3/release/topic_probe.wasm"
+cargo test --locked --manifest-path std/discovery/Cargo.toml
 manifest=tests/fixtures/topic/host/Cargo.toml
+DISCOVERY_WASM="$PWD/std/discovery/bin/discovery.wasm"
+TOPIC_WASM="$PWD/target/wasip3/wasm32-wasip3/release/topic_probe.wasm"
 cargo test --locked --manifest-path "$manifest" --test fanout \
   datagram::tests::survey_v1:: -- --test-threads=1
+cargo test --locked --manifest-path "$manifest" --test fanout \
+  datagram::tests::discovery_cell:: -- --test-threads=1
 cargo test --locked --manifest-path "$manifest" --test fanout \
   datagram::tests::survey_v1::v1_p3_scheduler_timing_measurement \
   -- --ignored --exact --nocapture --test-threads=1

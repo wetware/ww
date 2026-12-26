@@ -1,3 +1,4 @@
+mod discovery_cell;
 mod interfaces;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod multicast;

@@ -464,6 +464,7 @@ fn is_lan_ip(ip: IpAddr) -> bool {
 mod connectivity;
 #[cfg(test)]
 mod delayed_dial_tests;
+pub mod discovery;
 pub mod interfaces;
 #[cfg(test)]
 mod listener_tests;
@@ -604,6 +605,8 @@ pub struct Net {
     // Drop after the swarm so the final report includes discarded streams.
     admission: crate::logging::InboundAdmission,
     listener_logs: crate::logging::SwarmListeners,
+    discovery_tx: mpsc::Sender<discovery::DiscoveryDial>,
+    discovery_rx: Option<mpsc::Receiver<discovery::DiscoveryDial>>,
 }
 
 impl Net {
@@ -628,6 +631,7 @@ impl Net {
 
         let stream_behaviour = Streams::default();
         let stream_control = stream_behaviour.new_control();
+        let (discovery_tx, discovery_rx) = mpsc::channel(discovery::DISCOVERY_DIAL_QUEUE);
 
         // PeerID-derived jitter for the WAN periodic bootstrap interval.
         //
@@ -773,6 +777,8 @@ impl Net {
             local_peer_id: peer_id,
             admission: crate::logging::InboundAdmission::new(stream_control),
             listener_logs,
+            discovery_tx,
+            discovery_rx: Some(discovery_rx),
         })
     }
 
@@ -789,6 +795,10 @@ impl Net {
         network_state: NetworkState,
         mut cmd_rx: mpsc::Receiver<SwarmCommand>,
     ) -> Result<()> {
+        let mut discovery_rx = self
+            .discovery_rx
+            .take()
+            .expect("Net::run may only be called once");
         let mut connected_peers: HashSet<PeerId> = HashSet::new();
         let mut compatibility = ConnectivityTracker::default();
         struct PendingConnect {
@@ -1136,6 +1146,11 @@ impl Net {
                         // --- Stream behaviour has no events ---
                         SwarmEvent::Behaviour(BehaviourEvent::Stream(_)) => {}
                         _ => {}
+                    }
+                }
+                request = discovery_rx.recv() => {
+                    if let Some(request) = request {
+                        discovery::handle_dial(&mut self, request);
                     }
                 }
                 cmd = cmd_rx.recv() => {

@@ -154,9 +154,11 @@ after `peerId` and `destination`. An omitted transport field reads as
 `0x903644046d2ae01c` is retired. The sink fixes the interface generation.
 Acknowledgement means local admission only. A nomination establishes no
 authenticated identity, membership or execution authority. The
-[fixture](../tests/fixtures/topic/datagram.md) supplies a recording sink;
-production transport dialing belongs to the interface-scoped QUIC
-integration.
+[fixture](../tests/fixtures/topic/datagram.md) supplies a recording sink.
+The production Host `DiscoverySink` admits candidates and dials scoped TCP or
+stock libp2p QUIC; scoped TCP remains interface-bound, while stock QUIC uses OS
+routing and does not pin the outbound interface in R3
+(see [discovery transport](discovery-transport.md) and #1338).
 
 Alpha has no deployed `CandidateSink` consumers. Reusing the
 pre-transport interface ID would have shared one dispatch method between
@@ -214,10 +216,16 @@ cancellation. Await `shutdown` for deterministic cleanup.
 The Host owns an [`InterfaceView`](../crates/rpc/src/topic/datagram/view.rs)
 on the same LocalSet as its Datagram owners. Its `Interfaces` capability
 authorizes access to current and future grants. The intended path passes
-the capability through PID0's root `Membrane` extras. PID0 delegates it to
-one supervised discovery Cell through the child's bootstrap extras.
-The [P3 fixture](../tests/fixtures/topic/interfaces.md) exercises this path.
-Stock PID0 does not launch discovery.
+the capability through PID0's root `Membrane` extras. When an
+operator-selected `/boot/discovery.wasm` exists under `WW_ROOT`, stock PID0
+launches one supervised discovery Cell and forwards the root
+`discovery.interfaces` and `discovery.connectivity` extras directly through
+the child's bootstrap extras. Absence of the component disables launch. The
+[P3 fixture](../tests/fixtures/topic/interfaces.md) exercises direct and
+filtered delegation through PID0. The compiled production Cell has no Host
+routing, network, runtime, identity, stat or authority fields. Stock FHS
+installations do not include `/boot/discovery.wasm`, so stock discovery
+remains inactive.
 
 Publish a ready Datagram owner with a native `CandidateSink` server scoped
 to the same generation. The view checks the Datagram epoch channel and
@@ -297,10 +305,29 @@ but does not qualify until compatible Identify arrives. Closing a
 compatible connection recomputes the Boolean across remaining
 connections. `NetworkState` publishes the Boolean through a watch channel
 and `ConnectivityView::drive` attaches one epoch-scoped view to it,
-exiting on epoch retirement, owner release or a closed source. The
+exiting on epoch retirement, owner release or a closed source. Stock PID0
+forwards `discovery.connectivity` when it launches an operator-selected
+discovery Cell, but stock installations do not include
+`/boot/discovery.wasm`. The
 [fixture](../tests/fixtures/topic/interfaces.md) exercises transitions
-and watch cancellation through PID0. Root/PID0 activation remains
+and watch cancellation through PID0. Root/PID0 capability delivery remains
 separate; stock discovery remains inactive.
+
+### Production discovery Cell
+
+The shared schema also carries the ratified packed Survey v1 `Packet` and
+`Advertisement` wire structs. The [production Cell](../std/discovery/)
+promotes the qualified fixture behavior, uses the shared bounded listen
+suffix validation and production discovery capabilities, and sources origin
+randomness and monotonic timing from WASI at runtime. Native library tests
+pin the published wire vectors and deterministic state transitions. The
+[controlled P3 tests](../tests/fixtures/topic/host/datagram/tests/discovery_cell.rs)
+run the compiled component with production `InterfaceView`,
+`ConnectivityView`, `DatagramTopic` and native `CandidateSink` servers.
+Root/PID0 capability delivery, CLI/default activation and physical LAN
+qualification remain separate slices. Native `CandidateSink` admission and stock QUIC
+discovery dialing are implemented by the Host (`DiscoverySink`); strict
+interface-scoped QUIC dialing is tracked in #1338.
 
 ### Publication
 

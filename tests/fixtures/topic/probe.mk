@@ -11,8 +11,9 @@ topic-probe:
 		$(P3_INSECURE_SEED) $(P3_TRANSPORT)
 
 .PHONY: topic-fanout
-topic-fanout: topic-probe
+topic-fanout: topic-probe discovery-cell
 	TOPIC_WASM="$(abspath $(P3_TARGET_DIR))/wasm32-wasip3/release/topic_probe.wasm" \
+	DISCOVERY_WASM="$(abspath std/discovery/bin/discovery.wasm)" \
 		cargo test --locked --manifest-path tests/fixtures/topic/host/Cargo.toml --test fanout -- --format pretty --color never --test-threads=1
 
 .PHONY: topic-pressure

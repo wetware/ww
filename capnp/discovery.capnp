@@ -22,6 +22,33 @@ enum Transport {
   quicV1 @1;
 }
 
+# Packed Cap'n Proto Survey v1 datagram. The multicast group and port select
+# the namespace; no namespace field is carried on the wire. The standard
+# decoder limits traversal to 128 words and nesting to 4, rejects frames over
+# 512 bytes, truncation and trailing data. Request, distance and origin share
+# the root's first data word; the optional advertisement is behind a separate
+# pointer.
+struct Advertisement @0xa4d55c87d7f3b921 {
+  peerId @0 :Data;
+  # Stable binary libp2p PeerID, 2..=64 bytes.
+  transports @1 :List(Data);
+  # Nonempty bounded list (at most 8, each at most 16 bytes) of binary
+  # multiaddr transport suffixes. Each entry is exactly /tcp/<nonzero port> or
+  # /udp/<nonzero port>/quic-v1. A suffix cannot carry a host, zone or /p2p
+  # identity. The receiver combines the observed UDP source IP with each port.
+}
+
+struct Packet @0x9e6f2d65d2b4471c {
+  request @0 :Bool;
+  distance @1 :UInt8 = 32;
+  origin @2 :UInt32;
+  advertisement @3 :Advertisement;
+  # Request-only has no advertisement. Advertisement-only and combined carry
+  # one. distance 32 is full coverage; responders accept 0..=32 and compare
+  # ((local_origin XOR requester_origin) >> distance) == 0. Origins are
+  # independent random 32-bit values, stable throughout a sweep.
+}
+
 # CandidateSink uses a fresh interface ID after adding Transport. Reusing the
 # pre-transport ID would let an older sink ignore the added field and reinterpret
 # QUIC v1 as TCP. Alpha has no deployed consumers, so both directions reject at
