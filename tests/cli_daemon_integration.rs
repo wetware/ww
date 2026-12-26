@@ -310,6 +310,7 @@ async fn restarted_host_checks_namespace_and_cli_ipns_history() {
         routing::{get, post},
         Router,
     };
+    use sha2::{Digest, Sha256};
     use std::sync::{Arc, Mutex};
 
     let home = tempfile::tempdir().unwrap();
@@ -319,6 +320,11 @@ async fn restarted_host_checks_namespace_and_cli_ipns_history() {
     assert!(generated.status.success(), "{}", stderr_text(&generated));
 
     let signer = libp2p::identity::Keypair::generate_ed25519();
+    let root_block = [0x0a, 0x02, 0x08, 0x01]; // Empty UnixFS directory.
+    let root = cid::Cid::new_v1(
+        0x70,
+        cid::multihash::Multihash::wrap(0x12, &Sha256::digest(root_block)).unwrap(),
+    );
     let publisher = signer.public().to_peer_id();
     let name = ww::ipns::canonical_name(publisher);
     let cid = |byte| cid::Cid::new_v1(0x55, cid::multihash::Multihash::wrap(0, &[byte]).unwrap());
@@ -377,14 +383,33 @@ async fn restarted_host_checks_namespace_and_cli_ipns_history() {
             }),
         )
         .route(
+            "/api/v0/dag/import",
+            post(move || async move {
+                axum::Json(serde_json::json!({
+                    "Root":{"Cid":{"/":root.to_string()},"PinErrorMsg":""}
+                }))
+            }),
+        )
+        .route(
+            "/api/v0/block/get",
+            post(move || async move { root_block.to_vec() }),
+        )
+        .route(
             "/api/v0/pin/add",
             post(move |uri: axum::http::Uri| {
-                requests
-                    .lock()
-                    .unwrap()
-                    .push(uri.query().unwrap().to_string());
-                // Stop the Host at the first content access after successful selection.
-                async { (StatusCode::BAD_REQUEST, "fixture stopped at selected root") }
+                let requests = Arc::clone(&requests);
+                async move {
+                    let query = uri.query().unwrap().to_string();
+                    if query == format!("arg={root}") {
+                        return (StatusCode::OK, "fixture image root retained");
+                    }
+                    requests.lock().unwrap().push(query);
+                    // Stop the Host at the first content access for the selected overlay.
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "fixture stopped at selected overlay",
+                    )
+                }
             }),
         );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -419,6 +444,8 @@ async fn restarted_host_checks_namespace_and_cli_ipns_history() {
             &home,
             &[
                 "boot",
+                "--root-cid",
+                &root.to_string(),
                 "--with-http-admin",
                 "off",
                 "--ipfs-url",

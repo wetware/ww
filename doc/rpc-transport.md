@@ -237,7 +237,7 @@ rejects `wasi:sockets` imports.
 
 The host serves a process-local `Membrane` to PID0. `Membrane.graft()` returns
 typed `peerId`, `stat`, `network`, `routing`, `runtime`, `authority`,
-and `identity` fields. `extras` contains only application-defined named
+`identity` and `commandPath` fields. `extras` contains only application-defined named
 capabilities.
 
 Graft-issued host capabilities retain PID0's `EpochGuard`.

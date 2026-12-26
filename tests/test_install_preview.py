@@ -5,12 +5,15 @@ Python runs the fixture server outside the installer environment. Pass the
 verifier and the Host payload separately to keep the trust sources independent.
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -18,21 +21,37 @@ import unittest
 from urllib.parse import parse_qs, urlsplit
 
 from release_auth_fixture import cid_text, generate_key, package_file_cid, package_release
+from test_install_path import R3_PROMPT
 
 TEMPLATE = Path(__file__).resolve().parents[1] / 'scripts/install-preview.sh'
+NATIVE_SHELL = '/bin/zsh' if platform.system() == 'Darwin' else '/bin/bash'
+# Run forkpty outside the fixture server's threaded Python process.
+PTY_RUNNER = """
+import os
+import sys
+from test_install_path import R3_PROMPT, piped_terminal
+
+caller, interactive, command = sys.argv[1:]
+print(piped_terminal(os.environ, sys.stdin.buffer.read() or None,
+                     interactive == 'yes', timeout=90, caller=caller,
+                     command=command, prompt=R3_PROMPT), end='')
+"""
+
 INSTALL = r'''
 if command -v python3 || command -v python; then exit 78; fi
 echo no-python
-curl -fsSL "$IPFS_API/install.sh" | WW_CONFIGURE_PATH=1 sh
+curl -fsSL "$IPFS_API/install.sh" | sh
 rc=$?
 if test -x "$HOME/.ww/bin/ww"; then
     echo installed
     "$HOME/.ww/bin/ww" --version || exit 79
     test -s "$HOME/.ww/fhs/bin/welcome.wasm" || exit 80
+    test -s "$HOME/.ww/fhs/boot/auth.wasm" || exit 81
 fi
 exit "$rc"
 '''
 
+PATH_LINE = b'case ":$PATH:" in *":$HOME/.ww/bin:"*) ;; *) export PATH="$HOME/.ww/bin:$PATH" ;; esac # Wetware PATH'
 
 # Signal only the installer shell. Signalling the process group would also
 # stop the verifier and hide failures to forward cancellation.
@@ -189,36 +208,40 @@ class Preview(unittest.TestCase):
                 (cls.bin / name).symlink_to(path)
         cls.fixture = release_fixture(args, cls.root)
 
-    def run_install(self, fault=None):
+    @contextmanager
+    def server(self, fault=None):
         with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
             server.script, server.routes, server.verifier, server.payload, server.root = self.fixture
             server.requests, server.fault, server.stop = [], fault, threading.Event()
             server.discovering = threading.Event()
-            install = CANCEL if fault == 'cancel' else INSTALL
             thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
             thread.start()
             hostname = 'host.docker.internal' if args.linux_image else '127.0.0.1'
-            api = f'http://{hostname}:{server.server_port}'
             try:
-                with tempfile.TemporaryDirectory(dir=self.root) as home:
-                    if args.linux_image:
-                        command = ['docker', 'run', '--rm', '--pull=never', '-e', 'IPFS_API=' + api,
-                                   args.linux_image, '/bin/sh', '-c', install]
-                        env = None
-                    else:
-                        command = ['/bin/sh', '-c', install]
-                        env = dict(PATH=str(self.bin), HOME=home, IPFS_API=api)
-                    start = time.monotonic()
-                    result = subprocess.run(command, env=env, cwd=home, timeout=120,
-                                            text=True, capture_output=True)
-                    finished = time.monotonic()
-                    elapsed = finished - start
-                    if not fault and not args.linux_image:
-                        self.assertEqual(digest(Path(home) / '.ww/bin/ww'), digest(args.binary))
+                yield server, f'http://{hostname}:{server.server_port}'
             finally:
                 server.stop.set()
                 server.shutdown()
                 thread.join()
+
+    def run_install(self, fault=None):
+        with self.server(fault) as (server, api):
+            install = CANCEL if fault == 'cancel' else INSTALL
+            with tempfile.TemporaryDirectory(dir=self.root) as home:
+                if args.linux_image:
+                    command = ['docker', 'run', '--rm', '--pull=never', '-e', 'IPFS_API=' + api,
+                               args.linux_image, '/bin/sh', '-c', install]
+                    env = None
+                else:
+                    command = ['/bin/sh', '-c', install]
+                    env = dict(PATH=str(self.bin), HOME=home, IPFS_API=api)
+                start = time.monotonic()
+                result = subprocess.run(command, env=env, cwd=home, timeout=120,
+                                        text=True, capture_output=True)
+                finished = time.monotonic()
+                elapsed = finished - start
+                if not fault and not args.linux_image:
+                    self.assertEqual(digest(Path(home) / '.ww/bin/ww'), digest(args.binary))
         output = result.stdout + result.stderr
         self.assertIn('no-python', output, output)
         if fault == 'cancel':
@@ -233,6 +256,7 @@ class Preview(unittest.TestCase):
             self.assertEqual(result.returncode, 0, output)
             self.assertIn('Wetware installed successfully!', output)
             self.assertIn('installed\nww ', result.stdout)
+            self.assert_manual_path(output)
         return output, server.requests, elapsed
 
     def test_cancel_during_ipns_discovery(self):
@@ -241,6 +265,155 @@ class Preview(unittest.TestCase):
 
     def test_signed_install(self):
         self.run_install()
+
+    @contextmanager
+    def path_fixture(self):
+        if args.linux_image:
+            self.skipTest('PTY cases require a native verifier and Host')
+        with self.server() as (_, api), tempfile.TemporaryDirectory(dir=self.root) as home:
+            env = dict(PATH=str(self.bin), HOME=home, IPFS_API=api, SHELL=NATIVE_SHELL, TERM='xterm')
+            yield Path(home), env
+
+    def install_at_terminal(self, env, *, answer=None, command=INSTALL, interactive_caller=True):
+        interactive = 'yes' if interactive_caller else 'no'
+        result = subprocess.run(
+            [sys.executable, '-B', '-c', PTY_RUNNER, NATIVE_SHELL, interactive,
+             'cd "$HOME" || exit\n' + command],
+            env=env, cwd=TEMPLATE.parent.parent / 'tests', input=answer or b'',
+            capture_output=True, timeout=100,
+        )
+        output = (result.stdout + result.stderr).decode(errors='replace')
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn('Wetware installed successfully!', output)
+        return output
+
+    def assert_no_legacy_command_files(self, home):
+        for name in ('command-recipient', 'command-identity', 'command-host',
+                     'welcome-grant.json'):
+            self.assertFalse((home / '.ww' / name).exists(), name)
+
+    def assert_no_shell_files(self, home):
+        self.assertEqual({p.name for p in home.iterdir()},
+                         {'.ww', '.ww-fhs.lock', '.ww-installation.lock'})
+        self.assert_no_legacy_command_files(home)
+
+    def assert_path_prompt(self, output, config):
+        prompt = output.index(R3_PROMPT.decode())
+        self.assertIn(f'Startup file: {config}', output[:prompt])
+        self.assertIn(PATH_LINE.decode(), output[:prompt])
+        self.assertLess(output.index(PATH_LINE.decode()), prompt)
+
+    def test_default_path_accept_and_repeat(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing), self.path_fixture() as (home, env):
+                config = home / ('.zshrc' if env['SHELL'] == '/bin/zsh' else '.bashrc')
+                original = b'# personal settings: \xff\r\n# no trailing newline'
+                if existing:
+                    config.write_bytes(original)
+                    config.chmod(0o640)
+                    before = config.stat()
+                output = self.install_at_terminal(env, answer=b'\n')
+                self.assertIn(R3_PROMPT.decode(), output)
+                self.assert_path_prompt(output, config)
+                edited = config.read_bytes()
+                if existing:
+                    self.assertTrue(edited.startswith(original + b'\n'))
+                    after = config.stat()
+                    self.assertEqual((after.st_ino, after.st_uid, after.st_gid, after.st_mode),
+                                     (before.st_ino, before.st_uid, before.st_gid, before.st_mode))
+                else:
+                    self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(edited.count(b'# Wetware PATH'), 1)
+                self.assertIn(PATH_LINE, edited)
+                self.assertNotIn(b'WW_PATH', edited)
+                self.assertTrue((home / '.ww/fhs/boot/auth.wasm').is_file())
+                self.assert_no_legacy_command_files(home)
+                repeated = self.install_at_terminal(dict(env, WW_CONFIGURE_PATH='1'), answer=b'y\n')
+                self.assertIn(R3_PROMPT.decode(), repeated)
+                self.assert_path_prompt(repeated, config)
+                self.assertEqual(config.read_bytes(), edited)
+                version = subprocess.check_output([home / '.ww/bin/ww', '--version'], env=env, text=True)
+                fresh = subprocess.run([env['SHELL'], '-ic', 'ww --version'],
+                                       env=env, cwd=home, text=True, capture_output=True, timeout=10)
+                self.assertEqual(fresh.returncode, 0, fresh.stderr)
+                self.assertEqual(fresh.stdout, version)
+
+    def test_path_refusal_eof_invalid_and_timeout(self):
+        for answer in (b'n\n', b'no\n'):
+            with self.subTest(answer=answer), self.path_fixture() as (home, env):
+                config = home / ('.zshrc' if env['SHELL'] == '/bin/zsh' else '.bashrc')
+                original = b'# untouched settings\n'
+                config.write_bytes(original)
+                output = self.install_at_terminal(env, answer=answer)
+                self.assert_path_prompt(output, config)
+                self.assert_manual_path(output, prompted=True)
+                self.assertEqual(config.read_bytes(), original)
+        for answer in (b'\x04', b'maybe\n', b' \n', None):
+            with self.subTest(answer=answer), self.path_fixture() as (home, env):
+                start = time.monotonic()
+                output = self.install_at_terminal(env, answer=answer)
+                config = home / ('.zshrc' if env['SHELL'] == '/bin/zsh' else '.bashrc')
+                self.assert_path_prompt(output, config)
+                self.assert_manual_path(output, prompted=True)
+                if answer is None:
+                    self.assertGreaterEqual(time.monotonic() - start, 15)
+                self.assert_no_shell_files(home)
+
+    def test_path_unterminated_affirmative_responses(self):
+        for answer in (b'y\x04', b'yes\x04'):
+            with self.subTest(answer=answer), self.path_fixture() as (home, env):
+                config = home / ('.zshrc' if env['SHELL'] == '/bin/zsh' else '.bashrc')
+                original = b'# untouched settings\n'
+                config.write_bytes(original)
+                output = self.install_at_terminal(env, answer=answer)
+                self.assert_path_prompt(output, config)
+                self.assert_manual_path(output, prompted=True)
+                self.assertEqual(config.read_bytes(), original)
+
+    def assert_manual_path(self, output, *, prompted=False):
+        self.assertEqual(R3_PROMPT.decode() in output, prompted, output)
+        self.assertIn('~/.ww/bin/ww --version', output)
+        self.assertIn('~/.ww/bin/ww boot', output)
+        self.assertIn('add ~/.ww/bin to PATH', output)
+
+    def test_path_ineligible(self):
+        for overrides in ({'WW_CONFIGURE_PATH': '0'}, {'CI': ''}, {'NONINTERACTIVE': '1'},
+                          {'WW_NONINTERACTIVE': '1'}, {'TERM': 'dumb'},
+                          {'SHELL': '/bin/fish'}, {'SHELL': '/bin/zsh', 'ZDOTDIR': ''}):
+            with self.subTest(overrides=overrides), self.path_fixture() as (home, env):
+                self.assert_manual_path(self.install_at_terminal(dict(env, **overrides)))
+                self.assert_no_shell_files(home)
+
+    def test_path_noninteractive_caller(self):
+        with self.path_fixture() as (home, env):
+            self.assert_manual_path(self.install_at_terminal(env, interactive_caller=False))
+            self.assert_no_shell_files(home)
+
+    def test_path_background_pipeline(self):
+        with self.path_fixture() as (home, env):
+            command = 'curl -fsSL "$IPFS_API/install.sh" | sh &\nwait $!'
+            self.assert_manual_path(self.install_at_terminal(env, command=command))
+            self.assert_no_shell_files(home)
+
+    def test_path_unsafe_startup_file(self):
+        with self.path_fixture() as (home, env):
+            config = home / ('.zshrc' if env['SHELL'] == '/bin/zsh' else '.bashrc')
+            target = home / 'settings'
+            target.write_bytes(b'# original settings\n')
+            config.symlink_to(target)
+            output = self.install_at_terminal(env, answer=b'y\n')
+            self.assert_path_prompt(output, config)
+            self.assert_manual_path(output, prompted=True)
+            self.assertIn('Could not configure PATH', output)
+            self.assertTrue(config.is_symlink())
+            self.assertEqual(target.read_bytes(), b'# original settings\n')
+
+    def test_path_already_present(self):
+        with self.path_fixture() as (home, env):
+            env['PATH'] = str(home / '.ww/bin') + os.pathsep + env['PATH']
+            output = self.install_at_terminal(env)
+            self.assertNotIn(R3_PROMPT.decode(), output)
+            self.assert_no_shell_files(home)
 
     def test_verifier_refusal_precedes_discovery(self):
         for fault, message in [('wrong', 'Bootstrap verifier checksum mismatch'),

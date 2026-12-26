@@ -172,6 +172,7 @@ struct NodeOptions {
     private_wasmtime_cache: bool,
     mounts: Vec<String>,
     installed_baseline: bool,
+    fhs_root: Option<PathBuf>,
     cwd: Option<PathBuf>,
     http_addr: Option<SocketAddr>,
     listen_addr: Option<SocketAddr>,
@@ -194,6 +195,7 @@ impl NodeOptions {
             private_wasmtime_cache: false,
             mounts: vec![STATUS_LAYER.to_string()],
             installed_baseline: true,
+            fhs_root: None,
             cwd: None,
             http_addr,
             listen_addr: None,
@@ -225,6 +227,9 @@ impl RunningNode {
         let output = tempfile::NamedTempFile::new().expect("create combined output capture");
         let mut command = Command::new(ww_bin());
         command.arg("boot").args(&options.mounts);
+        if let Some(path) = &options.fhs_root {
+            command.arg("--fhs-root").arg(path);
+        }
         if options.insecure_ephemeral {
             command.arg("--insecure-ephemeral");
         }
@@ -1564,7 +1569,7 @@ async fn frozen_cli_mounts_survive_real_stem_transition_obstruction_recovery_and
         let home = tempfile::tempdir().unwrap();
         let (_, identity_path, peer_id) = persistent_identity(home.path());
         std::fs::create_dir_all(home.path().join(".ww/fhs")).unwrap();
-        std::fs::write(home.path().join(".ww/fhs/installed-marker"), b"frozen baseline").unwrap();
+        std::fs::write(home.path().join(".ww/fhs/installed-marker"), b"installed-only marker").unwrap();
         let admin_addr = unused_addr().await;
         let http_addr = unused_addr().await;
         let listen_addr = unused_addr().await;
@@ -1581,6 +1586,7 @@ async fn frozen_cli_mounts_survive_real_stem_transition_obstruction_recovery_and
         wait_for_ready(&client, &ready_url, &mut node).await;
         assert_status_cell(&client, http_addr, &overlay_status_cid, &node).await;
         let initial_root = activated_root(&client, admin_addr, 0).await;
+        assert!(ipfs.cat(&format!("/ipfs/{initial_root}/installed-marker")).await.is_err());
         wait_for_log(&mut node, "[kern-X][INFO] ready", "").await;
         assert_persistent_peer(&client, http_addr, peer_id).await;
         let initial_identity = assert_kernel_epoch(&client, admin_addr, kubo_addr, &node, 0, &kernel).await;
@@ -1598,8 +1604,6 @@ async fn frozen_cli_mounts_survive_real_stem_transition_obstruction_recovery_and
         std::fs::write(source.join("status.wasm"), b"invalid after freeze").unwrap();
         std::fs::write(source.join("kernel.wasm"), b"invalid after freeze").unwrap();
         sources.close().unwrap();
-        std::fs::write(home.path().join(".ww/fhs/installed-marker"), b"changed after freeze").unwrap();
-        std::fs::remove_dir_all(home.path().join(".ww/fhs")).unwrap();
         let mut evidence = Vec::new();
         for (seq, head) in [(1, &h1), (2, &obstructed), (3, &recovered)] {
             atom.set_head(&head.cid).await;
@@ -1644,7 +1648,7 @@ async fn frozen_cli_mounts_survive_real_stem_transition_obstruction_recovery_and
             assert_eq!(immutable_path_cid(&client, kubo_addr, &effective, "etc/overlay/overlap").await, frozen_directory_entry);
             assert_eq!(ipfs.cat(&format!("{root_path}/etc/overlay/overlap")).await.unwrap(), b"frozen directory overlap");
             assert_eq!(ipfs.cat(&format!("{root_path}/etc/overlay/unrelated")).await.unwrap(), if seq == 1 { b"11" } else { b"13" });
-            assert_eq!(ipfs.cat(&format!("{root_path}/installed-marker")).await.unwrap(), b"frozen baseline");
+            assert!(ipfs.cat(&format!("{root_path}/installed-marker")).await.is_err());
             assert!(ipfs.ls(&format!("{root_path}/.ww")).await.is_err(), "private state leaked into FHS");
             assert_persistent_peer(&client, http_addr, peer_id).await;
             let identity = assert_kernel_epoch(&client, admin_addr, kubo_addr, &node, seq, &kernel).await;
@@ -2784,7 +2788,7 @@ async fn bare_installed_boot_from_unrelated_cwd_does_not_import_cwd_or_private_s
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explicit_dot_boots_complete_source_without_installation() {
+async fn explicit_fhs_root_boots_complete_source_without_installation() {
     let _guard = e2e_lock().await;
     let selected = kernel_variant('A');
     let (kubo_addr, client) = require_kubo().await;
@@ -2796,8 +2800,8 @@ async fn explicit_dot_boots_complete_source_without_installation() {
     let admin_addr = unused_addr().await;
     let mut options = NodeOptions::installed(None);
     options.installed_baseline = false;
-    options.mounts = vec![".".to_owned()];
-    options.cwd = Some(image.path().canonicalize().unwrap());
+    options.mounts.clear();
+    options.fhs_root = Some(image.path().canonicalize().unwrap());
     let mut node = RunningNode::spawn(home.path(), admin_addr, kubo_addr, &options);
     wait_for_ready(&client, &format!("http://{admin_addr}/readyz"), &mut node).await;
     wait_for_log(&mut node, "[kern-A][INFO] ready", "").await;
@@ -3383,7 +3387,8 @@ async fn missing_or_wrong_type_selected_kernel_has_no_implicit_fallback() {
         }
         let mut options = NodeOptions::installed(None);
         options.installed_baseline = false;
-        options.mounts = vec![source.path().canonicalize().unwrap().display().to_string()];
+        options.mounts.clear();
+        options.fhs_root = Some(source.path().canonicalize().unwrap());
         let admin = unused_addr().await;
         let mut node = RunningNode::spawn(home.path(), admin, kubo, &options);
         let (exit, _) = wait_for_exit_without_readiness(&client, admin, &mut node).await;

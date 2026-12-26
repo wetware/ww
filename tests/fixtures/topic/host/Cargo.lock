@@ -4130,6 +4130,7 @@ name = "libp2p-stream"
 version = "0.5.0-alpha"
 dependencies = [
  "futures",
+ "futures-timer",
  "libp2p-core",
  "libp2p-identity",
  "libp2p-swarm",

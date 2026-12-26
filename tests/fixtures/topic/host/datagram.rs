@@ -14,6 +14,7 @@ use std::{
     cell::{Cell, RefCell},
     net::{Ipv4Addr, SocketAddrV4},
     rc::{Rc, Weak},
+    time::Instant,
 };
 use ww::rpc::topic::{
     datagram::{DatagramLimits, DatagramPort, DatagramTopic},
@@ -54,6 +55,7 @@ struct Packet<'a> {
 
 struct Candidate {
     interface: Rc<Interface>,
+    transport: authority::discovery_capnp::Transport,
     address: SocketAddrV4,
     peer: PeerId,
 }
@@ -64,6 +66,10 @@ struct Recorder {
     second: Cell<u64>,
     attempts: Cell<(u64, usize)>,
     records: RefCell<Vec<Candidate>>,
+    record_limit: usize,
+    attempts_per_second: usize,
+    accepted_times: RefCell<Vec<Instant>>,
+    notify: tokio::sync::Notify,
 }
 
 impl Recorder {
@@ -71,7 +77,7 @@ impl Recorder {
         let now = self.second.get();
         let (window, count) = self.attempts.get();
         let used = if now == window { count } else { 0 };
-        if used >= ATTEMPTS_PER_SECOND {
+        if used >= self.attempts_per_second {
             return Err(Error::overloaded("submission rate".into()));
         }
         self.attempts.set((now, used + 1));
@@ -182,19 +188,27 @@ impl Host {
         self.scope.observe(packet).await
     }
 
-    fn grant(&self) -> (Topic, Rc<Revoker>) {
+    fn topic(&self) -> &DatagramTopic {
         match &self.topic {
-            Owner::Controlled(topic) => topic.combined(),
+            Owner::Controlled(topic) => topic,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Owner::Multicast(link) => link.topic().combined(),
+            Owner::Multicast(link) => link.topic(),
         }
     }
 
-    fn sink(&self) -> (candidate_sink::Client, Rc<Sink>) {
-        let sink = Rc::new(Sink {
+    fn grant(&self) -> (Topic, Rc<Revoker>) {
+        self.topic().combined()
+    }
+
+    fn native_sink(&self) -> Rc<Sink> {
+        Rc::new(Sink {
             scope: Rc::downgrade(&self.scope),
             revoked: Cell::new(false),
-        });
+        })
+    }
+
+    fn sink(&self) -> (candidate_sink::Client, Rc<Sink>) {
+        let sink = self.native_sink();
         let policy = MethodProfile::new()
             .allow_method(candidate_sink::Client::submit_request)
             .unwrap()
@@ -236,26 +250,36 @@ impl candidate_sink::Server for Sink {
         // checking the generation, charging the budget and recording a hint.
         recorder.charge()?;
         let proposal = params.get()?;
+        let transport = proposal.require_transport()?;
         let destination = proposal.get_destination()?;
         let ip = destination.require_ipv4()?;
         let port = destination.get_port();
         let peer = proposal.get_peer_id()?;
-        if !scope.interface.eligible(ip) || !matches!(port, 43144 | 43145) || peer.len() > 64 {
+        let loopback = scope.interface.local.is_loopback() && ip == scope.interface.local;
+        if !(scope.interface.eligible(ip) || loopback)
+            || !matches!(port, 43144 | 43145)
+            || peer.len() > 64
+        {
             return Err(invalid());
         }
         let peer = PeerId::from_bytes(peer).map_err(|_| invalid())?;
         if peer == recorder.local_peer {
             return Err(invalid());
         }
-        let mut records = recorder.records.borrow_mut();
-        if records.len() >= RECORDS {
-            return Err(Error::overloaded("recording capacity".into()));
+        {
+            let mut records = recorder.records.borrow_mut();
+            if records.len() >= recorder.record_limit {
+                return Err(Error::overloaded("recording capacity".into()));
+            }
+            records.push(Candidate {
+                interface: scope.interface.clone(),
+                transport,
+                address: SocketAddrV4::new(ip, port),
+                peer,
+            });
         }
-        records.push(Candidate {
-            interface: scope.interface.clone(),
-            address: SocketAddrV4::new(ip, port),
-            peer,
-        });
+        recorder.accepted_times.borrow_mut().push(Instant::now());
+        recorder.notify.notify_one();
         Ok(())
     }
 }

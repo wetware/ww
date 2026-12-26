@@ -1,13 +1,16 @@
 //! One launch from an explicit grant. The caller retains the session until
 //! this operation returns, including during interruption and cleanup.
-use super::{RunArgs, SETUP_TIMEOUT};
+use super::RunArgs;
 use crate::auth_cmd::{interruptible, Interrupt, UserSession};
-use anyhow::{ensure, Context, Result};
+use crate::client_transport::SETUP_TIMEOUT;
+use anyhow::{bail, ensure, Context, Result};
+use cell::executable::{Executable, LoadOutcome};
+use cid::Cid;
 use libp2p::PeerId;
 use std::future::Future;
 use std::process::ExitCode;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 use ww::system_capnp::{byte_stream, executor, process, runtime};
 
 const CHUNK: usize = 16 * 1024;
@@ -62,18 +65,6 @@ impl<'a> TryFrom<UserSession<'a>> for Execution<'a> {
 }
 
 impl<'a> Execution<'a> {
-    pub(super) fn delegated(
-        peer: PeerId,
-        executor: executor::Client,
-        interrupt: Interrupt<'a>,
-    ) -> Self {
-        Self {
-            peer,
-            grant: Grant::Image(executor),
-            interrupt,
-        }
-    }
-
     /// Borrow the original buffer once the source reader or compiler has
     /// accepted it. Do not resolve argv[0] again or select another grant.
     pub(super) async fn run_exact(
@@ -104,6 +95,136 @@ impl<'a> Execution<'a> {
         };
         run_selected(self.peer, executor, selected, command, io, interrupt).await
     }
+}
+
+impl<'a> Execution<'a> {
+    pub(super) fn has_runtime(&self) -> bool {
+        matches!(self.grant, Grant::Bytes(_))
+    }
+
+    pub(super) fn interrupt(&mut self) -> Interrupt<'_> {
+        self.interrupt.as_mut()
+    }
+
+    pub(super) async fn load(
+        &mut self,
+        input: &Executable<'_>,
+        deadline: Instant,
+    ) -> Result<LoadOutcome> {
+        match &self.grant {
+            Grant::Bytes(runtime) => {
+                load_runtime_input(runtime, input, deadline, self.interrupt.as_mut()).await
+            }
+            Grant::Image(_) => {
+                bail!("launch denied: session lacks Runtime for immutable command search")
+            }
+        }
+    }
+
+    pub(super) async fn run_loaded(
+        self,
+        executor: executor::Client,
+        selected: Cid,
+        command: RunArgs,
+        io: CommandIo<'_>,
+    ) -> Result<ExitCode> {
+        run_selected(self.peer, executor, selected, command, io, self.interrupt).await
+    }
+
+    pub(super) async fn run_immutable(
+        self,
+        source: &str,
+        root: Cid,
+        components: Vec<String>,
+        mut command: RunArgs,
+        io: CommandIo<'_>,
+    ) -> Result<ExitCode> {
+        let Execution {
+            peer,
+            grant,
+            mut interrupt,
+        } = self;
+        let runtime = match grant {
+            Grant::Bytes(runtime) => runtime,
+            Grant::Image(_) => {
+                bail!("launch denied: session lacks Runtime for immutable command source")
+            }
+        };
+        let deadline = Instant::now() + SETUP_TIMEOUT;
+        let input = if components.is_empty() {
+            Executable::Cid(root)
+        } else {
+            Executable::Unixfs { root, components }
+        };
+        match load_runtime_input(&runtime, &input, deadline, interrupt.as_mut()).await? {
+            LoadOutcome::Loaded {
+                executor,
+                bytecode_cid,
+                ..
+            } => run_selected(peer, executor, bytecode_cid, command, io, interrupt).await,
+            LoadOutcome::Missing => bail!("UnixFS executable {source:?} is missing"),
+            LoadOutcome::Directory(directory) => {
+                *command.argv.first_mut().context("missing command source")? =
+                    directory_argv0(source);
+                let input = Executable::Unixfs {
+                    root: directory,
+                    components: vec![cell::resource::DIRECTORY_ENTRY.to_owned()],
+                };
+                match load_runtime_input(&runtime, &input, deadline, interrupt.as_mut()).await? {
+                    LoadOutcome::Loaded {
+                        executor,
+                        bytecode_cid,
+                        ..
+                    } => run_selected(peer, executor, bytecode_cid, command, io, interrupt).await,
+                    LoadOutcome::Missing => bail!(
+                        "UnixFS directory {source:?} lacks {}",
+                        cell::resource::DIRECTORY_ENTRY
+                    ),
+                    LoadOutcome::Directory(_) => {
+                        bail!("UnixFS executable {source:?} must be a file, found a directory")
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn directory_argv0(source: &str) -> String {
+    if source.starts_with("/ipfs/") || source.starts_with("/ipns/") {
+        format!("{source}/{}", cell::resource::DIRECTORY_ENTRY)
+    } else {
+        format!("/ipfs/{source}/{}", cell::resource::DIRECTORY_ENTRY)
+    }
+}
+
+pub(super) async fn load_runtime_input(
+    runtime: &runtime::Client,
+    input: &Executable<'_>,
+    deadline: Instant,
+    interrupt: Interrupt<'_>,
+) -> Result<LoadOutcome> {
+    let mut request = runtime.load_request();
+    {
+        let mut executable = request.get().init_executable();
+        match input {
+            Executable::Bytecode(bytes) => executable.set_bytecode(bytes),
+            Executable::Cid(cid) => executable.init_cid().set_bytes(&cid.to_bytes()),
+            Executable::Unixfs { root, components } => {
+                let mut path = executable.init_unixfs();
+                path.reborrow().init_root().set_bytes(&root.to_bytes());
+                path.set_path(components.join("/"));
+            }
+        }
+    }
+    let response = interruptible(interrupt, async {
+        timeout_at(deadline, request.send().promise)
+            .await
+            .context("Host timed out loading command component")?
+            .context("Host refused to load command component")
+    })
+    .await
+    .context("command not dispatched")?;
+    input.read_outcome(response.get()?)
 }
 
 pub(super) async fn run_selected(

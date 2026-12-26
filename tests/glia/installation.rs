@@ -242,6 +242,7 @@ async fn signed_tools_follow_the_running_host_root() -> Result<()> {
         &fs::read("std/kernel/bin/main.wasm")?,
         &fs::read("std/status/bin/status.wasm")?,
         None,
+        None,
     );
     let first = package(&legacy, 1)?;
     let next = package(&legacy, 2)?;

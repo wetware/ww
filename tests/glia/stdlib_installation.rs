@@ -307,6 +307,7 @@ async fn signed_sources_follow_the_running_generation() -> Result<()> {
         &fs::read("std/kernel/bin/main.wasm")?,
         &fs::read("std/status/bin/status.wasm")?,
         None,
+        None,
     );
     assert_eq!(LEAVES[0].len(), LEAVES[1].len());
     let first = package_sources(&legacy, 1, LEAVES[0])?;

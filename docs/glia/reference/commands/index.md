@@ -2,6 +2,18 @@
 
 A command starts at `main ()` and returns unit. Producing a component, starting a process and writing to a stream are separate actions.
 
+## Choose a command
+
+| If you want to… | Run |
+| --- | --- |
+| Keep definitions at a prompt | `ww glia shell` |
+| Execute the current local source | `ww run hello.glia` |
+| Keep a reusable component | `ww glia compile hello.glia -o hello.wasm` |
+| Run a previously built component | `ww run hello.wasm` |
+| Assemble a WebAssembly text file | `ww glia compile --from-wat hello.wat -o hello.wasm` |
+
+These commands use a running Wetware Host. Use the same user identity and Host when comparing two runs. The installed `glia` shim forwards `glia shell` and `glia compile` to the corresponding `ww glia` commands.
+
 ## main
 
 The smallest successful command has no output.
@@ -30,7 +42,7 @@ The browser shows the result value and output separately. On a terminal, only th
 
 ## Run a local source file
 
-**R3 preview.** Save the smallest command above as `hello.glia`, then run it from your terminal.
+Save the smallest command above as `hello.glia`, then run it from your terminal.
 
 ```sh
 ww run hello.glia
@@ -50,9 +62,33 @@ Compiler diagnostics go to standard error, and the program's exit status is forw
 
 Compiler admission and compilation failures are written only to standard error. If the compiler process could not be confirmed to have started, standard error also includes a warning that it may still be running and cleanup could not be confirmed. Failures before a compiler start request, and successful compilations, do not emit that warning. A missing installed compiler tool is reported by its bounded tool path without exposing the rest of the installation inventory.
 
+## Paths and arguments
+
+```sh
+ww run ./hello.glia input.txt --verbose
+```
+
+The source path selects the local file. The two remaining strings are program arguments, including the flag-like string. Passing a filename as an argument grants no permission to open it. Redirect the stream if the command reads standard input.
+
+```sh
+ww run ./first.glia < input.txt
+```
+
+The source-file shortcut accepts local paths. A CID or an IPFS or IPNS path follows Wetware’s existing launch rules. Naming remote data does not instruct the Host to compile remote source.
+
+## Which stream belongs to whom?
+
+| Invocation | Standard input | Standard output |
+| --- | --- | --- |
+| `ww run hello.glia` | Program input | Program output |
+| `ww run hello.wasm` | Program input | Program output |
+| `ww glia compile --from-wat -o hello.wasm` | WebAssembly text | Component goes to the named file |
+
+Compiler diagnostics go to standard error. Keep it separate when another process consumes binary output. Combining stderr and stdout can turn a useful diagnostic into unexpected bytes in a downstream file.
+
 ## ww glia compile
 
-**R3 preview.** To keep a reusable component, save a complete command as `copy.glia`. The [CLI target](https://github.com/wetware/ww/issues/868) compiles Glia source; WebAssembly text input is a separate follow-up.
+To keep a reusable component, save a complete command as `copy.glia`. The compiler accepts Glia source or, with `--from-wat`, WebAssembly text.
 
 ```sh
 ww glia compile copy.glia -o copy.wasm
@@ -68,6 +104,35 @@ ww run copy.wasm
 
 A saved component runs only when an independently provisioned Executor matches its exact bytes; a mismatch is refused. With a live terminal the example waits for input or EOF. Inline WAT inside a Glia function is a separate design proposal.
 
+## Build options
+
+| Option | Meaning |
+| --- | --- |
+| `-o PATH` | Write the validated component to this destination. |
+| `--from-wat` | Read WebAssembly text instead of a Glia source program. |
+
+For a producer that writes WebAssembly text to standard output, the compiler can read from a pipe.
+
+```sh
+cat hello.wat | ww glia compile --from-wat -o hello.wasm
+```
+
+Check the compiler’s exit status before launching an output file. A previous successful build may still exist after the newest attempt failed.
+
+## Cancellation and failure
+
+| Stage | What to check before trying again |
+| --- | --- |
+| Source checking | Fix the earliest relevant diagnostic. No generated program started. |
+| Assembly or validation | Check the target interface and selected toolchain. |
+| Output | Check that the destination can be replaced and that storage is available. |
+| Admission | A successful build still needs permission to execute its output. |
+| Running program | Inspect any external work already completed. |
+
+Cancelling a build before the destination is committed preserves the previous artifact. Cancelling a running process cannot retract a byte a consumer already received. See [diagnostics](/docs/reference/diagnostics/#the-old-binary-still-runs).
+
 ## Availability
 
-The command pipeline targets a portable WASI component. The [packaging plan](https://github.com/wetware/ww/issues/867) binds the tools and required libraries to one authenticated generation. These examples describe the intended installed contract. The notebook never invokes an installed compiler.
+R3 uses an authenticated toolchain and a matching library inventory. Command launch is mediated by the selected Host’s policy. A component carries its compiled library code. The receiving Host still needs a compatible runtime and the caller needs an execution grant.
+
+The browser notebook supplies finite input, captures output and evaluates a subset. It never invokes the installed compiler or consults the Host’s policy.

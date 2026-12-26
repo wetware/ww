@@ -319,7 +319,6 @@ impl RootMembraneBuilder {
         &self,
         guard: &EpochGuard,
         mut builder: system_capnp::membrane::graft_results::Builder<'_>,
-        command_gate: Option<Arc<authority::KernelReadyGate>>,
     ) -> Result<(), capnp::Error> {
         builder.set_peer_id(self.network_state.local_peer_id());
 
@@ -343,8 +342,7 @@ impl RootMembraneBuilder {
             capnp_rpc::new_client(stream_dialer);
         let vat_listener: system_capnp::vat_listener::Client = capnp_rpc::new_client(
             self.network_state
-                .vat_listener(self.stream_control.clone(), guard.clone())
-                .with_command_gate(command_gate),
+                .vat_listener(self.stream_control.clone(), guard.clone()),
         );
         let mut vat_dialer =
             super::vat_client::VatClientImpl::new(self.stream_control.clone(), guard.clone());
@@ -432,7 +430,7 @@ impl GraftBuilder for RootMembraneBuilder {
         guard: &EpochGuard,
         builder: system_capnp::membrane::graft_results::Builder<'_>,
     ) -> Result<(), capnp::Error> {
-        self.build_graft(guard, builder, None)
+        self.build_graft(guard, builder)
     }
 }
 
@@ -521,6 +519,7 @@ where
 /// client for this server.
 struct KernelRootGraftBuilder {
     inner: RootMembraneBuilder,
+    bin_directory: Option<cid::Cid>,
     readiness_gate: Arc<authority::KernelReadyGate>,
     intended_seq: u64,
 }
@@ -529,7 +528,7 @@ impl GraftBuilder for KernelRootGraftBuilder {
     fn build(
         &self,
         guard: &EpochGuard,
-        builder: system_capnp::membrane::graft_results::Builder<'_>,
+        mut builder: system_capnp::membrane::graft_results::Builder<'_>,
     ) -> Result<(), capnp::Error> {
         let live_epoch = guard.receiver.borrow();
         if live_epoch.seq != self.intended_seq {
@@ -548,12 +547,11 @@ impl GraftBuilder for KernelRootGraftBuilder {
             issued_seq: self.intended_seq,
             receiver: guard.receiver.clone(),
         };
-        let command_gate = self
-            .readiness_gate
-            .requires_policy()
-            .then(|| self.readiness_gate.clone());
         self.inner
-            .build_graft(&intended_guard, builder, command_gate)?;
+            .build_graft(&intended_guard, builder.reborrow())?;
+        if let Some(bin) = self.bin_directory {
+            authority::set_command_path(builder, &[bin.to_bytes()])?;
+        }
         self.readiness_gate.bind_generation(self.intended_seq);
         drop(live_epoch);
         Ok(())
@@ -593,6 +591,7 @@ where
         route_registry,
         runtime_client,
         extras,
+        None,
         http_dial.into(),
         intended_seq,
         registration_scope,
@@ -613,6 +612,7 @@ pub fn build_kernel_membrane_rpc_owned<R, W>(
     route_registry: Option<crate::dispatch::RouteRegistry>,
     runtime_client: system_capnp::runtime::Client,
     extras: NamedCapabilities,
+    bin_directory: Option<cid::Cid>,
     http_dial: impl Into<HttpDialGrants>,
     intended_seq: u64,
     registration_scope: watch::Receiver<()>,
@@ -635,6 +635,7 @@ where
         route_registry,
         runtime_client,
         extras,
+        bin_directory,
         http_dial.into(),
         intended_seq,
         registration_scope,
@@ -655,6 +656,7 @@ fn build_kernel_membrane_rpc_inner<R, W>(
     route_registry: Option<crate::dispatch::RouteRegistry>,
     runtime_client: system_capnp::runtime::Client,
     extras: NamedCapabilities,
+    bin_directory: Option<cid::Cid>,
     http_dial: HttpDialGrants,
     intended_seq: u64,
     registration_scope: watch::Receiver<()>,
@@ -689,6 +691,7 @@ where
     // PID0 receives a process-local root membrane whose graft binds readiness.
     let root_builder = KernelRootGraftBuilder {
         inner: root_builder,
+        bin_directory,
         readiness_gate,
         intended_seq,
     };
@@ -725,6 +728,12 @@ mod tests {
     struct RuntimeStub;
     impl system_capnp::runtime::Server for RuntimeStub {}
 
+    fn delegated_directory() -> cid::Cid {
+        "QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn"
+            .parse()
+            .unwrap()
+    }
+
     struct StatefulMembrane {
         grafts: Rc<Cell<u32>>,
     }
@@ -739,6 +748,11 @@ mod tests {
             let graft = self.grafts.get() + 1;
             self.grafts.set(graft);
             results.get().set_peer_id(&graft.to_be_bytes());
+            results
+                .get()
+                .init_command_path(1)
+                .get(0)
+                .set_bytes(&delegated_directory().to_bytes());
             capnp::capability::Promise::ok(())
         }
     }
@@ -1081,6 +1095,7 @@ mod tests {
                 let (swarm_tx, _swarm_rx) = mpsc::channel(1);
                 let runtime: system_capnp::runtime::Client = capnp_rpc::new_client(RuntimeStub);
                 let root = KernelRootGraftBuilder {
+                    bin_directory: None,
                     inner: RootMembraneBuilder::new(
                         NetworkState::from_peer_id(vec![1, 2, 3]),
                         swarm_tx,
@@ -1123,6 +1138,7 @@ mod tests {
                 let (swarm_tx, _swarm_rx) = mpsc::channel(1);
                 let runtime: system_capnp::runtime::Client = capnp_rpc::new_client(RuntimeStub);
                 let root = KernelRootGraftBuilder {
+                    bin_directory: None,
                     inner: RootMembraneBuilder::new(
                         NetworkState::from_peer_id(vec![1, 2, 3]),
                         swarm_tx,
@@ -1448,6 +1464,7 @@ mod tests {
                 assert!(!graft.has_authority());
                 assert!(!graft.has_identity());
                 assert_eq!(graft.get_extras().expect("child extras").len(), 0);
+                assert!(graft.get_command_path().unwrap().is_empty());
             })
             .await;
     }
@@ -1472,13 +1489,13 @@ mod tests {
                         .promise
                         .await
                         .expect("forwarded graft");
+                    let graft = response.get().expect("forwarded graft results");
+                    assert_eq!(graft.get_peer_id().unwrap(), &expected.to_be_bytes());
+                    let path = graft.get_command_path().unwrap();
+                    assert_eq!(path.len(), 1);
                     assert_eq!(
-                        response
-                            .get()
-                            .expect("forwarded graft results")
-                            .get_peer_id()
-                            .expect("stateful peerId"),
-                        &expected.to_be_bytes()
+                        path.get(0).get_bytes().unwrap(),
+                        delegated_directory().to_bytes()
                     );
                 }
                 assert_eq!(
