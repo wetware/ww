@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Retire legacy command publication, installer-generated welcome grants and
+  `WW_EXECUTOR_FD`. `ww run`, `ww auth`, `ww stat` and `ww boot` authenticate
+  through the active `/boot/auth.wasm` user Terminal and reject obsolete
+  command-specific settings and files with actionable diagnostics while
+  preserving existing state ([#1152](https://github.com/wetware/ww/issues/1152)).
+
 - Install the bundled owner authorization policy at `/boot/auth.wasm` in signed
   FHS packages, and stop creating installer-generated command caller keys or
   welcome grants. Fresh personal installations use the single persistent

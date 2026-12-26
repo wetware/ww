@@ -376,6 +376,81 @@ fn record_image(receipt: &mut Receipt, files: &BTreeMap<String, Vec<u8>>) {
     }
 }
 
+const OBSOLETE_COMMAND_ENV: [&str; 5] = [
+    "WW_EXECUTOR_FD",
+    "WW_COMMAND_RECIPIENT",
+    "WW_COMMAND_IMAGE",
+    "WW_COMMAND_HOST",
+    "WW_COMMAND_IDENTITY",
+];
+
+fn reject_obsolete_command_environment() -> Result<()> {
+    for name in OBSOLETE_COMMAND_ENV {
+        if std::env::var_os(name).is_some() {
+            anyhow::bail!(
+                "{name} is obsolete and was removed; unset it. Command admission uses /boot/auth.wasm and the authenticated user Terminal."
+            );
+        }
+    }
+    Ok(())
+}
+
+fn reject_obsolete_command_files(files: &[(&str, &str)]) -> Result<()> {
+    let Some(home) = dirs::home_dir() else {
+        return Ok(());
+    };
+    let root = home.join(".ww");
+    for (file, detail) in files {
+        let path = root.join(file);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => anyhow::bail!(
+                "obsolete legacy command configuration {}; {detail}. Existing identities, keys, policies and application data are preserved.",
+                path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("inspect obsolete command configuration {}", path.display())
+                })
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reject legacy client command configuration without falling back to ordinary
+/// user authority or deleting preserved private state.
+pub(super) fn reject_obsolete_command_configuration() -> Result<()> {
+    reject_obsolete_command_environment()?;
+    reject_obsolete_command_files(&[
+        (
+            "welcome-grant.json",
+            "installer-generated welcome grants were removed; remove this obsolete file and use /boot/auth.wasm",
+        ),
+        (
+            "command-host",
+            "explicit command Host settings were removed; remove this obsolete file",
+        ),
+        (
+            "command-identity",
+            "legacy caller settings were removed; remove this obsolete file",
+        ),
+        (
+            "command-recipient",
+            "the legacy caller key is not used for command admission; move or remove this obsolete file",
+        ),
+    ])
+}
+
+/// Reject obsolete Host command provisioning and legacy welcome grants.
+pub(super) fn reject_obsolete_host_configuration() -> Result<()> {
+    reject_obsolete_command_environment()?;
+    reject_obsolete_command_files(&[(
+        "welcome-grant.json",
+        "installer-generated welcome grants were removed; remove this obsolete file and use /boot/auth.wasm",
+    )])
+}
+
 pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
     let home = dirs::home_dir().context("cannot determine HOME")?;
     let lock = MutationLock::acquire(&home)?;

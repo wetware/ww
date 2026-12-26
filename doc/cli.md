@@ -72,7 +72,7 @@ The CLI derives the Host pin from `~/.ww/identity` and uses the same
 principal for login. Each invocation creates a fresh transport identity,
 verifies the Host before presenting a signer and closes the session on exit.
 Ctrl-C cancels a pending RPC and closes the session without retrying.
-The commands ignore command grants and require no HTTP admin endpoint.
+The commands do not consult command search configuration and require no HTTP admin endpoint.
 
 The effective FHS must select a policy at `/boot/auth.wasm`. Signed R3
 installations bundle the [personal owner policy](capabilities.md#personal-owner-policy)
@@ -152,89 +152,28 @@ once to an immutable target before loading. Directory operands select immediate
 `command.executor` session resolves and verifies exact bytes locally, including
 Kubo resolution when needed.
 
-Ordinary `ww run` never falls back to legacy command authorization after
-denial or failure. `WW_EXECUTOR_FD` preserves explicit delegation and uses the
-trusted Host pin from `WW_COMMAND_HOST` or `~/.ww/command-host`; it never opens
-a user Terminal. Existing installations require explicit migration to an owner
-policy that grants `Runtime`. Installer activation remains separate.
+`ww run` never falls back to legacy command authorization after denial or
+failure. The retired settings `WW_EXECUTOR_FD`, `WW_COMMAND_RECIPIENT`,
+`WW_COMMAND_IMAGE`, `WW_COMMAND_HOST` and `WW_COMMAND_IDENTITY`, together with
+`~/.ww/command-recipient`, `~/.ww/command-identity`, `~/.ww/command-host` and
+`~/.ww/welcome-grant.json`, are rejected with actionable diagnostics without
+deleting preserved private state. `ww boot` likewise rejects retired Host
+provisioning variables and legacy welcome grants. Existing installations that
+predate the bundled policy require an explicit policy migration; never copy a
+legacy welcome grant or promote its recipient.
 
-The following preview configuration describes the legacy command service
-retained for older clients during migration. Current `ww run` does not use
-`WW_COMMAND_RECIPIENT`, `WW_COMMAND_IMAGE` or a caller credential for ordinary
-admission. Without that legacy grant the old service stays disabled.
-
-The retained legacy service is used only for explicit legacy calls; fresh
-installations use the active owner policy above.
-
-**Identify the caller.** The retained legacy command service requires an
-operator-provisioned caller key. R3 installers no longer create or print one.
-Generate a key explicitly only for legacy compatibility; fresh installations
-use the active owner policy above. Keep the key file private.
-
-**Start the Host.** Set `WW_COMMAND_RECIPIENT` to the 64 hex digits from
-the recipient. Set `WW_COMMAND_IMAGE` to an absolute file path in the final
-effective FHS. For example, from a directory containing `program.wasm`:
-
-```sh
-WW_COMMAND_RECIPIENT="$recipient_verifying_key" WW_COMMAND_IMAGE=/bin/program.wasm \
-  ww boot ./program.wasm:/bin/program.wasm --listen /ip4/127.0.0.1/tcp/2025
-```
-
-At each epoch, PID0 loads the file at the configured path and registers the
-authenticated `command` vat before reporting readiness. The operator authorizes
-the version at that path in each effective FHS. Replacing the effective FHS
-can therefore change the authorized bytes. Previously issued grants expire
-on epoch advance. To remove the recipient or change the configured path,
-restart the Host with the new configuration.
-
-**Invoke the command.** Obtain the Host PeerID from trusted operator
-configuration, such as the PeerID recorded when the Host identity was created.
-Use a reachable address for that Host. Save the default Host once and configure
-a caller key path explicitly for the legacy service. This example uses a
-loopback listener.
-
-```sh
-umask 077
-printf '%s\n' "/ip4/127.0.0.1/tcp/2025/p2p/$trusted_host_peer_id" > "$HOME/.ww/command-host"
-```
-
-Both `command-host` and `command-identity` contain one line of UTF-8 text.
-`command-identity` stores only the key path. These settings grant no access to a Cell. The operator
-must provision the recipient and image on the Host. For a single invocation,
-`WW_COMMAND_HOST` and `WW_COMMAND_IDENTITY` each override the corresponding
-file. Both the Host pin and caller key path must be configured for the retained
-legacy service. An invalid or missing setting fails without fallback.
-
-```sh
-printf 'input' | ww run ./program.wasm --verbose
-cid=$(ipfs add --quiet program.wasm)
-printf 'input' | ww run "$cid" --verbose
-```
-
-The client authenticates the pinned transport peer before presenting its
-terminal-domain signer. The Host checks the recipient's proof and returns a
-session with the image-bound `command.executor`. The CLI checks the Host
-PeerID in the graft and gives the child a separate `Membrane` with only that
-PeerID. Each successful invocation spawns a fresh process.
-
-**Select the executable.** A bare command name such as `welcome` selects
-`/bin/welcome.wasm` in the selected Host’s effective FHS. Use ASCII letters,
-digits, hyphens or underscores. A valid bare CID takes precedence. Use
-`./welcome` for a local file named `welcome`. A filename such as
-`welcome.wasm` still selects a local file.
-
-For a direct `/bin/NAME.wasm` grant, PID0 exports the same image-bound
-`Executor` under `command.executor` and `command:/bin/NAME.wasm`. The CLI
-compares their bytecode CIDs and spawns only through `command.executor`.
-A missing name, an ungranted name or an older kernel without the named
-export fails lookup. The CLI never searches other directories or falls back
-to a local file. See [Run the bundled welcome Cell](tutorials/run-command.md#run-the-bundled-welcome-cell).
+**Select the executable.** A bare command name such as `welcome` searches the
+authenticated session's `commandPath` through `WW_PATH` as described above.
+Use ASCII letters, digits, hyphens or underscores. A valid bare CID takes
+precedence. Use `./welcome` for a local file named `welcome`; a filename such
+as `welcome.wasm` still selects a local file. The CLI never searches other
+directories or falls back to a local file when a named lookup fails.
 
 For explicit sources, use a local regular file, a bare CID,
 `/ipfs/CID[/path]`, or `/ipns/NAME[/path]`. Use `./` to select a local
 CID-shaped filename. A UnixFS directory selects its immediate `main.wasm`.
-An explicit `main.wasm` file uses ordinary file resolution and command grants.
-For example, `ww run /ipfs/CID --namespace lab` and
+An explicit `main.wasm` file uses ordinary file resolution under the active
+session. For example, `ww run /ipfs/CID --namespace lab` and
 `ww run /ipfs/CID/main.wasm --namespace lab` select the same executable and
 pass `--namespace` and `lab` to the Cell. A missing entry or a directory at
 that entry path fails resolution. The CLI reads at most 8 MiB of component data.
@@ -243,23 +182,17 @@ The CLI trusts the configured Kubo (`IPFS_API`, default
 `http://localhost:5001`) for IPNS resolution and UnixFS path and file
 retrieval. The CLI resolves an IPNS name once and appends the requested
 subpath to the resulting immutable path. It checks the raw BLAKE3 CID of
-the returned bytes against `Executor.bytecodeCid()` before spawn. This
-check binds the invocation to the granted executable. Independent verification
-of the mapping from a network locator to those bytes is outside this mode.
+the returned bytes against the active session's granted Executor before spawn.
 The resolver retains the original immutable root CID, relative executable path
-and UnixFS file CID. A directory operand uses the same `command.executor`
-checks and child `Membrane` as an explicit file.
+and UnixFS file CID. A directory operand uses the same authority checks and
+child `Membrane` as an explicit file.
 
-**Delegate a session on Unix.** A trusted parent that already authenticated
-the Host can instead pass a fresh connected Unix stream socket in
-`WW_EXECUTOR_FD` (descriptor 3 or higher). The parent serves the scoped
-session as a two-party Cap’n Proto `Membrane` bootstrap. The CLI still checks
-the Host pin. It skips the
-recipient key lookup. The parent closes its copy of the client
-endpoint after spawning the CLI. The CLI takes ownership of the inherited
-descriptor. Host authentication for this handoff depends on the parent. A
-socket peer can copy the public PeerID into a graft. Use this mode only when
-the parent controls the environment and both socket endpoints at handoff.
+**Capability delegation.** Child Cells receive only explicit parent grants.
+Native capability delegation is independent of CLI admission and never uses
+environment descriptors or legacy command files. Retired `WW_EXECUTOR_FD` is
+rejected with a diagnostic instead of falling back to ordinary user authority.
+Application-specific authenticated vats may still delegate their own scoped
+capabilities explicitly.
 
 **Terminal output.** When the CLI's stdout is a terminal, `ww run` sets
 `WW_STDOUT_TTY=1` for that Cell invocation. If the caller also sets a nonempty
@@ -279,7 +212,7 @@ disconnect. A missing grant, incompatible Host or failed RPC produces a native
 diagnostic on stderr.
 
 With Kubo and the pinned WASI toolchain installed, run
-`python3 tests/test_cli_run.py` to exercise the stock command service.
+`python3 tests/test_cli_run.py` to exercise packaged owner-policy commands, streams, lifecycle and obsolete-configuration rejection.
 
 ## ww boot
 

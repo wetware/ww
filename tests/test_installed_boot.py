@@ -454,6 +454,8 @@ def check_welcome(installed, cwd, env, bootstrap):
         [installed, 'keygen', '--output', str(other_home / '.ww/identity')],
         cwd=cwd, env=env, capture_output=True, check=True, text=True, timeout=30)
     log = cwd / 'welcome.log'
+    legacy = ('command-recipient', 'command-identity', 'command-host',
+              'welcome-grant.json')
 
     @contextmanager
     def boot(*args, **settings):
@@ -491,10 +493,39 @@ def check_welcome(installed, cwd, env, bootstrap):
         local = cwd / 'local-welcome.wasm'
         shutil.copyfile(root / 'fhs/bin/welcome.wasm', local)
         run(source=str(local))
+        # Legacy command configuration fails closed and is preserved for the
+        # operator to clean up explicitly.
+        for env_name in ('WW_EXECUTOR_FD', 'WW_COMMAND_HOST', 'WW_COMMAND_IDENTITY',
+                         'WW_COMMAND_RECIPIENT', 'WW_COMMAND_IMAGE'):
+            run(env_name, 'welcome', **{env_name: 'invalid'})
+        for name in legacy:
+            path = root / name
+            path.write_bytes(b'legacy operator configuration\n')
+            try:
+                run('obsolete legacy command configuration', 'welcome')
+                assert path.read_bytes() == b'legacy operator configuration\n'
+            finally:
+                path.unlink()
+    # Host startup rejects obsolete command provisioning and welcome grants.
+    for env_name in ('WW_COMMAND_RECIPIENT', 'WW_COMMAND_IMAGE'):
+        try:
+            with boot(**{env_name: 'invalid'}):
+                raise AssertionError(f'boot accepted obsolete {env_name}')
+        except RuntimeError as error:
+            assert env_name in str(error), error
+    grant = root / 'welcome-grant.json'
+    grant.write_bytes(b'legacy operator configuration\n')
+    try:
+        try:
+            with boot():
+                raise AssertionError('boot accepted obsolete welcome-grant.json')
+        except RuntimeError as error:
+            assert 'obsolete legacy command configuration' in str(error), error
+        assert grant.read_bytes() == b'legacy operator configuration\n'
+    finally:
+        grant.unlink()
 
     identity = (root / 'identity').read_bytes()
-    legacy = ('command-recipient', 'command-identity', 'command-host',
-              'welcome-grant.json')
     for name in legacy:
         assert not (root / name).exists(), name
     subprocess.run([installed, 'install', *bootstrap], cwd=cwd, env=env, check=True,

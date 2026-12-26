@@ -1,7 +1,8 @@
 //! One launch from an explicit grant. The caller retains the session until
 //! this operation returns, including during interruption and cleanup.
-use super::{RunArgs, SETUP_TIMEOUT};
+use super::RunArgs;
 use crate::auth_cmd::{interruptible, Interrupt, UserSession};
+use crate::client_transport::SETUP_TIMEOUT;
 use anyhow::{bail, ensure, Context, Result};
 use cell::executable::{Executable, LoadOutcome};
 use cid::Cid;
@@ -64,18 +65,6 @@ impl<'a> TryFrom<UserSession<'a>> for Execution<'a> {
 }
 
 impl<'a> Execution<'a> {
-    pub(super) fn delegated(
-        peer: PeerId,
-        executor: executor::Client,
-        interrupt: Interrupt<'a>,
-    ) -> Self {
-        Self {
-            peer,
-            grant: Grant::Image(executor),
-            interrupt,
-        }
-    }
-
     /// Borrow the original buffer once the source reader or compiler has
     /// accepted it. Do not resolve argv[0] again or select another grant.
     pub(super) async fn run_exact(

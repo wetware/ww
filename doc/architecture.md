@@ -83,7 +83,7 @@ never triggers fallback.
 After generation admission, the Host starts one 30-second monotonic deadline
 before the initial fuel decision. The existing five-second instantiation limit
 also applies. The Host calls `initialize` exactly once in the new Store.
-The packaged kernel initializes logging and parses the optional command grant.
+The packaged kernel initializes logging and registers only the selected services.
 An `ok` result permits the Host to enter `wasi:cli/run@0.3.0#run` in the same
 Store. The deadline stays active until the first successful readiness commit.
 Termination and timeout use the generation's existing worker and cleanup owners.
@@ -93,13 +93,10 @@ Inside `initialize`, the Rust PID0 follows this sequence:
 1. Call `Membrane.graft()` once.
 2. If the graft supplies an HTTP listener, load `$WW_ROOT/bin/status.wasm`
    and register `/status` with a `Membrane` containing only `peerId` and `Stat`.
-3. If the operator provisions a command grant, load the configured file from
-   the effective FHS. Publish its image-bound `Executor` through the
-   authenticated `command` vat for the configured recipient.
-4. If the Host supplies `auth.register`, load `$WW_ROOT/boot/auth.wasm` and
+3. If the Host supplies `auth.register`, load `$WW_ROOT/boot/auth.wasm` and
    spawn the policy Cell with a [separate grant](capabilities.md#stock-policy-cell).
    Register its bootstrap export and wait for the Host's readiness handshake.
-5. Return `ok` only after all selected services initialize.
+4. Return `ok` only after all selected services initialize.
 
 During `run`, PID0 retains the policy `Process` and waits for its exit.
 Any policy exit or loss of the wait fails PID0. Deployment retires the
@@ -115,8 +112,7 @@ Build the candidate FHS with `make fhs`. Inspect the staged kernel with
 Kubo 0.33.0 at `WW_TEST_KUBO_ADDR`, run
 `cargo test --locked --test pid0_e2e -- --test-threads=1`. The suite covers
 installed boot, failed startup, epoch replacement and recovery. Run
-`python3 tests/test_cli_run.py` for the packaged command grant and recipient
-authentication. The Rust kernel configures these services directly. It does
+`python3 tests/test_cli_run.py` for packaged owner-policy admission and command execution. The Rust kernel configures these services directly. It does
 not evaluate `init.glia`. The Host does not probe readiness with a second
 `Membrane.graft()` (#524).
 
@@ -403,10 +399,10 @@ The image root visible to pid0 follows the FHS convention:
   boot/auth.wasm    # active user Terminal authorization policy
 ```
 
-PID0 uses explicit FHS paths for the status component and the optional command
-image. The command recipient and image path come from the Host operator.
-See [command provisioning](cli.md#ww-run). The proposed stock application path uses
-the [provisioned application launch contract](application-launch.md).
+PID0 uses explicit FHS paths for the status component and `/boot/auth.wasm`.
+All ordinary command admission uses the authenticated user Terminal and active
+policy. The proposed stock application path uses the
+[provisioned application launch contract](application-launch.md).
 Image layers may be merged per file. Their composition and Stem integration
 are described in [images.md](images.md); neither changes the ordinary-child
 grant rule described above.
