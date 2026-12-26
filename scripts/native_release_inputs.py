@@ -68,7 +68,7 @@ def source_files():
                         for part in name.split("/")), "unsafe FHS source or destination")
         require("fhs/" + path not in files, "duplicate FHS destination")
         files["fhs/" + path] = source
-    require({"fhs/boot/kernel.wasm", "fhs/bin/status.wasm"} <= files.keys(), "missing runtime files")
+    require({"fhs/boot/kernel.wasm", "fhs/boot/auth.wasm", "fhs/bin/status.wasm"} <= files.keys(), "missing runtime files")
     return files
 
 

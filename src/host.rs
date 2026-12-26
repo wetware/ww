@@ -12,7 +12,7 @@ use futures::StreamExt;
 use libp2p::kad;
 use libp2p::kad::store::RecordStore;
 use libp2p::swarm::dial_opts::DialOpts;
-use libp2p::swarm::SwarmEvent;
+use libp2p::swarm::{ConnectionId, SwarmEvent};
 use libp2p::{Multiaddr, PeerId, SwarmBuilder};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -461,11 +461,15 @@ fn is_lan_ip(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod delayed_dial_tests;
+pub mod interfaces;
 #[cfg(test)]
 mod listener_tests;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod multicast;
 mod peer_store;
 mod relays;
+mod scoped_tcp;
 mod streams;
 
 async fn reconcile_listener_event<B: libp2p::swarm::NetworkBehaviour>(
@@ -564,12 +568,16 @@ pub struct KuboBootstrapInfo {
 }
 
 pub use rpc::SwarmCommand;
-pub use streams::Streams;
+pub use streams::{application_streams, Streams, PENDING_PER_REGISTRATION};
 
 /// Network behavior for Wetware hosts.
 #[derive(libp2p::swarm::NetworkBehaviour)]
 pub struct Behaviour {
     pub identify: libp2p::identify::Behaviour,
+    /// The derive checks admission in field order. Check limits before
+    /// Streams takes queued requests for the peer. Dropping a rejected
+    /// stream handler would otherwise drain an independent ordinary open.
+    pub connection_limits: libp2p::connection_limits::Behaviour,
     pub stream: Streams,
     /// WAN Kademlia DHT client (Amino protocol `/ipfs/kad/1.0.0`).
     /// Runs in client mode initially.  Promoted to server when AutoNAT confirms
@@ -584,16 +592,14 @@ pub struct Behaviour {
     pub relay_client: libp2p::relay::client::Behaviour,
     /// DCUtR -- upgrades relayed connections to direct via hole-punching.
     pub dcutr: libp2p::dcutr::Behaviour,
-    /// Caps concurrent dials/connections to relieve QUIC TLS handshake load
-    /// on the single-threaded swarm task (Ed25519 verification is the hotspot).
-    pub connection_limits: libp2p::connection_limits::Behaviour,
 }
 
 /// Host-side P2P networking subsystem.
 pub struct Net {
     swarm: libp2p::swarm::Swarm<Behaviour>,
     local_peer_id: PeerId,
-    stream_control: libp2p_stream::Control,
+    // Drop after the swarm so the final report includes discarded streams.
+    admission: crate::logging::InboundAdmission,
     listener_logs: crate::logging::SwarmListeners,
 }
 
@@ -715,14 +721,14 @@ impl Net {
             libp2p::identify::Config::new("wetware/0.1.0".to_string(), keypair.public());
         let local_peer_id = peer_id;
 
+        let tcp = scoped_tcp::transport(
+            stream_behaviour.dispatch.clone(),
+            libp2p::noise::Config::new(&keypair)?,
+        );
         let mut swarm = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
-            .with_tcp(
-                Default::default(),
-                libp2p::noise::Config::new,
-                libp2p::yamux::Config::default,
-            )?
             .with_quic()
+            .with_other_transport(|_| tcp)?
             .with_relay_client(libp2p::noise::Config::new, libp2p::yamux::Config::default)?
             .with_behaviour(|_keypair, relay_client| {
                 let conn_limits = libp2p::connection_limits::ConnectionLimits::default()
@@ -732,13 +738,13 @@ impl Net {
                     .with_max_established_outgoing(Some(64));
                 Ok(Behaviour {
                     identify: libp2p::identify::Behaviour::new(identify_config),
+                    connection_limits: libp2p::connection_limits::Behaviour::new(conn_limits),
                     stream: stream_behaviour,
                     kad: kad_wan,
                     kad_lan,
                     autonat_v2: libp2p::autonat::v2::client::Behaviour::default(),
                     relay_client,
                     dcutr: libp2p::dcutr::Behaviour::new(local_peer_id),
-                    connection_limits: libp2p::connection_limits::Behaviour::new(conn_limits),
                 })
             })?
             .with_swarm_config(|c: libp2p::swarm::Config| {
@@ -762,7 +768,7 @@ impl Net {
         Ok(Self {
             swarm,
             local_peer_id: peer_id,
-            stream_control,
+            admission: crate::logging::InboundAdmission::new(stream_control),
             listener_logs,
         })
     }
@@ -772,7 +778,7 @@ impl Net {
     }
 
     pub fn stream_control(&self) -> libp2p_stream::Control {
-        self.stream_control.clone()
+        self.swarm.behaviour().stream.new_control()
     }
 
     pub async fn run(
@@ -781,8 +787,11 @@ impl Net {
         mut cmd_rx: mpsc::Receiver<SwarmCommand>,
     ) -> Result<()> {
         let mut connected_peers: HashSet<PeerId> = HashSet::new();
-        let mut pending_connects: HashMap<PeerId, Vec<oneshot::Sender<Result<(), String>>>> =
-            HashMap::new();
+        struct PendingConnect {
+            peer: PeerId,
+            reply: oneshot::Sender<Result<(), String>>,
+        }
+        let mut pending_connects = HashMap::<ConnectionId, PendingConnect>::new();
 
         // --- Dual DHT pending query maps (compound-keyed) ---
 
@@ -846,12 +855,16 @@ impl Net {
         let walk_timer = tokio::time::sleep(walk_interval);
         tokio::pin!(walk_timer);
 
+        let mut admission_tick = tokio::time::interval(Duration::from_secs(1));
+        admission_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
             let find_delivery = send_next_find_provider(pending_find_deliveries(&pending_finds));
             let find_cancellation =
                 wait_for_next_find_cancellation(pending_find_cancellations(&pending_finds));
 
             tokio::select! {
+                _ = admission_tick.tick() => self.admission.flush(),
                 request_id = find_cancellation => {
                     cancel_find_request(
                         request_id.expect("find cancellation future requires a request"),
@@ -912,16 +925,25 @@ impl Net {
                                 event,
                             ).await;
                         }
-                        SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                        SwarmEvent::IncomingConnectionError {
+                            error: libp2p::swarm::ListenError::Denied { cause }, ..
+                        } => {
+                            if let Some(limit) = cause.downcast_ref::<libp2p::connection_limits::Exceeded>() {
+                                self.admission.connection_rejected(limit.limit());
+                            }
+                        }
+                        SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
                             connected_peers.insert(peer_id);
                             network_state
                                 .set_connected_peer_count(connected_peers.len())
                                 .await;
 
-                            if let Some(senders) = pending_connects.remove(&peer_id) {
-                                for sender in senders {
-                                    let _ = sender.send(Ok(()));
-                                }
+                            // A peer can still connect back while our dial is pending.
+                            // Outbound attempts, including scoped ones, have their own IDs.
+                            for (_, request) in pending_connects.extract_if(|id, request| {
+                                *id == connection_id || (endpoint.is_listener() && request.peer == peer_id)
+                            }) {
+                                let _ = request.reply.send(Ok(()));
                             }
                         }
                         SwarmEvent::ConnectionClosed {
@@ -937,14 +959,12 @@ impl Net {
                                 .await;
                         }
                         SwarmEvent::OutgoingConnectionError {
-                            peer_id: Some(peer_id),
-                            error,
-                            ..
+                            connection_id, error, ..
                         } => {
-                            if let Some(senders) = pending_connects.remove(&peer_id) {
-                                for sender in senders {
-                                    let _ = sender.send(Err(error.to_string()));
-                                }
+                            // Continue polling even after a late upgrade was denied.
+                            // The pool processes its dropped muxer on a subsequent poll.
+                            if let Some(request) = pending_connects.remove(&connection_id) {
+                                let _ = request.reply.send(Err(error.to_string()));
                             }
                         }
                         SwarmEvent::Behaviour(BehaviourEvent::Identify(
@@ -1109,10 +1129,14 @@ impl Net {
                                 let _ = reply.send(Ok(()));
                                 continue;
                             }
-                            let dial = DialOpts::peer_id(peer_id).addresses(addrs).build();
+                            let dial = DialOpts::peer_id(peer_id)
+                                .condition(self.swarm.behaviour().stream.ordinary_condition(peer_id))
+                                .addresses(addrs)
+                                .build();
+                            let id = dial.connection_id();
                             match self.swarm.dial(dial) {
                                 Ok(()) => {
-                                    pending_connects.entry(peer_id).or_default().push(reply);
+                                    pending_connects.insert(id, PendingConnect { peer: peer_id, reply });
                                 }
                                 Err(e) => {
                                     let _ = reply.send(Err(e.to_string()));

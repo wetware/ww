@@ -33,6 +33,12 @@ impl Kubo {
     }
 
     pub fn start() -> Option<Self> {
+        Self::start_with_swarm(false)
+    }
+
+    /// The test profile disables bootstrap and mDNS. Only explicitly
+    /// connected loopback peers can supply blocks in swarm mode.
+    pub fn start_with_swarm(loopback: bool) -> Option<Self> {
         if std::env::var_os("WW_TEST_REQUIRE_KUBO").is_none() {
             eprintln!("isolated Kubo case not executed; set WW_TEST_REQUIRE_KUBO=1");
             return None;
@@ -48,7 +54,16 @@ impl Kubo {
             vec!["init", "--profile=test"],
             vec!["config", "Addresses.API", "/ip4/127.0.0.1/tcp/0"],
             vec!["config", "Addresses.Gateway", "/ip4/127.0.0.1/tcp/0"],
-            vec!["config", "--json", "Addresses.Swarm", "[]"],
+            vec![
+                "config",
+                "--json",
+                "Addresses.Swarm",
+                if loopback {
+                    r#"["/ip4/127.0.0.1/tcp/0"]"#
+                } else {
+                    "[]"
+                },
+            ],
         ] {
             success(
                 &Self::command(repository.path())
@@ -58,7 +73,14 @@ impl Kubo {
             );
         }
         let child = Self::command(repository.path())
-            .args(["daemon", "--offline"])
+            .args([
+                "daemon",
+                if loopback {
+                    "--routing=none"
+                } else {
+                    "--offline"
+                },
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -97,6 +119,7 @@ impl Kubo {
         command
     }
 
+    #[allow(dead_code)]
     pub fn bytes(&self, args: &[&str]) -> Vec<u8> {
         let output = self.command_api().args(args).output().unwrap();
         success(&output);

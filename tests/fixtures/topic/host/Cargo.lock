@@ -1409,6 +1409,7 @@ dependencies = [
  "rand 0.9.4",
  "rustix",
  "serde",
+ "serde_ipld_dagcbor",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -4103,6 +4104,7 @@ name = "libp2p-stream"
 version = "0.5.0-alpha"
 dependencies = [
  "futures",
+ "futures-timer",
  "libp2p-core",
  "libp2p-identity",
  "libp2p-swarm",
@@ -6661,6 +6663,9 @@ dependencies = [
  "capnp",
  "capnp-rpc",
  "futures",
+ "libp2p-identity",
+ "nix",
+ "socket2",
  "tokio",
  "topic-probe",
  "wetware-authority",
@@ -8210,6 +8215,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-util",

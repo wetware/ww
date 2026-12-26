@@ -12,6 +12,99 @@ use rpc::vat_dial::{connect, VatDial};
 #[path = "owner.rs"]
 mod owner;
 
+// Exercise the native client in a fresh process for every invocation.
+// Invalid command settings must not influence ordinary user admission.
+async fn cli(home: &Path, port: u16, args: &[&str], error: Option<&str>) -> Result<String> {
+    let output = tokio::time::timeout(
+        EXIT_TIMEOUT,
+        tokio::process::Command::new(ww_bin())
+            .args(args)
+            .arg("--port")
+            .arg(port.to_string())
+            .env("HOME", home.canonicalize()?)
+            .env_remove("WW_COMMAND_HOST")
+            .env_remove("WW_COMMAND_IDENTITY")
+            .env_remove("WW_EXECUTOR_FD")
+            .env_remove("WW_COMMAND_RECIPIENT")
+            .env_remove("WW_COMMAND_IMAGE")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .with_context(|| format!("ww {args:?} timed out"))??;
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    if let Some(message) = error {
+        ensure!(
+            !output.status.success() && stdout.is_empty() && stderr.contains(message),
+            "expected ww {args:?} to fail with {message:?}, got {} {stdout:?} {stderr:?}",
+            output.status
+        );
+    } else {
+        ensure!(output.status.success(), "ww {args:?} failed: {stderr}");
+    }
+    Ok(stdout)
+}
+
+async fn run_cli_env(
+    home: &Path,
+    port: u16,
+    args: &[&str],
+    ipfs_api: Option<&str>,
+    ww_path: Option<&str>,
+) -> Result<(std::process::ExitStatus, String, String)> {
+    let mut command = tokio::process::Command::new(ww_bin());
+    command
+        .arg("run")
+        .arg("--port")
+        .arg(port.to_string())
+        .args(args)
+        .env("HOME", home.canonicalize()?)
+        .env_remove("WW_COMMAND_HOST")
+        .env_remove("WW_COMMAND_IDENTITY")
+        .env_remove("WW_EXECUTOR_FD")
+        .env_remove("WW_COMMAND_RECIPIENT")
+        .env_remove("WW_COMMAND_IMAGE")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    match ipfs_api {
+        Some(url) => command.env("IPFS_API", url),
+        None => command.env_remove("IPFS_API"),
+    };
+    match ww_path {
+        Some(path) => command.env("WW_PATH", path),
+        None => command.env_remove("WW_PATH"),
+    };
+    let output = tokio::time::timeout(EXIT_TIMEOUT, command.output())
+        .await
+        .with_context(|| format!("ww run {args:?} timed out"))??;
+    Ok((
+        output.status,
+        String::from_utf8(output.stdout)?,
+        String::from_utf8(output.stderr)?,
+    ))
+}
+
+async fn run_cli(
+    home: &Path,
+    port: u16,
+    args: &[&str],
+) -> Result<(std::process::ExitStatus, String, String)> {
+    run_cli_env(home, port, args, None, None).await
+}
+
+async fn check_cli(home: &Path, port: u16, pin: PeerId) -> Result<()> {
+    let stdout = cli(home, port, &["auth", "check"], None).await?;
+    ensure!(
+        stdout.contains("Authenticated") && stdout.contains(&pin.to_string()),
+        "unexpected authentication output: {stdout:?}"
+    );
+    Ok(())
+}
+
 fn policy_options() -> Result<NodeOptions> {
     let policy = Path::new("target/policy-cell/policy.wasm")
         .canonicalize()
@@ -67,7 +160,12 @@ async fn client_swarm(
     }
 }
 
-async fn exercise(address: Multiaddr, peer: PeerId, exit: bool) -> Result<()> {
+async fn exercise(
+    address: Multiaddr,
+    peer: PeerId,
+    mode: &str,
+    expected_path: &[cid::Cid],
+) -> Result<()> {
     let mut swarm = client_swarm(address, peer).await?;
     let mut control = swarm.behaviour().new_control();
     let _driver = tokio::task::spawn_local(async move { while swarm.next().await.is_some() {} });
@@ -75,12 +173,45 @@ async fn exercise(address: Multiaddr, peer: PeerId, exit: bool) -> Result<()> {
     let session = login(&alice.bootstrap, peer, 3)
         .await
         .expect("Alice admitted");
+    if mode == "general" {
+        let response = session.graft_request().send().promise.await?;
+        let grant = response.get()?;
+        ensure!(grant.has_runtime() && grant.has_stat() && !grant.has_identity());
+        ensure!(authority::command_path(grant)?.is_empty());
+        let extras = grant.get_extras()?;
+        ensure!(extras.len() == 1);
+        let _: fixture_capnp::service::Client = authority::get_extra(&extras, "service")?;
+        let wasm = required_artifact(STATUS_WASM_PATH);
+        let mut load = grant.get_runtime()?.load_request();
+        load.get().init_executable().set_bytecode(&wasm);
+        let executor = cell::executable::loaded_bytecode(&wasm, load.send().promise.await?.get()?)?;
+        let cid = executor.bytecode_cid_request().send().promise.await?;
+        ensure!(cid.get()?.get_cid()?.to_str()? == ww::kernel::runtime_cid(&wasm).to_string());
+
+        // open checks that Bob receives only the service, without Runtime or other extras.
+        let bob = terminal(&mut control, peer).await?;
+        let session = login(&bob.bootstrap, peer, 5).await.expect("Bob admitted");
+        ensure!(expected_path.len() == 2 && expected_path[0] != expected_path[1]);
+        for _ in 0..2 {
+            let response = session.graft_request().send().promise.await?;
+            let grant = response.get()?;
+            ensure!(!grant.has_runtime() && !grant.has_identity() && !grant.has_authority());
+            let path = authority::command_path(grant)?;
+            ensure!(path.len() == expected_path.len());
+            for (entry, expected) in path.into_iter().zip(expected_path) {
+                ensure!(entry == expected.to_bytes());
+            }
+        }
+        let reader = open(&session, false, &peer.to_bytes()).await?;
+        ensure!(read(&reader).await? == 7);
+        return Ok(());
+    }
     let writer = open(&session, true, &peer.to_bytes()).await?;
     ensure!(read(&writer).await? == 7);
     write(&writer, 41).await?;
 
     let bob = terminal(&mut control, peer).await?;
-    if exit {
+    if matches!(mode, "exit" | "exit-zero") {
         // Bob triggers policy exit. Keep Alice's RPC and grant alive until
         // PID0 retires, even if Bob saw the denial before disconnection.
         let mut request = bob.bootstrap.login_request();
@@ -143,16 +274,45 @@ async fn run(mode: &str) -> Result<()> {
     if !exit {
         options.http_addr = Some(unused_addr().await);
     }
-    let _config_layer = mount_config(&mut options, mode)?;
+    let config_layer = mount_config(&mut options, mode)?;
+    let mut expected_path = Vec::new();
+    if mode == "general" {
+        let priority = tempfile::tempdir()?;
+        std::fs::write(
+            priority.path().join("tool.wasm"),
+            required_artifact(STATUS_WASM_PATH),
+        )?;
+        let directory: cid::Cid = ww::ipfs::HttpClient::new(format!("http://{kubo}"))
+            .add_dir(priority.path())
+            .await?
+            .parse()?;
+        std::fs::write(
+            config_layer.path().join("etc/priority"),
+            directory.to_bytes(),
+        )?;
+        expected_path.push(directory);
+    }
     let mut node = RunningNode::spawn(home.path(), admin, kubo, &options);
     wait_for_ready(&client, &format!("http://{admin}/readyz"), &mut node).await;
     if let Some(http) = options.http_addr {
         assert_status_route(&client, http, &node).await;
     }
+    if mode == "general" {
+        let root = activated_root(&client, admin, 0).await;
+        expected_path.push(immutable_path_cid(&client, kubo, &root, "bin").await);
+        // The Host's own key has no enrollment in this replacement policy.
+        cli(
+            home.path(),
+            listen.port(),
+            &["auth", "check"],
+            Some("authentication denied"),
+        )
+        .await?;
+    }
     let address = format!("/ip4/127.0.0.1/tcp/{}", listen.port()).parse()?;
     tokio::time::timeout(
         EXIT_TIMEOUT,
-        tokio::task::LocalSet::new().run_until(exercise(address, pin, exit)),
+        tokio::task::LocalSet::new().run_until(exercise(address, pin, mode, &expected_path)),
     )
     .await
     .context("Terminal RPC timeout")
@@ -181,6 +341,71 @@ async fn run(mode: &str) -> Result<()> {
 #[ignore = "requires make std policy-cell-probes and Kubo"]
 async fn rust_pid0_policy_grants_from_config_layer() -> Result<()> {
     run("normal").await
+}
+
+#[tokio::test]
+#[ignore = "requires make std policy-cell-probes and Kubo"]
+async fn rust_pid0_policy_replacement_selects_execution() -> Result<()> {
+    run("general").await
+}
+
+#[tokio::test]
+#[ignore = "requires make std policy-cell-only and Kubo"]
+async fn rust_pid0_policy_cli_distinguishes_denial_from_missing_stat() -> Result<()> {
+    let _guard = e2e_lock().await;
+    let (kubo, client) = require_kubo().await;
+    // The local client always uses the Host principal. Boot once as Bob
+    // (a read-only session) and once as an unenrolled principal.
+    for seed in [5, 9] {
+        let home = tempfile::tempdir()?;
+        let host = SigningKey::from_bytes(&[seed; 32]);
+        ww::keys::save(&host, &home.path().join(".ww/identity"))?;
+        let admin = unused_addr().await;
+        let listen = unused_addr().await;
+        let port = listen.port();
+        let mut options = policy_options()?;
+        options.insecure_ephemeral = false;
+        options.listen_addr = Some(listen);
+        options.http_addr = Some(unused_addr().await);
+        let _config_layer = mount_config(&mut options, "normal")?;
+        let mut node = RunningNode::spawn(home.path(), admin, kubo, &options);
+        wait_for_ready(&client, &format!("http://{admin}/readyz"), &mut node).await;
+        if seed == 5 {
+            let pin = ww::keys::to_libp2p(&host)?.public().to_peer_id();
+            check_cli(home.path(), port, pin).await?;
+            cli(home.path(), port, &["stat"], Some("session lacks Stat")).await?;
+            for source in ["welcome", "./program.wasm"] {
+                let (status, stdout, stderr) = run_cli(home.path(), port, &[source]).await?;
+                ensure!(
+                    !status.success()
+                        && stdout.is_empty()
+                        && stderr.contains("session lacks execution authority"),
+                    "read-only command {source}: {status} stdout={stdout:?} stderr={stderr:?}"
+                );
+            }
+        } else {
+            cli(
+                home.path(),
+                port,
+                &["auth", "check"],
+                Some("authentication denied"),
+            )
+            .await?;
+            cli(home.path(), port, &["stat"], Some("authentication denied")).await?;
+            for source in ["welcome", "./program.wasm"] {
+                let (status, stdout, stderr) = run_cli(home.path(), port, &[source]).await?;
+                ensure!(
+                    !status.success()
+                        && stdout.is_empty()
+                        && stderr.contains("authentication denied"),
+                    "unenrolled command {source}: {status} stdout={stdout:?} stderr={stderr:?}"
+                );
+            }
+        }
+        node.close_stdin();
+        ensure!(node.wait(EXIT_TIMEOUT).await.success(), "{}", node.logs());
+    }
+    Ok(())
 }
 
 #[tokio::test]

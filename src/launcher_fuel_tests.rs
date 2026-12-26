@@ -71,15 +71,9 @@ pub(super) async fn load(
     bytes: &[u8],
 ) -> executor::Client {
     let mut load = runtime.load_request();
-    load.get().set_wasm(bytes);
-    load.send()
-        .promise
-        .await
-        .unwrap()
-        .get()
-        .unwrap()
-        .get_executor()
-        .unwrap()
+    load.get().init_executable().set_bytecode(bytes);
+    let response = load.send().promise.await.unwrap();
+    cell::executable::loaded_bytecode(bytes, response.get().unwrap()).unwrap()
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -277,7 +271,8 @@ async fn strict_native_derivation_releases_intermediate_views() {
             let membrane = authority::membrane_client(guard.receiver.clone(), b"test");
             let image = Rc::new(ExecutorImage {
                 bytecode: Arc::new(wat::parse_str(COMMAND).unwrap()),
-                component: None,
+                component: tokio::sync::OnceCell::from(None),
+                compile_tx: None,
                 runtime_engine: engine,
                 wasm_debug: false,
                 guard,
@@ -366,7 +361,8 @@ async fn measure_spawn_after_one_and_one_hundred_derivations() {
             let root = capnp_rpc::new_client(ExecutorImpl {
                 image: Rc::new(ExecutorImage {
                     bytecode,
-                    component: Some(Arc::new(component)),
+                    component: tokio::sync::OnceCell::from(Some(Arc::new(component))),
+                    compile_tx: None,
                     runtime_engine: engine,
                     guard,
                     wasm_debug: false,

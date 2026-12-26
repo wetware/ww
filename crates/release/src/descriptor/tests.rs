@@ -193,6 +193,18 @@ fn payload(kernel: &[u8], status: &[u8], welcome: Option<&[u8]>) -> BTreeMap<Str
 
 const KERNEL: &[u8] = b"kernel component";
 const STATUS: &[u8] = b"status component";
+const AUTH: &[u8] = b"auth component";
+
+fn inventory_payload(
+    kernel: &[u8],
+    status: &[u8],
+    welcome: Option<&[u8]>,
+    auth: &[u8],
+) -> BTreeMap<String, Vec<u8>> {
+    let mut files = payload(kernel, status, welcome);
+    files.insert(AUTH_PATH.into(), auth.to_vec());
+    files
+}
 
 fn block(codec: u64, bytes: &[u8]) -> Cid {
     Cid::new_v1(
@@ -398,16 +410,23 @@ fn signed_welcome_requires_the_declared_path_digest_and_bytes() {
     d.deployment
         .files
         .insert(1, file("fhs/bin/welcome.wasm", welcome));
+    d.deployment.files.insert(2, file(AUTH_PATH, AUTH));
     let selected = select(&d);
     selected
-        .verify_deployment(&payload(KERNEL, STATUS, Some(welcome)))
+        .verify_deployment(&inventory_payload(KERNEL, STATUS, Some(welcome), AUTH))
         .unwrap();
     assert!(selected
-        .verify_deployment(&payload(KERNEL, STATUS, None))
+        .verify_deployment(&inventory_payload(KERNEL, STATUS, None, AUTH))
         .is_err());
     assert!(selected
-        .verify_deployment(&payload(KERNEL, STATUS, Some(STATUS)))
+        .verify_deployment(&inventory_payload(KERNEL, STATUS, Some(STATUS), AUTH))
         .is_err());
+    let mut missing_auth = d.clone();
+    missing_auth
+        .deployment
+        .files
+        .retain(|artifact| artifact.path != AUTH_PATH);
+    assert!(missing_auth.encode().is_err());
 
     let signed = String::from_utf8(manifest(&d)).unwrap();
     let checksum = format!(
@@ -945,11 +964,12 @@ fn signed_inventory_rejects_ambiguous_names_and_unlisted_links() {
     let fixture = Fixture::new();
     let mut d = descriptor(fixture.name(), 1);
     d.deployment.schema = 2;
+    d.deployment.files.insert(1, file(AUTH_PATH, AUTH));
     let extra = file("fhs/share/guide.txt", b"guide");
     d.deployment.files.push(extra.clone());
     let release = authenticate(&d, &fixture.release_key);
     let selection = release.select(TARGET, COMPATIBILITY_PROFILE).unwrap();
-    let mut bytes = payload(KERNEL, STATUS, None);
+    let mut bytes = inventory_payload(KERNEL, STATUS, None, AUTH);
     assert!(selection.verify_deployment(&bytes).is_err());
     bytes.insert(extra.path.clone(), b"guide".to_vec());
     selection.verify_deployment(&bytes).unwrap();
@@ -967,18 +987,18 @@ fn signed_inventory_rejects_ambiguous_names_and_unlisted_links() {
         "fhs/bin",
     ] {
         let mut bad = d.clone();
-        bad.deployment.files[2].path = path.into();
+        bad.deployment.files[3].path = path.into();
         bad.deployment.files.sort_by(|a, b| a.path.cmp(&b.path));
         assert!(bad.encode().is_err(), "{path}");
     }
-    for index in 0..2 {
+    for index in 0..3 {
         let mut bad = d.clone();
         bad.deployment.files.remove(index);
         assert!(bad.encode().is_err());
     }
     for size in [0, fhs::MAX_FILE_SIZE + 1] {
         let mut bad = d.clone();
-        bad.deployment.files[2].size = size;
+        bad.deployment.files[3].size = size;
         assert!(bad.encode().is_err());
     }
     for names in [vec!["guide.txt"], vec!["guide.txt", "hidden"], vec![]] {

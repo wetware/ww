@@ -38,6 +38,16 @@ use rpc::outbound::{CellEffects, OutboundRegistry};
 static RPC_EOF_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static NEXT_CHILD_CELL_ID: AtomicU64 = AtomicU64::new(1);
 
+#[path = "launcher_content.rs"]
+mod content;
+
+#[cfg(test)]
+#[path = "launcher_content_tests.rs"]
+mod content_tests;
+
+#[path = "launcher_issuance.rs"]
+pub mod issuance;
+
 #[path = "launcher_stderr.rs"]
 mod stderr;
 use stderr::ChildStderr;
@@ -89,6 +99,7 @@ struct ExecutionGrant {
 /// An Executor can spawn instances of one image and derive restricted Executors.
 /// Runtime owns compilation and caching. Executors carry no Runtime capability.
 pub struct RuntimeImpl {
+    content_client: Option<ipfs::HttpClient>,
     grant: ExecutionGrant,
     wasm_debug: bool,
     guard: EpochGuard,
@@ -99,7 +110,7 @@ pub struct RuntimeImpl {
     ///
     /// RefCell is correct because Cap'n Proto server dispatch runs on a
     /// single-threaded LocalSet.
-    executor_cache: RefCell<HashMap<[u8; 32], system_capnp::executor::Client>>,
+    executor_cache: RefCell<HashMap<cid::Cid, system_capnp::executor::Client>>,
     /// Shared Wasmtime engine for this runtime and all executors it creates.
     runtime_engine: cell::engine::RuntimeEngine,
     /// Optional compilation service channel.
@@ -128,11 +139,21 @@ impl RuntimeImpl {
         bytecode: Arc<Vec<u8>>,
         component: Option<Arc<wasmtime::component::Component>>,
     ) -> system_capnp::executor::Client {
-        capnp_rpc::new_client(ExecutorImpl {
+        capnp_rpc::new_client(self.executor(bytecode, tokio::sync::OnceCell::from(component), None))
+    }
+
+    fn executor(
+        &self,
+        bytecode: Arc<Vec<u8>>,
+        component: tokio::sync::OnceCell<Option<Arc<wasmtime::component::Component>>>,
+        compile_tx: Option<mpsc::Sender<CompileRequest>>,
+    ) -> ExecutorImpl {
+        ExecutorImpl {
             grant: self.grant,
             image: capnp::capability::Rc::new(ExecutorImage {
                 bytecode,
                 component,
+                compile_tx,
                 runtime_engine: self.runtime_engine.clone(),
                 wasm_debug: self.wasm_debug,
                 guard: self.guard.clone(),
@@ -141,7 +162,7 @@ impl RuntimeImpl {
                 fuel_observer: self.fuel_observer.clone(),
                 outbound_registry: self.outbound_registry.clone(),
             }),
-        })
+        }
     }
 }
 
@@ -233,6 +254,7 @@ pub fn create_runtime_client_with_outbound_registry(
     pinset_cache: Option<Arc<cache::PinsetCache>>,
     filesystem_resources: Arc<cache::HostResources>,
     outbound_registry: OutboundRegistry,
+    content_client: Option<ipfs::HttpClient>,
 ) -> system_capnp::runtime::Client {
     create_runtime_client_with_options(
         wasm_debug,
@@ -243,6 +265,7 @@ pub fn create_runtime_client_with_outbound_registry(
         filesystem_resources,
         RuntimeClientOptions {
             pinset_cache,
+            content_client,
             outbound_registry,
             ..RuntimeClientOptions::default()
         },
@@ -276,6 +299,7 @@ pub fn create_runtime_client_with_fuel_observer(
 
 #[derive(Default)]
 struct RuntimeClientOptions {
+    content_client: Option<ipfs::HttpClient>,
     grant: ExecutionGrant,
     pinset_cache: Option<Arc<cache::PinsetCache>>,
     fuel_observer: Option<FuelObserver>,
@@ -291,7 +315,28 @@ fn create_runtime_client_with_options(
     filesystem_resources: Arc<cache::HostResources>,
     options: RuntimeClientOptions,
 ) -> system_capnp::runtime::Client {
-    let runtime = RuntimeImpl {
+    capnp_rpc::new_client(runtime_with_options(
+        wasm_debug,
+        guard,
+        runtime_engine,
+        compile_tx,
+        cache_policy,
+        filesystem_resources,
+        options,
+    ))
+}
+
+fn runtime_with_options(
+    wasm_debug: bool,
+    guard: EpochGuard,
+    runtime_engine: cell::engine::RuntimeEngine,
+    compile_tx: Option<mpsc::Sender<CompileRequest>>,
+    cache_policy: CachePolicy,
+    filesystem_resources: Arc<cache::HostResources>,
+    options: RuntimeClientOptions,
+) -> RuntimeImpl {
+    RuntimeImpl {
+        content_client: options.content_client,
         grant: options.grant,
         wasm_debug,
         guard,
@@ -303,79 +348,69 @@ fn create_runtime_client_with_options(
         fuel_observer: options.fuel_observer,
         filesystem_resources,
         outbound_registry: options.outbound_registry,
-    };
-    capnp_rpc::new_client(runtime)
+    }
 }
 
 fn read_text_list(list: capnp::text_list::Reader<'_>) -> capnp::Result<Vec<String>> {
     list.iter().map(|text| Ok(text?.to_string()?)).collect()
 }
 
-fn read_data_result(data: capnp::Result<capnp::data::Reader<'_>>) -> Vec<u8> {
-    match data {
-        Ok(reader) => reader.to_vec(),
-        Err(_) => Vec::new(),
+// Keep retirement serialized with each synchronous publication. Never
+// hold this borrow across an await or another check of the same watch.
+fn current_epoch(
+    guard: &EpochGuard,
+) -> capnp::Result<tokio::sync::watch::Ref<'_, authority::Epoch>> {
+    let epoch = guard.receiver.borrow();
+    if epoch.seq != guard.issued_seq {
+        return Err(authority::stale_epoch_error("execution epoch expired"));
     }
+    Ok(epoch)
 }
 
-#[allow(refining_impl_trait)]
-impl system_capnp::runtime::Server for RuntimeImpl {
-    fn load(
-        self: capnp::capability::Rc<Self>,
-        params: system_capnp::runtime::LoadParams,
-        mut results: system_capnp::runtime::LoadResults,
-    ) -> Promise<(), capnp::Error> {
-        pry!(self.check_epoch());
-        let wasm = read_data_result(pry!(params.get()).get_wasm());
-
-        if wasm.len() > cell::sched::MAX_COMPONENT_BYTES {
-            return Promise::err(capnp::Error::failed(format!(
-                "WASM binary too large ({} bytes, max {})",
-                wasm.len(),
-                cell::sched::MAX_COMPONENT_BYTES
-            )));
+impl RuntimeImpl {
+    // Only the compilation service crosses grant boundaries. A cached
+    // Executor always retains this Runtime's owner, limits and epoch.
+    async fn load_bytes(
+        &self,
+        bytes: Vec<u8>,
+    ) -> capnp::Result<(cid::Cid, system_capnp::executor::Client)> {
+        self.check_epoch()?;
+        let key = cell::routing_key::derive(&bytes);
+        if matches!(self.cache_policy, CachePolicy::Shared) {
+            if let Some(client) = self.executor_cache.borrow().get(&key).cloned() {
+                tracing::debug!(?key, "runtime.load: executor cache hit (shared)");
+                return Ok((key, client));
+            }
         }
 
-        let key = *blake3::hash(&wasm).as_bytes();
-        let bytecode = Arc::new(wasm);
-        let compile_tx = self.compile_tx.clone();
+        let bytecode = Arc::new(bytes);
         let engine = self.runtime_engine.engine();
-        let server = self.clone();
-
-        Promise::from_future(async move {
-            let executor = match server.cache_policy {
-                CachePolicy::Shared => {
-                    let cached = server.executor_cache.borrow().get(&key).cloned();
-                    if let Some(client) = cached {
-                        tracing::debug!(?key, "runtime.load: executor cache hit (shared)");
-                        client
-                    } else {
-                        tracing::debug!(?key, "runtime.load: executor cache miss, creating");
-                        let component = compile_with_service(
-                            compile_tx.clone(),
-                            engine.clone(),
-                            bytecode.clone(),
-                        )
-                        .await?;
-                        let client = server.make_executor(bytecode.clone(), component);
-                        server
-                            .executor_cache
-                            .borrow_mut()
-                            .insert(key, client.clone());
-                        client
-                    }
-                }
-                CachePolicy::Isolated => {
-                    tracing::debug!(?key, "runtime.load: creating isolated executor");
-                    let component =
-                        compile_with_service(compile_tx, engine, bytecode.clone()).await?;
-                    server.make_executor(bytecode, component)
-                }
-            };
-
-            results.get().set_executor(executor);
-            Ok(())
-        })
+        let component = if self.compile_tx.is_some() {
+            compile_with_service(self.compile_tx.clone(), engine, bytecode.clone()).await?
+        } else {
+            // Standalone embedders without a compilation service must also
+            // reject invalid components before publishing a loaded result.
+            let bytes = bytecode.clone();
+            let compiled = tokio::task::spawn_blocking(move || {
+                cell::engine::compile_component(&engine, &bytes)
+            })
+            .await
+            .map_err(|err| capnp::Error::failed(err.to_string()))?
+            .map_err(|err| capnp::Error::failed(err.to_string()))?;
+            Some(Arc::new(compiled))
+        };
+        let _current = current_epoch(&self.guard)?;
+        // Another load on this grant may have published while we awaited compilation.
+        let client = match self.cache_policy {
+            CachePolicy::Shared => self
+                .executor_cache
+                .borrow_mut()
+                .entry(key)
+                .or_insert_with(|| self.make_executor(bytecode, component))
+                .clone(),
+            CachePolicy::Isolated => self.make_executor(bytecode, component),
+        };
+        Ok((key, client))
     }
 }
 
@@ -399,7 +434,10 @@ pub struct ExecutorImpl {
 /// Resources and issuance epoch shared by every native view of this image.
 struct ExecutorImage {
     bytecode: Arc<Vec<u8>>,
-    component: Option<Arc<wasmtime::component::Component>>,
+    // Runtime.load supplies a ready result. An offered image starts empty
+    // and shares the first successful compilation across all derived views.
+    component: tokio::sync::OnceCell<Option<Arc<wasmtime::component::Component>>>,
+    compile_tx: Option<mpsc::Sender<CompileRequest>>,
     runtime_engine: cell::engine::RuntimeEngine,
     wasm_debug: bool,
     guard: EpochGuard,
@@ -710,6 +748,23 @@ impl system_capnp::executor::Server for ExecutorImpl {
         span.follows_from(tracing::Span::current());
         let child_span = span.clone();
         let future = async move {
+            let component = image
+                .component
+                .get_or_try_init(|| async {
+                    // A concurrent spawn may have waited for a failed or
+                    // cancelled initializer across an epoch change.
+                    image.guard.check()?;
+                    let compiled = compile_with_service(
+                        image.compile_tx.clone(),
+                        image.runtime_engine.engine(),
+                        image.bytecode.clone(),
+                    )
+                    .await?;
+                    image.guard.check()?;
+                    Ok::<_, capnp::Error>(compiled)
+                })
+                .await?;
+            image.guard.check()?;
             let effects = image.outbound_registry.register()?;
             let cell_resources = cache::CellResources::new(
                 image.filesystem_resources.clone(),
@@ -727,7 +782,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
             // All cells get data_streams + membrane RPC.
             // stdin/stdout semantics vary by cell type (wire protocol, CGI,
             // or shutdown signal), but the WIT membrane channel is universal.
-            let program = match &image.component {
+            let program = match component {
                 Some(component) => Program::Precompiled(component.clone()),
                 None => Program::Bytes((*image.bytecode).clone()),
             };
@@ -843,7 +898,9 @@ impl system_capnp::executor::Server for ExecutorImpl {
             #[cfg(test)]
             let observation = ownership_tests::observe(&mut lifecycle, &image, observed_cleanup);
             let instance_id = lifecycle.effects.instance_id();
+            let admission = current_epoch(&image.guard)?;
             let lifecycle_task = tokio::task::spawn_local(lifecycle.run().instrument(child_span));
+            drop(admission);
             let handoff = SpawnHandoffGuard::new(lifecycle_task.abort_handle(), terminate);
 
             // Make the post-instantiation cancellation boundary explicit. If
@@ -867,6 +924,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
 
             // Expose the parent-held process authority only after the entire
             // owned child lifecycle exists.
+            let _current = current_epoch(&image.guard)?;
             let process_client: system_capnp::process::Client = capnp_rpc::new_client(process_impl);
             results.get().set_process(process_client);
             results
@@ -907,17 +965,11 @@ impl system_capnp::executor::Server for ExecutorImpl {
     ) -> Promise<(), capnp::Error> {
         pry!(self.image.guard.check());
         let params = pry!(params.get());
-        let lifetime = pry!(read_limit(pry!(params.get_lifetime())));
-        let per_epoch = pry!(read_limit(pry!(params.get_per_epoch())));
-        let per_epoch = pry!(per_epoch
-            .map(|n| NonZeroU64::new(n).ok_or_else(|| {
-                capnp::Error::failed("executor.withLimits: perEpoch must be positive".into())
-            }))
-            .transpose());
-        let limits = self.grant.limits.intersect(FuelLimits {
-            lifetime,
-            per_epoch,
-        });
+        let requested = pry!(read_limits(
+            pry!(params.get_lifetime()),
+            pry!(params.get_per_epoch())
+        ));
+        let limits = self.grant.limits.intersect(requested);
         results.get().set_executor(capnp_rpc::new_client(Self {
             image: self.image.clone(),
             grant: ExecutionGrant {
@@ -927,6 +979,22 @@ impl system_capnp::executor::Server for ExecutorImpl {
         }));
         Promise::ok(())
     }
+}
+
+fn read_limits(
+    lifetime: system_capnp::fuel_limit::Reader<'_>,
+    per_epoch: system_capnp::fuel_limit::Reader<'_>,
+) -> capnp::Result<FuelLimits> {
+    Ok(FuelLimits {
+        lifetime: read_limit(lifetime)?,
+        per_epoch: read_limit(per_epoch)?
+            .map(|n| {
+                NonZeroU64::new(n).ok_or_else(|| {
+                    capnp::Error::failed("executor.withLimits: perEpoch must be positive".into())
+                })
+            })
+            .transpose()?,
+    })
 }
 
 fn read_limit(limit: system_capnp::fuel_limit::Reader<'_>) -> capnp::Result<Option<u64>> {
@@ -3132,7 +3200,8 @@ mod tests {
                 );
 
                 let mut load = runtime.load_request();
-                load.get().set_wasm(b"wetware");
+                let bytes = wat::parse_str("(component)").unwrap();
+                load.get().init_executable().set_bytecode(&bytes);
                 let executor = load
                     .send()
                     .promise
@@ -3150,7 +3219,7 @@ mod tests {
                     .expect("fresh Executor must answer");
                 assert_eq!(
                     response.get().unwrap().get_cid().unwrap().to_str().unwrap(),
-                    "bafkr4id4izs4xqbbbmlhwbc7gu5bl3ogbclvqyepzdqfxgjpyoovqmqtnm",
+                    cell::routing_key::derive(&bytes).to_string(),
                     "Executor must return the canonical bytecode CID",
                 );
 
@@ -3161,7 +3230,10 @@ mod tests {
                 });
 
                 let mut stale_load = runtime.load_request();
-                stale_load.get().set_wasm(b"new bytes");
+                stale_load
+                    .get()
+                    .init_executable()
+                    .set_bytecode(b"new bytes");
                 assert!(
                     stale_load.send().promise.await.is_err(),
                     "Runtime must reject calls after its epoch advances"
@@ -3216,7 +3288,9 @@ mod tests {
                         command.to_owned()
                     };
                     let mut load = runtime.load_request();
-                    load.get().set_wasm(&wat::parse_str(wat).unwrap());
+                    load.get()
+                        .init_executable()
+                        .set_bytecode(&wat::parse_str(wat).unwrap());
                     let executor = load
                         .send()
                         .promise
@@ -3274,9 +3348,10 @@ mod tests {
                     CachePolicy::Isolated,
                     test_filesystem_host(),
                 );
-                for bytes in [b"first".as_slice(), b"second".as_slice()] {
+                for _ in 0..2 {
+                    let bytes = &wat::parse_str("(component)").unwrap();
                     let mut load = runtime.load_request();
-                    load.get().set_wasm(bytes);
+                    load.get().init_executable().set_bytecode(bytes);
                     load.send()
                         .promise
                         .await

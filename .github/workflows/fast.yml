@@ -1,8 +1,6 @@
 name: Fast CI
 
 on:
-  push:
-    branches: [ "master", "staging" ]
   pull_request:
     branches: [ "master", "staging" ]
   workflow_call:
@@ -10,12 +8,11 @@ on:
 permissions:
   contents: read
 
-# Serialize master Pages updates with full runs. Each called workflow uses
-# a different group from its caller.
+# Only direct Fast CI pull requests share a group. Reusable calls inherit the
+# caller's GitHub context and use a separate group for each run.
 concurrency:
-  group: ${{ github.event_name == 'push' && format('ww-release-{0}', github.ref) || format('ww-fast-{0}', github.run_id) }}
-  cancel-in-progress: false
-  queue: max
+  group: ${{ github.event_name == 'pull_request' && github.workflow == 'Fast CI' && format('ww-fast-pr-{0}', github.event.pull_request.number) || format('ww-fast-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.workflow == 'Fast CI' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -102,6 +99,7 @@ jobs:
         cargo fmt --manifest-path tests/fixtures/gate2b-root/Cargo.toml -- --check
         cargo fmt --manifest-path tests/fixtures/topic/Cargo.toml -- --check
         cargo fmt --manifest-path tests/fixtures/topic/host/Cargo.toml -- --check
+        cargo fmt --manifest-path tests/fixtures/tidepool/http/Cargo.toml -- --check
 
     - name: Install Csh and Tcsh for startup-file regression tests
       run: |
@@ -120,6 +118,7 @@ jobs:
         bash tests/test_release_workflow.sh
         bash tests/test_install_capnp.sh
         python3 tests/test_fast_selection.py
+        python3 tests/test_p3_cid_preflight.py
         python3 tests/test_install_path.py
         python3 tests/test_release_auth.py
         python3 tests/test_producer_artifacts.py
@@ -152,7 +151,6 @@ jobs:
 
   fuzz-corpus:
     name: Fuzz corpus regressions
-    needs: lockfiles
     runs-on: ubuntu-latest
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-08-30
@@ -168,14 +166,20 @@ jobs:
       with:
         key: fuzz-corpus
         workspaces: fuzz -> target
+        save-if: ${{ github.event_name != 'pull_request' }}
+
+    # cargo-fuzz 0.13.2 cannot forward --locked. Verify this lane's fuzz
+    # workspace lockfile before any fuzz build; the lockfiles job still
+    # sweeps every lockfile for the Test gate; see
+    # doc/dependencies/lockfiles.md.
+    - name: Check fuzz workspace lockfile
+      run: cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null
 
     - name: Install cargo-fuzz
       run: cargo install cargo-fuzz --version 0.13.2 --locked
 
     - uses: ./.github/actions/setup-capnp
 
-    # cargo-fuzz 0.13.2 cannot forward --locked. The lockfiles job checks the
-    # separate fuzz workspace before this lane; see doc/dependencies/lockfiles.md.
     - name: Build fuzz targets
       run: |
         cargo fuzz build fuzz_kubo_ls_response
@@ -214,7 +218,6 @@ jobs:
 
   clippy:
     name: Clippy
-    needs: lockfiles
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -229,6 +232,8 @@ jobs:
     - uses: ./.github/actions/setup-capnp
 
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        save-if: ${{ github.event_name != 'pull_request' }}
 
     - name: cargo clippy (host workspace)
       run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -258,7 +263,6 @@ jobs:
   test-stdlib:
     name: Test standalone standard library
     # Native unit tests do not consume the host build or WASM artifacts.
-    needs: lockfiles
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -277,6 +281,14 @@ jobs:
           crates/wagi-guest -> target
           std/kernel -> target
           std/status -> target
+        save-if: ${{ github.event_name != 'pull_request' }}
+
+    # The cache retains system as a dependency of these standalone workspaces.
+    # A restored build-script timestamp can be newer than the checked-out schema.
+    - name: Invalidate restored system bindings
+      run: |
+        cargo clean --locked -p system --manifest-path std/kernel/Cargo.toml
+        cargo clean --locked -p system --manifest-path std/status/Cargo.toml
 
     - name: Run standalone standard-library tests
       run: |
@@ -286,7 +298,6 @@ jobs:
 
   fast-rust:
     name: Fast Rust tests
-    needs: lockfiles
     runs-on: ubuntu-latest
     env:
       CARGO_BUILD_JOBS: "2"
@@ -307,6 +318,7 @@ jobs:
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         key: fast-rust
+        save-if: ${{ github.event_name != 'pull_request' }}
 
     - name: Run fixture-independent Rust tests
       run: bash scripts/test_fast_rust.sh
@@ -335,6 +347,14 @@ jobs:
       if: github.event_name != 'workflow_dispatch'
       with:
         key: fast-p3
+        save-if: ${{ github.event_name != 'pull_request' }}
+
+    # Root build.rs watches optional CID inputs in the native Cargo target.
+    # Missing inputs rerun build.rs and rebuild native executables on each
+    # invocation. P3_TARGET_DIR is the separate Wasm component output.
+    - name: Initialize optional native CID inputs
+      if: github.event_name != 'workflow_dispatch'
+      run: bash scripts/ensure_p3_cid_inputs.sh
 
     - name: Run native P3 fixture
       if: github.event_name != 'workflow_dispatch'
@@ -343,6 +363,41 @@ jobs:
     - name: Run guest RPC session cancellation
       if: github.event_name != 'workflow_dispatch'
       run: make test-guest-session-cancel
+
+    - name: Test Runtime wire contract and pipelined execution
+      if: github.event_name != 'workflow_dispatch'
+      shell: bash
+      run: |
+        set -euo pipefail
+        log="$RUNNER_TEMP/runtime-abi.log"
+        cargo test --locked -p ww --lib -- launcher::compat_tests::runtime:: \
+          launcher::content_tests:: launcher::ownership_tests::content:: \
+          --test-threads=2 --format pretty --color never | tee "$log"
+        cargo test --locked -p cell --lib image::selection::tests::executable_ -- \
+          --test-threads=2 --format pretty --color never | tee -a "$log"
+        for case_name in \
+          guest_pipelines_spawn_for_all_inputs \
+          only_verified_absence_is_missing \
+          standalone_runtime_rejects_bad_bytecode_and_unprovisioned_retrieval \
+          native_and_guest_agree_on_runtime_id \
+          method_guards_follow_executors \
+          rejects_malformed_inputs_before_retrieval \
+          rejects_inconsistent_or_uninitialized_outcomes
+        do
+          grep -Fxq "test launcher::compat_tests::runtime::$case_name ... ok" "$log"
+        done
+        for case_name in \
+          launcher::content_tests::verified_content_preserves_identity_and_pipeline_outcomes \
+          launcher::ownership_tests::content::concurrent_loads_share_code_but_keep_owner_and_fuel \
+          launcher::ownership_tests::content::overlapping_cold_loads_publish_one_executor_per_shared_grant \
+          launcher::ownership_tests::content::retirement_cancels_compilation_wait_and_breaks_pipeline \
+          launcher::ownership_tests::content::cancellation_and_retirement_release_retrieval_permits \
+          image::selection::tests::executable_directory_and_absence_require_verified_edges \
+          image::selection::tests::executable_raw_supports_exact_component_limit_and_canonical_identity \
+          image::selection::tests::executable_assembles_only_verified_chunks_under_component_limit
+        do
+          grep -Fxq "test $case_name ... ok" "$log"
+        done
 
     - name: Test recursive attenuation through real Wasm
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
@@ -358,17 +413,36 @@ jobs:
           --exact "$case_name" --format pretty --color never | tee "$log"
         grep -Fxq "test $case_name ... ok" "$log"
 
-    - name: Test experimental Topic bindings and ordinary Cells
+    - name: Test interface generations, scoped TCP and ordinary dialing
+      if: github.event_name != 'workflow_dispatch'
+      shell: bash
+      run: |
+        set -euo pipefail
+        log="$RUNNER_TEMP/scoped-tcp.log"
+        cargo test --locked -p ww --lib -- host::interfaces:: host::scoped_tcp:: \
+          --test-threads=2 --format pretty --color never | tee "$log"
+        grep -Fxq 'test host::interfaces::tests::loss_and_overflow_discard_continuity_even_for_equal_snapshots ... ok' "$log"
+        grep -Fxq 'test host::scoped_tcp::tests::scoped_failure_does_not_drain_an_ordinary_stream_to_the_same_peer ... ok' "$log"
+
+    - name: Test production and experimental Topic bindings and ordinary Cells
       if: github.event_name != 'workflow_dispatch'
       shell: bash
       env:
         CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        # Ephemeral per-runner cache for compiled Topic probe components.
+        WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm-topic
       run: |
         set -euo pipefail
         log="$RUNNER_TEMP/topic.log"
-        cargo test --locked --manifest-path tests/fixtures/topic/Cargo.toml --lib -- --format pretty --color never | tee "$log"
+        cargo test --locked -p ww --lib host::multicast:: -- --format pretty --color never | tee "$log"
+        cargo test --locked --manifest-path tests/fixtures/topic/Cargo.toml --lib -- --format pretty --color never | tee -a "$log"
         make -f Makefile -f tests/fixtures/topic/probe.mk topic-fanout | tee -a "$log"
+        # Select only unprivileged loopback. The veth driver is manual.
+        TOPIC_WASM="$P3_TARGET_DIR/wasm32-wasip3/release/topic_probe.wasm" \
+          cargo test --locked --manifest-path tests/fixtures/topic/host/Cargo.toml --test fanout -- \
+          --ignored --exact datagram::tests::multicast::loopback --format pretty --color never | tee -a "$log"
         for case_name in \
+          host::multicast::tests::ingress_requires_the_selected_link_group_and_unicast_source \
           tests::inherited_dispatch_and_streaming_callbacks \
           tests::method_capture_uses_declaring_interface \
           ordinary_cells_fan_out_then_cancel_one_subscriber \
@@ -376,7 +450,24 @@ jobs:
           confinement::same_name_topics_and_sibling_grants_revoke_independently \
           pressure::admission_boundaries \
           pressure::bounded_fanout \
-          pressure::lifecycle::lifecycle
+          pressure::lifecycle::lifecycle \
+          production::fanout_and_overload \
+          production::grants_and_recursive_attenuation \
+          production::lifecycle_and_capacity_recovery \
+          datagram::tests::interfaces::revisions_cancellation_and_terminal_wakeups \
+          datagram::tests::interfaces::one_discovery_cell_tracks_replacements_through_pid0 \
+          datagram::tests::interfaces::observed::observer_recovery_keeps_one_cell_and_joins_owners \
+          datagram::tests::interfaces::custom_pid0_filters_the_same_view \
+          datagram::tests::interfaces::listeners_and_connectivity_through_pid0 \
+          datagram::tests::candidate_submission_distinguishes_tcp_and_quic_v1 \
+          datagram::tests::independent_grants_and_source_metadata \
+          datagram::tests::bounded_fanout_and_independent_revocation \
+          datagram::tests::sink_grant_selects_the_generation_independently_of_reception \
+          datagram::tests::same_name_generation_reuse_and_epoch_retirement \
+          datagram::tests::address_eligibility_and_aggregate_limits \
+          datagram::tests::fanout_shares_recording_capacity \
+          datagram::tests::socket_task_cannot_extend_grants_after_owner_drop \
+          datagram::tests::multicast::loopback
         do
           grep -Fxq "test $case_name ... ok" "$log"
         done
@@ -384,9 +475,39 @@ jobs:
     - uses: ./.github/actions/setup-kubo
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
 
-    - name: Test personal owner admission through stock PID0
+    - name: Test Runtime against isolated Kubo peers
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
-      run: python3 tests/test_owner_policy.py
+      env:
+        WW_TEST_REQUIRE_KUBO: "1"
+      shell: bash
+      run: |
+        set -euo pipefail
+        case_name=launcher::content_tests::kubo_peer_cold_warm_and_unavailable
+        log="$RUNNER_TEMP/runtime-kubo.log"
+        cargo test --locked -p ww --lib -- --ignored --exact "$case_name" \
+          --format pretty --color never | tee "$log"
+        grep -Fxq "test $case_name ... ok" "$log"
+
+    - name: Test owner admission and native CLI grants through stock PID0
+      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      env:
+        # Reuse compiled components across Hosts with separate homes.
+        WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm
+      run: |
+        python3 tests/test_owner_policy.py
+        cargo test --locked -p ww --bin ww auth_cmd::tests::
+        cargo test --locked -p ww --bin ww run_cmd::
+
+    - name: Test Composer whiteout admission and retention
+      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      env:
+        WW_TEST_REQUIRE_KUBO: "1"
+      run: |
+        cargo test --locked -p cell --lib whiteout
+        cargo test --locked -p cell --test composer_kubo whiteout
+        cargo test --locked -p ww --lib deployment::tests::
+        WW_CWASM_DIR="${{ runner.temp }}/ww-cwasm-composer" \
+          cargo test --locked -p ww --test image_check
 
     - name: Test guest CID reads and cache retention with isolated Kubo
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
@@ -431,6 +552,19 @@ jobs:
         cargo test --locked -p ww --test child_authority_confinement -- \
           --exact "$case_name" --format pretty --color never | tee "$RUNNER_TEMP/http-stream.log"
         grep -Fxq "test $case_name ... ok" "$RUNNER_TEMP/http-stream.log"
+
+  # Advisory native aggregate. Direct PR runs only, so it cannot add a release
+  # failure mode; Test remains the required gate.
+  fast:
+    name: Fast
+    needs: [lockfiles, fmt, clippy, solidity, test-architecture-map, fuzz-corpus, test-stdlib, fast-rust]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+    - name: Require all native fast checks
+      env:
+        RESULTS: ${{ toJSON(needs) }}
+      run: jq -e 'length == 8 and all(.[]; .result == "success")' <<< "$RESULTS"
 
   test:
     name: Test

@@ -19,15 +19,18 @@ DEFERRED_TARGETS = {
     "cell": {"lib:cell", "test:composer_kubo"},
     # Native chess tests link the Host. Full also checks the proof transcript.
     "chess": {"cdylib,rlib:chess", "test:authority_proof"},
-    # All of these link the Host. Full supplies fixtures, Kubo and the FHS;
-    # libtest leaves the explicitly ignored measurement probes opt-in.
+    # The dictionary integration test loads the P3 example built by `make examples`.
+    "dictionary": {"cdylib,rlib:dictionary", "test:untrusted_dictionary"},
+    # All of these link the Host. Fast P3 also runs the scoped TCP loopback
+    # tests from lib:ww. Full supplies fixtures, Kubo and the FHS. Measurement
+    # probes and the Linux veth qualification require explicit invocation.
     "ww": {
         "lib:ww", "bin:ww",
         *("test:" + name for name in """
             canonical_package child_authority_confinement cli_daemon_integration
             cli_image_contract cli_image_update cli_lifecycle_contract cli_run
             discovery_integration executor_liveness executor_overhead finite_wagi_output
-            fuel_overhead gate2b_cell_sessions image_check installation_mutation
+            fuel_overhead gate2b_cell_sessions image_check inbound_admission installation_mutation
             ipfs_integration ipns_kubo_interop kad_integration kernel_preparation
             lifecycle_observed lifecycle_overhead lifecycle_service logging_contract
             logging_output logging_volume metrics_http observability_incident pid0_e2e policy_cell remote_executor
@@ -43,6 +46,7 @@ DEFERRED_TARGETS = {
 NATIVE = "p3::tests::p3_"
 SESSION = "p3::session_tests::p3_guest_session_"
 TOPIC = "topic-fanout"  # Standalone native and P3 tests, outside the cell library.
+POLICY = "stock-policy"  # Fast CI runs the policy probes via tests/test_owner_policy.py.
 FIXTURE_TIERS = {
     "native-p3": NATIVE,
     "guest-session-cancel/parent": SESSION,
@@ -52,7 +56,8 @@ FIXTURE_TIERS = {
     "routing-key-probe": "full",
     "stream-lifecycle-probe": "full",
     "remote-executor": "manual",
-    "policy-cell": "manual",
+    "tidepool/http": "manual",
+    "policy-cell": POLICY,
     "topic": TOPIC,
     "topic/host": TOPIC,
 }
@@ -103,7 +108,7 @@ def check_targets(metadata, fast_packages):
 
 
 def check_fixtures(paths):
-    check_members("fixture tiers", set(FIXTURE_TIERS.values()), P3_CASES.keys() | {"full", "manual", TOPIC})
+    check_members("fixture tiers", set(FIXTURE_TIERS.values()), P3_CASES.keys() | {"full", "manual", TOPIC, POLICY})
     expected = {f"tests/fixtures/{fixture}/Cargo.toml" for fixture in FIXTURE_TIERS}
     check_members("standalone fixture manifests", set(paths), expected)
 

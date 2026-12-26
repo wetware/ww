@@ -1,7 +1,7 @@
 //! Composer v1 interoperability against isolated Kubo 0.33.0 repositories.
 //! Run with WW_TEST_REQUIRE_KUBO=1 and the pinned `ipfs` binary on PATH.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -537,6 +537,10 @@ impl Kubo {
     }
 
     fn start_mode(networked: bool) -> Option<Self> {
+        Self::start_repo(networked, false)
+    }
+
+    fn start_repo(networked: bool, empty: bool) -> Option<Self> {
         if std::env::var_os("WW_TEST_REQUIRE_KUBO").is_none() {
             eprintln!("skipping composer interoperability; set WW_TEST_REQUIRE_KUBO=1");
             return None;
@@ -551,7 +555,11 @@ impl Kubo {
         let repo = tempfile::tempdir().unwrap();
         let run =
             |args: &[&str]| Self::checked(Self::command(repo.path()).args(args).output().unwrap());
-        run(&["init", "--profile=test"]);
+        let mut init = vec!["init", "--profile=test"];
+        if empty {
+            init.push("--empty-repo");
+        }
+        run(&init);
         run(&["config", "Addresses.API", "/ip4/127.0.0.1/tcp/0"]);
         run(&["config", "Addresses.Gateway", "/ip4/127.0.0.1/tcp/0"]);
         run(&[
@@ -802,6 +810,64 @@ async fn verified_kernel_selection_reads_explicit_roots_and_metadata_chunks_afte
         assert_eq!(selected.effective_root(), root);
         assert_eq!(selected.source_file(), source.parse::<Cid>().unwrap());
         assert_eq!(selected.bytes().as_ref(), bytes);
+    }
+}
+
+#[tokio::test]
+async fn bin_directory_follows_the_effective_overlay_and_whiteouts() {
+    use cell::image::{dag_merge_whiteout_layers, encode_whiteout_layer, select_kernel_file};
+
+    let Some(kubo) = Kubo::start() else { return };
+    let base = kubo.add(&[
+        ("boot/kernel.wasm", "kernel"),
+        ("boot/auth.wasm", "policy"),
+        ("bin/keep.wasm", "keep"),
+        ("bin/tool.wasm", "old"),
+    ]);
+    let replacement = kubo.add_file(b"new", "1", "true");
+    let overlay = freeze(&kubo, &replacement, "/bin/tool.wasm").await;
+    let effective = compose_frozen(&kubo, Some(&base), &[overlay])
+        .await
+        .unwrap();
+    let expected = kubo.add(&[("keep.wasm", "keep"), ("tool.wasm", "new")]);
+    let remaining = kubo.add(&[("keep.wasm", "keep")]);
+    let original = kubo.cid_at(&base, "bin");
+    assert_ne!(original, expected);
+
+    let (_tx, mut cancel) = tokio::sync::watch::channel(false);
+    let client = kubo.client();
+    let root = effective.parse::<Cid>().unwrap();
+    let mut cases = vec![
+        (base.parse().unwrap(), Some(original)),
+        (root, Some(expected)),
+    ];
+    for (path, directory) in [("/bin/tool.wasm", Some(remaining)), ("/bin", None)] {
+        let (descriptor, bytes) = encode_whiteout_layer(None, &[path]).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        assert_eq!(
+            kubo.cli(&[
+                "block",
+                "put",
+                "--cid-codec=dag-cbor",
+                file.path().to_str().unwrap()
+            ]),
+            descriptor.to_string()
+        );
+        let masked = dag_merge_whiteout_layers(&[root, descriptor], &client, &mut cancel)
+            .await
+            .unwrap();
+        cases.push((masked, directory));
+    }
+    for (root, expected) in cases {
+        let selected = select_kernel_file(root, &client, &mut cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            selected.bin_directory(),
+            expected.map(|value| value.parse::<Cid>().unwrap())
+        );
+        assert!(selected.auth_required());
     }
 }
 
@@ -1651,7 +1717,7 @@ async fn immutable_mount_resolution_fetches_remote_roots_and_subpaths_before_ack
         )
         .await
         .unwrap();
-        assert_eq!(frozen.mounts[0].source().cid().to_string(), expected);
+        assert_eq!(frozen.mounts[0].cid().to_string(), expected);
         assert!(frozen.retained_roots.contains(&root.parse().unwrap()));
         assert!(frozen.retained_roots.contains(&expected.parse().unwrap()));
         selected.push((root, expected, suffix, bytes));
@@ -1823,4 +1889,170 @@ async fn command_resource_selects_immediate_directory_entry() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("inspect UnixFS source"));
+}
+
+#[tokio::test]
+async fn whiteout_export_import_contains_only_the_effective_unixfs_closure() {
+    use cell::image::{dag_merge_whiteout_layers, encode_whiteout_layer};
+    use sha2::{Digest, Sha256};
+
+    let Some(sender) = Kubo::start() else {
+        return;
+    };
+    let receiver = Kubo::start_repo(false, true).unwrap();
+    // Kubo creates an empty UnixFS directory for its MFS root at startup.
+    // Remove that fixture block so the receiver has no pre-existing blocks.
+    let initial = receiver.cli(&["refs", "local"]);
+    for cid in initial.lines() {
+        let block = receiver.bytes(&["block", "get", cid]);
+        assert_eq!(
+            block,
+            [0x0a, 0x02, 0x08, 0x01],
+            "unexpected initialization block"
+        );
+        receiver.cli(&["block", "rm", cid]);
+    }
+    assert!(receiver.cli(&["refs", "local"]).is_empty());
+
+    let shared = "s".repeat(262_144);
+    let chunked = format!("{shared}exclusive chunk");
+    let retained = format!("{shared}retained chunk");
+    let base = sender.add(&[
+        ("old", "exclusive file"),
+        ("service/chunked", &chunked),
+        ("keep/shared", &shared),
+        ("keep/chunked", &retained),
+    ]);
+    let payload = sender.add(&[("service/new", "recreated service")]);
+    let payload_cid: Cid = payload.parse().unwrap();
+    let (manifest, manifest_bytes) =
+        encode_whiteout_layer(Some(payload_cid), &["/service", "/old"]).unwrap();
+    let descriptor_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(descriptor_file.path(), manifest_bytes).unwrap();
+    assert_eq!(
+        sender.cli(&[
+            "block",
+            "put",
+            "--cid-codec=dag-cbor",
+            descriptor_file.path().to_str().unwrap(),
+        ]),
+        manifest.to_string()
+    );
+    sender.cli(&["pin", "add", &manifest.to_string()]);
+    let (_cancel_tx, mut cancel) = tokio::sync::watch::channel(false);
+    let effective = dag_merge_whiteout_layers(
+        &[base.parse().unwrap(), manifest],
+        &sender.client(),
+        &mut cancel,
+    )
+    .await
+    .unwrap();
+    let root = effective.to_string();
+
+    let shared_cid: Cid = sender.cid_at(&base, "keep/shared").parse().unwrap();
+    let chunked_cid = sender.cid_at(&base, "service/chunked");
+    let chunks = sender.node(&chunked_cid).links;
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0].cid, shared_cid);
+    let excluded: Vec<Cid> = [
+        base.clone(),
+        sender.cid_at(&base, "old"),
+        sender.cid_at(&base, "service"),
+        chunked_cid,
+        payload,
+    ]
+    .iter()
+    .map(|cid| cid.parse().unwrap())
+    .chain([manifest, chunks[1].cid])
+    .collect();
+    // Historical blocks must be available to the exporter as positive controls.
+    for cid in &excluded {
+        sender.bytes(&["block", "get", &cid.to_string()]);
+    }
+
+    let export = sender.bytes(&["dag", "export", "--progress=false", &root]);
+    let mut car = ipfs::car::Reader::new(
+        export.as_slice(),
+        ipfs::car::Limits {
+            max_header_bytes: 1024,
+            max_block_bytes: 1 << 20,
+            max_blocks: 100,
+            max_total_bytes: 1 << 20,
+        },
+    )
+    .unwrap();
+    assert_eq!(car.root(), effective);
+    let mut blocks = BTreeMap::new();
+    while let Some((cid, bytes)) = car.next_block().unwrap() {
+        assert_eq!(cid.hash().digest(), Sha256::digest(&bytes).as_slice());
+        assert!(blocks.insert(cid, bytes).is_none());
+    }
+    let mut reachable = HashSet::new();
+    let mut pending = vec![effective];
+    while let Some(cid) = pending.pop() {
+        if !reachable.insert(cid) {
+            continue;
+        }
+        let block = blocks.get(&cid).expect("missing reachable block");
+        match cid.codec() {
+            0x55 => {}
+            0x70 => pending.extend(
+                ipld_dagpb::PbNode::from_bytes(bytes::Bytes::copy_from_slice(block))
+                    .unwrap()
+                    .links
+                    .into_iter()
+                    .map(|link| link.cid),
+            ),
+            codec => panic!("unexpected codec {codec} in standalone image"),
+        }
+    }
+    assert_eq!(blocks.len(), reachable.len(), "unreachable CAR record");
+    assert!(reachable.contains(&shared_cid));
+    assert!(excluded.iter().all(|cid| !reachable.contains(cid)));
+
+    let car_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(car_file.path(), export).unwrap();
+    let response = receiver.cli(&["dag", "import", car_file.path().to_str().unwrap()]);
+    assert!(response.contains(&root) && response.contains("success"));
+    let stored: HashSet<_> = receiver
+        .cli(&["refs", "local"])
+        .lines()
+        .map(|cid| *cid.parse::<Cid>().unwrap().hash())
+        .collect();
+    assert_eq!(stored, reachable.iter().map(|cid| *cid.hash()).collect());
+    assert_eq!(
+        receiver.cli(&["cat", &format!("/ipfs/{root}/service/new")]),
+        "recreated service"
+    );
+    assert_eq!(
+        receiver.bytes(&["cat", &format!("/ipfs/{root}/keep/shared")]),
+        shared.as_bytes()
+    );
+    assert_eq!(
+        receiver.bytes(&["cat", &format!("/ipfs/{root}/keep/chunked")]),
+        retained.as_bytes()
+    );
+    assert_eq!(receiver.cid_at(&root, "keep"), sender.cid_at(&base, "keep"));
+    for path in ["old", "service/chunked"] {
+        let output = receiver
+            .command_api()
+            .args(["resolve", &format!("/ipfs/{root}/{path}")])
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "masked path {path} reached the receiver"
+        );
+    }
+    for cid in excluded {
+        let output = receiver
+            .command_api()
+            .args(["block", "get", &cid.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "historical block {cid} reached the receiver"
+        );
+    }
 }

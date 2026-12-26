@@ -3,7 +3,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
 use serde::Serialize;
 use tokio::sync::watch;
 use ww::{cell::image, ipfs, stem::Source as _};
@@ -11,7 +11,9 @@ use ww::{cell::image, ipfs, stem::Source as _};
 #[derive(Subcommand)]
 pub enum ImageAction {
     /// Check static PID0 compatibility. Imports content and retains shared Kubo pins.
-    Check(Check),
+    Check(Box<Check>),
+    /// Compose, validate, and recursively pin the image. Print its root CID for publication.
+    Materialize(Materialize),
     /// Upgrade the installed FHS from a signed release without replacing or restarting the Host.
     #[command(alias = "update")]
     Upgrade(super::installation::ImageUpgradeArgs),
@@ -19,12 +21,40 @@ pub enum ImageAction {
 
 #[derive(Args)]
 pub struct Check {
+    #[command(flatten)]
+    preparation: Preparation,
+    /// Emit a machine-readable success result. Errors go to stderr.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("base").required(true).args(["fhs_root", "root_cid"])))]
+pub struct Materialize {
+    /// Ordered local or /ipfs/ SOURCE[:/TARGET] overlays.
+    #[arg(value_name = "MOUNT")]
+    mounts: Vec<String>,
+    /// Select a local FHS directory as the base.
+    #[arg(long, value_name = "PATH")]
+    fhs_root: Option<PathBuf>,
+    /// Select a complete immutable UnixFS image as the base.
+    #[arg(long, value_name = "CID")]
+    root_cid: Option<cid::Cid>,
+    #[arg(long, default_value = "http://localhost:5001", env = "IPFS_API")]
+    ipfs_url: String,
+}
+
+#[derive(Args)]
+struct Preparation {
     /// Ordered SOURCE[:/TARGET] overrides, using the same grammar as ww boot.
     #[arg(value_name = "MOUNT")]
     mounts: Vec<String>,
     /// Installed FHS directory (default: $HOME/.ww/fhs).
     #[arg(long, env = "WW_FHS_ROOT", value_name = "PATH")]
     fhs_root: Option<PathBuf>,
+    /// Select a complete immutable UnixFS image as the root.
+    #[arg(long, value_name = "CID")]
+    root_cid: Option<cid::Cid>,
     /// Host configuration roots containing etc/ns.
     #[arg(long, value_name = "PATH")]
     namespace_root: Vec<PathBuf>,
@@ -38,11 +68,7 @@ pub struct Check {
     /// Read one signed IPNS head using the existing follower watermark.
     #[arg(long, conflicts_with = "stem")]
     ipns_stem: Option<String>,
-    #[arg(
-        long,
-        default_value = "http://localhost:8080",
-        env = "IPFS_ROUTING_API"
-    )]
+    #[arg(long, default_value = DEFAULT_IPNS_ROUTING_URL, env = "IPFS_ROUTING_API")]
     ipns_routing_url: String,
     #[arg(long, default_value = "http://127.0.0.1:8545")]
     rpc_url: String,
@@ -51,12 +77,10 @@ pub struct Check {
     chain_id: Option<u64>,
     #[arg(long, default_value = "http://localhost:5001", env = "IPFS_API")]
     ipfs_url: String,
-    /// Emit a machine-readable success result. Errors go to stderr.
-    #[arg(long)]
-    json: bool,
 }
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_IPNS_ROUTING_URL: &str = "http://localhost:8080";
 const STAGES: &[&str] = &[
     "source-resolution",
     "filesystem-composition",
@@ -78,12 +102,16 @@ struct Report {
 }
 
 impl Report {
-    fn new(kernel: &ww::kernel::PreparedKernel, retained: &[cid::Cid]) -> Self {
+    fn new(
+        kernel: &ww::kernel::PreparedKernel,
+        retained: &[cid::Cid],
+        composer_profile: &'static str,
+    ) -> Self {
         Self {
             effective_root: kernel.effective_root().to_string(),
             kernel_source: kernel.source_file().to_string(),
             kernel_runtime: kernel.runtime_cid().to_string(),
-            composer_profile: image::COMPOSER_PROFILE,
+            composer_profile,
             hash_algorithm: "sha2-256",
             static_validation: "PASS",
             stages: STAGES,
@@ -107,9 +135,56 @@ impl Report {
 impl ImageAction {
     pub async fn run(self) -> Result<()> {
         match self {
-            Self::Check(check) => check.run().await,
+            Self::Check(check) => {
+                let report = check.preparation.run(false).await?;
+                println!("{}", report.render(check.json)?);
+                Ok(())
+            }
+            Self::Materialize(materialize) => materialize.run().await,
             Self::Upgrade(args) => super::installation::image_upgrade(args).await,
         }
+    }
+}
+
+impl Materialize {
+    fn validate_sources(
+        local_base: Option<&ww::cell::mount::Mount>,
+        mounts: &[ww::cell::mount::Mount],
+    ) -> Result<()> {
+        use ww::cell::mount::{classify_source, MountSource};
+        if let Some(base) = local_base {
+            anyhow::ensure!(
+                matches!(classify_source(&base.source)?, MountSource::Local),
+                "image materialization --fhs-root requires a local path outside the /ipfs and /ipns namespaces"
+            );
+        }
+        for mount in mounts {
+            anyhow::ensure!(
+                !matches!(classify_source(&mount.source)?, MountSource::Named { .. }),
+                "image materialization requires local or /ipfs/ overlays; resolve /ipns/ to an immutable CID first"
+            );
+        }
+        Ok(())
+    }
+
+    async fn run(self) -> Result<()> {
+        let report = Preparation {
+            mounts: self.mounts,
+            fhs_root: self.fhs_root,
+            root_cid: self.root_cid,
+            namespace_root: Vec::new(),
+            identity: None,
+            stem: None,
+            ipns_stem: None,
+            ipns_routing_url: DEFAULT_IPNS_ROUTING_URL.into(),
+            rpc_url: String::new(),
+            chain_id: None,
+            ipfs_url: self.ipfs_url,
+        }
+        .run(true)
+        .await?;
+        println!("{}", report.effective_root);
+        Ok(())
     }
 }
 
@@ -183,7 +258,7 @@ fn validate_resolution(
     Ok(())
 }
 
-impl Check {
+impl Preparation {
     async fn head(&self) -> Result<Option<cid::Cid>> {
         let update = if let Some(address) = &self.stem {
             let mut source = super::configured_atom_source(
@@ -212,17 +287,21 @@ impl Check {
         }
     }
 
-    async fn run(mut self) -> Result<()> {
+    async fn run(mut self, immutable_mounts: bool) -> Result<Report> {
         let _telemetry_guard = ww::config::init_tracing();
         // Resolve local configuration before any backend effects.
         let authoritative = self.stem.is_some() || self.ipns_stem.is_some();
+        let local_base = self.fhs_root.is_some();
         let (baseline, mounts) = super::Commands::startup_mounts(
             &self.mounts,
             self.fhs_root.take(),
-            &mut self.namespace_root,
+            self.root_cid,
             authoritative,
         )
         .context("source configuration")?;
+        if immutable_mounts {
+            Materialize::validate_sources(baseline.as_ref().filter(|_| local_base), &mounts)?;
+        }
         let namespaces = super::Commands::startup_namespaces(
             &mounts,
             &self.namespace_root,
@@ -235,7 +314,7 @@ impl Check {
             tokio::runtime::Handle::current(),
             cache::HostLimits::default(),
         )
-        .context("image check filesystem resources")?;
+        .context("image preparation filesystem resources")?;
         let (cancel_tx, mut cancel) = watch::channel(false);
         let check = self.prepare(
             baseline,
@@ -251,18 +330,16 @@ impl Check {
             signal = tokio::signal::ctrl_c() => {
                 let _ = cancel_tx.send(true);
                 let result = check.await;
-                signal.context("install image check cancellation handler")
+                signal.context("install image preparation cancellation handler")
                     .and(result)
-                    .and_then(|_| Err(anyhow::anyhow!("image check cancelled")))
+                    .and_then(|_| Err(anyhow::anyhow!("image preparation cancelled")))
             }
         };
         let cleanup = owner
             .shutdown()
             .await
-            .context("image check local filesystem cleanup");
-        let report = with_cleanup(result, cleanup)?;
-        println!("{}", report.render(self.json)?);
-        Ok(())
+            .context("image preparation local filesystem cleanup");
+        with_cleanup(result, cleanup)
     }
 
     async fn prepare(
@@ -278,49 +355,85 @@ impl Check {
         let (scope, scope_owner, finalizer, completion) = resources.try_filesystem_scope()?;
         let outcome: Result<Report> = async {
             let client = ipfs::HttpClient::new(self.ipfs_url.clone());
-            let boot = ww::ipns::PrivilegedHistory::Inspect.configure(ipfs::BootClient::one_attempt(client, TIMEOUT), &self.ipns_routing_url)?;
-            let head = cancellable(cancel, self.head()).await.context("authoritative head resolution")?;
+            let boot = ww::ipns::PrivilegedHistory::Inspect.configure(
+                ipfs::BootClient::one_attempt(client, TIMEOUT),
+                &self.ipns_routing_url,
+            )?;
+            let head = cancellable(cancel, self.head())
+                .await
+                .context("authoritative head resolution")?;
             let resolved = resolve_namespaces(&namespaces, &boot, cancel)
-                .await.context("namespace resolution (image check does not publish names)")?;
+                .await
+                .context("namespace resolution (image check does not publish names)")?;
             validate_resolution(&namespaces, &resolved, published_baseline.as_deref())?;
             let has_baseline = baseline.is_some();
             let mut all_mounts: Vec<_> = baseline.into_iter().collect();
-            all_mounts.extend(resolved.into_iter().map(|(_, source)| ww::cell::mount::Mount {
-                source, target: image::GuestTarget::root(),
-            }));
+            all_mounts.extend(
+                resolved
+                    .into_iter()
+                    .map(|(_, source)| ww::cell::mount::Mount {
+                        source,
+                        target: image::GuestTarget::root(),
+                    }),
+            );
             all_mounts.extend(mounts);
-            let transaction = resources.try_foreground_transaction(resources.try_logical_io()?, &[&scope])?;
+            let transaction =
+                resources.try_foreground_transaction(resources.try_logical_io()?, &[&scope])?;
             let baseline_guard = super::installation::startup_guard(&all_mounts)?;
             let resolved = image::resolve_frozen_mounts_with_cancel(
-                &all_mounts, &boot, &transaction, head.is_some(), cancel, baseline_guard,
-            ).await.context("source capture and retention")?;
+                &all_mounts,
+                &boot,
+                &transaction,
+                head.is_some(),
+                cancel,
+                baseline_guard,
+            )
+            .await
+            .context("source capture and retention")?;
             drop(transaction);
             retained.extend(resolved.retained_roots);
             let mut frozen = resolved.mounts;
             let baseline = has_baseline.then(|| frozen.remove(0));
             if let Some(head) = head {
-                cancellable(cancel, boot.pin_add_once(&head.to_string())).await
-                    .with_context(|| format!("authoritative head retention {head}; failed acknowledgement may leave a shared pin"))?;
+                let mut head_cancel = cancel.clone();
+                cancellable(cancel, ww::image::retain_head_image(head, &boot, &mut head_cancel))
+                    .await
+                    .with_context(|| format!(
+                        "authoritative head retention {head}; interrupted acknowledgement may leave a shared pin"
+                    ))?;
                 retained.push(head);
             }
-            let effective = ww::image::compose_root(head, baseline.as_ref(), &frozen, &boot, cancel)
-                .await.context("filesystem composition")?;
+            let effective =
+                ww::image::compose_root(head, baseline.as_ref(), &frozen, &boot, cancel)
+                    .await
+                    .context("filesystem composition")?;
             retained.push(effective);
             retained.sort();
             retained.dedup();
             let (runtime, _clock) = ww::cell::engine::runtime_engine()
                 .map_err(|error| anyhow::anyhow!("canonical engine: {error:#}"))?;
             let kernel = ww::image::prepare_kernel(
-                effective, &boot, runtime, &ww::kernel::Compilation::default(), cancel,
-            ).await.context("kernel selection and static validation")?;
-            Ok(Report::new(&kernel, &retained))
-        }.await;
+                effective,
+                &boot,
+                runtime,
+                &ww::kernel::Compilation::default(),
+                cancel,
+            )
+            .await
+            .context("kernel selection and static validation")?;
+            Ok(Report::new(
+                &kernel,
+                &retained,
+                image::composition_profile(&frozen),
+            ))
+        }
+        .await;
         drop(scope_owner);
         drop(finalizer);
         let cleanup = completion
             .wait()
             .await
-            .context("image check snapshot cleanup");
+            .context("image preparation snapshot cleanup");
         if !retained.is_empty() {
             eprintln!(
                 "Shared Kubo pins retained (no exclusive ownership): {}",
@@ -351,6 +464,25 @@ mod tests {
     use super::*;
 
     const ROOT: &str = "bafybeib2uokf3qczq2liemzd5rdvyuzyyl2g7c4sqvuxg7vrodwhbk7lru";
+
+    #[test]
+    fn materialize_rejects_reserved_ipfs_paths_as_local_base() {
+        let name = ww::ipns::canonical_name(
+            libp2p::identity::Keypair::generate_ed25519()
+                .public()
+                .to_peer_id(),
+        );
+        for source in [format!("/ipfs/{ROOT}"), format!("/ipns/{name}")] {
+            let base = ww::cell::mount::Mount {
+                source,
+                target: image::GuestTarget::root(),
+            };
+            assert!(Materialize::validate_sources(Some(&base), &[])
+                .unwrap_err()
+                .to_string()
+                .contains("--fhs-root requires a local path"));
+        }
+    }
 
     fn config() -> ww::ns::NamespaceConfig {
         ww::ns::NamespaceConfig {

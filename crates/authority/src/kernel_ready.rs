@@ -3,11 +3,23 @@
 //! PID0's process-local graft binds the generation. The Host commits the
 //! current generation after initialize succeeds. Readiness consumers read the gate.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    cell::OnceCell,
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
 
 use tokio::sync::watch;
 
-use crate::Epoch;
+use crate::{system_capnp::auth_policy, Epoch, ExecutionIssuer};
+
+/// One worker-local policy and its execution authority for this generation.
+/// Publication uses one slot so neither can be observed independently.
+#[derive(Clone)]
+pub struct RegisteredPolicy {
+    pub policy: auth_policy::Client,
+    pub issuer: Option<Rc<dyn ExecutionIssuer>>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelReadyError {
@@ -64,12 +76,6 @@ impl KernelReadyGate {
         }
     }
 
-    /// Only a generation selected from an FHS with a policy needs this gate
-    /// on the existing authenticated command listener.
-    pub fn requires_policy(&self) -> bool {
-        self.auth_required
-    }
-
     /// Bind readiness to the authoritative generation used for one local PID0 graft.
     pub fn bind_generation(&self, issued_seq: u64) {
         let mut state = self.state.lock().expect("kernel readiness gate poisoned");
@@ -121,12 +127,12 @@ impl KernelReadyGate {
         })
     }
 
-    /// Publish the worker-local capability and commit the handshake under
+    /// Publish the worker-local registration and commit the handshake under
     /// the same epoch borrow. The gate itself must remain Send + Sync.
     pub fn register_policy(
         &self,
-        slot: &std::cell::OnceCell<crate::system_capnp::auth_policy::Client>,
-        policy: crate::system_capnp::auth_policy::Client,
+        slot: &OnceCell<RegisteredPolicy>,
+        policy: RegisteredPolicy,
     ) -> Result<(), KernelReadyError> {
         self.with_registration(|registration| {
             if !matches!(registration, Registration::Checking) {
@@ -160,13 +166,24 @@ impl KernelReadyGate {
     /// publisher from interleaving between the two observations.
     pub fn is_ready(&self) -> bool {
         let current = self.epoch_rx.borrow();
-        if self.generation.is_some_and(|seq| seq != current.seq) {
-            return false;
+        self.while_ready(&self.epoch_rx, &current, || ()).is_some()
+    }
+
+    /// Keep a synchronous session commit ordered with `clear`. The caller
+    /// must hold the given channel's epoch borrow and must not re-enter the gate.
+    pub(crate) fn while_ready<T>(
+        &self,
+        channel: &watch::Receiver<Epoch>,
+        current: &watch::Ref<'_, Epoch>,
+        commit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        if !self.epoch_rx.same_channel(channel)
+            || self.generation.is_some_and(|seq| seq != current.seq)
+        {
+            return None;
         }
-        self.state
-            .lock()
-            .map(|state| state.committed_seq == Some(current.seq))
-            .unwrap_or(false)
+        let state = self.state.lock().ok()?;
+        (state.committed_seq == Some(current.seq)).then(commit)
     }
 
     /// Commit the locally bound generation if it is still authoritative.
@@ -215,6 +232,25 @@ mod tests {
     }
 
     #[test]
+    fn session_commit_holds_the_current_generation_open_until_installation_finishes() {
+        let (_tx, rx) = watch::channel(epoch(1));
+        let (_other_tx, other) = watch::channel(epoch(1));
+        let gate = KernelReadyGate::new(rx.clone()).for_generation(1, false);
+        gate.bind_generation(1);
+        gate.kernel_ready().unwrap();
+        assert!(gate
+            .while_ready(&other, &other.borrow(), || panic!())
+            .is_none());
+        let current = rx.borrow();
+        assert_eq!(
+            gate.while_ready(&rx, &current, || gate.state.try_lock().is_err()),
+            Some(true),
+        );
+        gate.clear();
+        assert!(gate.while_ready(&rx, &current, || panic!()).is_none());
+    }
+
+    #[test]
     fn registration_closes_at_initialize_even_on_a_missing_policy() {
         let (_tx, rx) = watch::channel(epoch(1));
         let gate = KernelReadyGate::new(rx).for_generation(1, true);
@@ -243,7 +279,13 @@ mod tests {
             Err(KernelReadyError::DuplicatePolicy)
         );
         first
-            .register_policy(&slot, capnp_rpc::new_client(Policy))
+            .register_policy(
+                &slot,
+                RegisteredPolicy {
+                    policy: capnp_rpc::new_client(Policy),
+                    issuer: None,
+                },
+            )
             .unwrap();
         assert!(slot.get().is_some());
         assert!(!observer.is_ready());

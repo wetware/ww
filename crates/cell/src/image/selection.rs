@@ -1,4 +1,4 @@
-//! Verified immutable kernel-file selection. The caller retains the selected root.
+//! Verified immutable file selection. The caller retains the selected root.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -22,6 +22,7 @@ pub struct VerifiedKernelFile {
     effective_root: Cid,
     source_file: Cid,
     auth_required: bool,
+    bin_directory: Option<Cid>,
     bytes: Arc<[u8]>,
 }
 
@@ -37,6 +38,12 @@ impl VerifiedKernelFile {
     /// The same verified directory contained a regular `/boot/auth.wasm` file.
     pub fn auth_required(&self) -> bool {
         self.auth_required
+    }
+
+    /// The immediate `/bin` directory in this effective root, if present.
+    /// The effective root retains its contents. This CID conveys no authority.
+    pub fn bin_directory(&self) -> Option<Cid> {
+        self.bin_directory
     }
 
     pub fn bytes(&self) -> &Arc<[u8]> {
@@ -161,11 +168,16 @@ async fn select_from(
 ) -> Result<VerifiedKernelFile, KernelFileError> {
     async {
         let mut inspection = InspectionBudget::default();
-        let (selected, auth) = composer::inspect_path_with_sibling(
+        let composer::PathInspection {
+            selected,
+            sibling: auth,
+            root_directory: bin_directory,
+        } = composer::inspect_path_with_sibling(
             source,
             effective_root,
             &["boot".into(), "kernel.wasm".into()],
             Some("auth.wasm"),
+            Some("bin"),
             &mut inspection,
         )
         .await?;
@@ -186,11 +198,107 @@ async fn select_from(
             effective_root,
             source_file: selected.cid(),
             auth_required: auth.is_some(),
+            bin_directory,
             bytes: bytes.into(),
         })
     }
     .await
     .map_err(KernelFileError::selection)
+}
+
+/// A verified content selection. Compilation and execution require separate authority.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExecutableSelection {
+    File { source_file: Cid, bytes: Vec<u8> },
+    Missing,
+    Directory(Cid),
+}
+
+/// Read a CID directly (empty components) or follow literal relative UnixFS names.
+/// Only an absent edge in a verified directory yields Missing. No symlinks,
+/// mutable names or implicit entry points. Dropping the future cancels retrieval.
+pub async fn select_executable(
+    client: &ipfs::HttpClient,
+    root: Cid,
+    components: &[String],
+) -> Result<ExecutableSelection> {
+    tokio::time::timeout(
+        ipfs::transfer::TOTAL_TIMEOUT,
+        executable_from(client, root, components),
+    )
+    .await
+    .map_err(|_| ipfs::KuboOperationTimeout::total("executable selection"))?
+}
+
+async fn executable_from(
+    source: &impl BlockSource,
+    root: Cid,
+    components: &[String],
+) -> Result<ExecutableSelection> {
+    ensure!(
+        components.len() <= crate::mount::MAX_SOURCE_COMPONENTS,
+        "executable path too deep"
+    );
+    let mut remaining = crate::mount::MAX_MOUNT_ARGUMENT_BYTES - components.len().saturating_sub(1);
+    for name in components {
+        remaining = remaining
+            .checked_sub(name.len())
+            .context("executable path too long")?;
+        codec::validate_name(name)?;
+    }
+    let selected = match composer::select_path(source, root, components).await {
+        Ok(selected) => selected,
+        Err(error)
+            if !components.is_empty()
+                && matches!(
+                    error.downcast_ref::<CompositionError>(),
+                    Some(CompositionError::MissingPath(_))
+                ) =>
+        {
+            return Ok(ExecutableSelection::Missing);
+        }
+        Err(error) => return Err(error),
+    };
+    let source_file = selected.cid;
+    let bytes = if source_file.codec() == 0x55 {
+        // A standalone raw image may fill the component allowance. The
+        // Composer per-block and SHA-256 rules still apply inside UnixFS files.
+        let canonical = crate::routing_key::is_canonical(&source_file);
+        ensure!(
+            canonical || codec::is_sha256(&source_file),
+            "unsupported raw executable hash"
+        );
+        let allowance = selected.remaining_bytes().min(MAX_COMPONENT_BYTES);
+        let size = selected.expected_size.unwrap_or(allowance as u64);
+        ensure!(
+            size <= allowance as u64,
+            "raw executable exceeds byte limit"
+        );
+        let bytes = source.get_capture(&source_file, size as usize).await?;
+        ensure!(
+            bytes.len() <= allowance
+                && selected
+                    .expected_size
+                    .is_none_or(|n| n == bytes.len() as u64),
+            "invalid raw executable length"
+        );
+        if canonical {
+            ensure!(
+                crate::routing_key::derive(&bytes) == source_file,
+                "raw executable CID mismatch"
+            );
+        } else {
+            codec::verify_sha256(&source_file, &bytes)?;
+        }
+        bytes
+    } else {
+        let file = selected.capture().await?;
+        if file.source.kind() == SourceKind::Directory {
+            return Ok(ExecutableSelection::Directory(source_file));
+        }
+        assemble_captured(&file, MAX_COMPONENT_BYTES).await?
+    };
+    Ok(ExecutableSelection::File { source_file, bytes })
 }
 
 /// Read a regular file at an immutable root or relative UnixFS path.
@@ -507,6 +615,91 @@ mod tests {
         error.kind()
     }
 
+    #[tokio::test]
+    async fn executable_directory_and_absence_require_verified_edges() {
+        let mut store = Store::default();
+        let file = store.file(b"inline", &[], true);
+        let directory = store.dir(&[("main.wasm", &file)]);
+        let root = store.dir(&[("app", &directory)]);
+        let path = ["app".into()];
+        store.blocks.remove(&file.cid);
+        assert!(executable_from(&store, file.cid, &[]).await.is_err());
+        store.reads.lock().unwrap().clear();
+        assert_eq!(
+            executable_from(&store, root.cid, &path).await.unwrap(),
+            ExecutableSelection::Directory(directory.cid)
+        );
+        assert_eq!(*store.reads.lock().unwrap(), [root.cid, directory.cid]);
+        assert_eq!(
+            executable_from(&store, directory.cid, &["missing".into()])
+                .await
+                .unwrap(),
+            ExecutableSelection::Missing
+        );
+        assert!(
+            executable_from(&store, directory.cid, &["main.wasm".into()])
+                .await
+                .is_err()
+        );
+        let mut wrong_size = directory.clone();
+        wrong_size.dag_size += 1;
+        let malformed = store.dir(&[("app", &wrong_size)]);
+        assert!(executable_from(&store, malformed.cid, &path).await.is_err());
+        store.blocks.insert(directory.cid, vec![]);
+        assert!(executable_from(&store, root.cid, &path).await.is_err());
+        assert!(executable_from(&store, directory.cid, &["missing".into()])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn executable_raw_supports_exact_component_limit_and_canonical_identity() {
+        let mut store = Store::default();
+        let bytes = vec![3; MAX_COMPONENT_BYTES];
+        let raw = store.raw(&bytes);
+        let canonical = crate::routing_key::derive(&bytes);
+        store.blocks.insert(canonical, bytes.clone());
+        for cid in [raw.cid, canonical] {
+            let result = executable_from(&store, cid, &[]).await.unwrap();
+            assert_eq!(
+                result,
+                ExecutableSelection::File {
+                    source_file: cid,
+                    bytes: bytes.clone()
+                }
+            );
+            store.blocks.get_mut(&cid).unwrap()[0] ^= 1;
+            assert!(executable_from(&store, cid, &[]).await.is_err());
+        }
+        let oversized = store.raw(&vec![4; MAX_COMPONENT_BYTES + 1]);
+        assert!(executable_from(&store, oversized.cid, &[]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn executable_assembles_only_verified_chunks_under_component_limit() {
+        let mut store = Store::default();
+        let chunk = store.raw(&vec![42; codec::MAX_BLOCK_BYTES]);
+        let chunks = vec![chunk.clone(); MAX_COMPONENT_BYTES / codec::MAX_BLOCK_BYTES];
+        let at_limit = store.file(&[], &chunks, false);
+        let over = store.file(b"x", &chunks, false);
+        let root = store.dir(&[("app", &at_limit)]);
+        let path = ["app".into()];
+        assert_eq!(
+            executable_from(&store, root.cid, &path).await.unwrap(),
+            ExecutableSelection::File {
+                source_file: at_limit.cid,
+                bytes: vec![42; MAX_COMPONENT_BYTES]
+            }
+        );
+        assert_eq!(
+            *store.reads.lock().unwrap(),
+            [root.cid, at_limit.cid, chunk.cid]
+        );
+        assert!(executable_from(&store, over.cid, &[]).await.is_err());
+        store.blocks.get_mut(&chunk.cid).unwrap()[0] ^= 1;
+        assert!(executable_from(&store, root.cid, &path).await.is_err());
+    }
+
     // Value: protects=explicit CID reads accept only bounded regular-file paths; fails_when=directory selection or oversized paths reach materialization; why_new=this API and file-only traversal are new; seam=none
     #[tokio::test]
     async fn explicit_path_verifies_chunks_and_only_reads_selected_edges() {
@@ -627,6 +820,52 @@ mod tests {
         let root_b = store.root(&b);
         assert_eq!(select(&store, root_b).await.unwrap().bytes().as_ref(), b"b");
         assert_eq!(select(&store, root_a).await.unwrap().bytes().as_ref(), b"a");
+    }
+
+    #[tokio::test]
+    async fn bin_directory_requires_an_immediate_verified_directory_independent_of_auth() {
+        let mut store = Store::default();
+        let kernel = store.raw(b"kernel");
+        let auth = store.raw(b"policy");
+        let tool = store.raw(b"opaque command");
+        let bin = store.dir(&[("tool.wasm", &tool)]);
+        let file = store.file(b"not a directory", &[], false);
+        let symlink = store.symlink();
+        let nested = store.dir(&[("bin", &bin)]);
+        for required in [false, true] {
+            let boot = if required {
+                store.dir(&[("auth.wasm", &auth), ("kernel.wasm", &kernel)])
+            } else {
+                store.dir(&[("kernel.wasm", &kernel)])
+            };
+            for (entry, expected) in [
+                (None, None),
+                (Some(&file), None),
+                (Some(&tool), None),
+                (Some(&symlink), None),
+                (Some(&bin), Some(bin.cid)),
+            ] {
+                let mut links = vec![("boot", &boot), ("other", &nested)];
+                if let Some(entry) = entry {
+                    links.insert(0, ("bin", entry));
+                }
+                let root = store.dir(&links);
+                store.reads.lock().unwrap().clear();
+                let selected = select(&store, root.cid).await.unwrap();
+                assert_eq!(selected.auth_required(), required);
+                assert_eq!(selected.bin_directory(), expected);
+                let reads = store.reads.lock().unwrap();
+                assert_eq!(reads.iter().filter(|cid| **cid == bin.cid).count(), 1);
+                assert!(!reads.contains(&tool.cid));
+            }
+        }
+        let boot = store.dir(&[("kernel.wasm", &kernel)]);
+        let root = store.dir(&[("bin", &bin), ("boot", &boot)]);
+        store.blocks.insert(bin.cid, vec![]);
+        assert_eq!(
+            kind(select(&store, root.cid).await.unwrap_err()),
+            KernelFileFailure::InvalidSource
+        );
     }
 
     // Value: protects=auth selection follows the effective root; fails_when=an unrelated path enables auth or a cached kernel hides auth; why_new=optional sibling selection; seam=none

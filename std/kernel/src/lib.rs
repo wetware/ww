@@ -9,7 +9,6 @@ use std::sync::Mutex;
 use system::{system_capnp, Guest};
 use wit_bindgen::StreamResult;
 
-mod command;
 mod policy;
 
 #[allow(
@@ -108,24 +107,24 @@ async fn install_status_route(
     })?;
 
     let mut load = runtime.load_request();
-    load.get().set_wasm(&wasm);
-    let executor = load.send().pipeline.get_executor();
+    load.get().init_executable().set_bytecode(&wasm);
+    let load = load.send();
+    let executor = load.pipeline.get_executor();
 
     let membrane: Membrane = capnp_rpc::new_client(StatusMembrane { peer_id, stat });
     let mut listen = listener.listen_request();
     listen.get().set_executor(executor);
     listen.get().set_prefix(STATUS_ROUTE);
     listen.get().set_membrane(membrane);
-    listen.send().promise.await?;
+    let registration = listen.send();
+    system::bytecode_executor(load.promise.await?.get()?)?;
+    registration.promise.await?;
 
     log::info!("registered {STATUS_ROUTE} with {path}");
     Ok(())
 }
 
-async fn install_services(
-    membrane: &Membrane,
-    command: Option<&command::BootPolicy>,
-) -> capnp::Result<Option<policy::Supervisor>> {
+async fn install_services(membrane: &Membrane) -> capnp::Result<Option<policy::Supervisor>> {
     let graft_response = membrane.graft_request().send().promise.await?;
     let graft = graft_response.get()?;
     if !graft.has_peer_id() {
@@ -145,15 +144,6 @@ async fn install_services(
         let listener = http.get_listener()?;
         let runtime = graft.get_runtime()?;
         install_status_route(peer_id.clone(), stat, listener, &runtime).await?;
-    }
-    if let Some(policy) = command {
-        command::install(
-            policy,
-            &peer_id,
-            graft.get_runtime()?,
-            graft.get_network()?.get_vat().get_listener()?,
-        )
-        .await?;
     }
     // Reserve the kernel's own services before delegating listeners.
     policy::activate(graft).await.map_err(|error| {
@@ -185,12 +175,8 @@ struct Kernel;
 impl kernel_runtime::exports::wetware::kernel_runtime::boot::Guest for Kernel {
     async fn initialize() -> Result<(), BootError> {
         init_logging();
-        let command = command::BootPolicy::from_env().map_err(|error| BootError {
-            code: 1,
-            message: error.to_string(),
-        })?;
         let session = system::prepare_session(move |membrane: Membrane| async move {
-            let policy = install_services(&membrane, command.as_ref()).await?;
+            let policy = install_services(&membrane).await?;
             Ok(async move {
                 use futures::FutureExt;
                 if let Some(supervisor) = policy {

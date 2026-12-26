@@ -1,51 +1,34 @@
 # Learn Glia
 
-A friend sends you a field recording. You have the beginning and the end. Two people have the missing middle. One goes offline halfway through. Can you finish the download? How will you know you got the right recording?
+Start with a string in the shell. Finish with a web crawler running on two machines.
 
-We'll build up to a small downloader that you can break, repair and run again. Along the way you'll write a command that copies bytes, decide which peer to ask for a missing piece and recover from a corrupt reply.
+Our entire site fits on a napkin. The front page links to three other pages. One of them links back. By the end you’ll be able to put a worker to sleep halfway through a crawl, finish without it and explain why waking it up again doesn’t change your answer.
 
-**Start here.** If you've written a little code in any language, turn to chapter 1. Already comfortable with ML? Try the experiment in chapter 8. Here for the network? Start with the four bytes in chapter 11.
+## Build a distributed web crawler
 
-**Using this edition.** Each example starts fresh. Select **Run** to see a value, change the code and run it again. The notebook displays the last definition's value. A file with `main` runs as a command instead. Input and output bytes appear in hexadecimal. If you have the text edition, work through the predictions beside each example.
+1. [Your first link](/docs/tutorials/first-steps/) · Turn a path into a URL, give the operation a name and run it from a file.
+2. [Five links, three destinations](/docs/tutorials/links/) · Count links from a pipe and build a table that remembers how often each path occurred.
+3. [Follow the links](/docs/tutorials/frontier/) · Turn a single page into a list of jobs and make sure a link back home can’t keep you busy forever.
+4. [Read a web page](/docs/tutorials/web/) · Fetch HTML with a limited reader, resolve relative links and decide which ones to follow.
+5. [Give a worker a job](/docs/tutorials/workers/) · Run the same worker on your laptop and a friend’s machine.
+6. [Finish the crawl](/docs/tutorials/recovery/) · Lose a reply, retry the job and watch the original answer arrive too late.
 
-**What runs here.** The interactive edition uses Glia's Rust parser for syntax. A small teaching evaluator runs the examples locally. It checks values as it encounters them and cannot certify types, effects or production support. Names beginning with `Lab::` belong to this book. They supply a tiny test environment with simulated stores, workers and peers. Nothing contacts a real peer.
+## How to use this book
 
-[Start with three copies →](/docs/tutorials/first-steps/)
+The shell examples build on one another within a chapter group. Submit one definition at a time. Each **Run** panel is an independent scratchpad using the Glia parser and a teaching evaluator. It starts fresh and checks values as it runs. The final crawl simulation uses four fixed pages and never sends requests.
 
-## The course
+The book follows the R3 programming model. The wider library examples are design sketches, including strings, collections, HTTP, URLs, HTML and worker bindings. They show the intended programs and expected results. See [what works where](/docs/reference/#what-works-where) for the distinction between an editable example and an installed command.
 
-1. [Your first few minutes](/docs/tutorials/first-steps/) · Calculate how much space you need. Give a calculation a name, call it again and recover from a typo.
-2. [From the shell to a command](/docs/tutorials/commands/) · Pass a function to another function, see what the compiler can infer and follow a byte from input to output.
-3. [Put a file back together](/docs/tutorials/files/) · Reconstruct a recording from pieces that arrive out of order. Find out what happens when two pieces are identical.
-4. [Ask a peer](/docs/tutorials/peers/) · Decide who to ask for a missing piece. Give a worker just enough authority to fetch it.
-5. [Finish the downloader](/docs/tutorials/downloader/) · Survive a lost reply, a corrupt block and a restart.
+Already working through [Learn Wetware](https://docs.wetware.run/docs/tutorials/)? You can reuse your `paths.txt`, controller and worker pool. Here we’ll spend more time on the code inside them.
 
-## What you can try today
+## Second project · A peer-to-peer downloader
 
-The examples run in this reader. The [guided shell](/play/) has two separate simulations.
+Keep going with a recording split across two stores. This independent project uses its own chapter numbers. The notebooks let you listen to the result, take a peer offline and repair a corrupt reply.
 
-## Write your first function
+1. [Plan the storage](/docs/tutorials/storage/) · Calculate how much space to reserve for a recording.
+2. [From the shell to a command](/docs/tutorials/commands/) · Follow one byte through a program.
+3. [Put a file back together](/docs/tutorials/files/) · Use lists and maps to recover playback order.
+4. [Ask a peer](/docs/tutorials/peers/) · Give a worker access to one store.
+5. [Finish the downloader](/docs/tutorials/downloader/) · Recover from a lost reply, a corrupt block and a restart.
 
-Try the original [shell exercise](/#shell). One recording takes 64 MiB. We want three copies.
-
-```
-let storage size = size * 3
-```
-
-## Call it
-
-Select **Run line** to keep the definition. Run the next line to get 192.
-
-```
-storage 64
-```
-
-## Change the input
-
-Replace the next line with `storage 20`. You should get 60.
-
-## Recover from a mistake
-
-Try `storag 20`, then correct the name. The shell still remembers the function.
-
-[Continue to Part I →](/docs/tutorials/first-steps/)
+[Start with your first link →](/docs/tutorials/first-steps/)

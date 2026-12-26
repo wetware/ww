@@ -67,9 +67,15 @@ artifact. Its image job still requires the exact tested digest.
 
 | Entry point | Checks and outputs |
 | --- | --- |
-| PRs and pushes to `master` or `staging` (`fast.yml`) | Repository artifacts and lockfiles, formatting, Clippy, Foundry, fuzz corpus, architecture map, offline release and installer controls, standalone standard library, selected native Rust tests, and a required Wasmtime P3 job. The `Test` job requires every fast check to succeed. |
+| PRs (`fast.yml`) and pushes (`fast-push.yml`) targeting `master` or `staging` | Repository artifacts and lockfiles, formatting, Clippy, Foundry, fuzz corpus, architecture map, offline release and installer controls, standalone standard library, selected native Rust tests, and a required Wasmtime P3 job. The `Test` job requires every fast check to succeed. |
 | Full dispatch (`rust.yml`) | Fast checks plus workspace build and Host tests with Kubo and Foundry, WASI P3 fixtures and guest cancellation, canonical FHS, packaged installation and boot, all five native producers, and source and artifact container boots. |
 | Master PRs (`changelog.yml`) | The existing `Require changelog entry` check runs independently. |
+
+GitHub Actions requires a literal queue mode. The PR workflow uses the default
+`single` queue so a newer revision can cancel the active run for the same PR.
+The push workflow keeps `queue: max` and holds the per-ref group that
+`rust.yml` uses until Fast CI and any Pages deployment finish. Both callers
+use the same jobs in `fast.yml`. Direct PR runs retain the required check names.
 
 #### Test selection
 
@@ -87,7 +93,8 @@ the same runtime coverage.
 Prefer a deterministic test that exercises a distinct runtime failure mode
 and fits measured PR wall time and runner cost. On ordinary PRs and
 eligible pushes, Fast P3 also runs the [Topic fixture](../tests/fixtures/topic/README.md)
-with a native test server and independent Rust Cells. The Topic and
+with the production in-memory server, independent Rust Cells and the
+experimental callback comparison. The Topic and
 `cell` library fixtures require neither live Kubo nor the canonical FHS.
 
 The routing-key probe covers a narrower synchronous import. The Launcher, stream and discovery integration tests also need a
@@ -115,7 +122,7 @@ For official producer inputs, dispatch on `master` with that exact SHA and
 explicitly set `validation_only=false`. The admission job compares the event
 SHA with the requested SHA before checkout. It rejects tags, master rehearsals
 and image-producing requests on other branches. Master pushes can update
-Pages through `fast.yml`; master image updates require the official dispatch.
+Pages through `fast-push.yml`; master image updates require the official dispatch.
 
 The private tag selector requires exactly one successful `rust.yml` push or
 dispatch for the tagged SHA on master before it inspects jobs. Routine checks

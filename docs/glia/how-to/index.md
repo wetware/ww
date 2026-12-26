@@ -1,26 +1,40 @@
-# Keep a validator pure
+# How-to guides
 
-Suppose a block validator must check transactions against a local snapshot. You want the compiler to catch a future change that adds a network request or writes a log.
+Run a program, work with a stream or plan a download. Each recipe includes a way to check your work.
 
-## Declare the boundary
+## Run programs
 
-Place `!pure` between the final parameter and the equals sign. In this illustrative excerpt, your application supplies `check`.
+- [Save a shell function](/docs/how-to/shell-function/) · Reuse a definition from the prompt in a command you can run again.
+- [Run a command in a pipe](/docs/how-to/pipes/) · Read one byte from standard input and send it to the next command.
+- [Keep a reusable binary](/docs/how-to/binary/) · Compile a script once and run the same WebAssembly component with different inputs.
 
-```
-let validate snapshot block !pure =
-  check snapshot block
-```
+## Work with bytes and text
 
-The check includes effects that reach the validator through functions it calls. Giving a remote lookup a warm cache does not remove its potential network effect.
+- [Read a binary header](/docs/how-to/binary-header/) · Tell a zero byte apart from an incomplete header.
+- [Delay a fallback](/docs/how-to/fallback/) · Read a second byte only when the preferred value is missing.
+- [Print bytes as hex](/docs/how-to/hex/) · Inspect arbitrary input, including zero bytes and invalid UTF-8.
+- [Filter a log](/docs/how-to/filter/) · Keep lines containing a search term, in the order they arrived.
+- [Count words from a pipe](/docs/how-to/words/) · Build a frequency table and print the words in sorted order.
 
-## Move the operation
+## Plan a download
 
-1. Obtain the missing blocks before calling `validate`. Handle unavailable data separately from an invalid transaction.
-2. Pass the validator a snapshot it can read entirely from memory.
-3. Return a decision. Let the caller handle logging, publishing and storage.
+- [Find the first missing block](/docs/how-to/missing-block/) · Stop searching as soon as you know which piece to request.
+- [Stay within a budget](/docs/how-to/budget/) · Choose how many blocks to fetch before reaching a transfer limit.
+- [Try a different peer](/docs/how-to/peer/) · Compare two plans without losing the original or contacting either peer.
 
-## Verify the change
+## Share data across cells
 
-Open the [validation exercise](/#local). Choose **Fetch a block** and then **Write a log**. Both violate the promise. Choose **Local state** to see a check that stays within the boundary.
+- [Pass a snapshot](/docs/how-to/share-snapshot/) · Give two workers the same starting point and let each propose a different edit.
+- [Read a shared map](/docs/how-to/shared-map/) · Look up one entry without mistaking an unavailable block for a missing key.
+- [Edit a shared vector](/docs/how-to/shared-vector/) · Replace an element by index while preserving the original vector.
+- [Work offline](/docs/how-to/materialize/) · Materialize shared data for local processing without network access.
 
-A pure calculation can still be wrong or fail to finish. Test the protocol’s decisions against expected outcomes as well.
+## Control access
+
+- [Keep a validator pure](/docs/how-to/pure/) · Have the compiler catch a network request hidden inside a helper.
+- [Share a reader](/docs/how-to/reader/) · Let a helper check a block store while you keep the right to write.
+
+## Troubleshoot
+
+- [Diagnose a failed command](/docs/how-to/failed-command/) · Find out whether compilation, authorization or execution failed.
+- [Check the library version](/docs/how-to/library/) · Trace a name that resolves in one session and fails in another.

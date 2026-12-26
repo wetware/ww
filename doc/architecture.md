@@ -43,7 +43,8 @@ HOST PROCESS
 
 The PID0 graft contains `peerId`, `Stat`, grouped network capability
 references, grouped routing references, runtime, authority, optional identity,
-and application-defined extras. Local PID0 grafting has no `AuthPolicy`.
+application-defined extras and the generation's `commandPath` metadata.
+Local PID0 grafting has no `AuthPolicy`.
 Authenticated vat publication remains separate: each inbound stream receives
 a fresh `Terminal` that verifies login before returning policy-selected service
 authority.
@@ -82,7 +83,7 @@ never triggers fallback.
 After generation admission, the Host starts one 30-second monotonic deadline
 before the initial fuel decision. The existing five-second instantiation limit
 also applies. The Host calls `initialize` exactly once in the new Store.
-The packaged kernel initializes logging and parses the optional command grant.
+The packaged kernel initializes logging and registers only the selected services.
 An `ok` result permits the Host to enter `wasi:cli/run@0.3.0#run` in the same
 Store. The deadline stays active until the first successful readiness commit.
 Termination and timeout use the generation's existing worker and cleanup owners.
@@ -92,13 +93,10 @@ Inside `initialize`, the Rust PID0 follows this sequence:
 1. Call `Membrane.graft()` once.
 2. If the graft supplies an HTTP listener, load `$WW_ROOT/bin/status.wasm`
    and register `/status` with a `Membrane` containing only `peerId` and `Stat`.
-3. If the operator provisions a command grant, load the configured file from
-   the effective FHS. Publish its image-bound `Executor` through the
-   authenticated `command` vat for the configured recipient.
-4. If the Host supplies `auth.register`, load `$WW_ROOT/boot/auth.wasm` and
+3. If the Host supplies `auth.register`, load `$WW_ROOT/boot/auth.wasm` and
    spawn the policy Cell with a [separate grant](capabilities.md#stock-policy-cell).
    Register its bootstrap export and wait for the Host's readiness handshake.
-5. Return `ok` only after all selected services initialize.
+4. Return `ok` only after all selected services initialize.
 
 During `run`, PID0 retains the policy `Process` and waits for its exit.
 Any policy exit or loss of the wait fails PID0. Deployment retires the
@@ -114,8 +112,7 @@ Build the candidate FHS with `make fhs`. Inspect the staged kernel with
 Kubo 0.33.0 at `WW_TEST_KUBO_ADDR`, run
 `cargo test --locked --test pid0_e2e -- --test-threads=1`. The suite covers
 installed boot, failed startup, epoch replacement and recovery. Run
-`python3 tests/test_cli_run.py` for the packaged command grant and recipient
-authentication. The Rust kernel configures these services directly. It does
+`python3 tests/test_cli_run.py` for packaged owner-policy admission and command execution. The Rust kernel configures these services directly. It does
 not evaluate `init.glia`. The Host does not probe readiness with a second
 `Membrane.graft()` (#524).
 
@@ -129,7 +126,7 @@ validation on the R2 Host.
 The spawn lattice is deliberately small:
 
 ```
-Runtime ──load(WASM bytes)──> Executor ──spawn(args, env, Membrane)──> Process
+Runtime ──load(Executable)──> Executor ──spawn(args, env, Membrane)──> Process
 ```
 
 `Runtime` authorizes selecting and loading arbitrary code. `Executor` is
@@ -187,8 +184,9 @@ deadline includes swarm-command admission.
 
 Finder returns a snapshot of eligible routes from the Host's bounded peer
 store. Identify snapshots, exact LAN and WAN peer-routing results, and
-authenticated outbound connections supply independent evidence. A lookup
-does not extend an evidence deadline. Failed routes enter temporary backoff.
+authenticated ordinary outbound connections supply independent evidence.
+A lookup does not extend an evidence deadline. Failed routes enter
+temporary backoff.
 
 When an application stream needs a new connection, the Host selects routes
 again for the requested PeerID. An explicit address list excludes additional
@@ -199,6 +197,25 @@ transport. A second attempt lets a healthy alternative negotiate while the
 first stalls. Existing connections and Kademlia's own dials retain their
 usual behavior.
 Peer authentication grants no application capability.
+
+On Linux and macOS, `Net::dial_scoped_tcp` binds one new IPv4 socket
+to the selected interface index and source address. The Host supplies
+one destination and the expected PeerID. Binding failure ends the attempt.
+The caller must cancel the generation on interface or address replacement.
+Cancellation covers TCP, Noise, Yamux and the final admission check.
+It does not close an admitted connection. The Swarm must keep polling
+after denial to release the rejected connection.
+
+The Host tracks scoped attempts by `ConnectionId` until success or failure.
+The provisional limit is four of the Host's 16 pending outbound connections.
+The Host excludes scoped dial results from ordinary route feedback.
+Identify and Kademlia still process their own evidence independently.
+A pending scoped dial permits one independent ordinary dial for the same peer.
+A scoped failure cannot complete that dial or drain its queued streams.
+The Host does not initiate LAN discovery.
+
+The [scoped TCP qualification](scoped-tcp.md) covers overlapping Linux
+interfaces. Multi-interface qualification on macOS remains open.
 
 Each Announcer has an owner lease. Duplicate provision by one lease is
 idempotent. Multiple leases can own the same CID. The final owner release
@@ -379,12 +396,13 @@ The image root visible to pid0 follows the FHS convention:
   boot/kernel.wasm  # PID0 selected by the Host from this effective root
   bin/<name>.wasm   # application component produced by ww build
   bin/status.wasm   # status component loaded by the shipped Rust PID0
+  boot/auth.wasm    # active user Terminal authorization policy
 ```
 
-PID0 uses explicit FHS paths for the status component and the optional command
-image. The command recipient and image path come from the Host operator.
-See [command provisioning](cli.md#ww-run). The proposed stock application path uses
-the [provisioned application launch contract](application-launch.md).
+PID0 uses explicit FHS paths for the status component and `/boot/auth.wasm`.
+All ordinary command admission uses the authenticated user Terminal and active
+policy. The proposed stock application path uses the
+[provisioned application launch contract](application-launch.md).
 Image layers may be merged per file. Their composition and Stem integration
 are described in [images.md](images.md); neither changes the ordinary-child
 grant rule described above.

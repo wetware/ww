@@ -58,7 +58,11 @@ interface Membrane @0xdb52c25106bc2c5e {
     authority :AuthSchema.Authority,
     identity  :AuthSchema.Identity,
 
-    extras :List(Export)
+    extras :List(Export),
+    commandPath :List(CID)
+    # Ordered immutable UnixFS directory CIDs disclosed by this Membrane.
+    # At most 128 entries, each CIDv0 or CIDv1 DAG-PB with SHA2-256.
+    # Empty by default. Disclosure grants no execution or retrieval authority.
   );
   # Having a Membrane reference is authorization. Every successful graft has
   # a non-empty peerId. A withheld capability is a null capability pointer.
@@ -70,10 +74,31 @@ struct UserId @0xbb3b119b4827a34e {
   # Canonical 49-byte ww:user:v1 identity. The ID carries no authority.
 }
 
+interface ExecutionOffer @0xe6704a9fea0b147e {
+  # Terminal supplies this capability for one authorization attempt.
+  # Sealing ends issuance. Calls on pending grants fail immediately.
+  # Only login commitment activates grants and binds the decision's UserId.
+  # Aborting the attempt permanently invalidates all its grants.
+  # Each fuel restriction intersects the corresponding operator ceiling.
+  runtime @0 (
+    lifetime :FuelLimit,
+    perEpoch :FuelLimit
+  ) -> (runtime :Runtime);
+
+  executor @1 (
+    wasm :Data,
+    lifetime :FuelLimit,
+    perEpoch :FuelLimit
+  ) -> (executor :Executor);
+  # The Host checks the supplied bytes against the execution ceiling.
+  # The resulting Executor can launch only those bytes.
+}
+
 interface AuthPolicy @0xb1322fcb32c13bc1 {
-  authorize @0 (verifyingKey :Data) -> (decision :Decision);
+  authorize @0 (verifyingKey :Data, execution :ExecutionOffer) -> (decision :Decision);
   # Terminal sends the 32-byte Ed25519 key from a verified challenge.
   # Only the trusted policy selected for this generation can bind a user.
+  # A null execution pointer withholds issuance. Keep the offer private.
 
   struct Decision {
     union {
@@ -86,9 +111,52 @@ interface AuthPolicy @0xb1322fcb32c13bc1 {
   }
 }
 
-interface Runtime {
-  load @0 (wasm :Data) -> (executor :Executor);
-  # Compile or retrieve cached code and return an Executor bound to the supplied WASM bytes.
+struct CID {
+  bytes @0 :Data;
+  # One canonical binary CID, including version, codec and multihash.
+  # Preserve the implicit version and codec of CIDv0.
+}
+
+struct UnixFSPath {
+  root @0 :CID;
+  path @1 :Text;
+  # Nonempty relative UTF-8 path. Reject empty, "." and ".." components
+  # and ASCII control bytes. Match names literally without normalization.
+}
+
+struct Executable {
+  union {
+    bytecode @0 :Data;
+    cid      @1 :CID;
+    # Raw block or UnixFS object. The codec determines how to read it.
+    unixfs   @2 :UnixFSPath;
+  }
+}
+
+struct LoadOutcome {
+  union {
+    invalid @0 :Void;
+    # An absent or uninitialized result must fail closed.
+    loaded :group {
+      bytecodeCid @1 :CID;
+      # CIDv1/raw/BLAKE3-256 of the exact bytes bound to the Executor.
+      sourceFile @2 :CID;
+      # Selected file or raw block CID. Absent for supplied bytecode.
+    }
+    missing @3 :Void;
+    # A verified UnixFS directory lacks a requested path component.
+    directory @4 :CID;
+    # The selected object is a directory. No implicit entry point.
+  }
+}
+
+interface Runtime @0x9bdd19be8444b694 {
+  load @0 (executable :Executable) -> (executor :Executor, outcome :LoadOutcome);
+  # One method grants all three input forms. Use only provisioned retrieval
+  # facilities and enforce resource limits independently of method access.
+  # Keep executor directly pipelineable. Set it exactly for loaded.
+  # Reject the call on malformed input, denial, unavailable blocks,
+  # verification failure, resource exhaustion or compilation failure.
 }
 
 struct FuelPolicy {

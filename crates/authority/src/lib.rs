@@ -29,6 +29,22 @@ pub mod http_capnp {
     include!(concat!(env!("OUT_DIR"), "/capnp/http_capnp.rs"));
 }
 
+#[allow(unused_parens, clippy::match_single_binding)]
+pub mod discovery_capnp {
+    include!(concat!(env!("OUT_DIR"), "/capnp/discovery_capnp.rs"));
+}
+
+// Apply the same validation to both independently generated bindings.
+#[path = "../../../capnp/discovery_types.rs"]
+pub mod discovery_types;
+
+#[path = "../../../capnp/socket_address.rs"]
+mod socket_address;
+
+#[path = "../../../capnp/command_path.rs"]
+mod command_path_wire;
+pub use command_path_wire::{command_path, set_command_path, MAX_COMMAND_PATH_ENTRIES};
+
 #[allow(
     unused_parens,
     clippy::extra_unused_type_parameters,
@@ -76,6 +92,175 @@ mod wire_type_id_tests {
     use capnp::traits::HasTypeId;
 
     #[test]
+    fn legacy_submit_sink_ignores_new_transport_field() -> capnp::Result<()> {
+        use crate::discovery_capnp::{candidate_sink, Transport};
+        use crate::test_session_capnp::{legacy_socket_address, legacy_submit_params};
+        use capnp::message::Builder;
+
+        let mut msg = Builder::new_default();
+        {
+            let mut params = msg.init_root::<candidate_sink::submit_params::Builder>();
+            params.set_peer_id(b"peer");
+            params.set_transport(Transport::QuicV1);
+            let mut destination = params.init_destination();
+            destination.set_ipv4(u32::from_be_bytes([192, 0, 2, 22]));
+            destination.set_port(2025);
+        }
+        let current = msg.get_root_as_reader::<candidate_sink::submit_params::Reader>()?;
+        assert_eq!(current.get_peer_id()?, b"peer");
+        assert_eq!(current.require_transport()?, Transport::QuicV1);
+
+        // A pre-transport sink reads the unchanged fields and never sees transport.
+        let legacy = msg.get_root_as_reader::<legacy_submit_params::Reader>()?;
+        assert_eq!(legacy.get_peer_id()?, b"peer");
+        let destination = legacy.get_destination()?;
+        assert_eq!(destination.get_port(), 2025);
+        match destination.which()? {
+            legacy_socket_address::Which::Ipv4(ip) => {
+                assert_eq!(ip, u32::from_be_bytes([192, 0, 2, 22]));
+            }
+            _ => panic!("expected IPv4 destination"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn candidate_sink_interface_id_rejects_cross_version_dispatch() {
+        use crate::discovery_capnp::{candidate_sink, Transport};
+        use crate::test_session_capnp::legacy_candidate_sink;
+        use call_guard::{
+            call_failure_code, membrane_with_guarded_handoff, CallFailureCode, MethodProfile,
+        };
+        use capnp::capability::FromClientHook;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        assert_eq!(
+            <candidate_sink::Client as HasTypeId>::TYPE_ID,
+            0xb95c_cb7e_0f6c_a6f5
+        );
+        assert_eq!(
+            <legacy_candidate_sink::Client as HasTypeId>::TYPE_ID,
+            0x9036_4404_6d2a_e01c
+        );
+
+        struct NewSink(Rc<Cell<usize>>);
+        impl candidate_sink::Server for NewSink {
+            async fn submit(
+                self: Rc<Self>,
+                params: candidate_sink::SubmitParams,
+                _: candidate_sink::SubmitResults,
+            ) -> capnp::Result<()> {
+                assert!(matches!(
+                    params.get()?.require_transport()?,
+                    Transport::Tcp | Transport::QuicV1
+                ));
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+        }
+        struct LegacySink(Rc<Cell<usize>>);
+        impl legacy_candidate_sink::Server for LegacySink {
+            async fn submit(
+                self: Rc<Self>,
+                params: legacy_candidate_sink::SubmitParams,
+                _: legacy_candidate_sink::SubmitResults,
+            ) -> capnp::Result<()> {
+                assert_eq!(params.get()?.get_peer_id()?, b"peer");
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+        }
+
+        async fn new_submit(
+            client: &candidate_sink::Client,
+            transport: Transport,
+        ) -> capnp::Result<()> {
+            let mut request = client.submit_request();
+            {
+                let mut params = request.get();
+                params.set_peer_id(b"peer");
+                params.set_transport(transport);
+                let mut destination = params.init_destination();
+                destination.set_ipv4(u32::from_be_bytes([192, 0, 2, 22]));
+                destination.set_port(2025);
+            }
+            request.send().promise.await?;
+            Ok(())
+        }
+        async fn legacy_submit(client: &legacy_candidate_sink::Client) -> capnp::Result<()> {
+            let mut request = client.submit_request();
+            {
+                let mut params = request.get();
+                params.set_peer_id(b"peer");
+                let mut destination = params.init_destination();
+                destination.set_ipv4(u32::from_be_bytes([192, 0, 2, 22]));
+                destination.set_port(2025);
+            }
+            request.send().promise.await?;
+            Ok(())
+        }
+
+        let new_admitted = Rc::new(Cell::new(0));
+        let raw_new: candidate_sink::Client =
+            capnp_rpc::new_client_from_rc(Rc::new(NewSink(new_admitted.clone())));
+        new_submit(&raw_new, Transport::QuicV1).await.unwrap();
+        assert_eq!(new_admitted.get(), 1);
+        // An old caller reaches the new server dispatch and rejects before admission.
+        let old_caller: legacy_candidate_sink::Client = raw_new.clone().cast_to();
+        let error = legacy_submit(&old_caller).await.unwrap_err();
+        assert_eq!(error.kind, capnp::ErrorKind::Unimplemented, "{error}");
+        assert_eq!(new_admitted.get(), 1);
+
+        let profile = MethodProfile::new()
+            .allow_method(candidate_sink::Client::submit_request)
+            .unwrap()
+            .build();
+        let guarded_new: candidate_sink::Client =
+            membrane_with_guarded_handoff(raw_new.clone(), Rc::new(profile));
+        new_submit(&guarded_new, Transport::Tcp).await.unwrap();
+        assert_eq!(new_admitted.get(), 2);
+        let guarded_old_caller: legacy_candidate_sink::Client = guarded_new.clone().cast_to();
+        let error = legacy_submit(&guarded_old_caller).await.unwrap_err();
+        assert_eq!(
+            call_failure_code(&error),
+            Some(CallFailureCode::PermissionDenied)
+        );
+        assert_eq!(new_admitted.get(), 2);
+
+        let old_admitted = Rc::new(Cell::new(0));
+        let raw_old: legacy_candidate_sink::Client =
+            capnp_rpc::new_client_from_rc(Rc::new(LegacySink(old_admitted.clone())));
+        legacy_submit(&raw_old).await.unwrap();
+        assert_eq!(old_admitted.get(), 1);
+        // A new caller reaches the old server dispatch and rejects before admission.
+        let new_caller: candidate_sink::Client = raw_old.clone().cast_to();
+        let error = new_submit(&new_caller, Transport::QuicV1)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, capnp::ErrorKind::Unimplemented, "{error}");
+        assert_eq!(old_admitted.get(), 1);
+
+        let old_profile = MethodProfile::new()
+            .allow_method(legacy_candidate_sink::Client::submit_request)
+            .unwrap()
+            .build();
+        let guarded_old: legacy_candidate_sink::Client =
+            membrane_with_guarded_handoff(raw_old.clone(), Rc::new(old_profile));
+        legacy_submit(&guarded_old).await.unwrap();
+        assert_eq!(old_admitted.get(), 2);
+        let guarded_new_caller: candidate_sink::Client = guarded_old.clone().cast_to();
+        let error = new_submit(&guarded_new_caller, Transport::QuicV1)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            call_failure_code(&error),
+            Some(CallFailureCode::PermissionDenied)
+        );
+        assert_eq!(old_admitted.get(), 2);
+    }
+
+    #[test]
     fn schema_type_ids_are_pinned() {
         assert_eq!(
             <crate::auth_capnp::signer::Client as HasTypeId>::TYPE_ID,
@@ -108,6 +293,10 @@ mod wire_type_id_tests {
         assert_eq!(
             <crate::system_capnp::user_id::Reader<'static> as HasTypeId>::TYPE_ID,
             0xbb3b_119b_4827_a34e
+        );
+        assert_eq!(
+            <crate::system_capnp::execution_offer::Client as HasTypeId>::TYPE_ID,
+            0xe670_4a9f_ea0b_147e
         );
         assert_eq!(
             <crate::system_capnp::auth_policy::Client as HasTypeId>::TYPE_ID,
@@ -149,6 +338,7 @@ mod wire_type_id_tests {
 }
 
 pub mod epoch;
+mod execution;
 pub mod issuer;
 mod kernel_ready;
 pub mod membrane;
@@ -158,8 +348,9 @@ mod user_policy;
 
 pub use call_guard::{call_failure_code, stale_epoch_error, CallFailureCode};
 pub use epoch::{Epoch, EpochGuard};
+pub use execution::{ExecutionAttempt, ExecutionCommitment, ExecutionIssuer, PendingExecution};
 pub use issuer::{AuthorityServer, KeyMethodAuthorization, PolicyCompileError};
-pub use kernel_ready::{KernelReadyError, KernelReadyGate};
+pub use kernel_ready::{KernelReadyError, KernelReadyGate, RegisteredPolicy};
 pub use membrane::{get_extra, membrane_client, GraftBuilder, MembraneServer, NoExtension};
 pub use terminal::{
     AllowAllPolicy, AuthPolicy, AuthenticatedIdentity, AuthorizationError, FixedSessionPolicy,

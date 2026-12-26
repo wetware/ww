@@ -10,7 +10,7 @@
 
 use crate::auth_capnp;
 use crate::epoch::Epoch;
-use crate::UserId;
+use crate::{ExecutionCommitment, KernelReadyGate, UserId};
 use auth::SigningDomain;
 use capnp::capability::Promise;
 use capnp::Error;
@@ -24,6 +24,7 @@ use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch, Semaphore};
+use tokio::time::Instant;
 
 /// Default upper bound for authorization backend work during a login.
 pub const DEFAULT_POLICY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -98,7 +99,12 @@ where
     Session: capnp::traits::Owned,
 {
     session: <Session as capnp::traits::Owned>::Reader<'static>,
-    user_id: Option<UserId>,
+    user: Option<UserBinding>,
+}
+
+struct UserBinding {
+    id: UserId,
+    execution: Option<ExecutionCommitment>,
 }
 
 impl<Session> SessionGrant<Session>
@@ -108,7 +114,7 @@ where
     pub fn new(session: <Session as capnp::traits::Owned>::Reader<'static>) -> Self {
         Self {
             session,
-            user_id: None,
+            user: None,
         }
     }
 
@@ -116,16 +122,20 @@ where
     /// issuance code before commit. Generic capability policies have none.
     /// Terminal never serializes this metadata in login results.
     pub fn user_id(&self) -> Option<UserId> {
-        self.user_id
+        self.user.as_ref().map(|user| user.id)
     }
 
     pub(crate) fn for_user(
         user_id: UserId,
         session: <Session as capnp::traits::Owned>::Reader<'static>,
+        execution: Option<ExecutionCommitment>,
     ) -> Self {
         Self {
             session,
-            user_id: Some(user_id),
+            user: Some(UserBinding {
+                id: user_id,
+                execution,
+            }),
         }
     }
 
@@ -133,7 +143,12 @@ where
         Self::new(template.into_session())
     }
 
-    fn commit(self, results: &mut auth_capnp::terminal::LoginResults<Session>) -> Result<(), Error>
+    fn commit(
+        self,
+        results: &mut auth_capnp::terminal::LoginResults<Session>,
+        channel: &watch::Receiver<Epoch>,
+        current: &watch::Ref<'_, Epoch>,
+    ) -> Result<(), Error>
     where
         <Session as capnp::traits::Owned>::Reader<'static>: capnp::traits::SetterInput<Session>,
     {
@@ -142,7 +157,14 @@ where
         builder.set_detail("");
         // Install the capability last. If this fallible operation fails, login
         // returns an RPC exception rather than exposing a successful result.
-        builder.set_session(self.session)
+        let install = || builder.set_session(self.session);
+        match self.user {
+            Some(UserBinding {
+                id,
+                execution: Some(commitment),
+            }) => commitment.commit_in_epoch(id, channel, current, install),
+            _ => install(),
+        }
     }
 }
 
@@ -246,6 +268,12 @@ fn to_verifying_key(pk: libp2p_identity::ed25519::PublicKey) -> Result<Verifying
         .map_err(|_| capnp::Error::failed("login auth failed: invalid ed25519 key bytes".into()))
 }
 
+struct UserAdmission {
+    ready: Arc<KernelReadyGate>,
+    deadline: Instant,
+    disconnected: Box<dyn Fn() -> bool>,
+}
+
 /// Authentication gate that guards access to a capability via challenge-response.
 ///
 /// Generic over the session type — typically `Terminal<membrane::Owned>`, but
@@ -287,6 +315,7 @@ pub struct TerminalServer<Session: capnp::traits::Owned> {
     proof_timeout: Duration,
     policy_timeout: Duration,
     grant_notifier: RefCell<Option<oneshot::Sender<()>>>,
+    admission: Option<UserAdmission>,
     single_use: bool,
     granted: Cell<bool>,
 }
@@ -350,9 +379,71 @@ where
             proof_timeout: DEFAULT_PROOF_TIMEOUT,
             policy_timeout,
             grant_notifier: RefCell::new(None),
+            admission: None,
             single_use: false,
             granted: Cell::new(false),
         }
+    }
+
+    // The listener and RPC driver run on the same local worker. Test the
+    // supervisor and the driver's disconnect signal without yielding.
+    fn admission_expired(&self) -> capnp::Result<bool> {
+        let Some(admission) = &self.admission else {
+            return Ok(false);
+        };
+        if (admission.disconnected)()
+            || self
+                .grant_notifier
+                .borrow()
+                .as_ref()
+                .is_some_and(oneshot::Sender::is_closed)
+        {
+            return Err(Error::disconnected("user Terminal disconnected".into()));
+        }
+        Ok(Instant::now() >= admission.deadline)
+    }
+
+    // The caller holds the epoch borrow and, for the user listener, the
+    // readiness lock. Never reborrow the channel or dispatch a policy RPC.
+    fn commit_login(
+        &self,
+        grant: SessionGrant<Session>,
+        results: &mut auth_capnp::terminal::LoginResults<Session>,
+        current: &watch::Ref<'_, Epoch>,
+        policy_start: Instant,
+    ) -> capnp::Result<()>
+    where
+        <Session as capnp::traits::Owned>::Reader<'static>: capnp::traits::SetterInput<Session>,
+    {
+        // Tokio can poll a ready policy reply before an expired timer.
+        if self.admission_expired()?
+            || (grant.user.is_some() && policy_start.elapsed() >= self.policy_timeout)
+        {
+            set_login_outcome(
+                results,
+                auth_capnp::LoginStatus::TimedOut,
+                "login deadline expired",
+            );
+            return Ok(());
+        }
+        if self.single_use && self.granted.replace(true) {
+            set_login_outcome(
+                results,
+                auth_capnp::LoginStatus::Denied,
+                "Terminal has already issued its session",
+            );
+            return Ok(());
+        }
+        if let Err(error) = grant.commit(results, &self.epoch_rx, current) {
+            if self.single_use {
+                self.granted.set(false);
+            }
+            return Err(error);
+        }
+        if let Some(notifier) = self.grant_notifier.borrow_mut().take() {
+            let _ = notifier.send(());
+        }
+        Ok(())
     }
 
     /// Restrict new logins to the issuing Vat registration's epoch.
@@ -380,6 +471,25 @@ where
     pub fn with_grant_notifier(self, notifier: oneshot::Sender<()>) -> Self {
         *self.grant_notifier.borrow_mut() = Some(notifier);
         self
+    }
+}
+
+impl TerminalServer<crate::system_capnp::membrane::Owned> {
+    /// Share the user listener's generation, absolute deadline and connection
+    /// lifetime. The RPC driver can still dispatch during disconnect.
+    pub fn with_user_admission(
+        mut self,
+        ready: Arc<KernelReadyGate>,
+        deadline: Instant,
+        disconnected: impl Fn() -> bool + 'static,
+        granted: oneshot::Sender<()>,
+    ) -> Self {
+        self.admission = Some(UserAdmission {
+            ready,
+            deadline,
+            disconnected: Box::new(disconnected),
+        });
+        self.single_use().with_grant_notifier(granted)
     }
 }
 
@@ -450,6 +560,8 @@ where
                     .map(|global| (local, global))
             });
         let Ok(proof_permits) = permits else {
+            // EventCode::RpcProofOverloaded. Authority cannot depend on RPC.
+            tracing::warn!(target: "rpc::terminal", event_code = 406u16);
             set_login_outcome(
                 &mut results,
                 auth_capnp::LoginStatus::Overloaded,
@@ -464,18 +576,24 @@ where
         sign_req.get().set_epoch_seq(epoch_seq);
 
         Promise::from_future(async move {
-            let sign_resp =
-                match tokio::time::timeout(self.proof_timeout, sign_req.send().promise).await {
-                    Ok(response) => response?,
-                    Err(_) => {
-                        set_login_outcome(
-                            &mut results,
-                            auth_capnp::LoginStatus::TimedOut,
-                            "signing proof timed out",
-                        );
-                        return Ok(());
-                    }
-                };
+            let proof_start = Instant::now();
+            let sign_resp = match tokio::time::timeout(self.proof_timeout, sign_req.send().promise)
+                .await
+            {
+                Ok(response)
+                    if self.admission.is_none() || proof_start.elapsed() < self.proof_timeout =>
+                {
+                    response?
+                }
+                _ => {
+                    set_login_outcome(
+                        &mut results,
+                        auth_capnp::LoginStatus::TimedOut,
+                        "signing proof timed out",
+                    );
+                    return Ok(());
+                }
+            };
             let sig_bytes = sign_resp.get()?.get_sig()?;
 
             // Decode the libp2p SignedEnvelope (RFC 0002).
@@ -556,8 +674,17 @@ where
                 );
                 return Ok(());
             }
+            if self.admission_expired()? {
+                set_login_outcome(
+                    &mut results,
+                    auth_capnp::LoginStatus::TimedOut,
+                    "login deadline expired",
+                );
+                return Ok(());
+            }
             let identity = AuthenticatedIdentity { verifying_key };
 
+            let policy_start = Instant::now();
             let grant = match tokio::time::timeout(
                 self.policy_timeout,
                 self.policy.authorize(identity, self.template.clone()),
@@ -580,6 +707,13 @@ where
                 }
             };
 
+            // The user listener retains the incoming login message until this
+            // point. Its Params hook rejects a Finish received while policy
+            // work was pending. No await belongs between this check and commit.
+            if self.admission.is_some() {
+                params.get()?;
+            }
+
             // Hold the watch borrow through commit so retirement cannot race the grant.
             let current = self.epoch_rx.borrow();
             if current.seq != epoch_seq {
@@ -591,24 +725,21 @@ where
                 return Ok(());
             }
 
-            if self.single_use && self.granted.replace(true) {
-                set_login_outcome(
-                    &mut results,
-                    auth_capnp::LoginStatus::Denied,
-                    "Terminal has already issued its session",
-                );
-                return Ok(());
+            let commit = || self.commit_login(grant, &mut results, &current, policy_start);
+            let Some(admission) = &self.admission else {
+                return commit();
+            };
+            if let Some(outcome) = admission
+                .ready
+                .while_ready(&self.epoch_rx, &current, commit)
+            {
+                return outcome;
             }
-
-            if let Err(error) = grant.commit(&mut results) {
-                if self.single_use {
-                    self.granted.set(false);
-                }
-                return Err(error);
-            }
-            if let Some(notifier) = self.grant_notifier.borrow_mut().take() {
-                let _ = notifier.send(());
-            }
+            set_login_outcome(
+                &mut results,
+                auth_capnp::LoginStatus::StaleEpoch,
+                "policy generation retired",
+            );
             Ok(())
         })
     }

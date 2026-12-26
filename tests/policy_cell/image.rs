@@ -78,6 +78,12 @@ impl Drop for Image {
     }
 }
 
+pub(super) fn command() -> Result<Vec<u8>> {
+    Ok(wat::parse_str(include_str!(
+        "../fixtures/counted-start-component.wat"
+    ))?)
+}
+
 #[derive(serde::Deserialize)]
 struct Request {
     arg: String,
@@ -90,6 +96,17 @@ impl Image {
         let mut blocks = Blocks::default();
         let policy = blocks.file(&wasm);
         let users = blocks.file(&config);
+        // Test PID0 registers the CID. Only the policy needs the actual bytes.
+        let mode = if mode == "images" {
+            let bytes = command()?;
+            format!(
+                "images {} {}",
+                cell::routing_key::derive(&bytes),
+                hex::encode(bytes)
+            )
+        } else {
+            mode.to_owned()
+        };
         let setting = blocks.file(mode.as_bytes());
         let kernel = blocks.file(&std::fs::read("target/policy-cell/kernel.wasm")?);
         let boot = if mode == "absent" {
@@ -104,6 +121,36 @@ impl Image {
             (users.0.to_string(), config.len()),
             (setting.0.to_string(), mode.len()),
         ];
+        Self::serve(blocks, root, sizes).await
+    }
+
+    /// Keep both stock components identical while replacing only the command directory.
+    pub async fn owner(command: Option<&[u8]>) -> Result<(Self, Option<Cid>)> {
+        let mut blocks = Blocks::default();
+        let kernel = blocks.file(&std::fs::read("std/kernel/bin/main.wasm")?);
+        let wasm = std::fs::read("target/owner-policy.wasm")?;
+        let auth = blocks.file(&wasm);
+        let boot = blocks.node(&[("auth.wasm", auth), ("kernel.wasm", kernel)], &[8, 1]);
+        let bin = command.map(|bytes| {
+            let file = blocks.file(bytes);
+            blocks.node(&[("test.wasm", file)], &[8, 1])
+        });
+        let mut entries = vec![("boot", boot)];
+        if let Some(directory) = bin {
+            entries.insert(0, ("bin", directory));
+        }
+        let (root, _) = blocks.node(&entries, &[8, 1]);
+        Ok((
+            Self::serve(blocks, root, [(auth.0.to_string(), wasm.len())]).await?,
+            bin.map(|link| link.0),
+        ))
+    }
+
+    async fn serve<const N: usize>(
+        blocks: Blocks,
+        root: Cid,
+        sizes: [(String, usize); N],
+    ) -> Result<Self> {
         let blocks = std::sync::Arc::new(blocks.0);
         let routes = Router::new()
             .route(

@@ -1,0 +1,69 @@
+# Interface-scoped discovery. The Host delegates Topic(Datagram)
+# and CandidateSink independently. Neither grant authorizes a dial.
+
+@0xacab3f1064b59511;
+
+struct SocketAddress @0xf1ca5a6213a1824c {
+  # The grant selects the interface, even for link-local addresses.
+  union {
+    ipv4 @0 :UInt32;  # First octet is the high byte.
+    ipv6 @2 :Data;    # Exactly 16 network-order bytes, no zone identifier.
+  }
+  port @1 :UInt16;
+}
+
+struct Datagram @0xdaef941cacaf24c9 {
+  data @0 :Data;
+  source @1 :SocketAddress;  # Observed UDP sender. Ordinary data, no authority.
+}
+
+enum Transport {
+  tcp @0;
+  quicV1 @1;
+}
+
+# CandidateSink uses a fresh interface ID after adding Transport. Reusing the
+# pre-transport ID would let an older sink ignore the added field and reinterpret
+# QUIC v1 as TCP. Alpha has no deployed consumers, so both directions reject at
+# dispatch without compatibility methods, negotiation or legacy adapters.
+interface CandidateSink @0xb95ccb7e0f6ca6f5 {
+  submit @0 (peerId :Data, destination :SocketAddress, transport :Transport) -> ();
+  # Propose a binary libp2p PeerID and a TCP or QUIC v1 destination. The sink
+  # fixes the interface generation. No prior datagram is required. Success
+  # acknowledges local admission only. A hint confers no identity, membership
+  # or execution rights. An omitted transport field reads as tcp. Unknown
+  # transport values are rejected and never select tcp.
+}
+
+using Topic = import "topic.capnp".Topic;
+
+struct Interface @0xf4320f697ef5b254 {
+  # Opaque correlation key within this view. A replacement gets a fresh key.
+  # Only the references confer authority. Both belong to the same generation.
+  generation @0 :UInt64;
+  topic @1 :Topic(Datagram);
+  sink @2 :CandidateSink;
+  # Eligible binary multiaddr transport suffixes for this interface. Each
+  # entry is exactly /tcp/<nonzero port> or /udp/<nonzero port>/quic-v1.
+  # These are data only. An empty list permits request-only discovery.
+  # Listener-only updates advance the revision without replacing grants.
+  listenSuffixes @3 :List(Data);
+}
+
+interface Interfaces @0xc8affed2ac097d5a {
+  watch @0 (after :UInt64) -> (revision :UInt64, interfaces :List(Interface));
+  # Zero requests a complete initial snapshot, possibly empty. Older revisions
+  # return the latest snapshot. The current revision waits for a change.
+  # Future revisions fail. Use one outstanding call per view across aliases.
+  # Changes may coalesce. Retirement revokes grants independently of reads.
+}
+
+interface Connectivity @0xd7c2b5a9e4f1736c {
+  watch @0 (after :UInt64) -> (revision :UInt64, connected :Bool);
+  # Zero returns the current snapshot. Older revisions return the latest.
+  # The current revision waits for a change without polling. Future revisions
+  # fail. Use one outstanding call per capability across aliases. Changes may
+  # coalesce. connected is true while at least one authenticated,
+  # protocol-compatible Wetware connection is established. Nominations and
+  # pending dials do not qualify. Dropping the call cancels the wait.
+}

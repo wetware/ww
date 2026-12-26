@@ -211,14 +211,6 @@ pub struct Bootstrap {
     stream_control: libp2p_stream::Control,
     route_registry: Option<crate::dispatcher::server::RouteRegistry>,
     http_dial: rpc::http_client::HttpDialGrants,
-    welcome: Option<Welcome>,
-}
-
-#[derive(Clone)]
-struct Welcome {
-    root: Cid,
-    kernel_blake3: String,
-    recipient: ed25519_dalek::VerifyingKey,
 }
 
 impl Bootstrap {
@@ -236,23 +228,7 @@ impl Bootstrap {
             stream_control,
             route_registry: None,
             http_dial: http_dial.into(),
-            welcome: None,
         }
-    }
-
-    /// Bind the installer grant to the verified image root and packaged PID0.
-    pub fn with_welcome(
-        mut self,
-        root: Cid,
-        kernel_blake3: String,
-        recipient: ed25519_dalek::VerifyingKey,
-    ) -> Self {
-        self.welcome = Some(Welcome {
-            root,
-            kernel_blake3,
-            recipient,
-        });
-        self
     }
 
     pub fn with_route_registry(
@@ -267,6 +243,7 @@ impl Bootstrap {
 /// Runtime construction inputs shared by the kernel and its child Executors.
 #[derive(Clone)]
 pub struct RuntimeInputs {
+    content_client: Option<ipfs::HttpClient>,
     wasm_debug: bool,
     runtime_engine: cell::engine::RuntimeEngine,
     compile_tx: mpsc::Sender<CompileRequest>,
@@ -276,6 +253,12 @@ pub struct RuntimeInputs {
 }
 
 impl RuntimeInputs {
+    /// Use the same retrieval facility for PID0 and issued Runtime grants.
+    pub fn with_content_client(mut self, client: ipfs::HttpClient) -> Self {
+        self.content_client = Some(client);
+        self
+    }
+
     pub fn new(
         wasm_debug: bool,
         runtime_engine: cell::engine::RuntimeEngine,
@@ -285,6 +268,7 @@ impl RuntimeInputs {
         filesystem_resources: Arc<cache::HostResources>,
     ) -> Self {
         Self {
+            content_client: None,
             wasm_debug,
             runtime_engine,
             compile_tx,
@@ -545,16 +529,7 @@ impl Generation {
             bytes = identity.size,
             "Loaded selected kernel artifact"
         );
-        let mut guest_env = prepare_guest_env(&root.path, &prepared.runtime_cid())?;
-        if let Some(grant) = &bootstrap.welcome {
-            if grant.root == root.cid && grant.kernel_blake3 == identity.wasm_blake3 {
-                guest_env.push(format!(
-                    "WW_COMMAND_RECIPIENT={}",
-                    hex::encode(grant.recipient.as_bytes())
-                ));
-                guest_env.push("WW_COMMAND_IMAGE=/bin/welcome.wasm".into());
-            }
-        }
+        let guest_env = prepare_guest_env(&root.path, &prepared.runtime_cid())?;
         let readiness_gate =
             Arc::new(readiness_gate.for_generation(guard.issued_seq, prepared.auth_required()));
         let stdin = kernel_stdin(stdio);
@@ -640,16 +615,6 @@ impl Generation {
             return Ok(Outcome::Terminated);
         };
 
-        let runtime_client = crate::launcher::create_runtime_client_with_outbound_registry(
-            runtime_inputs.wasm_debug,
-            guard.clone(),
-            runtime_inputs.runtime_engine,
-            Some(runtime_inputs.compile_tx),
-            runtime_inputs.cache_policy,
-            Some(runtime_inputs.pinset_cache),
-            runtime_inputs.filesystem_resources,
-            outbound_registry.clone(),
-        );
         let registration_scope = RegistrationScope::new();
         // Reserve the Host protocol before PID0 can initialize. The listener
         // admits no streams until the same generation commits readiness.
@@ -659,6 +624,9 @@ impl Generation {
                 readiness_gate.clone(),
                 policy.clone(),
                 effects.origin(),
+                guard.clone(),
+                runtime_inputs.clone(),
+                outbound_registry.clone(),
             )?;
             let listener = bootstrap.network_state.bind_user_terminal(
                 bootstrap.stream_control.clone(),
@@ -670,6 +638,17 @@ impl Generation {
         } else {
             (rpc::NamedCapabilities::default(), None)
         };
+        let runtime_client = crate::launcher::create_runtime_client_with_outbound_registry(
+            runtime_inputs.wasm_debug,
+            guard.clone(),
+            runtime_inputs.runtime_engine,
+            Some(runtime_inputs.compile_tx),
+            runtime_inputs.cache_policy,
+            Some(runtime_inputs.pinset_cache),
+            runtime_inputs.filesystem_resources,
+            outbound_registry.clone(),
+            runtime_inputs.content_client,
+        );
         let rpc_system = rpc::graft::build_kernel_membrane_rpc_owned(
             reader,
             writer,
@@ -682,6 +661,7 @@ impl Generation {
             bootstrap.route_registry,
             runtime_client,
             extras,
+            prepared.bin_directory(),
             bootstrap.http_dial,
             guard.issued_seq,
             registration_scope.receiver(),
@@ -812,32 +792,16 @@ fn kernel_stdin(policy: Stdio) -> Box<dyn tokio::io::AsyncRead + Send + Sync + U
 }
 
 fn prepare_guest_env(root: &str, artifact_cid: &Cid) -> Result<Vec<String>> {
+    for name in ["WW_COMMAND_RECIPIENT", "WW_COMMAND_IMAGE"] {
+        if std::env::var_os(name).is_some() {
+            anyhow::bail!(
+                "{name} is obsolete and was removed; unset it. Host command admission uses /boot/auth.wasm and the authenticated user Terminal."
+            );
+        }
+    }
     let mut env = vec!["PATH=/bin".to_string(), format!("WW_ROOT={root}")];
     if is_interactive() {
         env.push("WW_TTY=1".to_string());
-    }
-    // Forward only the public grant policy to PID0. Recipient signing material
-    // belongs to the native client and must never enter the guest environment.
-    if let Some(value) = std::env::var_os("WW_COMMAND_RECIPIENT") {
-        let key = value
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("WW_COMMAND_RECIPIENT requires hexadecimal text"))?;
-        let mut public = [0; 32];
-        hex::decode_to_slice(key, &mut public).map_err(|_| {
-            anyhow::anyhow!("WW_COMMAND_RECIPIENT requires a hex-encoded Ed25519 verifying key")
-        })?;
-        let key_value = ed25519_dalek::VerifyingKey::from_bytes(&public)?;
-        anyhow::ensure!(
-            !key_value.is_weak(),
-            "WW_COMMAND_RECIPIENT is a weak Ed25519 verifying key"
-        );
-        env.push(format!("WW_COMMAND_RECIPIENT={key}"));
-    }
-    if let Some(value) = std::env::var_os("WW_COMMAND_IMAGE") {
-        let path = value
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("WW_COMMAND_IMAGE requires a UTF-8 path"))?;
-        env.push(format!("WW_COMMAND_IMAGE={path}"));
     }
     env.push(format!("WW_CELL_CID={artifact_cid}"));
     Ok(env)
@@ -938,7 +902,8 @@ mod tests {
                     .publish(test_identity(), 1, root, &terminate_rx)
                     .unwrap();
                 let ready = Arc::new(authority::KernelReadyGate::new(epoch_rx.clone()));
-                let mut control = libp2p_stream::Behaviour::new().new_control();
+                let behaviour = libp2p_stream::Behaviour::new();
+                let mut control = behaviour.new_control();
                 let protocol = libp2p::StreamProtocol::new(rpc::user_terminal::PROTOCOL);
                 let terminal = rpc::NetworkState::new()
                     .bind_user_terminal(
@@ -1028,20 +993,8 @@ mod tests {
         admit_tx: tokio::sync::oneshot::Sender<()>,
     }
 
-    async fn test_generation(staging_dir: PathBuf) -> TestGeneration {
-        let root_cid = test_support::ROOT.parse().unwrap();
-        let (epoch_tx, epoch_rx) = watch::channel(test_epoch(1, Some(root_cid)));
-        let identity_state = IdentityState::pending(epoch_rx.clone());
-        let readiness_gate = Arc::new(authority::KernelReadyGate::new(epoch_rx.clone()));
-        let client = crate::ipfs::HttpClient::new("http://127.0.0.1:1".into());
+    pub(super) async fn test_runtime_inputs(client: crate::ipfs::HttpClient) -> RuntimeInputs {
         let resources = crate::services::test_filesystem_resources();
-        let tree = Arc::new(cell::vfs::CidTree::new(
-            root_cid,
-            client.clone(),
-            staging_dir,
-            resources.clone(),
-            crate::services::test_filesystem_scope(),
-        ));
         let pinset_cache = Arc::new(
             cache::PinsetCache::new(
                 Arc::new(crate::deployment::RetainedPinner::new(client)),
@@ -1051,8 +1004,31 @@ mod tests {
             .await
             .unwrap(),
         );
-        let runtime_engine = test_support::runtime();
         let (compile_tx, _compile_rx) = mpsc::channel(1);
+        RuntimeInputs::new(
+            false,
+            test_support::runtime(),
+            compile_tx,
+            rpc::CachePolicy::Shared,
+            pinset_cache,
+            resources,
+        )
+    }
+
+    async fn test_generation(staging_dir: PathBuf) -> TestGeneration {
+        let root_cid = test_support::ROOT.parse().unwrap();
+        let (epoch_tx, epoch_rx) = watch::channel(test_epoch(1, Some(root_cid)));
+        let identity_state = IdentityState::pending(epoch_rx.clone());
+        let readiness_gate = Arc::new(authority::KernelReadyGate::new(epoch_rx.clone()));
+        let client = crate::ipfs::HttpClient::new("http://127.0.0.1:1".into());
+        let runtime_inputs = test_runtime_inputs(client.clone()).await;
+        let tree = Arc::new(cell::vfs::CidTree::new(
+            root_cid,
+            client,
+            staging_dir,
+            runtime_inputs.filesystem_resources.clone(),
+            crate::services::test_filesystem_scope(),
+        ));
         let (swarm_cmd_tx, _swarm_cmd_rx) = mpsc::channel(1);
         let (terminate_tx, terminate_rx) = watch::channel(());
         let (constructed_tx, constructed_rx) = tokio::sync::oneshot::channel();
@@ -1073,14 +1049,7 @@ mod tests {
                 libp2p_stream::Behaviour::new().new_control(),
                 Vec::new(),
             ),
-            RuntimeInputs::new(
-                false,
-                runtime_engine,
-                compile_tx,
-                rpc::CachePolicy::Shared,
-                pinset_cache,
-                resources,
-            ),
+            runtime_inputs,
             Stdio::Closed,
             terminate_rx,
             LaunchAdmission {

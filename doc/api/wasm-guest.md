@@ -138,6 +138,16 @@ and non-empty in every successful result. Capability fields are nullable.
 | `authority` | `auth_capnp::authority` | Construct a policy-bound `Terminal` over an explicit capability. |
 | `identity` | `auth_capnp::identity` | Host-side signing. |
 | `extras` | `List(system_capnp::export)` | Application-defined named capabilities. |
+| `commandPath` | `List(CID)` | Ordered UnixFS directory CIDs in canonical binary form. Defaults to empty. |
+
+The native `authority::command_path` and guest `system::command_path` readers
+accept at most 128 entries. Each entry must be a canonical CIDv0 or CIDv1
+DAG-PB locator with SHA2-256. The readers and writers reject the entire list
+on error and preserve order and duplicates on success. Verifying the UnixFS
+directory kind requires reading the block. A parent can use
+`system::set_command_path` to disclose a selection on a child grant.
+Children receive no implicit search path. These locators grant no retrieval
+or execution authority and do not set a process environment variable.
 
 An ordinary child calls `graft()` on the `Membrane` selected by its parent.
 Repeated calls cannot add authority. A parent passes one `Membrane` to
@@ -188,7 +198,7 @@ Full interface reference for the capabilities available to guests.
 
 | Interface or value | Signature or shape | Description |
 |--------|-----------|-------------|
-| `Membrane.graft` | `() -> (peerId, stat, network, routing, runtime, authority, identity, extras)` | Return the authority held by one Membrane server. |
+| `Membrane.graft` | `() -> (peerId, stat, network, routing, runtime, authority, identity, extras, commandPath)` | Return metadata and authority held by one Membrane server. |
 | `Stat.snapshot` | `() -> (stat: NodeStat)` | Return current listen addresses and connected-peer count without peer records. |
 | `Network` | `stream`, `vat`, and `http` groups | Hold nullable listener and dialer references. |
 | `Routing` | `finder`, `announcer` | Hold independently nullable provider-routing references. |
@@ -206,13 +216,64 @@ UnixFS mutation, or CID derivation.
 
 ### Runtime
 
-| Method | Signature | Description |
-|--------|-----------|-------------|
-| `load` | `(wasm: Data) -> (executor: Executor)` | Compile (or cache-hit) WASM bytes and return an Executor bound to that binary. |
+`system::system_capnp::runtime` and `authority::system_capnp::runtime`
+share the [wire contract](../../capnp/system.capnp). Rebuild Hosts, PID0,
+policies and callers together. The interface ID changed to
+`0x9bdd19be8444b694` because the first parameter changed from a data pointer
+to a struct pointer. Update method allowlists to use the generated ID.
+`Membrane` and `ExecutionOffer.runtime` retain their existing fields.
 
-`Runtime` provides image loading. Retain the owning `Process` capability to
-keep a spawned process running; use `Process.kill()` to request termination
-and `Process.wait()` to observe completed cleanup.
+`Runtime.load(executable: Executable) -> (executor: Executor, outcome: LoadOutcome)`
+grants all three input forms under one method key. Providers must bound retrieval independently
+and use only facilities provisioned for the provider.
+
+| `Executable` arm | Input |
+|---|---|
+| `bytecode` | Exact component bytes. |
+| `cid` | A raw block or DAG-PB UnixFS object. |
+| `unixfs` | A directory CID and a nonempty relative UTF-8 path. |
+
+`CID.bytes` carries one canonical binary CID. Preserve CIDv0 and CIDv1
+without converting between versions. Reject trailing bytes. Split paths
+on `/` and reject empty, dot and parent components and ASCII controls.
+Match names literally. The native `cell::executable::Executable` reader
+limits paths to 16 KiB and 128 components and bytecode to 8 MiB.
+The loader never selects a Host path, resolves IPNS or appends `main.wasm`.
+
+The stock Host supplies its Kubo client to PID0 and to the registered
+execution factory. A provider without a content client rejects retrieval.
+An image-bound grant exposes only the selected Executor.
+Each content load acquires Host logical I/O and
+foreground capacity without queuing. The provider verifies blocks on every
+load, including Kubo cache hits. Standalone raw objects support SHA-256 and
+BLAKE3-256 up to 8 MiB. UnixFS files use the [Composer v1](../composer-v1.md)
+profile and must assemble to at most 8 MiB. A selected directory requires
+verification of its own block and path, without fetching its descendants.
+
+The provider bounds the call by the 15-minute transfer deadline. Kubo reads
+also have a 30-second idle timeout. Cancellation or epoch retirement drops
+the retrieval or compilation wait. Shared compilation can finish for other
+callers. The compilation service reuses code by bytecode hash and engine.
+Each grant retains its own Executors, administrative owner and fuel limits.
+
+| `LoadOutcome` arm | Meaning |
+|---|---|
+| `loaded` | The provider sets `executor`. `bytecodeCid` identifies the exact bytes with CIDv1/raw/BLAKE3-256. `sourceFile` identifies the selected raw block or UnixFS file and is absent for supplied bytes. |
+| `missing` | A verified directory lacks a requested path component. Only this result permits trying another search directory. |
+| `directory` | The selected immutable directory CID. The caller chooses any entry point. |
+| `invalid` | Uninitialized result. Reject the reply. |
+
+Unreachable roots, unavailable linked blocks, verification errors, exhausted
+budgets, denials and compilation failures reject the RPC. Never infer absence
+from an exception or an absent Executor. Reject unknown or inconsistent replies.
+
+Callers can send `load.pipeline.get_executor().spawn_request()` before
+awaiting the load promise. A rejected load or a result without an Executor
+breaks the dependent call. Inspect the load result to distinguish those cases.
+Callers that need to check identity before launch must wait for that check.
+
+Retain the owning `Process` capability to keep a spawned process running.
+Use `Process.kill()` to request termination and `Process.wait()` to observe cleanup.
 
 ### Executor
 

@@ -15,7 +15,7 @@ use registration_capnp::policy_service;
 
 struct Policy {
     host: PeerId,
-    session: membrane::Client,
+    base: OwnerSession,
 }
 
 impl policy_service::Server for Policy {
@@ -44,23 +44,33 @@ impl auth_policy::Server for Policy {
         params: auth_policy::AuthorizeParams,
         mut results: auth_policy::AuthorizeResults,
     ) -> capnp::Result<()> {
-        let mut decision = results.get().init_decision();
-        match owner(self.host, params.get()?.get_verifying_key()?) {
-            Some(id) => {
-                let mut grant = decision.init_granted();
-                grant.reborrow().init_user_id().set_bytes(&id.to_bytes());
-                grant.set_session(self.session.clone());
-            }
-            None => decision.set_denied(()),
+        let params = params.get()?;
+        let Some(id) = owner(self.host, params.get_verifying_key()?) else {
+            results.get().init_decision().set_denied(());
+            return Ok(());
+        };
+
+        // Only this login can activate the staged Runtime. Never cache it on
+        // Policy or substitute a bootstrap capability if issuance fails.
+        let mut session = self.base.clone();
+        if params.has_execution() {
+            let request = params.get_execution()?.runtime_request();
+            session.runtime = Some(request.send().promise.await?.get()?.get_runtime()?);
         }
+        let mut grant = results.get().init_decision().init_granted();
+        grant.reborrow().init_user_id().set_bytes(&id.to_bytes());
+        grant.set_session(capnp_rpc::new_client(session));
         Ok(())
     }
 }
 
 // Read the bootstrap once. Retain only the individual capabilities selected
 // for the owner, independently of any future additions to PID0's grant.
+#[derive(Clone)]
 struct OwnerSession {
+    runtime: Option<sys::runtime::Client>,
     peer_id: Vec<u8>,
+    command_path: Vec<Vec<u8>>,
     stat: sys::stat::Client,
     stream_listener: Option<sys::stream_listener::Client>,
     stream_dialer: Option<sys::stream_dialer::Client>,
@@ -85,8 +95,10 @@ impl Policy {
         let vat = network.get_vat();
         let http = network.get_http();
         let routing = grant.get_routing()?;
-        let session = OwnerSession {
+        let base = OwnerSession {
+            runtime: None,
             peer_id: host.to_bytes(),
+            command_path: system::command_path(grant)?,
             stat: grant.get_stat()?,
             stream_listener: stream
                 .has_listener()
@@ -116,10 +128,7 @@ impl Policy {
                 .then(|| grant.get_authority())
                 .transpose()?,
         };
-        Ok(Self {
-            host,
-            session: capnp_rpc::new_client(session),
-        })
+        Ok(Self { host, base })
     }
 }
 
@@ -131,7 +140,11 @@ impl membrane::Server for OwnerSession {
     ) -> capnp::Result<()> {
         let mut grant = results.get();
         grant.set_peer_id(&self.peer_id);
+        system::set_command_path(grant.reborrow(), &self.command_path)?;
         grant.set_stat(self.stat.clone());
+        if let Some(runtime) = &self.runtime {
+            grant.set_runtime(runtime.clone());
+        }
         let mut network = grant.reborrow().init_network();
         let mut stream = network.reborrow().init_stream();
         if let Some(listener) = &self.stream_listener {
@@ -231,12 +244,18 @@ mod tests {
         entry.init_cap().set_as_capability(registrar.client.hook);
         let mut graft = message.get_root_as_reader::<membrane::graft_results::Reader<'_>>()?;
         graft.imbue(&caps);
-        let policy = Policy::from_graft(graft)?;
+        let policy: auth_policy::Client = capnp_rpc::new_client(Policy::from_graft(graft)?);
         drop(message);
         drop(caps);
+        let mut request = policy.authorize_request();
+        request.get().set_verifying_key(key.as_bytes());
+        let reply = futures::executor::block_on(request.send().promise)?;
+        let auth_policy::decision::Granted(grant) = reply.get()?.get_decision()?.which()? else {
+            panic!("expected owner grant");
+        };
+        let session = grant.get_session()?;
         for _ in 0..2 {
-            let response =
-                futures::executor::block_on(policy.session.graft_request().send().promise)?;
+            let response = futures::executor::block_on(session.graft_request().send().promise)?;
             let grant = response.get()?;
             assert_eq!(grant.get_peer_id()?, host.to_bytes());
             assert!(grant.has_stat());

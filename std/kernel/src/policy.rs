@@ -16,6 +16,7 @@ pub(super) type Supervisor = LocalBoxFuture<'static, capnp::Error>;
 // peerId identifies the node. Identity would let the policy sign as it.
 struct PolicyGrant {
     peer_id: Vec<u8>,
+    command_path: Vec<Vec<u8>>,
     stat: sys::stat::Client,
     stream_listener: sys::stream_listener::Client,
     stream_dialer: sys::stream_dialer::Client,
@@ -35,6 +36,7 @@ impl PolicyGrant {
         let routing = root.get_routing()?;
         Ok(Self {
             peer_id: root.get_peer_id()?.to_vec(),
+            command_path: system::command_path(root)?,
             stat: root.get_stat()?,
             stream_listener: network.get_stream().get_listener()?,
             stream_dialer: network.get_stream().get_dialer()?,
@@ -60,6 +62,7 @@ impl membrane::Server for PolicyGrant {
     ) -> capnp::Result<()> {
         let mut grant = results.get();
         grant.set_peer_id(&self.peer_id);
+        system::set_command_path(grant.reborrow(), &self.command_path)?;
         grant.set_stat(self.stat.clone());
         let mut network = grant.reborrow().init_network();
         let mut stream = network.reborrow().init_stream();
@@ -106,9 +109,7 @@ pub(super) async fn activate(
             "policy exceeds the 8 MiB component limit".into(),
         ));
     }
-    let mut load = root.get_runtime()?.load_request();
-    load.get().set_wasm(&wasm);
-    let executor = load.send().promise.await?.get()?.get_executor()?;
+    let executor = system::load_bytecode(&root.get_runtime()?, &wasm).await?;
     let mut spawn = executor.spawn_request();
     spawn
         .get()
@@ -126,6 +127,9 @@ pub(super) async fn activate(
             bootstrap.await?.get()?.get_cap().get_as_capability()?;
         let mut request = registrar.install_request();
         request.get().set_policy(export);
+        // Every selected policy may distribute execution within Host limits.
+        // Terminal supplies the offer only during verified authorization.
+        request.get().init_execution().set_general(());
         request.send().promise.await?;
         capnp::Result::Ok(())
     };

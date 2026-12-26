@@ -54,89 +54,126 @@ export WASM_TOOLS=/path/to/wasm-tools
 `rustup target add wasm32-wasip3`. The build compiles the Tier 3 standard
 library from `rust-src`.
 
+## ww auth check
+
+Authenticate to the local [user Terminal](capabilities.md#user-terminal-login).
+The command calls `Membrane.graft` and checks that the returned `peerId`
+matches the pinned Host. Success prints the authenticated Host PeerID.
+
+```sh
+ww auth check
+ww auth check --port 3025
+```
+
+Both `ww auth check` and `ww stat` connect to `127.0.0.1` on TCP port
+`2025` by default. Use `--port` for another local libp2p TCP listener.
+Changing the port leaves the expected Host PeerID unchanged.
+The CLI derives the Host pin from `~/.ww/identity` and uses the same
+principal for login. Each invocation creates a fresh transport identity,
+verifies the Host before presenting a signer and closes the session on exit.
+Ctrl-C cancels a pending RPC and closes the session without retrying.
+The commands do not consult command search configuration and require no HTTP admin endpoint.
+
+The effective FHS must select a policy at `/boot/auth.wasm`. Signed R3
+installations bundle the [personal owner policy](capabilities.md#personal-owner-policy)
+there, so a fresh personal installation works with `~/.ww/identity` without
+manual enrollment or grants. An absent policy leaves the user Terminal
+disabled. For development, `make owner-policy` builds `target/owner-policy.wasm`;
+it can be mounted over a development root or installed FHS.
+
+```sh
+make owner-policy
+ww boot ./target/owner-policy.wasm:/boot/auth.wasm --listen /ip4/127.0.0.1/tcp/2025
+```
+
+Run the client commands in a second terminal. Keep `~/.ww/identity` outside
+all mounts. If the Host identity differs, check the selected port and
+the identity used at boot. If the Host denies login, check the active
+policy's credential mapping. A stale epoch requires a new invocation.
+
+## ww stat
+
+```sh
+ww stat
+ww stat --port 3025
+```
+
+After the same login and graft checks, `ww stat` calls `Stat.snapshot` once.
+It prints the verified Host PeerID, connected peer count and listening
+multiaddrs. The count can include the current CLI connection.
+
+A policy can admit a user without granting `Stat`. In that case
+`ww auth check` succeeds and `ww stat` exits with an error. Ask the Host
+operator to grant `Stat` with permission to call `snapshot`. Neither command
+grants execution authority.
+
 ## ww run
 
 ```sh
 ww run SOURCE [ARG...]
 ```
 
-On Unix, run one WASI P3 command Cell on an already-running Host. The stock kernel
-can serve an image-bound `Executor` to one provisioned recipient per boot.
-A fresh preview install with the bundled welcome Cell and no saved Host pin
-provides a [local welcome grant](installation.md). Run `ww boot` and then
-`ww run welcome` in another terminal. Without a grant the service stays disabled.
+On Unix, run one WASI P3 command Cell on an already-running Host.
 
-The following steps configure an explicit grant. Setting either grant variable
-disables the default. Supply both variables together.
+All ordinary `ww run` operands authenticate to the local Host's
+[user Terminal](capabilities.md#user-terminal-login) with `~/.ww/identity`.
+`--port` selects a local Host port other than 2025. The session supplies
+policy-issued execution authority. `Runtime` and a unique image-bound
+`command.executor` extra are mutually exclusive; duplicate, empty or ambiguous
+designations are refused.
 
-**Identify the caller.** The preview installer creates a separate caller key
-and prints its public **Caller verifying key**. To see the public key again,
-run `ww install --check` on the invoking machine. Send only the public key
-to the Host operator through a trusted channel. Keep the key file private.
+A bare command name such as `welcome` searches `WW_PATH`. When `WW_PATH` is
+unset it implicitly equals `@host`. A set-but-empty `WW_PATH` disables named
+lookup. Otherwise `WW_PATH` is a colon-separated list searched exactly in
+order. `@host` expands in place to the authenticated session's policy-selected
+`commandPath` directory CIDs; omitting `@host` excludes those directories.
+Other entries may be local directories, directory CIDs, `/ipfs/` paths or
+`/ipns/` paths. For immutable entries, `ww run` searches for `NAME.wasm`
+through verified UnixFS traversal. Local directories are read with bounded
+regular-file checks. Only verified absence advances the search.
 
-**Start the Host.** Set `WW_COMMAND_RECIPIENT` to the 64 hex digits from
-the recipient. Set `WW_COMMAND_IMAGE` to an absolute file path in the final
-effective FHS. For example, from a directory containing `program.wasm`:
+A directory result, retrieval failure, malformed outcome, denied call, missing
+execution grant, missing or non-directory local entry, or invalid `WW_PATH`
+stops the invocation without selecting a later executable. `@host` and other
+immutable entries require the session `Runtime`. A unique image-bound
+`command.executor` can execute an exact matching local candidate without
+general `Runtime`. The returned Executor must report the exact loaded bytecode
+CID before spawn. `WW_PATH` and disclosed directory CIDs convey no retrieval or
+execution authority; `Runtime.load` remains explicit and independent of
+ambient search configuration. No installer file or profile configuration is
+required.
 
-```sh
-WW_COMMAND_RECIPIENT="$recipient_verifying_key" WW_COMMAND_IMAGE=/bin/program.wasm \
-  ww boot ./program.wasm:/bin/program.wasm --listen /ip4/127.0.0.1/tcp/2025
-```
+Explicit operands preserve their resolution conventions independently of
+`WW_PATH`. Local components are read once and loaded as bytecode. A CID,
+`/ipfs/` or `/ipns/` operand with a `Runtime` grant is loaded as an immutable
+`Executable` input so the Host retrieves and verifies content; IPNS resolves
+once to an immutable target before loading. Directory operands select immediate
+`main.wasm` and preserve the existing `argv[0]`. An image-bound
+`command.executor` session resolves and verifies exact bytes locally, including
+Kubo resolution when needed.
 
-At each epoch, PID0 loads the file at the configured path and registers the
-authenticated `command` vat before reporting readiness. The operator authorizes
-the version at that path in each effective FHS. Replacing the effective FHS
-can therefore change the authorized bytes. Previously issued grants expire
-on epoch advance. To remove the recipient or change the configured path,
-restart the Host with the new configuration.
+`ww run` never falls back to legacy command authorization after denial or
+failure. The retired settings `WW_EXECUTOR_FD`, `WW_COMMAND_RECIPIENT`,
+`WW_COMMAND_IMAGE`, `WW_COMMAND_HOST` and `WW_COMMAND_IDENTITY`, together with
+`~/.ww/command-recipient`, `~/.ww/command-identity`, `~/.ww/command-host` and
+`~/.ww/welcome-grant.json`, are rejected with actionable diagnostics without
+deleting preserved private state. `ww boot` likewise rejects retired Host
+provisioning variables and legacy welcome grants. Existing installations that
+predate the bundled policy require an explicit policy migration; never copy a
+legacy welcome grant or promote its recipient.
 
-**Invoke the command.** Obtain the Host PeerID from trusted operator
-configuration, such as the PeerID recorded when the Host identity was created.
-Use a reachable address for that Host. Save the default Host once. The installer
-already saved the caller key path. This example uses a loopback listener.
-
-```sh
-umask 077
-printf '%s\n' "/ip4/127.0.0.1/tcp/2025/p2p/$trusted_host_peer_id" > "$HOME/.ww/command-host"
-```
-
-Both `command-host` and `command-identity` contain one line of UTF-8 text.
-`command-identity` stores only the key path. These settings grant no access to a Cell. The operator
-must provision the recipient and image on the Host. For a single invocation,
-`WW_COMMAND_HOST` and `WW_COMMAND_IDENTITY` each override the corresponding
-file. The CLI uses the installer pin only if both `WW_COMMAND_HOST` and
-`~/.ww/command-host` are absent. An invalid setting fails without fallback.
-
-```sh
-printf 'input' | ww run ./program.wasm --verbose
-cid=$(ipfs add --quiet program.wasm)
-printf 'input' | ww run "$cid" --verbose
-```
-
-The client authenticates the pinned transport peer before presenting its
-terminal-domain signer. The Host checks the recipient's proof and returns a
-session with the image-bound `command.executor`. The CLI checks the Host
-PeerID in the graft and gives the child a separate `Membrane` with only that
-PeerID. Each successful invocation spawns a fresh process.
-
-**Select the executable.** A bare command name such as `welcome` selects
-`/bin/welcome.wasm` in the selected Host’s effective FHS. Use ASCII letters,
-digits, hyphens or underscores. A valid bare CID takes precedence. Use
-`./welcome` for a local file named `welcome`. A filename such as
-`welcome.wasm` still selects a local file.
-
-For a direct `/bin/NAME.wasm` grant, PID0 exports the same image-bound
-`Executor` under `command.executor` and `command:/bin/NAME.wasm`. The CLI
-compares their bytecode CIDs and spawns only through `command.executor`.
-A missing name, an ungranted name or an older kernel without the named
-export fails lookup. The CLI never searches other directories or falls back
-to a local file. See [Run the bundled welcome Cell](tutorials/run-command.md#run-the-bundled-welcome-cell).
+**Select the executable.** A bare command name such as `welcome` searches the
+authenticated session's `commandPath` through `WW_PATH` as described above.
+Use ASCII letters, digits, hyphens or underscores. A valid bare CID takes
+precedence. Use `./welcome` for a local file named `welcome`; a filename such
+as `welcome.wasm` still selects a local file. The CLI never searches other
+directories or falls back to a local file when a named lookup fails.
 
 For explicit sources, use a local regular file, a bare CID,
 `/ipfs/CID[/path]`, or `/ipns/NAME[/path]`. Use `./` to select a local
 CID-shaped filename. A UnixFS directory selects its immediate `main.wasm`.
-An explicit `main.wasm` file uses ordinary file resolution and command grants.
-For example, `ww run /ipfs/CID --namespace lab` and
+An explicit `main.wasm` file uses ordinary file resolution under the active
+session. For example, `ww run /ipfs/CID --namespace lab` and
 `ww run /ipfs/CID/main.wasm --namespace lab` select the same executable and
 pass `--namespace` and `lab` to the Cell. A missing entry or a directory at
 that entry path fails resolution. The CLI reads at most 8 MiB of component data.
@@ -145,23 +182,17 @@ The CLI trusts the configured Kubo (`IPFS_API`, default
 `http://localhost:5001`) for IPNS resolution and UnixFS path and file
 retrieval. The CLI resolves an IPNS name once and appends the requested
 subpath to the resulting immutable path. It checks the raw BLAKE3 CID of
-the returned bytes against `Executor.bytecodeCid()` before spawn. This
-check binds the invocation to the granted executable. Independent verification
-of the mapping from a network locator to those bytes is outside this mode.
+the returned bytes against the active session's granted Executor before spawn.
 The resolver retains the original immutable root CID, relative executable path
-and UnixFS file CID. A directory operand uses the same `command.executor`
-checks and child `Membrane` as an explicit file.
+and UnixFS file CID. A directory operand uses the same authority checks and
+child `Membrane` as an explicit file.
 
-**Delegate a session on Unix.** A trusted parent that already authenticated
-the Host can instead pass a fresh connected Unix stream socket in
-`WW_EXECUTOR_FD` (descriptor 3 or higher). The parent serves the scoped
-session as a two-party Cap’n Proto `Membrane` bootstrap. The CLI still checks
-the Host pin. It skips the
-recipient key lookup. The parent closes its copy of the client
-endpoint after spawning the CLI. The CLI takes ownership of the inherited
-descriptor. Host authentication for this handoff depends on the parent. A
-socket peer can copy the public PeerID into a graft. Use this mode only when
-the parent controls the environment and both socket endpoints at handoff.
+**Capability delegation.** Child Cells receive only explicit parent grants.
+Native capability delegation is independent of CLI admission and never uses
+environment descriptors or legacy command files. Retired `WW_EXECUTOR_FD` is
+rejected with a diagnostic instead of falling back to ordinary user authority.
+Application-specific authenticated vats may still delegate their own scoped
+capabilities explicitly.
 
 **Terminal output.** When the CLI's stdout is a terminal, `ww run` sets
 `WW_STDOUT_TTY=1` for that Cell invocation. If the caller also sets a nonempty
@@ -181,7 +212,7 @@ disconnect. A missing grant, incompatible Host or failed RPC produces a native
 diagnostic on stderr.
 
 With Kubo and the pinned WASI toolchain installed, run
-`python3 tests/test_cli_run.py` to exercise the stock command service.
+`python3 tests/test_cli_run.py` to exercise packaged owner-policy commands, streams, lifecycle and obsolete-configuration rejection.
 
 ## ww boot
 
@@ -205,16 +236,23 @@ complete bare CID or `/ipfs/<CID>[/subpath]` for immutable content. An
 `/ipns/<name>[/subpath]` mount resolves once during startup. Use `./name`
 to select a local name. Bare `ww boot` uses the
 installed FHS at `~/.ww/fhs`, independently of CWD. `--fhs-root` or `WW_FHS_ROOT`
-selects a different baseline directory. The Host never imports the private
-`~/.ww` directory as its baseline. Without a usable installation, explicit
-sources must supply a complete bootable FHS.
+selects another root directory. Use `--root-cid <CID>` for a complete immutable
+UnixFS image. Select only one of `--fhs-root` (including `WW_FHS_ROOT`),
+`--root-cid`, `--stem`, and `--ipns-stem`. The installed image is captured only
+when selected. The Host never imports private `~/.ww` as its root.
 
-Every epoch composes installed baseline, authoritative Stem head, frozen namespace
-images, and frozen CLI operations in that order. PID0 comes exclusively from
-`/boot/kernel.wasm` in the resulting root. A valid head without that path can
-inherit the installed kernel through ordinary directory composition. Invalid or
-unavailable heads cannot become baseline-only deployments. Invalid selected
-kernels fail without falling back to installed, embedded, or previous bytes.
+Each epoch applies namespace overlays from explicit `--namespace-root` paths,
+then positional overlays in argument order. A Stem head must select a
+materialized image. With no overlays, the effective root retains the exact
+selected CID. PID0 comes from `/boot/kernel.wasm` in the effective tree. Missing
+or invalid kernels fail preparation.
+
+To migrate a deployment that relied on installed files below a Stem, materialize
+a complete image before updating the Stem. Move a positional CID that designated
+the full image to `--root-cid`. Move a complete local directory to
+`--fhs-root`. Add `--namespace-root "$HOME/.ww"` when you intend to mount those
+namespace images. Host-owned publisher configuration remains independent of
+namespace overlay selection.
 
 Stock PID0 activates a [trusted policy Cell](capabilities.md#stock-policy-cell)
 when the effective FHS contains `/boot/auth.wasm`. The policy can read its
@@ -243,7 +281,8 @@ See [local snapshots](local-snapshots.md) for exclusions, limits, and failure be
 | `--http-listen <ADDR>` | none | Enable WAGI HTTP server (e.g. `127.0.0.1:2080`) |
 | `--http-dial <GRANT>` | none | Grant outbound HTTP to a DNS name, IP address, CIDR, `*.example.com`, or `*`. Repeat for additional grants. Each grant accepts an optional port. |
 | `--with-http-admin <ADDR>` | `127.0.0.1:2026` | Local HTTP admin endpoint (`/healthz`, `/readyz`, `/version`, `/metrics`, `/host/id`, `/host/addrs`); set `off` to disable (case-insensitive). Also reads `WW_HTTP_ADMIN`. A non-loopback address exposes unauthenticated host diagnostics. |
-| `--fhs-root <PATH>` | `~/.ww/fhs` | Installed baseline directory, captured once below Stem, namespace, and CLI content. Requires an absolute path or `~/path`. Also reads `WW_FHS_ROOT`. |
+| `--fhs-root <PATH>` | `~/.ww/fhs` | Installed root directory, captured once when selected. Requires an absolute path or `~/path`. Also reads `WW_FHS_ROOT`. |
+| `--root-cid <CID>` | none | Select a complete immutable UnixFS image. |
 | `--wasm-debug` | off | Enable WASM debug info for guest processes |
 | `--executor-threads <N>` | `0` | Executor worker threads (0 = auto-detect, one per CPU core) |
 | `--runtime-cache-policy` | `shared` | `shared`: same WASM bytes share Executor. `isolated`: always fresh. |
@@ -303,8 +342,8 @@ lifetime of the WAGI listener.
 # Installed state, independent of current directory
 ww boot
 
-# Dev mode (current directory)
-ww boot .
+# Dev mode (current directory as the root)
+ww boot --fhs-root "$PWD"
 
 # HTTP endpoint with outbound access
 ww boot . --http-listen 0.0.0.0:2080 --http-dial api.example.com
@@ -316,7 +355,7 @@ ww boot . --with-http-admin 127.0.0.1:3030
 ww boot --identity ~/.ww/identity ./images/app /ipfs/QmDataLayer
 
 # Run from IPFS
-ww boot /ipfs/QmHash...
+ww boot --root-cid <CID>
 
 # Targeted local file and directory snapshots
 ww boot ./kernel.wasm:/boot/kernel.wasm ./config:/etc/myapp
@@ -444,16 +483,16 @@ ww image check [OPTIONS] [SOURCE[:TARGET] ...]
 ```
 
 The command uses the `ww boot` mount parser, source capture, composition, and
-kernel preparation. Precedence is installed baseline, authoritative Stem head,
-frozen namespace images, then positional CLI mounts. Arguments retain their
-order. Bare `ww image check` uses installed/configured startup state without
-implicitly mounting CWD. Explicit local paths and immutable `/ipfs/<CID>`
-sources follow the same path, symlink, target, and resource rules as `ww boot`.
+kernel preparation and exclusive root selection. The selected root is followed
+by explicit namespace overlays and ordered positional mounts. Bare
+`ww image check` checks the installed image without implicitly mounting CWD.
+Local paths and immutable overlay inputs follow the same rules as `ww boot`.
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--fhs-root <PATH>` | `~/.ww/fhs` | Installed baseline directory; also reads `WW_FHS_ROOT`. |
-| `--namespace-root <PATH>` | startup defaults | Host-only root containing `etc/ns` configuration; repeatable. |
+| `--root-cid <CID>` | none | Select a complete immutable UnixFS image. |
+| `--namespace-root <PATH>` | none | Host-only root containing `etc/ns` configuration; repeatable. |
 | `--identity <PATH>` | `~/.ww/identity` | Identify a host-owned `ww` namespace; also reads `WW_IDENTITY`. Read only when publisher ownership must be determined. |
 | `--stem <ADDR>` | none | Read one finalized Atom head; conflicts with `--ipns-stem`. |
 | `--ipns-stem <NAME>` | none | Read one verified IPNS head; conflicts with `--stem`. |
@@ -567,6 +606,31 @@ ww healthcheck --ready --require-cache-enabled
 | `--timeout-secs <N>` | `2` | Per-request timeout |
 
 The command prints `ok` and exits zero only when every requested check passes.
+
+## ww image materialize
+
+Compose a complete FHS image for publication through an Atom or IPNS Stem.
+
+```text
+ww image materialize (--fhs-root PATH | --root-cid CID) [SOURCE[:TARGET] ...]
+```
+
+Select one explicit base. `--fhs-root` takes an absolute local FHS path outside
+the `/ipfs` and `/ipns` namespaces.
+Apply local paths or immutable `/ipfs/` sources from left to right. A whiteout
+descriptor must be a whole-root overlay. The command uses the same Composer,
+recursive Kubo retention, and static PID0 validation as `ww image check`.
+Stdout contains one CID on success. Diagnostics and retained pin details go to
+stderr. `--ipfs-url` or `IPFS_API` selects the Kubo API, which defaults to
+`http://localhost:5001`.
+
+Failure produces no CID on stdout. An error after import can leave blocks or
+shared pins in Kubo. The command cleans up local staging and leaves shared
+pins in place so another owner can keep using them.
+
+Use the CID with an existing [Stem publisher](images.md#materialize-an-image-for-a-stem).
+The operator controls the separate pointer update and the lifetime of the Kubo
+pins. Static PID0 validation grants no release attestation.
 
 ## ww push
 

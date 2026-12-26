@@ -19,12 +19,13 @@ See [`ww run`](cli.md#ww-run) for argument forwarding.
 
 ## Planned provisioned launch request and admission
 
-For R3, the CLI verifies the pinned Host and authenticates to its user
-Terminal. The active policy decides whether the principal receives an
-application-level `ApplicationLauncher` capability. PID0 is the initial
-trusted provisioner. It binds that capability to the authenticated session
-and deployment generation. The launcher checks package and entry point
-constraints on each request. See [unified admission](https://github.com/wetware/ww/issues/1152).
+For R3, the CLI verifies the Host identity derived from `~/.ww/identity` and
+authenticates to its user Terminal. The active policy decides whether the
+principal receives an application-level `ApplicationLauncher` capability.
+PID0 is the initial trusted provisioner. It binds that capability to the
+authenticated session and deployment generation. The launcher checks package
+and entry point constraints on each request. See
+[unified admission](https://github.com/wetware/ww/issues/1152).
 
 ```capnp
 interface ApplicationLauncher {
@@ -103,15 +104,19 @@ by name and refuses launch. The application can diagnose missing capabilities
 in its graft for requirements it checks itself. A declaration of a requirement
 never creates the corresponding capability.
 
-The earlier [command service](cli.md#ww-run) documents the preview implementation.
-In R3, rejected admission or launch ends the invocation. Never retry through
-the legacy recipient grant. Explicitly delegated capabilities retain their
-existing scope without another login. Administrative attribution follows
-trusted Executor issuance, independently of who holds the Process.
-The trusted provisioner selects operator-granted authority and constructs the child
-`Membrane`. Stock provisioned launch integration and the packaged
-demonstration belong to [#1069](https://github.com/wetware/ww/issues/1069)
-under [#1057](https://github.com/wetware/ww/issues/1057).
+Stock `ww run` resolves named commands and explicit local components, CIDs,
+IPFS and IPNS operands through the authenticated user Terminal, as described in
+[ww run](cli.md#ww-run). `Runtime` loads immutable explicit inputs on the Host;
+a unique image-bound `command.executor` grant verifies exact bytes without
+general `Runtime`. Rejected admission or launch ends the invocation; never
+retry through a retired legacy grant or obsolete command settings. Explicitly
+delegated capabilities retain their existing scope without another login.
+Administrative attribution follows trusted Executor issuance, independently of
+who holds the Process. The trusted provisioner selects operator-granted
+authority and constructs the child `Membrane`. Stock provisioned launch
+integration and the packaged demonstration belong to
+[#1069](https://github.com/wetware/ww/issues/1069) under
+[#1057](https://github.com/wetware/ww/issues/1057).
 
 ## Fixture evidence
 

@@ -2,6 +2,7 @@
 //! connects, relays and DCUtR keep their own dial options.
 
 use std::{
+    collections::HashMap,
     num::NonZeroU8,
     task::{Context, Poll},
 };
@@ -17,10 +18,33 @@ use libp2p::{
     Multiaddr, PeerId,
 };
 
-use super::peer_store::AddressStore;
+use tokio_util::sync::CancellationToken;
+
+use super::{peer_store::AddressStore, scoped_tcp};
+
+/// One registration can absorb the qualified recovery burst without
+/// monopolizing the Host. These limits apply before live RPC admission.
+pub const PENDING_PER_REGISTRATION: usize = 48;
+
+pub fn application_streams() -> libp2p_stream::Behaviour {
+    // Keep one aggregate slot for the Host-controlled user Terminal,
+    // including the interval between consecutive generations.
+    libp2p_stream::Behaviour::with_reserved_inbound_slot(
+        PENDING_PER_REGISTRATION,
+        2 * PENDING_PER_REGISTRATION,
+        // Limit time spent retaining unread transport buffers. This is
+        // separate from the login deadline and transport receive credit.
+        std::time::Duration::from_millis(250),
+    )
+}
 
 /// Host stream behaviour with one bounded source of application dial routes.
 pub struct Streams {
+    pub(super) dispatch: scoped_tcp::Dispatch,
+    // Both maps contain pending attempts only. Keep cancelled IDs until
+    // the terminal event so late results cannot affect another attempt.
+    scoped: HashMap<ConnectionId, (PeerId, CancellationToken)>,
+    ordinary: HashMap<ConnectionId, PeerId>,
     inner: libp2p_stream::Behaviour,
     addresses: peer_store::Behaviour<AddressStore>,
 }
@@ -28,7 +52,10 @@ pub struct Streams {
 impl Default for Streams {
     fn default() -> Self {
         Self {
-            inner: libp2p_stream::Behaviour::new(),
+            dispatch: Default::default(),
+            scoped: HashMap::new(),
+            ordinary: HashMap::new(),
+            inner: application_streams(),
             addresses: peer_store::Behaviour::new(AddressStore::default()),
         }
     }
@@ -38,6 +65,37 @@ impl Streams {
     /// Open or accept streams through the existing libp2p control API.
     pub fn new_control(&self) -> libp2p_stream::Control {
         self.inner.new_control()
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_dials(&self) -> (usize, usize) {
+        (self.scoped.len(), self.ordinary.len())
+    }
+
+    pub(super) fn begin_scoped(
+        &mut self,
+        id: ConnectionId,
+        peer: PeerId,
+        stop: CancellationToken,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.scoped.len() < scoped_tcp::MAX_PENDING,
+            "scoped TCP dial limit reached"
+        );
+        self.scoped.insert(id, (peer, stop));
+        Ok(())
+    }
+
+    // A speculative dial must not suppress the first ordinary request.
+    // Keep the stock condition for all subsequent ordinary requests.
+    pub(super) fn ordinary_condition(&self, peer: PeerId) -> PeerCondition {
+        if self.scoped.values().any(|(p, _)| *p == peer)
+            && !self.ordinary.values().any(|p| *p == peer)
+        {
+            PeerCondition::Disconnected
+        } else {
+            PeerCondition::DisconnectedAndNotDialing
+        }
     }
 
     pub(super) fn store_mut(&mut self) -> &mut AddressStore {
@@ -62,8 +120,40 @@ impl NetworkBehaviour for Streams {
     // feedback and lookup only. In particular, do not contribute addresses
     // to unrelated extended dials via handle_pending_outbound_connection.
     fn on_swarm_event(&mut self, event: FromSwarm) {
+        let id = match event {
+            FromSwarm::DialFailure(e) => Some(e.connection_id),
+            FromSwarm::ConnectionEstablished(e) => Some(e.connection_id),
+            _ => None,
+        };
+        if let Some(id) = id {
+            self.ordinary.remove(&id);
+            if self.scoped.remove(&id).is_some() {
+                // A scoped address cannot seed or back off ordinary routes.
+                // The stream handler needs successful connections, but its
+                // failure path drains all queued requests for this PeerId.
+                if matches!(event, FromSwarm::ConnectionEstablished(_)) {
+                    self.inner.on_swarm_event(event);
+                }
+                return;
+            }
+        }
         self.addresses.on_swarm_event(event);
         self.inner.on_swarm_event(event);
+    }
+
+    fn handle_pending_outbound_connection(
+        &mut self,
+        id: ConnectionId,
+        peer: Option<PeerId>,
+        _: &[Multiaddr],
+        _: Endpoint,
+    ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
+        if let Some(peer) = peer {
+            if !self.scoped.contains_key(&id) {
+                self.ordinary.insert(id, peer);
+            }
+        }
+        Ok(Vec::new())
     }
 
     fn handle_established_inbound_connection(
@@ -85,6 +175,15 @@ impl NetworkBehaviour for Streams {
         role: Endpoint,
         port: PortUse,
     ) -> Result<THandler<Self>, ConnectionDenied> {
+        // The upgrade may have succeeded before retirement and waited in
+        // the pool. Check before the stream handler takes pending requests.
+        if let Some((expected, stop)) = self.scoped.get(&id) {
+            if *expected != peer || stop.is_cancelled() {
+                return Err(ConnectionDenied::new(std::io::Error::other(
+                    "stale scoped TCP dial",
+                )));
+            }
+        }
         self.inner
             .handle_established_outbound_connection(id, peer, address, role, port)
     }
@@ -104,12 +203,11 @@ impl NetworkBehaviour for Streams {
     ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
         match self.inner.poll(cx) {
             Poll::Ready(ToSwarm::Dial { opts }) => {
-                // The vendored behaviour queues by peer. Preserve its condition.
                 // Even an empty list must stay explicit so Identify and Kad
                 // cannot restore withdrawn routes.
                 let peer = opts.get_peer_id().expect("stream requests name a peer");
                 let opts = DialOpts::peer_id(peer)
-                    .condition(PeerCondition::DisconnectedAndNotDialing)
+                    .condition(self.ordinary_condition(peer))
                     // Swarm starts every transport timeout before polling the
                     // first route. Give one alternative time to negotiate even
                     // if the first stalls. Keep the global dial limit unchanged.

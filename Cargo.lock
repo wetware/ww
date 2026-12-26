@@ -1450,6 +1450,7 @@ dependencies = [
  "rust-ipns",
  "rustix",
  "serde",
+ "serde_ipld_dagcbor",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -2318,6 +2319,22 @@ dependencies = [
  "rustc_version 0.4.1",
  "syn 2.0.117",
  "unicode-xid",
+]
+
+[[package]]
+name = "dictionary"
+version = "0.1.0"
+dependencies = [
+ "capnp",
+ "capnp-rpc",
+ "capnpc",
+ "futures",
+ "system",
+ "tokio",
+ "wetware-authority",
+ "wetware-membrane",
+ "ww",
+ "ww-cache",
 ]
 
 [[package]]
@@ -4409,6 +4426,7 @@ name = "libp2p-stream"
 version = "0.5.0-alpha"
 dependencies = [
  "futures",
+ "futures-timer",
  "libp2p-core",
  "libp2p-identity",
  "libp2p-swarm",
@@ -8726,6 +8744,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
+ "system",
  "tempfile",
  "tokio",
  "tokio-rustls",

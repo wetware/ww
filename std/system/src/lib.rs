@@ -61,8 +61,56 @@ pub mod http_capnp {
     clippy::extra_unused_type_parameters,
     clippy::match_single_binding
 )]
+pub mod discovery_capnp {
+    include!(concat!(env!("OUT_DIR"), "/discovery_capnp.rs"));
+}
+
+// Apply the same validation to both independently generated bindings.
+#[path = "../../../capnp/discovery_types.rs"]
+pub mod discovery_types;
+
+#[path = "../../../capnp/socket_address.rs"]
+mod socket_address;
+
+#[path = "../../../capnp/command_path.rs"]
+mod command_path_wire;
+pub use command_path_wire::{command_path, set_command_path, MAX_COMMAND_PATH_ENTRIES};
+
+#[allow(
+    dead_code,
+    clippy::extra_unused_type_parameters,
+    clippy::match_single_binding
+)]
 pub mod topic_capnp {
     include!(concat!(env!("OUT_DIR"), "/topic_capnp.rs"));
+}
+
+/// Load supplied component bytes through a general Runtime grant.
+pub async fn load_bytecode(
+    runtime: &system_capnp::runtime::Client,
+    bytes: &[u8],
+) -> capnp::Result<system_capnp::executor::Client> {
+    let mut load = runtime.load_request();
+    load.get().init_executable().set_bytecode(bytes);
+    bytecode_executor(load.send().promise.await?.get()?)
+}
+
+/// Check the shape of a bytecode load reply, including pipelined loads.
+/// The Runtime computes the bytecode identity. Supplied bytes have no source file.
+pub fn bytecode_executor(
+    reply: system_capnp::runtime::load_results::Reader<'_>,
+) -> capnp::Result<system_capnp::executor::Client> {
+    let system_capnp::load_outcome::Loaded(loaded) = reply.get_outcome()?.which()? else {
+        return Err(capnp::Error::failed("expected loaded bytecode".into()));
+    };
+    let cid = loaded.get_bytecode_cid()?.get_bytes()?;
+    // CIDv1, raw, BLAKE3-256, 32-byte digest.
+    if loaded.has_source_file() || cid.len() != 36 || !cid.starts_with(&[1, 0x55, 0x1e, 32]) {
+        return Err(capnp::Error::failed(
+            "invalid bytecode load identity".into(),
+        ));
+    }
+    reply.get_executor()
 }
 
 /// Application-defined named capabilities returned in `Membrane.extras`.
@@ -1191,6 +1239,37 @@ mod graft_tests {
             .promise
             .now_or_never()
             .is_some_and(|result| result.is_err()));
+    }
+
+    #[test]
+    fn bytecode_load_requires_a_loaded_reply_even_with_an_executor() {
+        struct Stub;
+        impl system_capnp::executor::Server for Stub {}
+
+        let mut message = capnp::message::Builder::new_default();
+        let mut caps = Vec::new();
+        let mut reply = message.init_root::<system_capnp::runtime::load_results::Builder<'_>>();
+        reply.imbue_mut(&mut caps);
+        reply.set_executor(capnp_rpc::new_client(Stub));
+        assert!(bytecode_executor(reply.reborrow_as_reader()).is_err());
+        reply.reborrow().init_outcome().set_missing(());
+        assert!(bytecode_executor(reply.reborrow_as_reader()).is_err());
+        reply.reborrow().init_outcome().init_loaded();
+        assert!(bytecode_executor(reply.reborrow_as_reader()).is_err());
+
+        let mut cid = [0; 36];
+        cid[..4].copy_from_slice(&[1, 0x55, 0x1e, 32]);
+        let mut loaded = reply.reborrow().init_outcome().init_loaded();
+        loaded.reborrow().init_bytecode_cid().set_bytes(&cid);
+        loaded.init_source_file().set_bytes(&cid);
+        assert!(bytecode_executor(reply.reborrow_as_reader()).is_err());
+        reply
+            .reborrow()
+            .init_outcome()
+            .init_loaded()
+            .init_bytecode_cid()
+            .set_bytes(&cid);
+        assert!(bytecode_executor(reply.into_reader()).is_ok());
     }
 
     struct TestMembrane;
