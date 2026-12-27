@@ -2,6 +2,8 @@
 use super::*;
 #[path = "recovery.rs"]
 mod recovery;
+#[path = "tcp.rs"]
+mod tcp;
 use authority::system_capnp::executor;
 use capnp_rpc::{rpc_twoparty_capnp::Side, twoparty::VatNetwork};
 use futures::{AsyncReadExt, StreamExt};
@@ -14,7 +16,10 @@ use ww::{
 };
 
 fn swarm() -> Swarm<libp2p_stream::Behaviour> {
-    let identity = libp2p::identity::Keypair::generate_ed25519();
+    swarm_with_identity(libp2p::identity::Keypair::generate_ed25519())
+}
+
+fn swarm_with_identity(identity: libp2p::identity::Keypair) -> Swarm<libp2p_stream::Behaviour> {
     let transport = libp2p::core::transport::MemoryTransport::default()
         .upgrade(libp2p::core::upgrade::Version::V1)
         .authenticate(libp2p::noise::Config::new(&identity).unwrap())
@@ -22,7 +27,7 @@ fn swarm() -> Swarm<libp2p_stream::Behaviour> {
         .boxed();
     Swarm::new(
         transport,
-        libp2p_stream::Behaviour::new(),
+        ww::host::application_streams(),
         identity.public().to_peer_id(),
         libp2p::swarm::Config::with_tokio_executor()
             .with_idle_connection_timeout(Duration::from_secs(60)),
@@ -215,18 +220,17 @@ async fn dial(
 
 async fn exercise_logins(
     mut server: Swarm<libp2p_stream::Behaviour>,
+    drivers: &mut tokio::task::JoinSet<()>,
     mode: &str,
     epoch: &watch::Sender<Epoch>,
 ) -> Result<()> {
     let peer = *server.local_peer_id();
     let address = listen(&mut server).await?;
-    let mut drivers = tokio::task::JoinSet::new();
     drivers.spawn_local(async move { while server.next().await.is_some() {} });
-    let mut control = dial(peer, address, &mut drivers).await?;
+    let mut control = dial(peer, address, drivers).await?;
 
     if matches!(mode, "general" | "images" | "limited" | "shared") {
         exercise_execution(&mut control, peer, mode, epoch).await?;
-        drivers.shutdown().await;
         return Ok(());
     }
 
@@ -273,7 +277,6 @@ async fn exercise_logins(
     let _ = bob_rpc.await?;
     ensure!(stat.snapshot_request().send().promise.await.is_err());
     ensure!(leaf.read_request().send().promise.await.is_err());
-    drivers.shutdown().await;
     Ok(())
 }
 
@@ -292,6 +295,18 @@ struct Running {
 
 impl Host {
     fn new(server: &Swarm<libp2p_stream::Behaviour>, image: &image::Image) -> Self {
+        Self::with_network(
+            image,
+            rpc::NetworkState::from_peer_id(server.local_peer_id().to_bytes()),
+            server.behaviour().new_control(),
+        )
+    }
+
+    fn with_network(
+        image: &image::Image,
+        network: rpc::NetworkState,
+        control: libp2p_stream::Control,
+    ) -> Self {
         let (epoch, receiver) = watch::channel(Epoch {
             seq: 1,
             head: vec![],
@@ -302,8 +317,8 @@ impl Host {
             epoch,
             gate,
             identity: kernel::IdentityState::pending(receiver),
-            network: rpc::NetworkState::from_peer_id(server.local_peer_id().to_bytes()),
-            control: server.behaviour().new_control(),
+            network,
+            control,
         }
     }
 
@@ -402,6 +417,9 @@ async fn exercise(
         ..
     } = host;
     let protocol = libp2p::StreamProtocol::new(rpc::user_terminal::PROTOCOL);
+    // Keep the Swarm alive through the registration check. A stopped
+    // behaviour cannot register a successor, even after Terminal exits.
+    let mut drivers = tokio::task::JoinSet::new();
     let outcome = tokio::select! {
         result = &mut worker => result??,
         _ = wait_ready(&gate) => {
@@ -413,7 +431,7 @@ async fn exercise(
                 let metrics = ticked.runtime_engine().fuel_metrics();
                 let exhausted = || metrics.snapshot_by_limits().lifetime.decisions.exhausted;
                 let before = exhausted();
-                exercise_logins(server, mode, &epoch).await?;
+                exercise_logins(server, &mut drivers, mode, &epoch).await?;
                 if mode == "limited" {
                     ensure!(exhausted() > before, "registered lifetime ceiling did not exhaust fuel");
                 }
@@ -429,6 +447,7 @@ async fn exercise(
         control.accept(protocol).is_ok(),
         "Terminal survived generation exit"
     );
+    drivers.shutdown().await;
     tasks.shutdown();
     tasks.wait().await;
     match mode {
@@ -461,6 +480,62 @@ async fn stock_registration_and_readiness() -> Result<()> {
 #[ignore = "requires make policy-cell-probes"]
 async fn login_commits_only_policy_selected_execution() -> Result<()> {
     exercise_modes(&["general", "images", "limited", "shared"]).await
+}
+
+#[tokio::test]
+#[ignore = "requires make std owner-policy"]
+async fn owner_command_path_tracks_generation() -> Result<()> {
+    with_compiler(async |ticked, compiler| {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let mut server = swarm_with_identity(ww::keys::to_libp2p(&key)?);
+        let peer = *server.local_peer_id();
+        let address = listen(&mut server).await?;
+        let (first, a) = image::Image::owner(Some(b"first")).await?;
+        let (second, b) = image::Image::owner(Some(b"second")).await?;
+        let (absent, none) = image::Image::owner(None).await?;
+        ensure!(a != b && a.is_some() && b.is_some() && none.is_none());
+        let host = Host::new(&server, &first);
+        let tasks = LocalTaskScope::enter();
+        let mut drivers = tokio::task::JoinSet::new();
+        drivers.spawn_local(async move { while server.next().await.is_some() {} });
+        let mut control = dial(peer, address, &mut drivers).await?;
+        for (image, expected, next) in [
+            (&first, a, Some(second.root)),
+            (&second, b, Some(absent.root)),
+            (&absent, none, None),
+        ] {
+            let mut generation = host.start(image, ticked, compiler.clone()).await?;
+            tokio::select! {
+                result = &mut generation.worker => anyhow::bail!("PID0 stopped before readiness: {:?}", result??),
+                _ = wait_ready(&host.gate) => {}
+            }
+            let (rpc, terminal) = connect(&mut control, peer).await?;
+            let session = policy_client::login(&terminal, peer, 7).await.expect("owner login");
+            for _ in 0..2 {
+                let response = session.graft_request().send().promise.await?;
+                let grant = response.get()?;
+                ensure!(grant.has_runtime() && grant.has_stat() && !grant.has_identity());
+                ensure!(grant.get_extras()?.is_empty());
+                let path = grant.get_command_path()?;
+                ensure!(path.len() == u32::from(expected.is_some()));
+                if let Some(bin) = expected {
+                    ensure!(path.get(0).get_bytes()? == bin.to_bytes());
+                }
+            }
+            host.epoch.send_modify(|epoch| {
+                epoch.seq += 1;
+                epoch.root = next;
+            });
+            let _ = rpc.await?;
+            ensure!(session.graft_request().send().promise.await.is_err());
+            generation.terminate.send(())?;
+            ensure!(generation.worker.await?? == Outcome::Terminated);
+        }
+        drivers.shutdown().await;
+        tasks.shutdown();
+        tasks.wait().await;
+        Ok(())
+    }).await
 }
 
 async fn exercise_modes(modes: &[&'static str]) -> Result<()> {

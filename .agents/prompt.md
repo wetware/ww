@@ -14,8 +14,8 @@ loopback `/readyz`. Qualification and production activation remain separate gate
 
 ```
 ww boot                            # boot the installed FHS, independently of CWD
-ww boot .                          # explicitly overlay the current directory
-ww boot /ipfs/QmHash               # boot from IPFS CID
+ww boot .                          # overlay the current directory on the selected root
+ww boot --root-cid QmHash          # boot a complete immutable image
 ww boot . --listen /ip4/0.0.0.0/tcp/2025  # libp2p swarm listener
 ww boot . --http-listen 0.0.0.0:2080   # WAGI HTTP endpoint
 ww boot . --http-dial api.example.com # allow outbound HTTP to host
@@ -71,9 +71,9 @@ Identity, IPFS, and application-defined extras.
 Every positional arg to `ww boot` is a mount: `source[:target]`.
 Without `:target`, source mounts at `/` (image layer).
 With `:target`, source overlays that guest path.
-Precedence is installed baseline, Stem head, frozen namespace images, then
-frozen CLI operations. Later layers win; directories merge recursively.
-`--fhs-root` or `WW_FHS_ROOT` selects the baseline. `--kernel` and `WW_KERNEL`
+Select one image root with `--fhs-root` (or `WW_FHS_ROOT`), `--root-cid`,
+`--stem`, or `--ipns-stem`. The installed image is the default. Explicit
+namespace overlays apply before positional overlays. Directories merge recursively. `--kernel` and `WW_KERNEL`
 are rejected; use a targeted `/boot/kernel.wasm` mount.
 
 ```

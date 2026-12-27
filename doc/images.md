@@ -13,7 +13,7 @@ Each wetware image follows a minimal FHS convention:
 ```
 
 The Host selects PID0 from `boot/kernel.wasm` in the effective application root.
-An overlay can omit that path and inherit the installed baseline's kernel.
+An overlay can omit that path and keep the selected root’s kernel.
 The shipped Rust PID0 consumes `bin/status.wasm` from the same root. An
 application-specific composition selects its own component paths. The shipped
 Rust PID0 does not automatically load components produced by `ww build`.
@@ -78,13 +78,13 @@ selected kernel file, and exact-byte runtime identities without executing PID0.
 ```sh
 ww image check
 ww image check ./kernel.wasm:/boot/kernel.wasm ./config:/etc/myapp
-ww image check /ipfs/<directory-cid> --json
+ww image check --root-cid <directory-cid> --json
 ```
 
-The installed baseline remains the lowest layer. A valid image without a kernel
-can inherit the baseline kernel. Invalid heads and invalid selected kernels
-fail without substitution. An authoritative Stem check observes one head;
-continuous following remains a `ww boot` behavior.
+The installed FHS supplies the default root. `--root-cid`, `--stem`, and
+`--ipns-stem` select complete materialized UnixFS roots. An authoritative Stem
+check observes one head. `ww boot` follows changes. Both commands select the
+kernel from the effective image after explicit overlays.
 
 Checks can retrieve content and write snapshots, Kubo blocks, pins, and compiled
 cache artifacts. Kubo pins remain after checking because the backend does not
@@ -116,8 +116,9 @@ as layers (later mounts override earlier ones):
 It preserves unchanged subtree CIDs and exact UTF-8 names. HAMT directories and
 inputs outside the documented profile limits fail explicitly.
 
-Targeted mounts use `source:/guest/path`. Files require explicit targets; root
-mounts require directories. Targets must be absolute and canonical. Directory
+Targeted mounts use `source:/guest/path`. Files require explicit targets.
+Root mounts accept directories or the whiteout descriptor described below.
+Targets must be absolute and canonical. Directory
 collisions merge recursively, while other collisions replace the earlier entry.
 Strict target ancestors retain metadata and cannot traverse symlinks.
 
@@ -127,6 +128,37 @@ and retained before deployment. Empty directories survive capture; symlinks and
 special files fail. Root snapshots exclude `target`, `.git`, `.gitignore`, and
 `Cargo.lock`; targeted directory snapshots include those names. The `ww push`
 importer described above remains separate.
+
+### Whiteout overlays
+
+Pass `/ipfs/<descriptor-cid>` to `ww boot` or `ww image check` to apply a
+[Composer whiteout layer](composer-v1.md#opt-in-whiteout-profile). An explicitly configured namespace can select the same CID. A
+descriptor must occupy a whole-root overlay position. Subpath selection and non-root targets fail. The layer removes the
+specified inherited paths, then merges its optional UnixFS payload. Regular
+UnixFS names such as `.wh.example` remain ordinary entries.
+
+### Materialize an image for a Stem
+
+On the publisher's Kubo, apply the whiteout descriptor and any other overlays
+to the intended base. Save the CID only if the command succeeds.
+
+```sh
+root=$(ww image materialize --root-cid "$base" "/ipfs/$whiteouts" ./config:/etc/myapp)
+```
+
+Composer consumes whiteouts during materialization. The retained root is one
+UnixFS image. Publish the exact binary CID bytes through the Atom owner's
+`setHead(bytes)` transaction or set the signed IPNS record value to
+`/ipfs/$root`. Use the deployment publisher's existing identity and routing
+service. For independent repositories, export the complete closure with
+`ipfs dag export --progress=false "$root"` and import the CAR at the receiver.
+Check that export and import succeeded before updating a pointer that depends
+on that copy. The composition CAR used internally is only a delta against its
+available input blocks.
+
+Boot the result via the Stem with no overlays to preserve its exact CID. Kubo
+pins are shared per repository. Manage retention on the publisher independently
+from any Host deployment cleanup. Overlay composition adds no release attestation.
 
 ### Named boot layers
 
@@ -155,13 +187,14 @@ Invalid signatures, expired records and invalid bindings fail boot even when
 a bootstrap exists.
 
 `--ipns-stem` follows signed changes and retains its separate ordering floor
-and expiry policy. Each generation applies the installed baseline,
-authoritative head, namespace images, and original ordered CLI operations. CLI operations
-keep highest precedence, including when their source paths change or disappear.
+and expiry policy. After each accepted head, the Host applies explicit namespace
+overlays followed by the frozen positional overlays. Positional overlays keep
+highest precedence even if their source paths change or disappear.
 
-Bare `ww boot` captures the installed `~/.ww/fhs` baseline, independently of CWD.
-`--fhs-root` or `WW_FHS_ROOT` selects another baseline directory. Explicit mounts
-remain higher-priority operations even when they name `~/.ww/fhs` themselves.
+Bare `ww boot` captures the installed `~/.ww/fhs` root independently of CWD.
+`--fhs-root` or `WW_FHS_ROOT` selects another root directory. Use
+`--root-cid <CID>` to boot a complete immutable image. The root selectors are
+mutually exclusive. Positional inputs are overlays.
 The Host selects PID0 exclusively from `/boot/kernel.wasm` in the effective root.
 
 A valid image that omits the kernel can inherit the installed path through
@@ -192,7 +225,7 @@ the local image root:
     bin/welcome.wasm     # command Cell in new packages, absent in v0.2.0
 ```
 
-The generated service captures `~/.ww/fhs` as its lowest-priority baseline and
+The generated default service selects `~/.ww/fhs` as its root and
 preserves explicit image arguments as CLI overlays. The service reads
 `~/.ww/etc/ns` through a separate host-only
 configuration argument. The service does not mount `~/.ww` as an image.
@@ -224,7 +257,7 @@ running Host, deployment retries and keeps the last accepted deployment.
 
 When the Atom Source returns a changed head, deployment advances its host-local
 epoch and publishes `root: None`. Deployment terminates PID0 while it composes
-the baseline, head, and frozen layers and validates the selected kernel.
+the selected root and frozen overlays and validates the selected kernel.
 Deployment waits for teardown, swaps `CidTree`, publishes the rooted epoch,
 and starts the replacement. Contract events can prewarm a candidate.
 The Atom contract sequence remains private to the Source.

@@ -79,11 +79,10 @@ pub(crate) async fn configure(
         option_env!("WW_GLIA_PROGRAM_CID"),
         option_env!("WW_GLIA_RUN_ACCEPTED"),
     );
-    let mut images = PATHS
-        .iter()
-        .map(|name| installed.image(name))
-        .collect::<Option<Vec<_>>>()
-        .unwrap_or_default();
+    let mut images = admission::ToolRole::ALL
+        .into_iter()
+        .filter_map(|role| installed.image(role.path()))
+        .collect::<Vec<_>>();
     let shell = shell::approved(installed, option_env!("WW_GLIA_SHELL_SHA256"));
     images.extend(shell);
     if let Program::Fixed(id) = program {
@@ -195,7 +194,19 @@ impl auth_policy::Server for Development {
                 );
                 // Authorized owner, unavailable grant: export the bounded
                 // broken-capability convention instead of omitting the entry.
-                grants.push((GRANT, admission::broken_source(cause)));
+                grants.push((GRANT, admission::broken(admission::Grant::Source, cause)));
+            }
+        }
+        match self.source.bind_wat(params).await {
+            Ok(bound) => grants.push((WAT_GRANT, capnp_rpc::new_client(bound))),
+            Err(error) => {
+                let cause = admission::AdmissionCause::resolve(admission::issuer_cause(&error));
+                tracing::warn!(
+                    cause = cause.identifier(),
+                    %error,
+                    "Installed WAT grant withheld"
+                );
+                grants.push((WAT_GRANT, admission::broken(admission::Grant::Wat, cause)));
             }
         }
         if let Some(cid) = self.shell {

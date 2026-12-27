@@ -211,14 +211,6 @@ pub struct Bootstrap {
     stream_control: libp2p_stream::Control,
     route_registry: Option<crate::dispatcher::server::RouteRegistry>,
     http_dial: rpc::http_client::HttpDialGrants,
-    welcome: Option<Welcome>,
-}
-
-#[derive(Clone)]
-struct Welcome {
-    root: Cid,
-    kernel_blake3: String,
-    recipient: ed25519_dalek::VerifyingKey,
 }
 
 impl Bootstrap {
@@ -236,23 +228,7 @@ impl Bootstrap {
             stream_control,
             route_registry: None,
             http_dial: http_dial.into(),
-            welcome: None,
         }
-    }
-
-    /// Bind the installer grant to the verified image root and packaged PID0.
-    pub fn with_welcome(
-        mut self,
-        root: Cid,
-        kernel_blake3: String,
-        recipient: ed25519_dalek::VerifyingKey,
-    ) -> Self {
-        self.welcome = Some(Welcome {
-            root,
-            kernel_blake3,
-            recipient,
-        });
-        self
     }
 
     pub fn with_route_registry(
@@ -583,16 +559,7 @@ impl Generation {
             bytes = identity.size,
             "Loaded selected kernel artifact"
         );
-        let mut guest_env = prepare_guest_env(&root.path, &prepared.runtime_cid())?;
-        if let Some(grant) = &bootstrap.welcome {
-            if grant.root == root.cid && grant.kernel_blake3 == identity.wasm_blake3 {
-                guest_env.push(format!(
-                    "WW_COMMAND_RECIPIENT={}",
-                    hex::encode(grant.recipient.as_bytes())
-                ));
-                guest_env.push("WW_COMMAND_IMAGE=/bin/welcome.wasm".into());
-            }
-        }
+        let guest_env = prepare_guest_env(&root.path, &prepared.runtime_cid())?;
         let readiness_gate =
             Arc::new(readiness_gate.for_generation(guard.issued_seq, prepared.auth_required()));
         let stdin = kernel_stdin(stdio);
@@ -724,6 +691,7 @@ impl Generation {
             bootstrap.route_registry,
             runtime_client,
             extras,
+            prepared.bin_directory(),
             bootstrap.http_dial,
             guard.issued_seq,
             registration_scope.receiver(),
@@ -854,32 +822,16 @@ fn kernel_stdin(policy: Stdio) -> Box<dyn tokio::io::AsyncRead + Send + Sync + U
 }
 
 fn prepare_guest_env(root: &str, artifact_cid: &Cid) -> Result<Vec<String>> {
+    for name in ["WW_COMMAND_RECIPIENT", "WW_COMMAND_IMAGE"] {
+        if std::env::var_os(name).is_some() {
+            anyhow::bail!(
+                "{name} is obsolete and was removed; unset it. Host command admission uses /boot/auth.wasm and the authenticated user Terminal."
+            );
+        }
+    }
     let mut env = vec!["PATH=/bin".to_string(), format!("WW_ROOT={root}")];
     if is_interactive() {
         env.push("WW_TTY=1".to_string());
-    }
-    // Forward only the public grant policy to PID0. Recipient signing material
-    // belongs to the native client and must never enter the guest environment.
-    if let Some(value) = std::env::var_os("WW_COMMAND_RECIPIENT") {
-        let key = value
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("WW_COMMAND_RECIPIENT requires hexadecimal text"))?;
-        let mut public = [0; 32];
-        hex::decode_to_slice(key, &mut public).map_err(|_| {
-            anyhow::anyhow!("WW_COMMAND_RECIPIENT requires a hex-encoded Ed25519 verifying key")
-        })?;
-        let key_value = ed25519_dalek::VerifyingKey::from_bytes(&public)?;
-        anyhow::ensure!(
-            !key_value.is_weak(),
-            "WW_COMMAND_RECIPIENT is a weak Ed25519 verifying key"
-        );
-        env.push(format!("WW_COMMAND_RECIPIENT={key}"));
-    }
-    if let Some(value) = std::env::var_os("WW_COMMAND_IMAGE") {
-        let path = value
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("WW_COMMAND_IMAGE requires a UTF-8 path"))?;
-        env.push(format!("WW_COMMAND_IMAGE={path}"));
     }
     env.push(format!("WW_CELL_CID={artifact_cid}"));
     Ok(env)
@@ -980,7 +932,8 @@ mod tests {
                     .publish(test_identity(), 1, root, &terminate_rx)
                     .unwrap();
                 let ready = Arc::new(authority::KernelReadyGate::new(epoch_rx.clone()));
-                let mut control = libp2p_stream::Behaviour::new().new_control();
+                let behaviour = libp2p_stream::Behaviour::new();
+                let mut control = behaviour.new_control();
                 let protocol = libp2p::StreamProtocol::new(rpc::user_terminal::PROTOCOL);
                 let terminal = rpc::NetworkState::new()
                     .bind_user_terminal(

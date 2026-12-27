@@ -1620,6 +1620,582 @@ impl SourceTable {
     }
 }
 
+/// Logical kind of a non-module source registered alongside snapshot modules.
+///
+/// Variants are ordered in canonical registration order: entry text, operation
+/// prelude, ordinary bootstrap scheme evidence, pinned collection scheme
+/// evidence, then collection scheme evidence. Kinds are exact namespaces; the
+/// same key in two kinds is distinct evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum NonModuleKind {
+    Entry,
+    Prelude,
+    OrdinaryBootstrap,
+    PinnedScheme,
+    CollectionScheme,
+}
+
+impl NonModuleKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Entry => "entry",
+            Self::Prelude => "prelude",
+            Self::OrdinaryBootstrap => "ordinary-bootstrap",
+            Self::PinnedScheme => "pinned-scheme",
+            Self::CollectionScheme => "collection-scheme",
+        }
+    }
+}
+
+/// Explicit finite bounds applied before registering snapshot and non-module
+/// sources into one immutable [`SourceRegistry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceRegistrationLimits {
+    pub max_records: usize,
+    pub max_source_bytes: usize,
+    pub max_total_source_bytes: usize,
+    pub max_key_bytes: usize,
+}
+
+impl SourceRegistrationLimits {
+    pub const fn new(
+        max_records: usize,
+        max_source_bytes: usize,
+        max_total_source_bytes: usize,
+        max_key_bytes: usize,
+    ) -> Self {
+        Self {
+            max_records,
+            max_source_bytes,
+            max_total_source_bytes,
+            max_key_bytes,
+        }
+    }
+
+    const fn table_limits(self) -> SourceTableLimits {
+        SourceTableLimits::new(
+            self.max_records,
+            self.max_source_bytes,
+            self.max_total_source_bytes,
+        )
+    }
+}
+
+/// Provenance summary for one non-module source registration.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NonModuleOrigin {
+    pub kind: NonModuleKind,
+    pub key: String,
+    pub digest: Digest,
+    pub length: usize,
+}
+
+impl fmt::Display for NonModuleOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "non-module({}) key={:?} length={} digest={}:",
+            self.kind.label(),
+            self.key,
+            self.length,
+            self.digest.identifier()
+        )?;
+        for byte in self.digest.bytes() {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Immutable, validated non-module source evidence (entry text, prelude or
+/// scheme evidence) with exact kind/key/digest/length and shared source bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NonModuleSource {
+    kind: NonModuleKind,
+    key: String,
+    digest: Digest,
+    source: Arc<[u8]>,
+}
+
+impl NonModuleSource {
+    pub fn new(
+        kind: NonModuleKind,
+        key: impl Into<String>,
+        source: impl Into<Vec<u8>>,
+    ) -> Result<Self, SourceRegistrationError> {
+        let bytes: Vec<u8> = source.into();
+        let digest = sha256_digest(&bytes);
+        Self::from_evidence(kind, key, digest, bytes)
+    }
+
+    /// Validate a caller-supplied digest against the exact source bytes.
+    pub fn from_evidence(
+        kind: NonModuleKind,
+        key: impl Into<String>,
+        digest: Digest,
+        source: impl Into<Vec<u8>>,
+    ) -> Result<Self, SourceRegistrationError> {
+        let key = key.into();
+        validate_non_module_key(kind, &key)?;
+        let bytes: Vec<u8> = source.into();
+        if std::str::from_utf8(&bytes).is_err() {
+            return Err(SourceRegistrationError::InvalidUtf8 { kind, key });
+        }
+        if !digest_matches(digest.spec(), &bytes, &digest.bytes()) {
+            return Err(SourceRegistrationError::DigestMismatch { kind, key });
+        }
+        Ok(Self {
+            kind,
+            key,
+            digest,
+            source: Arc::from(bytes),
+        })
+    }
+
+    pub fn kind(&self) -> NonModuleKind {
+        self.kind
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn digest(&self) -> Digest {
+        self.digest
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        self.source.as_ref()
+    }
+
+    pub fn length(&self) -> usize {
+        self.source.len()
+    }
+
+    pub fn origin(&self) -> NonModuleOrigin {
+        NonModuleOrigin {
+            kind: self.kind,
+            key: self.key.clone(),
+            digest: self.digest,
+            length: self.source.len(),
+        }
+    }
+}
+
+fn validate_non_module_key(kind: NonModuleKind, key: &str) -> Result<(), SourceRegistrationError> {
+    if key.is_empty() || key.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return Err(SourceRegistrationError::InvalidKey {
+            kind,
+            key: key.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn sha256_digest(bytes: &[u8]) -> Digest {
+    use sha2::Digest as _;
+    Digest::sha256(sha2::Sha256::digest(bytes).into())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceRegistrationError {
+    Projection(Box<ProjectionError>),
+    InvalidKey {
+        kind: NonModuleKind,
+        key: String,
+    },
+    InvalidUtf8 {
+        kind: NonModuleKind,
+        key: String,
+    },
+    DigestMismatch {
+        kind: NonModuleKind,
+        key: String,
+    },
+    DuplicateSource {
+        kind: NonModuleKind,
+        key: String,
+        first: Box<NonModuleOrigin>,
+        second: Box<NonModuleOrigin>,
+    },
+    ConflictingSource {
+        kind: NonModuleKind,
+        key: String,
+        first: Box<NonModuleOrigin>,
+        second: Box<NonModuleOrigin>,
+    },
+    LimitExceeded {
+        field: &'static str,
+        limit: usize,
+        observed: usize,
+    },
+    LengthOverflow {
+        field: &'static str,
+    },
+    AllocationFailed {
+        field: &'static str,
+    },
+}
+
+impl fmt::Display for SourceRegistrationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Projection(error) => write!(f, "invalid snapshot source: {error}"),
+            Self::InvalidKey { kind, key } => {
+                write!(f, "invalid non-module {} source key: {key:?}", kind.label())
+            }
+            Self::InvalidUtf8 { kind, key } => write!(
+                f,
+                "non-module {} source {key:?} is not valid UTF-8",
+                kind.label()
+            ),
+            Self::DigestMismatch { kind, key } => write!(
+                f,
+                "non-module {} source {key:?} digest does not match exact bytes",
+                kind.label()
+            ),
+            Self::DuplicateSource {
+                kind,
+                key,
+                first,
+                second,
+            } => write!(
+                f,
+                "non-module {} source {key:?} is duplicated: {first} and {second}",
+                kind.label()
+            ),
+            Self::ConflictingSource {
+                kind,
+                key,
+                first,
+                second,
+            } => write!(
+                f,
+                "non-module {} source {key:?} has conflicting content: {first} and {second}",
+                kind.label()
+            ),
+            Self::LimitExceeded {
+                field,
+                limit,
+                observed,
+            } => write!(
+                f,
+                "source registration {field} exceeds limit {limit}: observed {observed}"
+            ),
+            Self::LengthOverflow { field } => {
+                write!(f, "source registration {field} length overflow")
+            }
+            Self::AllocationFailed { field } => {
+                write!(f, "source registration allocation failed: {field}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SourceRegistrationError {}
+
+impl From<ProjectionError> for SourceRegistrationError {
+    fn from(error: ProjectionError) -> Self {
+        Self::Projection(Box::new(error))
+    }
+}
+
+/// Borrowed view of one registered source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegisteredSource<'a> {
+    Snapshot(&'a EvidenceRecord),
+    NonModule(&'a NonModuleSource),
+}
+
+impl<'a> RegisteredSource<'a> {
+    pub fn digest(self) -> Digest {
+        match self {
+            Self::Snapshot(record) => record.digest(),
+            Self::NonModule(source) => source.digest(),
+        }
+    }
+
+    pub fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Snapshot(record) => record.source(),
+            Self::NonModule(source) => source.bytes(),
+        }
+    }
+
+    pub fn length(self) -> usize {
+        self.bytes().len()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RegisteredEntry {
+    Snapshot(EvidenceRecord),
+    NonModule(NonModuleSource),
+}
+
+impl RegisteredEntry {
+    fn view(&self) -> RegisteredSource<'_> {
+        match self {
+            Self::Snapshot(record) => RegisteredSource::Snapshot(record),
+            Self::NonModule(source) => RegisteredSource::NonModule(source),
+        }
+    }
+}
+
+/// Bounded immutable canonical registration of snapshot module sources and
+/// non-module sources with deterministic dense table-scoped slots.
+///
+/// Registration order is: snapshot module evidence in the graph's dependency-
+/// first resolver order (files by signed path), then non-module sources sorted
+/// by kind in fixed logical order and exact case-sensitive key bytes. Slots are
+/// dense `0..len` in that order, independent of caller insertion/transport
+/// order or private table tokens. Independent registries reject foreign IDs;
+/// clones preserve handles. Retained evidence owns `Arc` source bytes without
+/// generation authority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceRegistry {
+    token: u64,
+    records: Vec<RegisteredEntry>,
+}
+
+impl SourceRegistry {
+    pub fn new(
+        graph: &ResolvedGraph<'_>,
+        non_modules: impl IntoIterator<Item = NonModuleSource>,
+        limits: SourceRegistrationLimits,
+    ) -> Result<Self, SourceRegistrationError> {
+        let snapshot_records = graph.evidence_records(limits.table_limits())?;
+        if snapshot_records.len() > limits.max_records {
+            return Err(SourceRegistrationError::LimitExceeded {
+                field: "records",
+                limit: limits.max_records,
+                observed: snapshot_records.len(),
+            });
+        }
+        let mut total_source_bytes = 0usize;
+        for record in &snapshot_records {
+            let len = record.source().len();
+            if len > limits.max_source_bytes {
+                return Err(SourceRegistrationError::LimitExceeded {
+                    field: "source bytes",
+                    limit: limits.max_source_bytes,
+                    observed: len,
+                });
+            }
+            total_source_bytes = total_source_bytes.checked_add(len).ok_or(
+                SourceRegistrationError::LengthOverflow {
+                    field: "total source bytes",
+                },
+            )?;
+            if total_source_bytes > limits.max_total_source_bytes {
+                return Err(SourceRegistrationError::LimitExceeded {
+                    field: "total source bytes",
+                    limit: limits.max_total_source_bytes,
+                    observed: total_source_bytes,
+                });
+            }
+        }
+        let iterator = non_modules.into_iter();
+        let (lower, _) = iterator.size_hint();
+        let remaining = limits
+            .max_records
+            .checked_sub(snapshot_records.len())
+            .ok_or(SourceRegistrationError::LimitExceeded {
+                field: "records",
+                limit: limits.max_records,
+                observed: snapshot_records.len(),
+            })?;
+        if lower > remaining {
+            return Err(SourceRegistrationError::LimitExceeded {
+                field: "records",
+                limit: limits.max_records,
+                observed: snapshot_records.len().saturating_add(lower),
+            });
+        }
+        let mut non_modules: Vec<NonModuleSource> = Vec::new();
+        non_modules.try_reserve_exact(lower).map_err(|_| {
+            SourceRegistrationError::AllocationFailed {
+                field: "non-module source registrations",
+            }
+        })?;
+        let mut total_records = snapshot_records.len();
+        for source in iterator {
+            total_records = total_records
+                .checked_add(1)
+                .ok_or(SourceRegistrationError::LengthOverflow { field: "records" })?;
+            if total_records > limits.max_records {
+                return Err(SourceRegistrationError::LimitExceeded {
+                    field: "records",
+                    limit: limits.max_records,
+                    observed: total_records,
+                });
+            }
+            if non_modules.len() == non_modules.capacity() {
+                non_modules.try_reserve(1).map_err(|_| {
+                    SourceRegistrationError::AllocationFailed {
+                        field: "non-module source registrations",
+                    }
+                })?;
+            }
+            non_modules.push(source);
+        }
+        non_modules.sort_unstable_by(|left, right| {
+            left.kind()
+                .cmp(&right.kind())
+                .then_with(|| left.key.as_bytes().cmp(right.key.as_bytes()))
+                .then_with(|| left.digest.bytes().cmp(&right.digest.bytes()))
+                .then_with(|| left.bytes().cmp(right.bytes()))
+        });
+        // Canonical-order preflight: equivalent source sets produce the same
+        // first limit error independent of caller insertion/transport order.
+        for source in &non_modules {
+            let key_len = source.key().len();
+            if key_len > limits.max_key_bytes {
+                return Err(SourceRegistrationError::LimitExceeded {
+                    field: "source key bytes",
+                    limit: limits.max_key_bytes,
+                    observed: key_len,
+                });
+            }
+            let source_len = source.length();
+            if source_len > limits.max_source_bytes {
+                return Err(SourceRegistrationError::LimitExceeded {
+                    field: "source bytes",
+                    limit: limits.max_source_bytes,
+                    observed: source_len,
+                });
+            }
+            total_source_bytes = total_source_bytes.checked_add(source_len).ok_or(
+                SourceRegistrationError::LengthOverflow {
+                    field: "total source bytes",
+                },
+            )?;
+            if total_source_bytes > limits.max_total_source_bytes {
+                return Err(SourceRegistrationError::LimitExceeded {
+                    field: "total source bytes",
+                    limit: limits.max_total_source_bytes,
+                    observed: total_source_bytes,
+                });
+            }
+        }
+        let mut start = 0;
+        while start < non_modules.len() {
+            let mut end = start + 1;
+            while end < non_modules.len()
+                && non_modules[end].kind == non_modules[start].kind
+                && non_modules[end].key == non_modules[start].key
+            {
+                end += 1;
+            }
+            if end - start > 1 {
+                let base = &non_modules[start];
+                if let Some(index) = (start + 1..end).find(|&index| {
+                    non_modules[index].digest != base.digest
+                        || non_modules[index].bytes() != base.bytes()
+                }) {
+                    return Err(SourceRegistrationError::ConflictingSource {
+                        kind: base.kind,
+                        key: base.key.clone(),
+                        first: Box::new(base.origin()),
+                        second: Box::new(non_modules[index].origin()),
+                    });
+                }
+                return Err(SourceRegistrationError::DuplicateSource {
+                    kind: base.kind,
+                    key: base.key.clone(),
+                    first: Box::new(base.origin()),
+                    second: Box::new(non_modules[start + 1].origin()),
+                });
+            }
+            start = end;
+        }
+        if total_records > 0 && u32::try_from(total_records - 1).is_err() {
+            return Err(SourceRegistrationError::LimitExceeded {
+                field: "records",
+                limit: u32::MAX as usize,
+                observed: total_records,
+            });
+        }
+        let mut records: Vec<RegisteredEntry> = Vec::new();
+        records.try_reserve_exact(total_records).map_err(|_| {
+            SourceRegistrationError::AllocationFailed {
+                field: "source registry records",
+            }
+        })?;
+        for record in snapshot_records {
+            records.push(RegisteredEntry::Snapshot(record));
+        }
+        for source in non_modules {
+            records.push(RegisteredEntry::NonModule(source));
+        }
+        Ok(Self {
+            token: next_table_token(),
+            records,
+        })
+    }
+
+    fn entry_slot(&self, slot: u32) -> Option<&RegisteredEntry> {
+        self.records.get(usize::try_from(slot).ok()?)
+    }
+
+    fn checked_entry(&self, id: SourceId) -> Option<&RegisteredEntry> {
+        if id.table != self.token {
+            return None;
+        }
+        self.entry_slot(id.slot)
+    }
+
+    pub fn id(&self, slot: u32) -> Option<SourceId> {
+        self.entry_slot(slot)?;
+        Some(SourceId {
+            table: self.token,
+            slot,
+        })
+    }
+
+    pub fn get_slot(&self, slot: u32) -> Option<RegisteredSource<'_>> {
+        self.entry_slot(slot).map(RegisteredEntry::view)
+    }
+
+    pub fn get(&self, id: SourceId) -> Option<RegisteredSource<'_>> {
+        self.checked_entry(id).map(RegisteredEntry::view)
+    }
+
+    pub fn snapshot_record(&self, id: SourceId) -> Option<&EvidenceRecord> {
+        match self.get(id)? {
+            RegisteredSource::Snapshot(record) => Some(record),
+            RegisteredSource::NonModule(_) => None,
+        }
+    }
+
+    pub fn non_module(&self, id: SourceId) -> Option<&NonModuleSource> {
+        match self.get(id)? {
+            RegisteredSource::NonModule(source) => Some(source),
+            RegisteredSource::Snapshot(_) => None,
+        }
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (SourceId, RegisteredSource<'_>)> + '_ {
+        self.records.iter().enumerate().map(|(slot, entry)| {
+            (
+                SourceId {
+                    table: self.token,
+                    slot: u32::try_from(slot).expect("validated slot count"),
+                },
+                entry.view(),
+            )
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
 fn digest_matches(spec: DigestAlgorithm, bytes: &[u8], expected: &[u8; 32]) -> bool {
     use sha2::Digest as _;
     match spec {

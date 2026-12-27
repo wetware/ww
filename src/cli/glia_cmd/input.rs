@@ -24,23 +24,14 @@ pub(crate) struct Source {
     output: Option<PathBuf>,
 }
 
-// Keep the driver mode separate from the registered source-only arguments.
+// Registered compile arguments: opaque source or WAT input and output.
 #[derive(clap::Args)]
-pub(super) struct CompileArgs {
+pub(crate) struct CompileArgs {
     #[command(flatten)]
     pub(super) source: Source,
     /// Send WebAssembly text to the driver instead of Glia source.
     #[arg(long)]
     pub(super) from_wat: bool,
-}
-
-impl From<Source> for CompileArgs {
-    fn from(source: Source) -> Self {
-        Self {
-            source,
-            from_wat: false,
-        }
-    }
 }
 
 impl CompileArgs {

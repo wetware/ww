@@ -207,6 +207,22 @@ impl Graph {
         }
     }
 
+    pub(crate) fn shape_root_steps(&self, ty: Ty) -> Result<(Ty, Shape, usize), Error> {
+        let mut id = ty;
+        for step in 1..=self.nodes.len() + 1 {
+            let node = self.node(id)?;
+            if node.parent == id {
+                return Ok((id, node.shape, step));
+            }
+            id = node.parent;
+        }
+        Err(Error::InvalidHandle)
+    }
+
+    pub(crate) fn type_table_len(&self) -> usize {
+        self.nodes.len()
+    }
+
     fn node(&self, id: Ty) -> Result<Node, Error> {
         self.nodes
             .get(id.index as usize)

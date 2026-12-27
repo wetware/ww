@@ -804,3 +804,655 @@ fn mapped<T: Copy>(map: &[Option<T>], first: usize, index: u32, original: T) -> 
         .and_then(|i| map[i])
         .unwrap_or(original)
 }
+
+/// Bounded structural transfer of validated module-interface schemes into a
+/// consumer analysis. Each module link shares one captured/weak mapping across
+/// its exports and copies transitive shared equalities once; local generalized
+/// declaration nodes are rebuilt under a fresh declaration mark.
+const MAX_IMPORT_DEPTH: usize = 256;
+
+struct ImportMaps {
+    types: Vec<Option<(u32, Ty)>>,
+    rows: Vec<Option<(u32, Row)>>,
+    seen_types: Vec<bool>,
+    seen_rows: Vec<bool>,
+}
+
+impl ImportMaps {
+    fn new(
+        tx: &mut Transaction<'_>,
+        type_count: usize,
+        row_count: usize,
+        with_seen: bool,
+    ) -> Result<Self, Error> {
+        let factor = if with_seen { 2usize } else { 1usize };
+        tx.charge(factor.saturating_mul(type_count.saturating_add(row_count)))?;
+        let mut types = Vec::new();
+        types
+            .try_reserve_exact(type_count)
+            .map_err(|_| Error::Allocation)?;
+        types.resize(type_count, None);
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(row_count)
+            .map_err(|_| Error::Allocation)?;
+        rows.resize(row_count, None);
+        let (mut seen_types, mut seen_rows) = (Vec::new(), Vec::new());
+        if with_seen {
+            seen_types
+                .try_reserve_exact(type_count)
+                .map_err(|_| Error::Allocation)?;
+            seen_types.resize(type_count, false);
+            seen_rows
+                .try_reserve_exact(row_count)
+                .map_err(|_| Error::Allocation)?;
+            seen_rows.resize(row_count, false);
+        }
+        Ok(Self {
+            types,
+            rows,
+            seen_types,
+            seen_rows,
+        })
+    }
+
+    fn get_type(&self, ty: Ty) -> Option<Ty> {
+        let slot = self.types.get(ty.index as usize)?;
+        match slot {
+            Some((birth, dst)) if *birth == ty.birth => Some(*dst),
+            _ => None,
+        }
+    }
+
+    fn put_type(&mut self, src: Ty, dst: Ty) {
+        self.types[src.index as usize] = Some((src.birth, dst));
+    }
+
+    fn get_row(&self, row: Row) -> Option<Row> {
+        let slot = self.rows.get(row.index as usize)?;
+        match slot {
+            Some((birth, dst)) if *birth == row.birth => Some(*dst),
+            _ => None,
+        }
+    }
+
+    fn put_row(&mut self, src: Row, dst: Row) {
+        self.rows[src.index as usize] = Some((src.birth, dst));
+    }
+}
+
+struct ImportRequestMeta {
+    origin: Origin,
+    judgment: Judgment,
+    generalized: bool,
+    local_types: Range<usize>,
+    local_rows: Range<usize>,
+    equalities: Range<usize>,
+}
+
+fn check_depth(depth: usize) -> Result<(), Error> {
+    if depth > MAX_IMPORT_DEPTH {
+        return Err(Error::NodeLimit);
+    }
+    Ok(())
+}
+
+fn source_shape(
+    tx: &mut Transaction<'_>,
+    source: &Graph,
+    ty: Ty,
+    depth: usize,
+) -> Result<(Ty, Shape), Error> {
+    check_depth(depth)?;
+    let (root, shape, hops) = source.shape_root_steps(ty)?;
+    tx.charge(hops.max(1))?;
+    Ok((root, shape))
+}
+
+fn precopy_ty(
+    tx: &mut Transaction<'_>,
+    source: &Graph,
+    shared: &mut ImportMaps,
+    local_types: &Range<usize>,
+    local_rows: &Range<usize>,
+    ty: Ty,
+    depth: usize,
+) -> Result<(), Error> {
+    let (root, shape) = source_shape(tx, source, ty, depth)?;
+    if !local_types.contains(&(root.index as usize)) {
+        import_shared_ty(tx, source, shared, root, depth)?;
+        return Ok(());
+    }
+    if shared.seen_types[root.index as usize] {
+        return Ok(());
+    }
+    shared.seen_types[root.index as usize] = true;
+    tx.charge(1)?;
+    match shape {
+        Shape::Option(t) | Shape::Map(t) | Shape::List(t) => {
+            precopy_ty(tx, source, shared, local_types, local_rows, t, depth + 1)?
+        }
+        Shape::Pair(left, right) => {
+            precopy_ty(tx, source, shared, local_types, local_rows, left, depth + 1)?;
+            precopy_ty(
+                tx,
+                source,
+                shared,
+                local_types,
+                local_rows,
+                right,
+                depth + 1,
+            )?;
+        }
+        Shape::Arrow {
+            argument,
+            latent,
+            result,
+        } => {
+            precopy_ty(
+                tx,
+                source,
+                shared,
+                local_types,
+                local_rows,
+                argument,
+                depth + 1,
+            )?;
+            precopy_row(tx, source, shared, local_rows, latent, depth + 1)?;
+            precopy_ty(
+                tx,
+                source,
+                shared,
+                local_types,
+                local_rows,
+                result,
+                depth + 1,
+            )?;
+        }
+        Shape::Variable | Shape::Unit | Shape::I32 | Shape::Bool | Shape::Byte | Shape::String => {}
+    }
+    Ok(())
+}
+
+fn precopy_row(
+    tx: &mut Transaction<'_>,
+    source: &Graph,
+    shared: &mut ImportMaps,
+    local_rows: &Range<usize>,
+    row: Row,
+    depth: usize,
+) -> Result<(), Error> {
+    check_depth(depth)?;
+    if !local_rows.contains(&(row.index as usize)) {
+        import_shared_row(tx, source, shared, row, depth)?;
+        return Ok(());
+    }
+    if shared.seen_rows[row.index as usize] {
+        return Ok(());
+    }
+    shared.seen_rows[row.index as usize] = true;
+    tx.charge(1)?;
+    match source.row_expression(row)? {
+        RowExpr::Unknown | RowExpr::Fixed(..) => {}
+        RowExpr::Union(left, right, _) => {
+            precopy_row(tx, source, shared, local_rows, left, depth + 1)?;
+            precopy_row(tx, source, shared, local_rows, right, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn import_shared_ty(
+    tx: &mut Transaction<'_>,
+    source: &Graph,
+    shared: &mut ImportMaps,
+    ty: Ty,
+    depth: usize,
+) -> Result<Ty, Error> {
+    let (root, shape) = source_shape(tx, source, ty, depth)?;
+    if let Some(dst) = shared.get_type(root) {
+        return Ok(dst);
+    }
+    tx.charge(1)?;
+    let shape = match shape {
+        Shape::Variable => Shape::Variable,
+        Shape::Unit => Shape::Unit,
+        Shape::I32 => Shape::I32,
+        Shape::Bool => Shape::Bool,
+        Shape::Byte => Shape::Byte,
+        Shape::String => Shape::String,
+        Shape::Option(t) => Shape::Option(import_shared_ty(tx, source, shared, t, depth + 1)?),
+        Shape::Map(t) => Shape::Map(import_shared_ty(tx, source, shared, t, depth + 1)?),
+        Shape::List(t) => Shape::List(import_shared_ty(tx, source, shared, t, depth + 1)?),
+        Shape::Pair(left, right) => Shape::Pair(
+            import_shared_ty(tx, source, shared, left, depth + 1)?,
+            import_shared_ty(tx, source, shared, right, depth + 1)?,
+        ),
+        Shape::Arrow {
+            argument,
+            latent,
+            result,
+        } => {
+            let argument = import_shared_ty(tx, source, shared, argument, depth + 1)?;
+            let latent = import_shared_row(tx, source, shared, latent, depth + 1)?;
+            let result = import_shared_ty(tx, source, shared, result, depth + 1)?;
+            Shape::Arrow {
+                argument,
+                latent,
+                result,
+            }
+        }
+    };
+    let dst = tx.alloc(shape)?;
+    shared.put_type(root, dst);
+    Ok(dst)
+}
+
+fn import_shared_row(
+    tx: &mut Transaction<'_>,
+    source: &Graph,
+    shared: &mut ImportMaps,
+    row: Row,
+    depth: usize,
+) -> Result<Row, Error> {
+    check_depth(depth)?;
+    if let Some(dst) = shared.get_row(row) {
+        return Ok(dst);
+    }
+    let expression = source.row_expression(row)?;
+    tx.charge(1)?;
+    let dst = match expression {
+        RowExpr::Unknown => tx.unknown()?,
+        RowExpr::Fixed(labels, origin) => {
+            let origin = origin.clone();
+            tx.concrete(labels.map(|label| (label.name(), label.argument())), origin)?
+        }
+        RowExpr::Union(left, right, origin) => {
+            let origin = origin.clone();
+            let left = import_shared_row(tx, source, shared, left, depth + 1)?;
+            let right = import_shared_row(tx, source, shared, right, depth + 1)?;
+            let derived = source.row_derived_flag(row);
+            tx.union_derived(left, right, origin, derived)?
+        }
+    };
+    shared.put_row(row, dst);
+    Ok(dst)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_local_ty(
+    tx: &mut Transaction<'_>,
+    source: &Graph,
+    shared: &ImportMaps,
+    local: &mut ImportMaps,
+    local_types: &Range<usize>,
+    local_rows: &Range<usize>,
+    ty: Ty,
+    depth: usize,
+) -> Result<Ty, Error> {
+    let (root, shape) = source_shape(tx, source, ty, depth)?;
+    if !local_types.contains(&(root.index as usize)) {
+        return shared.get_type(root).ok_or(Error::InvalidHandle);
+    }
+    if let Some(dst) = local.get_type(root) {
+        return Ok(dst);
+    }
+    tx.charge(1)?;
+    let shape = match shape {
+        Shape::Variable => Shape::Variable,
+        Shape::Unit => Shape::Unit,
+        Shape::I32 => Shape::I32,
+        Shape::Bool => Shape::Bool,
+        Shape::Byte => Shape::Byte,
+        Shape::String => Shape::String,
+        Shape::Option(t) => Shape::Option(import_local_ty(
+            tx,
+            source,
+            shared,
+            local,
+            local_types,
+            local_rows,
+            t,
+            depth + 1,
+        )?),
+        Shape::Map(t) => Shape::Map(import_local_ty(
+            tx,
+            source,
+            shared,
+            local,
+            local_types,
+            local_rows,
+            t,
+            depth + 1,
+        )?),
+        Shape::List(t) => Shape::List(import_local_ty(
+            tx,
+            source,
+            shared,
+            local,
+            local_types,
+            local_rows,
+            t,
+            depth + 1,
+        )?),
+        Shape::Pair(left, right) => Shape::Pair(
+            import_local_ty(
+                tx,
+                source,
+                shared,
+                local,
+                local_types,
+                local_rows,
+                left,
+                depth + 1,
+            )?,
+            import_local_ty(
+                tx,
+                source,
+                shared,
+                local,
+                local_types,
+                local_rows,
+                right,
+                depth + 1,
+            )?,
+        ),
+        Shape::Arrow {
+            argument,
+            latent,
+            result,
+        } => {
+            let argument = import_local_ty(
+                tx,
+                source,
+                shared,
+                local,
+                local_types,
+                local_rows,
+                argument,
+                depth + 1,
+            )?;
+            let latent =
+                import_local_row(tx, source, shared, local, local_rows, latent, depth + 1)?;
+            let result = import_local_ty(
+                tx,
+                source,
+                shared,
+                local,
+                local_types,
+                local_rows,
+                result,
+                depth + 1,
+            )?;
+            Shape::Arrow {
+                argument,
+                latent,
+                result,
+            }
+        }
+    };
+    let dst = tx.alloc(shape)?;
+    local.put_type(root, dst);
+    Ok(dst)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_local_row(
+    tx: &mut Transaction<'_>,
+    source: &Graph,
+    shared: &ImportMaps,
+    local: &mut ImportMaps,
+    local_rows: &Range<usize>,
+    row: Row,
+    depth: usize,
+) -> Result<Row, Error> {
+    check_depth(depth)?;
+    if !local_rows.contains(&(row.index as usize)) {
+        return shared.get_row(row).ok_or(Error::InvalidHandle);
+    }
+    if let Some(dst) = local.get_row(row) {
+        return Ok(dst);
+    }
+    let expression = source.row_expression(row)?;
+    tx.charge(1)?;
+    let dst = match expression {
+        RowExpr::Unknown => tx.unknown()?,
+        RowExpr::Fixed(labels, origin) => {
+            let origin = origin.clone();
+            tx.concrete(labels.map(|label| (label.name(), label.argument())), origin)?
+        }
+        RowExpr::Union(left, right, origin) => {
+            let origin = origin.clone();
+            let left = import_local_row(tx, source, shared, local, local_rows, left, depth + 1)?;
+            let right = import_local_row(tx, source, shared, local, local_rows, right, depth + 1)?;
+            let derived = source.row_derived_flag(row);
+            tx.union_derived(left, right, origin, derived)?
+        }
+    };
+    local.put_row(row, dst);
+    Ok(dst)
+}
+
+fn import_export_row(
+    tx: &mut Transaction<'_>,
+    source: &Graph,
+    shared: &ImportMaps,
+    local: &mut ImportMaps,
+    meta: &ImportRequestMeta,
+    row: Row,
+    depth: usize,
+) -> Result<Row, Error> {
+    if meta.local_rows.contains(&(row.index as usize)) {
+        import_local_row(tx, source, shared, local, &meta.local_rows, row, depth)
+    } else {
+        shared.get_row(row).ok_or(Error::InvalidHandle)
+    }
+}
+
+impl Transaction<'_> {
+    /// Transfer all exports of one validated producer module into this graph
+    /// under the supplied origins. Shared weak/captured nodes and transitive
+    /// equalities are copied once; generalized declarations rebuild local plans.
+    pub(crate) fn import_schemes(
+        &mut self,
+        source: &Graph,
+        requests: &[(BindingId, Origin)],
+    ) -> Result<Vec<BindingId>, Error> {
+        self.attempt(|tx| {
+            if requests.is_empty() {
+                return Ok(Vec::new());
+            }
+            tx.charge(requests.len())?;
+            let mut metas = Vec::new();
+            metas
+                .try_reserve_exact(requests.len())
+                .map_err(|_| Error::Allocation)?;
+            for (binding, origin) in requests {
+                let source_binding = source.schemes.binding(*binding)?;
+                let original = source.schemes.binding(source_binding.original)?;
+                let plan = original.plan.as_ref();
+                metas.push(ImportRequestMeta {
+                    origin: origin.clone(),
+                    judgment: original.judgment,
+                    generalized: plan.is_some(),
+                    local_types: plan.map_or(0..0, |p| p.local_types.clone()),
+                    local_rows: plan.map_or(0..0, |p| p.local_rows.clone()),
+                    equalities: plan.map_or(0..0, |p| p.equalities.clone()),
+                });
+            }
+            let type_count = source.type_table_len();
+            let row_count = source.row_table_len();
+            let mut shared = ImportMaps::new(tx, type_count, row_count, true)?;
+            for meta in &metas {
+                if meta.generalized {
+                    precopy_ty(
+                        tx,
+                        source,
+                        &mut shared,
+                        &meta.local_types,
+                        &meta.local_rows,
+                        meta.judgment.ty,
+                        0,
+                    )?;
+                    precopy_row(
+                        tx,
+                        source,
+                        &mut shared,
+                        &meta.local_rows,
+                        meta.judgment.evaluation,
+                        0,
+                    )?;
+                    for index in meta.equalities.clone() {
+                        let equality = source
+                            .constraints()
+                            .get(index)
+                            .ok_or(Error::InvalidHandle)?;
+                        precopy_row(tx, source, &mut shared, &meta.local_rows, equality.left, 0)?;
+                        precopy_row(tx, source, &mut shared, &meta.local_rows, equality.right, 0)?;
+                    }
+                } else {
+                    import_shared_ty(tx, source, &mut shared, meta.judgment.ty, 0)?;
+                    import_shared_row(tx, source, &mut shared, meta.judgment.evaluation, 0)?;
+                }
+            }
+
+            // Close shared equalities over every transferred shared row. Local
+            // generalized declaration constraints are copied under their mark.
+            let constraint_count = source.constraints().len();
+            tx.charge(constraint_count)?;
+            let mut included = Vec::new();
+            included
+                .try_reserve_exact(constraint_count)
+                .map_err(|_| Error::Allocation)?;
+            included.resize(constraint_count, false);
+            loop {
+                tx.charge(constraint_count.saturating_mul(metas.len().max(1)))?;
+                let mut changed = false;
+                for (index, already) in included.iter_mut().enumerate() {
+                    if *already {
+                        continue;
+                    }
+                    let equality = &source.constraints()[index];
+                    if metas.iter().any(|meta| {
+                        meta.generalized
+                            && (meta.equalities.contains(&index)
+                                || meta.local_rows.contains(&(equality.left.index as usize))
+                                || meta.local_rows.contains(&(equality.right.index as usize)))
+                    }) {
+                        continue;
+                    }
+                    let left_mapped = shared.get_row(equality.left).is_some();
+                    let right_mapped = shared.get_row(equality.right).is_some();
+                    if !left_mapped && !right_mapped {
+                        continue;
+                    }
+                    if !left_mapped {
+                        import_shared_row(tx, source, &mut shared, equality.left, 0)?;
+                    }
+                    if !right_mapped {
+                        import_shared_row(tx, source, &mut shared, equality.right, 0)?;
+                    }
+                    *already = true;
+                    changed = true;
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for (index, include) in included.iter().copied().enumerate() {
+                if !include {
+                    continue;
+                }
+                let equality = &source.constraints()[index];
+                let left = shared.get_row(equality.left).ok_or(Error::InvalidHandle)?;
+                let right = shared.get_row(equality.right).ok_or(Error::InvalidHandle)?;
+                tx.record_equality(
+                    left,
+                    right,
+                    equality.origin.clone(),
+                    source.pinned_equality(index),
+                )?;
+            }
+
+            let mut results = Vec::new();
+            results
+                .try_reserve_exact(metas.len())
+                .map_err(|_| Error::Allocation)?;
+            for meta in &metas {
+                if meta.generalized {
+                    let mut local = ImportMaps::new(tx, type_count, row_count, false)?;
+                    let mark = tx.declaration()?;
+                    let ty = import_local_ty(
+                        tx,
+                        source,
+                        &shared,
+                        &mut local,
+                        &meta.local_types,
+                        &meta.local_rows,
+                        meta.judgment.ty,
+                        0,
+                    )?;
+                    let evaluation = import_local_row(
+                        tx,
+                        source,
+                        &shared,
+                        &mut local,
+                        &meta.local_rows,
+                        meta.judgment.evaluation,
+                        0,
+                    )?;
+                    for index in meta.equalities.clone() {
+                        let equality = source
+                            .constraints()
+                            .get(index)
+                            .ok_or(Error::InvalidHandle)?;
+                        let left = import_export_row(
+                            tx,
+                            source,
+                            &shared,
+                            &mut local,
+                            meta,
+                            equality.left,
+                            0,
+                        )?;
+                        let right = import_export_row(
+                            tx,
+                            source,
+                            &shared,
+                            &mut local,
+                            meta,
+                            equality.right,
+                            0,
+                        )?;
+                        tx.record_equality(
+                            left,
+                            right,
+                            equality.origin.clone(),
+                            source.pinned_equality(index),
+                        )?;
+                    }
+                    let id = tx.freeze(
+                        mark,
+                        Initializer::Function,
+                        Judgment { ty, evaluation },
+                        meta.origin.clone(),
+                    )?;
+                    results.push(id);
+                } else {
+                    let mark = tx.declaration()?;
+                    let ty = import_shared_ty(tx, source, &mut shared, meta.judgment.ty, 0)?;
+                    let evaluation = shared
+                        .get_row(meta.judgment.evaluation)
+                        .ok_or(Error::InvalidHandle)?;
+                    let id = tx.freeze(
+                        mark,
+                        Initializer::Other,
+                        Judgment { ty, evaluation },
+                        meta.origin.clone(),
+                    )?;
+                    results.push(id);
+                }
+            }
+            Ok(results)
+        })
+    }
+}

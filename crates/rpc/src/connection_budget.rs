@@ -6,8 +6,11 @@ use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::observability::EventCode;
+
 pub const DEFAULT_MAX_INBOUND_CONNECTIONS: usize = 64;
 pub const DEFAULT_TERMINAL_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const RESERVED_USER_TERMINALS: usize = 2;
 
 #[derive(Clone, Debug)]
 pub struct ConnectionBudget {
@@ -57,6 +60,101 @@ impl ConnectionPermit {
     /// Retire the slot when a child can no longer certify cleanup.
     pub(crate) fn forget(self) {
         self.0.forget();
+    }
+}
+
+/// One aggregate per Host, shared across grafts and generations. Application
+/// VATs also need a subordinate permit even when no user Terminal is bound.
+#[derive(Clone, Debug)]
+pub(crate) struct VatBudget {
+    aggregate: ConnectionBudget,
+    applications: Option<ConnectionBudget>,
+}
+
+/// The driver owns both charges through disconnect and teardown.
+pub(crate) struct VatPermit {
+    _aggregate: ConnectionPermit,
+    _application: Option<ConnectionPermit>,
+}
+
+impl VatBudget {
+    pub(crate) fn new(aggregate: ConnectionBudget, reserve: usize) -> Self {
+        let capacity = aggregate.capacity();
+        let reserve = reserve.min(capacity - 1);
+        let applications = (reserve != 0).then(|| {
+            ConnectionBudget::new(capacity - reserve).expect("one application permit retained")
+        });
+        Self {
+            aggregate,
+            applications,
+        }
+    }
+
+    pub(crate) fn has_reserve(&self) -> bool {
+        self.applications.is_some()
+    }
+
+    pub(crate) fn usage(&self) -> (usize, usize) {
+        let active = self.aggregate.active();
+        (
+            self.applications
+                .as_ref()
+                .map_or(active, ConnectionBudget::active),
+            active,
+        )
+    }
+
+    pub(crate) fn try_application(&self) -> Option<VatPermit> {
+        // Taking the subordinate permit first leaves the reserved capacity
+        // available even while an ordinary admission is in progress.
+        let Ok(application) = self
+            .applications
+            .as_ref()
+            .map(ConnectionBudget::try_acquire)
+            .transpose()
+        else {
+            self.reject(if self.aggregate.active() == self.aggregate.capacity() {
+                EventCode::RpcRejected
+            } else {
+                EventCode::RpcApplicationFull
+            });
+            return None;
+        };
+        self.acquire(application)
+    }
+
+    pub(crate) fn try_terminal(&self) -> Option<VatPermit> {
+        debug_assert!(self.has_reserve());
+        self.acquire(None)
+    }
+
+    fn acquire(&self, application: Option<ConnectionPermit>) -> Option<VatPermit> {
+        let Ok(aggregate) = self.aggregate.try_acquire() else {
+            drop(application);
+            self.reject(EventCode::RpcRejected);
+            return None;
+        };
+        Some(VatPermit {
+            _aggregate: aggregate,
+            _application: application,
+        })
+    }
+
+    fn reject(&self, code: EventCode) {
+        let (application_active, active) = self.usage();
+        let capacity = self.aggregate.capacity();
+        let application_capacity = self
+            .applications
+            .as_ref()
+            .map_or(capacity, ConnectionBudget::capacity);
+        tracing::warn!(
+            event_code = code as u16,
+            active,
+            capacity,
+            application_active,
+            application_capacity,
+            "rejecting VAT connection: live permit limit reached"
+        );
     }
 }
 
@@ -129,6 +227,45 @@ mod tests {
     #[test]
     fn zero_capacity_is_rejected() {
         assert!(ConnectionBudget::new(0).is_err());
+    }
+
+    #[test]
+    fn applications_cannot_borrow_idle_user_terminal_capacity() {
+        for (capacity, ordinary) in [(1, 1), (2, 1), (3, 1), (4, 2), (64, 62)] {
+            let budget = VatBudget::new(
+                ConnectionBudget::new(capacity).unwrap(),
+                RESERVED_USER_TERMINALS,
+            );
+            let successor = budget.clone();
+            assert_eq!(budget.has_reserve(), capacity > 1);
+            let applications: Vec<_> = (0..ordinary)
+                .map(|_| budget.try_application().unwrap())
+                .collect();
+            assert!(successor.try_application().is_none());
+            assert_eq!(successor.usage(), (ordinary, ordinary));
+            let terminals: Vec<_> = (ordinary..capacity)
+                .map(|_| successor.try_terminal().unwrap())
+                .collect();
+            assert_eq!(budget.usage(), (ordinary, capacity));
+            if budget.has_reserve() {
+                assert!(budget.try_terminal().is_none());
+            }
+            drop((terminals, applications));
+            assert_eq!(successor.usage(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn aggregate_refusal_returns_the_application_charge() {
+        let budget = VatBudget::new(ConnectionBudget::new(3).unwrap(), 2);
+        let mut terminals: Vec<_> = (0..3).map(|_| budget.try_terminal().unwrap()).collect();
+        assert!(budget.try_application().is_none());
+        assert_eq!(budget.usage(), (0, 3));
+        terminals.pop();
+        let application = budget.try_application().unwrap();
+        assert_eq!(budget.usage(), (1, 3));
+        drop((terminals, application));
+        assert_eq!(budget.usage(), (0, 0));
     }
 
     #[test]

@@ -425,7 +425,9 @@ async fn run(
         _ = wait_ready(&host.gate) => {}
     }
     let control = clients[0].control.clone();
+    println!("before_recovery={:?}", host.control.inbound_stats());
     recover(clients, peer, retired).await?;
+    println!("after_recovery={:?}", host.control.inbound_stats());
     for grant in held {
         grant.check_retired().await?;
         let _ = grant.session.rpc.await?;

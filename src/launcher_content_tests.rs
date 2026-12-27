@@ -1,5 +1,6 @@
 //! Exercise the real launcher against a disposable Kubo block endpoint.
 use super::issuance::{ExecutionCeiling, ExecutionFactory};
+use super::ownership_tests::{observe_next, read_handoff};
 use super::*;
 use crate::services::{CompilationService, Service};
 use axum::{extract::Query, http::StatusCode, routing::post, Router};
@@ -7,7 +8,7 @@ use cell::executable::{Executable, LoadOutcome};
 use cid::{multihash::Multihash, Cid};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
-use system_capnp::runtime;
+use system_capnp::{executor, runtime};
 
 #[derive(Default)]
 pub(super) struct Store {
@@ -226,6 +227,81 @@ async fn verified_content_preserves_identity_and_pipeline_outcomes() {
                 store.backing.remove(&file);
             }
             assert!(load(&runtime, path("app")).await.is_err());
+            shutdown.send(()).unwrap();
+            compiler.await.unwrap().unwrap();
+            server.abort();
+        })
+        .await;
+}
+
+async fn load_executor(
+    runtime: &runtime::Client,
+    input: Executable<'_>,
+    expected: &[u8],
+) -> capnp::Result<executor::Client> {
+    let mut request = runtime.load_request();
+    let mut wire = request.get().init_executable();
+    match &input {
+        Executable::Bytecode(bytes) => wire.set_bytecode(bytes),
+        Executable::Cid(cid) => wire.init_cid().set_bytes(&cid.to_bytes()),
+        Executable::Unixfs { root, components } => {
+            let mut path = wire.init_unixfs();
+            path.reborrow().init_root().set_bytes(&root.to_bytes());
+            path.set_path(components.join("/").as_str());
+        }
+    }
+    let response = request.send().promise.await?;
+    let reply = response.get()?;
+    let LoadOutcome::Loaded {
+        executor,
+        bytecode_cid,
+        ..
+    } = input
+        .read_outcome(reply)
+        .map_err(|error| capnp::Error::failed(error.to_string()))?
+    else {
+        return Err(capnp::Error::failed(
+            "expected a loaded content executable".into(),
+        ));
+    };
+    assert_eq!(bytecode_cid, cell::routing_key::derive(expected));
+    Ok(executor)
+}
+
+#[tokio::test]
+async fn content_loaded_executor_preserves_ownership_and_instance_id() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let bytes = wat::parse_str(fuel_tests::COMMAND).unwrap();
+            let mut blocks = Store::default();
+            let raw = blocks.insert(0x55, bytes.clone());
+            let root = blocks.directory(raw, bytes.len());
+            let store = Arc::new(Mutex::new(blocks));
+            let (client, server) = serve(store.clone()).await;
+            let (runtime, _publisher, shutdown, compiler) = provider(client).await;
+            let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+            let owner = UserId::from_public_key(&key.verifying_key()).unwrap();
+            let (_epoch, receiver) = tokio::sync::watch::channel(authority::Epoch::zero());
+            let child = authority::membrane_client(receiver, b"child");
+            for input in [
+                Executable::Cid(raw),
+                Executable::Unixfs {
+                    root,
+                    components: vec!["app".into()],
+                },
+            ] {
+                let executor = load_executor(&runtime, input, &bytes).await.unwrap();
+                let observed = observe_next();
+                let mut request = executor.spawn_request();
+                request.get().set_membrane(child.clone());
+                let response = request.send().promise.await.unwrap();
+                let (process, id) = read_handoff(response.get().unwrap());
+                let launch = observed.await.unwrap();
+                assert_eq!(launch.instance_id, id);
+                assert_eq!(launch.owner, Some(owner));
+                assert_eq!(fuel_tests::exit_code(process).await, 0);
+                assert_eq!(launch.at_cleanup.await.unwrap(), (id, Some(owner), None));
+            }
             shutdown.send(()).unwrap();
             compiler.await.unwrap().unwrap();
             server.abort();

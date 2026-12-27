@@ -534,6 +534,7 @@ impl Case {
                         terminal: false,
                     };
                     let command = RunArgs {
+                        host: crate::auth_cmd::LocalHost::default(),
                         argv: ["hello.glia", "--flag", "two words"]
                             .map(String::from)
                             .into(),
@@ -839,6 +840,7 @@ async fn interruption_on_either_side_of_dispatch_respects_the_admission_deadline
                     PeerId::random(),
                     &executor,
                     RunArgs {
+                        host: crate::auth_cmd::LocalHost::default(),
                         argv: vec!["command".into()],
                     },
                     false,
@@ -881,6 +883,7 @@ async fn owner_terminal_duplex_command() -> Result<()> {
     let input = vec![0xab; 300_000];
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let command = RunArgs {
+        host,
         argv: ["hello.glia", "--flag", "two words", "hello.glia"]
             .map(String::from)
             .into(),
@@ -919,7 +922,9 @@ fn owner_terminal_local_files(matches: clap::ArgMatches) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let source = dir.path().join("hello.glia");
     let wasm = dir.path().join("hello.wasm");
+    let host = LocalHost::from_arg_matches(&matches)?;
     let command = |path: &Path| RunArgs {
+        host,
         argv: vec![path.to_str().unwrap().into()],
     };
 
@@ -933,7 +938,6 @@ fn owner_terminal_local_files(matches: clap::ArgMatches) -> Result<()> {
         std::fs::write(&source, text)?;
         let result = command(&source).execute_local(
             LocalOperand::classify(source.to_str().unwrap())?,
-            LocalHost::from_arg_matches(&matches)?,
             async |_, path, _| {
                 assert_eq!(path, source);
                 Ok(wat::parse_file(path)?)
@@ -945,7 +949,6 @@ fn owner_terminal_local_files(matches: clap::ArgMatches) -> Result<()> {
     std::fs::write(&wasm, wat::parse_str(wat)?)?;
     let result = command(&wasm).execute_local(
         LocalOperand::classify(wasm.to_str().unwrap())?,
-        LocalHost::from_arg_matches(&matches)?,
         async |_, _, _| panic!("component selected the compiler"),
     )?;
     assert_eq!(result, ExitCode::SUCCESS);

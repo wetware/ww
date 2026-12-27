@@ -35,7 +35,7 @@ for line in sys.stdin:
         print(item["executable"])')
 (
   for mode in staged sync demand bounded jitter; do
-    WW_TEST_CLIENTS=3 WW_TEST_RECOVERY="$mode" RUST_LOG=libp2p_stream::shared=debug \
+    WW_TEST_CLIENTS=3 WW_TEST_RECOVERY="$mode" \
       /usr/bin/time -l "$test_bin" concurrent_reauthentication --ignored --nocapture || exit 1
   done
 )
@@ -91,9 +91,9 @@ A passing test checks authority and requires at least one successful
 recovery. Outside the staged control, inspect the counts for incomplete
 recovery. `Denied` is a policy decision. `Overloaded` indicates proof
 capacity exhaustion. Timeouts combine Terminal and client deadlines.
-Disconnects have no typed decision. Compare them with the full-channel
-debug event in [libp2p-stream](../../../vendor/libp2p-stream/src/shared.rs)
-and Host admission events before attributing a cause.
+Disconnects have no typed decision. Compare the `before_recovery` and
+`after_recovery` queue counters and [Host admission events](../../../doc/logging.md#inbound-admission)
+before attributing a cause.
 
 The [listener](../../../crates/rpc/src/user_terminal.rs) shares a default
 limit of 64 live VAT connections and uses a 10 s login deadline. The
@@ -115,7 +115,8 @@ Synchronized opens lost 45 of 48 streams before Terminal admission.
 The Host logged 45 full-channel drops. Opening streams serially and then
 submitting all logins together returned 47 grants and one policy denial.
 [Client recovery qualification](https://github.com/wetware/ww/issues/1113)
-remains open. Runtime stream admission requires separate work.
+remains open. For the subsequent Host change and reproduction commands,
+see [inbound admission](README.md#inbound-admission).
 
 ### Memory transport
 
@@ -142,10 +143,10 @@ disconnected.
 
 ### Where admission failed
 
-The [connection handler](../../../vendor/libp2p-stream/src/handler.rs)
-hands each negotiated inbound stream to a [registry](../../../vendor/libp2p-stream/src/shared.rs)
-shared across peers. Each registered protocol has one sender on a
-`futures::channel::mpsc::channel(0)`. In `futures-channel 0.3.32` the
+At this revision the connection handler handed each negotiated inbound
+stream to a registry shared across peers. Each registered protocol had
+one sender on a `futures::channel::mpsc::channel(0)`. In
+`futures-channel 0.3.32` the
 effective capacity is the buffer size plus one slot per sender. The first
 stream occupies the only slot until the listener dequeues it. Waking the
 listener does not immediately run it. A full `try_send` drops the next

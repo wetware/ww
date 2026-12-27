@@ -452,7 +452,7 @@ class AuthenticatedBootFixture(unittest.TestCase):
             self.assertNotIn('--namespace-root', launches[1])
             self.assertTrue(launches[2][-1].endswith('override.wasm:/boot/kernel.wasm'))
             self.assertEqual(launches[3][-1], '/ipfs/bafysource:/boot/kernel.wasm')
-            self.assertEqual(launches[4][-1], str(fhs.resolve()))
+            self.assertEqual(launches[4][-2:], ['--fhs-root', str(fhs.resolve())])
             report = json.loads((evidence / 'report.json').read_text())
             self.assertEqual(report['status'], 'completed')
             self.assertEqual(len(report['modes']), 5)
@@ -471,6 +471,11 @@ class AuthenticatedBootFixture(unittest.TestCase):
             installed_commands = []
 
             def install(command, **kwargs):
+                if command[1] == 'keygen':
+                    path = Path(command[command.index('--output') + 1])
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b'key')
+                    return SimpleNamespace(returncode=0)
                 installed_commands.append(command)
                 home = Path(kwargs['env']['HOME'])
                 self.assertNotIn('WW_COMPILE_WORKERS', kwargs['env'])
@@ -490,6 +495,7 @@ class AuthenticatedBootFixture(unittest.TestCase):
                 yield {'IPFS_API': 'http://127.0.0.1:14321', 'IPFS_ROUTING_API': 'http://127.0.0.1:14322'}
 
             with patch.object(boot, 'bootstrap_arguments', return_value=['--payload', str(fhs)]), \
+                    patch.object(boot, 'check_welcome'), \
                     patch.object(boot, 'install_authenticated', side_effect=AssertionError('unexpected authenticated install')), \
                     patch.object(boot, 'isolated_kubo', kubo), \
                     patch.object(boot.shutil, 'which', return_value='/bin/ipfs'), \

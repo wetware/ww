@@ -15,37 +15,13 @@ use socket2::{Domain, Socket, Type};
 use std::{
     io::{self, IoSliceMut},
     net::{Ipv4Addr, SocketAddrV4},
-    num::NonZeroU32,
     os::fd::AsRawFd,
 };
 use tokio::{io::Interest, net::UdpSocket, sync::watch, task::JoinHandle};
 
-/// The Host selects one local address and its on-link prefix for this generation.
-#[derive(Clone, Copy, Debug)]
-pub struct Interface {
-    pub index: NonZeroU32,
-    pub local: Ipv4Addr,
-    pub prefix_len: u8,
-}
+pub use super::interfaces::Interface;
 
 impl Interface {
-    fn on_link(self, ip: Ipv4Addr) -> bool {
-        if self.prefix_len > 32
-            || ip.is_unspecified()
-            || ip.is_broadcast()
-            || ip.is_multicast()
-            || ip.is_loopback() != self.local.is_loopback()
-        {
-            return false;
-        }
-        let mask = u32::MAX
-            .checked_shl(32 - u32::from(self.prefix_len))
-            .unwrap_or(0);
-        let host = u32::from(ip) & !mask;
-        u32::from(ip) & mask == u32::from(self.local) & mask
-            && (self.prefix_len >= 31 || (host != 0 && host != !mask))
-    }
-
     fn accepts(
         self,
         source: SocketAddrV4,
@@ -283,6 +259,7 @@ async fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU32;
 
     #[test]
     fn ingress_requires_the_selected_link_group_and_unicast_source() {

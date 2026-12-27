@@ -55,9 +55,11 @@ class WorkflowPackaging(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         sources = {'boot/kernel.wasm': 'std/kernel/bin/main.wasm',
+                   'boot/auth.wasm': 'target/owner-policy.wasm',
                    'bin/status.wasm': 'std/status/bin/status.wasm',
                    'bin/welcome.wasm': 'examples/welcome/bin/welcome.wasm', 'etc/config': 'config'}
-        payloads = {'boot/kernel.wasm': b'kernel', 'bin/status.wasm': b'status',
+        payloads = {'boot/kernel.wasm': b'kernel', 'boot/auth.wasm': b'auth',
+                    'bin/status.wasm': b'status',
                     'bin/welcome.wasm': b'welcome', 'etc/config': b'preserve the complete FHS'}
 
         def write(name, data):
@@ -109,6 +111,7 @@ class WorkflowPackaging(unittest.TestCase):
                 result, package = self.package(cache)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 for name, data in {'ww': b'fixture host', 'fhs/boot/kernel.wasm': b'kernel',
+                                   'fhs/boot/auth.wasm': b'auth',
                                    'fhs/bin/status.wasm': b'status',
                                    'fhs/bin/welcome.wasm': b'welcome',
                                    'fhs/etc/config': b'preserve the complete FHS'}.items():
@@ -119,7 +122,7 @@ class WorkflowPackaging(unittest.TestCase):
                     'builder': 'github-actions:123:2:x86_64-unknown-linux-musl'})
 
     def test_invalid_wasm_refuses_packaging(self):
-        for name in ('boot/kernel.wasm', 'bin/status.wasm', 'bin/welcome.wasm'):
+        for name in ('boot/kernel.wasm', 'boot/auth.wasm', 'bin/status.wasm', 'bin/welcome.wasm'):
             for damage in ('missing', 'empty', 'mismatch'):
                 with self.subTest(name=name, damage=damage):
                     result, package = self.package('partial', (name, damage))
@@ -140,6 +143,7 @@ class ProducerArtifacts(unittest.TestCase):
             (root / 'fhs/bin').mkdir()
             (root / 'ww').write_bytes(name.encode())
             (root / 'fhs/boot/kernel.wasm').write_bytes(b'kernel')
+            (root / 'fhs/boot/auth.wasm').write_bytes(b'auth')
             (root / 'fhs/bin/status.wasm').write_bytes(b'status')
             (root / 'fhs/bin/welcome.wasm').write_bytes(b'welcome')
             write_inventory(root)
@@ -158,6 +162,22 @@ class ProducerArtifacts(unittest.TestCase):
             producer.checksums(root)
         with self.assertRaisesRegex(ValueError, 'FHS inventory mismatch'):
             self.validate()
+
+    def test_all_targets_must_include_auth_policy(self):
+        for name in producer.TARGETS:
+            root = self.root / name
+            auth = root / 'fhs/boot/auth.wasm'
+            original = auth.read_bytes()
+            auth.unlink()
+            write_inventory(root)
+            producer.checksums(root)
+            try:
+                with self.assertRaisesRegex(ValueError, 'missing required FHS files'):
+                    self.validate()
+            finally:
+                auth.write_bytes(original)
+                write_inventory(root)
+                producer.checksums(root)
 
     def test_reject_unlisted_payloads_and_unsafe_paths(self):
         root = self.root / 'ww-linux-x86_64'

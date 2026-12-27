@@ -1,0 +1,24 @@
+name: Fast CI (push)
+
+on:
+  push:
+    branches: [ "master", "staging", "glia/first-command" ]
+
+# Hold the same per-ref queue as full qualification through Fast CI. Push
+# and release dispatch must remain serialized and non-canceling.
+concurrency:
+  group: ww-release-${{ github.ref }}
+  cancel-in-progress: false
+  queue: max
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/fast.yml
+    permissions:
+      contents: read
+      pull-requests: read
+      pages: write
+      id-token: write

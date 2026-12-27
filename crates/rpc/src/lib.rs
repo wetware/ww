@@ -4,6 +4,7 @@
 
 mod cell_instance_id;
 pub mod connection_budget;
+pub mod discovery;
 pub mod dispatch;
 pub mod graft;
 pub mod http_client;
@@ -36,6 +37,9 @@ pub use connection_budget::{
     InvalidConnectionLimit, DEFAULT_MAX_INBOUND_CONNECTIONS, DEFAULT_TERMINAL_LOGIN_TIMEOUT,
 };
 pub mod wagi;
+
+/// Construct a targeted-revocation failure accepted by `call_failure_code`.
+pub use membrane::revoked_error;
 
 pub use named_capability::{decode_exports, encode_exports, NamedCapabilities, NamedCapability};
 
@@ -178,7 +182,7 @@ pub enum NatReachability {
 #[derive(Clone, Debug)]
 pub struct NetworkState {
     // Root grafts and replacement epochs share the Host's Vat admission budget.
-    vat_budget: ConnectionBudget,
+    vat_budget: connection_budget::VatBudget,
     local_peer_id: Arc<[u8]>,
     inner: Arc<RwLock<NetworkSnapshot>>,
     listen_addr_notify: Arc<Notify>,
@@ -208,11 +212,19 @@ impl NetworkState {
             nat_probe_events: Vec::new(),
         };
         Self {
-            vat_budget: inbound_connection_budget(),
+            vat_budget: connection_budget::VatBudget::new(
+                inbound_connection_budget(),
+                connection_budget::RESERVED_USER_TERMINALS,
+            ),
             local_peer_id: peer_id.into(),
             inner: Arc::new(RwLock::new(snapshot)),
             listen_addr_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Application and aggregate live VAT counts, sampled independently.
+    pub fn vat_usage(&self) -> (usize, usize) {
+        self.vat_budget.usage()
     }
 
     pub async fn snapshot(&self) -> NetworkSnapshot {
@@ -1836,8 +1848,9 @@ mod tests {
         local
             .run_until(async {
                 let (_tx, guard) = test_epoch_guard(1);
+                let behaviour = libp2p_stream::Behaviour::new();
                 let listener_impl =
-                    vat_listener::VatListenerImpl::new(dummy_stream_control(), guard);
+                    vat_listener::VatListenerImpl::new(behaviour.new_control(), guard);
                 let listener: system_capnp::vat_listener::Client =
                     capnp_rpc::new_client(listener_impl);
 

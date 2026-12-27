@@ -19,10 +19,13 @@ See [`ww run`](cli.md#ww-run) for argument forwarding.
 
 ## Planned provisioned launch request and admission
 
-The CLI authenticates the Host against its configured identity and uses the
-existing Terminal challenge and recipient key proof. The session exposes an application-level
-`ApplicationLauncher` capability in its exports. The trusted provisioner
-implements the capability. PID0 is the initial provisioner.
+For R3, the CLI verifies the Host identity derived from `~/.ww/identity` and
+authenticates to its user Terminal. The active policy decides whether the
+principal receives an application-level `ApplicationLauncher` capability.
+PID0 is the initial trusted provisioner. It binds that capability to the
+authenticated session and deployment generation. The launcher checks package
+and entry point constraints on each request. See
+[unified admission](https://github.com/wetware/ww/issues/1152).
 
 ```capnp
 interface ApplicationLauncher {
@@ -37,10 +40,10 @@ interface ApplicationLauncher {
 The CLI sends the immutable UnixFS package root CID, a relative executable
 path within that package and the application argument vector. Equivalent
 source spellings yield the same package and entry point and the same guest
-arguments. The session binds the request to the authenticated recipient and
+arguments. The session binds the request to the policy-resolved UserId and
 current epoch. The CLI supplies no recipient assertion or child `Membrane`.
 
-The provisioner selects an operator binding for the authenticated recipient,
+The provisioner selects an operator binding for that UserId,
 canonical package root CID and entry point before spawning. It verifies the UnixFS path and reads the
 selected executable from that root. The root CID identifies the package tree.
 The UnixFS file CID identifies the executable file object within that tree.
@@ -67,7 +70,7 @@ Prefer pre-bound sibling `Executor` capabilities when the operator knows
 the component set. Each `Executor` permits spawns of one loaded component.
 Grant `Runtime` explicitly when the supervisor needs to select and load
 components itself. `Runtime.load` accepts arbitrary compatible component bytes
-or immutable content through the provider’s configured retrieval facilities. The supervisor can delegate a bound `Executor` without
+available to its holder. The supervisor can delegate a bound `Executor` without
 delegating `Runtime`. Package-bound admission does not confine filesystem
 access. The existing filesystem policy governs reads of available known CIDs.
 
@@ -101,13 +104,19 @@ by name and refuses launch. The application can diagnose missing capabilities
 in its graft for requirements it checks itself. A declaration of a requirement
 never creates the corresponding capability.
 
-Stock `ww run` checks the existing [`command.executor` grant](cli.md#ww-run)
-for named commands, explicit file operands, and directory operands. In the
-planned provisioned launch flow, a denial ends the invocation. The trusted
-provisioner selects operator-granted authority and constructs the child
-`Membrane`. Stock provisioned launch integration and the packaged
-demonstration belong to [#1069](https://github.com/wetware/ww/issues/1069)
-under [#1057](https://github.com/wetware/ww/issues/1057).
+Stock `ww run` resolves named commands and explicit local components, CIDs,
+IPFS and IPNS operands through the authenticated user Terminal, as described in
+[ww run](cli.md#ww-run). `Runtime` loads immutable explicit inputs on the Host;
+a unique image-bound `command.executor` grant verifies exact bytes without
+general `Runtime`. Rejected admission or launch ends the invocation; never
+retry through a retired legacy grant or obsolete command settings. Explicitly
+delegated capabilities retain their existing scope without another login.
+Administrative attribution follows trusted Executor issuance, independently of
+who holds the Process. The trusted provisioner selects operator-granted
+authority and constructs the child `Membrane`. Stock provisioned launch
+integration and the packaged demonstration belong to
+[#1069](https://github.com/wetware/ww/issues/1069) under
+[#1057](https://github.com/wetware/ww/issues/1057).
 
 ## Fixture evidence
 

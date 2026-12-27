@@ -14,14 +14,16 @@ and 2B used the [original fixture schema](https://github.com/wetware/ww/blob/ce4
 The production identifiers differ. Rebuild the Cell and Host together.
 The fixture uses the [production Datagram adapter](../../../crates/rpc/src/topic/datagram.rs).
 The [live tests](multicast.md) use the production Host multicast owner.
-The recording sink and test driver remain experimental.
+The recording sink and test driver remain experimental. CandidateSink uses
+a fresh interface ID after Transport was added; pre-transport callers and
+sinks fail at interface dispatch rather than reaching the recording sink.
 The [production Topic API](../../../capnp/topic.capnp) stays unchanged.
 
 | Reference | What the Cell can do | What the Host determines |
 | --- | --- | --- |
 | `Topic(Datagram)` | Publish bytes and register a `Consumer(Datagram)` | Interface generation, multicast group, UDP port, receive metadata and queue limits |
 | `Subscription` | Cancel or observe termination | Registration lifetime and cleanup |
-| `CandidateSink` | Submit a binary PeerID and proposed IPv4 socket address | TCP transport, interface generation, address eligibility and admission limits |
+| `CandidateSink` | Submit a binary PeerID, proposed IPv4 socket address and optional TCP or QUIC v1 transport | Transport selection, interface generation, address eligibility and admission limits |
 
 The [Cell](src/datagram.rs) gives the Host only a callback reference for
 `consume(Datagram) -> ()`. The test harness also supplies a separate
@@ -34,6 +36,10 @@ a source of `192.0.2.22:49001` can yield a proposal for `192.0.2.22:43144`.
 
 A sink holder can also nominate `192.0.2.77:43145` without receiving any
 datagram. The Host checks eligibility independently of packet history.
+The fixture policy accepts both TCP and QUIC v1 on ports 43144 and
+43145. An omitted transport remains TCP, including the fixture-local
+Survey submission. An invalid port fails with `Failed` and spends the
+shared attempt budget without recording a candidate.
 The sink grant determines the interface even when two interfaces have
 the same subnet, local address, index and Topic name. Operators must
 trust holders of this grant to select appropriate hints. Revoking the
@@ -82,7 +88,7 @@ sink grants remain independently revocable.
 | Ingress | 64 admissions per fixed second per Topic |
 | Delivery | Two registrations per Topic, two queued frames per registration, drop oldest, one outstanding callback each |
 | Recorded egress | Separate 64 admissions per fixed second per Topic, two queued messages and 192 bytes to `239.1.2.3:44000` |
-| Destination | Eligible unicast in the controlled `192.0.2.0/24`, excluding self, TCP port 43144 or 43145 |
+| Destination | Eligible unicast in the controlled `192.0.2.0/24`, excluding self, TCP or QUIC v1 port 43144 or 43145 |
 | Peer ID | At most 64 bytes before parsing |
 | Shared sink budget | Six attempts per fixed second and three total records across grants and generations |
 

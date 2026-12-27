@@ -169,3 +169,41 @@ impl FrozenMount {
         &self.target
     }
 }
+
+/// One admitted overlay operation. The CID identifies a UnixFS source or a
+/// root-only whiteout descriptor. It does not confer ownership of a pin.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrozenLayer {
+    cid: Cid,
+    target: GuestTarget,
+}
+
+impl FrozenLayer {
+    pub(super) fn whiteout(cid: Cid) -> Self {
+        Self {
+            cid,
+            target: GuestTarget::root(),
+        }
+    }
+
+    pub fn cid(&self) -> Cid {
+        self.cid
+    }
+
+    pub fn is_whiteout(&self) -> bool {
+        self.cid.codec() == super::whiteout::CODEC
+    }
+
+    pub fn target(&self) -> &GuestTarget {
+        &self.target
+    }
+}
+
+impl From<FrozenMount> for FrozenLayer {
+    fn from(mount: FrozenMount) -> Self {
+        Self {
+            cid: mount.source.cid(),
+            target: mount.target,
+        }
+    }
+}

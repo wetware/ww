@@ -52,9 +52,9 @@ Key abstractions:
   Host terminates the old PID0, prepares the effective root, and starts a fresh
   PID0 for the new generation.
   Repeated child grafts cannot recover omitted authority.
-- **FHS images**: installed baseline, authoritative Stem head, frozen namespace
-  images, then frozen CLI operations. Later layers override earlier ones;
-  directories merge recursively. Invalid selected kernels fail preparation.
+- **FHS images**: one installed, explicit CID, or Stem-selected materialized
+  UnixFS root, followed by explicit namespace and positional overlays.
+  Directories merge recursively. Invalid selected kernels fail preparation.
 - **Cap'n Proto RPC**: bidirectional -- both host and guest can serve
   and consume capabilities.
 - **Network transport**: authenticated vat services use

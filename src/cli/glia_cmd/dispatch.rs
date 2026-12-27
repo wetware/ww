@@ -40,6 +40,23 @@ pub(super) async fn source<A: AcceptedArtifact + Send + 'static>(
     compile: impl AsyncFnOnce(membrane::graft_results::Reader<'_>, Vec<u8>, Interrupt<'_>) -> Report<A>,
 ) -> Result<()> {
     ensure!(!args.from_wat, "source dispatch cannot compile WAT");
+    run(host, args, compile).await
+}
+
+pub(super) async fn wat<A: AcceptedArtifact + Send + 'static>(
+    host: LocalHost,
+    args: CompileArgs,
+    compile: impl AsyncFnOnce(membrane::graft_results::Reader<'_>, Vec<u8>, Interrupt<'_>) -> Report<A>,
+) -> Result<()> {
+    ensure!(args.from_wat, "WAT dispatch requires --from-wat");
+    run(host, args, compile).await
+}
+
+async fn run<A: AcceptedArtifact + Send + 'static>(
+    host: LocalHost,
+    args: CompileArgs,
+    compile: impl AsyncFnOnce(membrane::graft_results::Reader<'_>, Vec<u8>, Interrupt<'_>) -> Report<A>,
+) -> Result<()> {
     ensure!(
         std::env::var_os("WW_EXECUTOR_FD").is_none(),
         "an inherited command grant cannot authorize compilation"

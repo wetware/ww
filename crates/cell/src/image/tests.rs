@@ -674,7 +674,7 @@ async fn local_capture_releases_guard_before_network_and_keeps_captured_bytes() 
     .await
     .unwrap();
     assert_eq!(checked.unwrap(), <[u8; 32]>::from(Sha256::digest(original)));
-    assert_eq!(resolved.mounts[0].source().cid(), root);
+    assert_eq!(resolved.mounts[0].cid(), root);
     assert_eq!(std::fs::read(file).unwrap(), b"replacement bytes");
     let request = kubo
         .requests()
@@ -766,10 +766,7 @@ async fn resolution_retains_parent_and_selected_and_freezes_exact_operations() {
     .unwrap();
     let resolved = resolve_fixture(&kubo, &mounts, false).await.unwrap();
     assert_eq!(resolved.mounts.len(), 2);
-    assert!(resolved
-        .mounts
-        .iter()
-        .all(|mount| mount.source().cid() == selected));
+    assert!(resolved.mounts.iter().all(|mount| mount.cid() == selected));
     assert_eq!(resolved.mounts[0].target().to_string(), "/etc/a");
     assert_eq!(resolved.retained_roots, [root, selected, selected]);
     let requests = kubo.requests();
@@ -819,7 +816,7 @@ async fn resolution_names_resolve_once_and_append_components_structurally() {
     let mounts =
         crate::mount::parse_args(&[format!("/ipns/{}/leaf:/etc/file", kubo.name)]).unwrap();
     let resolved = resolve_fixture(&kubo, &mounts, false).await.unwrap();
-    assert_eq!(resolved.mounts[0].source().cid(), selected);
+    assert_eq!(resolved.mounts[0].cid(), selected);
     let requests = kubo.requests();
     let names = requests
         .iter()
@@ -889,6 +886,86 @@ async fn resolution_lost_retention_acknowledgement_is_uncertain_without_success(
     assert!(error.uncertain_publication);
     assert!(error.retained_roots.is_empty());
     assert_eq!(kubo.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn whiteout_admission_rejects_head_codec_and_invalid_mount_descriptor() {
+    let (_, valid) = encode_whiteout_layer(None, &["/inherited"]).unwrap();
+    let mut unknown = valid.clone();
+    unknown[2 + 1] = b'x';
+    for (bytes, mode, permanent) in [
+        (b"\x80".to_vec(), ResponseMode::Resolve, true),
+        (unknown, ResponseMode::Resolve, true),
+        (valid, ResponseMode::ReadFailure, false),
+    ] {
+        let cid = Cid::new_v1(
+            whiteout::CODEC,
+            cid::multihash::Multihash::wrap(0x12, &Sha256::digest(&bytes)).unwrap(),
+        );
+        let kubo = FakeKubo::new(HashMap::from([(cid, bytes)]), cid, mode).await;
+        let mounts = crate::mount::parse_args(&[cid.to_string()]).unwrap();
+        let (_tx, mut cancel) = tokio::sync::watch::channel(false);
+        let head_error = retain_head_image(cid, &kubo.client, &mut cancel)
+            .await
+            .unwrap_err();
+        let local_error = resolve_fixture(&kubo, &mounts, false).await.unwrap_err();
+        assert!(matches!(
+            head_error.downcast_ref::<CompositionError>(),
+            Some(CompositionError::UnsupportedProfile(_))
+        ));
+        assert_eq!(
+            local_error
+                .chain()
+                .any(|cause| cause.is::<CompositionError>()),
+            permanent
+        );
+        let failure = local_error
+            .downcast_ref::<MountResolutionFailure>()
+            .unwrap();
+        assert!(failure.retained_roots.is_empty());
+        assert!(!failure.uncertain_publication);
+        assert_eq!(kubo.requests().len(), 1);
+        assert!(kubo
+            .requests()
+            .iter()
+            .all(|request| request.endpoint == "block/get"));
+    }
+}
+
+#[tokio::test]
+async fn whiteout_admission_requires_recursive_ack_and_cancels_without_unpinning() {
+    let (cid, bytes) = encode_whiteout_layer(None, &["/inherited"]).unwrap();
+    let mounts = crate::mount::parse_args(&[cid.to_string()]).unwrap();
+    for mode in [
+        ResponseMode::MissingAcknowledgement,
+        ResponseMode::Stall("dag/import"),
+    ] {
+        let kubo = FakeKubo::new(HashMap::from([(cid, bytes.clone())]), cid, mode).await;
+        let (tx, mut cancel) = tokio::sync::watch::channel(false);
+        let resolution = resolve_fixture_with_cancel(&kubo, &mounts, false, &mut cancel);
+        tokio::pin!(resolution);
+        if matches!(mode, ResponseMode::Stall(_)) {
+            tokio::select! {
+                result = &mut resolution => panic!("completed before cancellation: {result:?}"),
+                _ = kubo.stalled.notified() => {},
+            }
+            tx.send(true).unwrap();
+        }
+        let error = tokio::time::timeout(Duration::from_secs(2), resolution)
+            .await
+            .unwrap()
+            .unwrap_err();
+        let failure = error.downcast_ref::<MountResolutionFailure>().unwrap();
+        assert!(failure.uncertain_publication);
+        assert!(failure.retained_roots.is_empty());
+        assert_eq!(
+            kubo.requests()
+                .iter()
+                .map(|request| request.endpoint.as_str())
+                .collect::<Vec<_>>(),
+            ["block/get", "pin/add", "dag/import"]
+        );
+    }
 }
 
 #[tokio::test]

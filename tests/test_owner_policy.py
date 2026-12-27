@@ -41,6 +41,7 @@ def main():
     ])
     run_cases(root, ['--test', 'policy_cell'], [
         'stock::login_commits_only_policy_selected_execution',
+        'stock::owner_command_path_tracks_generation',
     ])
     with isolated_kubo() as kubo:
         env = dict(os.environ, WW_TEST_KUBO_ADDR=kubo['IPFS_API'].removeprefix('http://'))

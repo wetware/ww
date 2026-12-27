@@ -41,7 +41,7 @@ fn private_grammar_selects_one_input_mode_and_output() {
 
 #[cfg(unix)]
 #[test]
-fn registered_compile_accepts_only_source() {
+fn registered_compile_accepts_source_and_wat() {
     let parse = |tail: &[&str]| {
         crate::Cli::try_parse_from(
             ["ww", "glia", "compile"]
@@ -50,9 +50,10 @@ fn registered_compile_accepts_only_source() {
         )
     };
     assert!(parse(&["hello.glia", "-o", "hello.wasm"]).is_ok());
+    assert!(parse(&["--from-wat", "hello.wat", "-o", "hello.wasm"]).is_ok());
+    assert!(parse(&["--from-wat"]).is_ok());
     assert!(parse(&["--port", "2026"]).is_ok());
     assert!(parse(&["--port", "0"]).is_err());
-    assert!(parse(&["--from-wat", "hello.wat"]).is_err());
     assert!(parse(&["--core"]).is_err());
     assert!(parse(&["one", "two"]).is_err());
 }

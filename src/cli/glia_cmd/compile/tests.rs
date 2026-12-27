@@ -8,6 +8,7 @@ use crate::{
 };
 use authority::{Epoch, RegisteredPolicy, TerminalServer, UserId};
 use libp2p::PeerId;
+use std::cell::{Cell, RefCell};
 use tokio::sync::watch;
 use ww::{
     cell::{image::GuestTarget, mount::Mount},
@@ -319,18 +320,19 @@ async fn installed_owner_grant() -> Result<()> {
             assert!(!grant.has_runtime() && !grant.has_identity() && !grant.has_authority());
             assert!(!grant.has_network() && !grant.has_routing());
             let extras = grant.get_extras()?;
-            assert_eq!(extras.len(), u32::from(allowed));
+            assert_eq!(extras.len(), if allowed { 2 } else { 0 });
             assert!(authority::get_extra::<executor::Client>(&extras, "command.executor").is_err());
             if !allowed {
                 return Ok(());
             }
             let bound: executor::Client = authority::get_extra(&extras, GRANT)?;
+            let wat: executor::Client = authority::get_extra(&extras, WAT_GRANT)?;
             let identity = bound.bytecode_cid_request().send().promise.await?;
+            let wat_identity = wat.bytecode_cid_request().send().promise.await?;
             let expected = std::env::var("WW_TEST_GLIA_IMAGES")?;
-            assert_eq!(
-                identity.get()?.get_cid()?.to_str()?,
-                expected.split(',').next().unwrap()
-            );
+            let driver = expected.split(',').next().unwrap();
+            assert_eq!(identity.get()?.get_cid()?.to_str()?, driver);
+            assert_eq!(wat_identity.get()?.get_cid()?.to_str()?, driver);
             let spawn = || {
                 let mut request = bound.spawn_request();
                 request.get().set_pipe_stderr(true);
@@ -342,6 +344,12 @@ async fn installed_owner_grant() -> Result<()> {
             let mut wrong = spawn();
             wrong.get().get_args()?.set(1, "wat");
             assert!(wrong.send().promise.await.is_err());
+            let mut wrong_wat = wat.spawn_request();
+            wrong_wat.get().set_pipe_stderr(true);
+            let mut argv = wrong_wat.get().init_args(2);
+            argv.set(0, "command-driver");
+            argv.set(1, "source");
+            assert!(wrong_wat.send().promise.await.is_err());
             let blocked = spawn().send().promise.await?.get()?.get_process()?;
             assert!(spawn().send().promise.await.is_err());
             let wait = blocked.wait_request().send().promise;
@@ -1326,4 +1334,389 @@ async fn check_permission(
         bytes.len()
     );
     Ok(id)
+}
+
+struct RecordingExecutor {
+    bytecode_calls: Rc<Cell<usize>>,
+    spawn_calls: Rc<Cell<usize>>,
+    args: Rc<RefCell<Vec<String>>>,
+}
+impl executor::Server for RecordingExecutor {
+    async fn bytecode_cid(
+        self: Rc<Self>,
+        _: executor::BytecodeCidParams,
+        _: executor::BytecodeCidResults,
+    ) -> capnp::Result<()> {
+        self.bytecode_calls.set(self.bytecode_calls.get() + 1);
+        Err(capnp::Error::failed("unexpected preflight".into()))
+    }
+    async fn spawn(
+        self: Rc<Self>,
+        params: executor::SpawnParams,
+        _: executor::SpawnResults,
+    ) -> capnp::Result<()> {
+        self.spawn_calls.set(self.spawn_calls.get() + 1);
+        let args = params.get()?.get_args()?;
+        let mut observed = self.args.borrow_mut();
+        for index in 0..args.len() {
+            observed.push(args.get(index)?.to_str()?.to_owned());
+        }
+        Err(capnp::Error::failed("spawn rejected".into()))
+    }
+}
+
+struct Recording {
+    client: executor::Client,
+    bytecode_calls: Rc<Cell<usize>>,
+    spawn_calls: Rc<Cell<usize>>,
+    args: Rc<RefCell<Vec<String>>>,
+}
+
+fn recording_executor() -> Recording {
+    let bytecode_calls = Rc::new(Cell::new(0));
+    let spawn_calls = Rc::new(Cell::new(0));
+    let args = Rc::new(RefCell::new(Vec::new()));
+    let client = capnp_rpc::new_client(RecordingExecutor {
+        bytecode_calls: bytecode_calls.clone(),
+        spawn_calls: spawn_calls.clone(),
+        args: args.clone(),
+    });
+    Recording {
+        client,
+        bytecode_calls,
+        spawn_calls,
+        args,
+    }
+}
+
+async fn one_extra_report(
+    name: &'static str,
+    executor: executor::Client,
+    mode: Mode,
+    input: Vec<u8>,
+) -> Report {
+    use capnp::traits::ImbueMut;
+    let mut table = Vec::new();
+    let mut message = capnp::message::Builder::new_default();
+    let mut grant = message.init_root::<membrane::graft_results::Builder>();
+    grant.imbue_mut(&mut table);
+    grant.set_peer_id(b"test");
+    let mut entry = grant.reborrow().init_extras(1).get(0);
+    entry.set_name(name);
+    entry
+        .init_cap()
+        .set_as_capability(executor.client.clone().hook);
+    let reader = grant.into_reader();
+    match mode {
+        Mode::Source => source(reader, input, std::pin::pin!(std::future::pending())).await,
+        Mode::Wat => wat(reader, input, std::pin::pin!(std::future::pending())).await,
+    }
+}
+
+#[tokio::test]
+async fn working_wat_invokes_spawn_without_preflight() -> Result<()> {
+    let recording = recording_executor();
+    let bytecode_calls = recording.bytecode_calls.clone();
+    let spawn_calls = recording.spawn_calls.clone();
+    let args = recording.args.clone();
+    let report =
+        one_extra_report(WAT_GRANT, recording.client, Mode::Wat, b"(module)".to_vec()).await;
+    assert_eq!(report.cleanup, Cleanup::Unconfirmed);
+    assert_eq!(report.exit, None);
+    assert_eq!(report.stage, super::super::dispatch::UNCONFIRMED_DRIVER);
+    assert_eq!(bytecode_calls.get(), 0, "unexpected preflight RPC");
+    assert_eq!(spawn_calls.get(), 1, "spawn was not invoked exactly once");
+    assert_eq!(
+        args.borrow().as_slice(),
+        ["command-driver".to_owned(), "wat".to_owned()]
+    );
+    let error = report.result.err().expect("expected error");
+    assert_eq!(format!("{error:#}"), "spawn rejected");
+    Ok(())
+}
+
+#[tokio::test]
+async fn grant_names_are_not_interchangeable() -> Result<()> {
+    let recording = recording_executor();
+    let denied = one_extra_report(GRANT, recording.client, Mode::Wat, b"()".to_vec()).await;
+    assert_eq!(denied.cleanup, Cleanup::NotDispatched);
+    assert_eq!(denied.stage, super::super::dispatch::BEFORE_DRIVER);
+    assert_eq!(recording.bytecode_calls.get(), 0);
+    assert_eq!(recording.spawn_calls.get(), 0);
+    let error = denied.result.err().expect("expected error");
+    assert_eq!(format!("{error:#}"), "session lacks installed WAT grant");
+
+    let recording = recording_executor();
+    let denied = one_extra_report(WAT_GRANT, recording.client, Mode::Source, b"()".to_vec()).await;
+    assert_eq!(denied.cleanup, Cleanup::NotDispatched);
+    assert_eq!(denied.stage, super::super::dispatch::BEFORE_DRIVER);
+    assert_eq!(recording.bytecode_calls.get(), 0);
+    assert_eq!(recording.spawn_calls.get(), 0);
+    let error = denied.result.err().expect("expected error");
+    assert_eq!(format!("{error:#}"), "session lacks installed source grant");
+    Ok(())
+}
+
+#[tokio::test]
+async fn source_and_wat_keep_their_distinct_input_limits() -> Result<()> {
+    let recording = recording_executor();
+    let oversized = vec![0u8; cell::sched::MAX_COMPONENT_BYTES + 1];
+    let report = one_extra_report(WAT_GRANT, recording.client, Mode::Wat, oversized).await;
+    assert_eq!(report.cleanup, Cleanup::NotDispatched);
+    assert_eq!(report.stage, super::super::dispatch::BEFORE_DRIVER);
+    assert_eq!(recording.bytecode_calls.get(), 0);
+    assert_eq!(recording.spawn_calls.get(), 0);
+    let error = report.result.err().expect("expected error");
+    assert!(format!("{error:#}").contains("WAT exceeds 8388608 bytes"));
+
+    let recording = recording_executor();
+    let oversized = vec![0u8; SOURCE_LIMIT + 1];
+    let report = one_extra_report(GRANT, recording.client, Mode::Source, oversized).await;
+    assert_eq!(report.cleanup, Cleanup::NotDispatched);
+    assert_eq!(report.stage, super::super::dispatch::BEFORE_DRIVER);
+    assert_eq!(recording.bytecode_calls.get(), 0);
+    assert_eq!(recording.spawn_calls.get(), 0);
+    let error = report.result.err().expect("expected error");
+    assert!(format!("{error:#}").contains("source exceeds 1 MiB"));
+    Ok(())
+}
+
+struct VerifyExecutor {
+    cid: String,
+    calls: Rc<Cell<usize>>,
+    allow: bool,
+}
+impl executor::Server for VerifyExecutor {
+    async fn bytecode_cid(
+        self: Rc<Self>,
+        _: executor::BytecodeCidParams,
+        mut results: executor::BytecodeCidResults,
+    ) -> capnp::Result<()> {
+        self.calls.set(self.calls.get() + 1);
+        if !self.allow {
+            return Err(capnp::Error::failed("unexpected tool verification".into()));
+        }
+        results.get().set_cid(&self.cid);
+        results.get().set_supports_piped_stderr(true);
+        Ok(())
+    }
+    async fn spawn(
+        self: Rc<Self>,
+        _: executor::SpawnParams,
+        _: executor::SpawnResults,
+    ) -> capnp::Result<()> {
+        Err(capnp::Error::failed("tool spawn not used".into()))
+    }
+}
+
+fn probe_tool(cid: Cid, allow: bool) -> (Tool, Rc<Cell<usize>>) {
+    let calls = Rc::new(Cell::new(0));
+    let client: executor::Client = capnp_rpc::new_client(VerifyExecutor {
+        cid: cid.to_string(),
+        calls: calls.clone(),
+        allow,
+    });
+    (
+        Tool {
+            client,
+            expected: cid,
+        },
+        calls,
+    )
+}
+
+fn test_generation() -> (
+    crate::installation::startup::selection::Generation,
+    watch::Sender<Epoch>,
+) {
+    let root = cell::routing_key::derive(b"test-root");
+    let (sender, receiver) = watch::channel(Epoch {
+        seq: 0,
+        root: Some(root),
+        head: vec![],
+    });
+    let guard = EpochGuard {
+        issued_seq: 0,
+        receiver,
+    };
+    (
+        crate::installation::startup::selection::Generation::for_test(guard, root),
+        sender,
+    )
+}
+
+#[tokio::test]
+async fn wat_tools_verify_only_driver_and_assembler() -> Result<()> {
+    let (generation, _sender) = test_generation();
+    let (driver, driver_calls) = probe_tool(cell::routing_key::derive(b"driver"), true);
+    let (assembler, assembler_calls) = probe_tool(cell::routing_key::derive(b"assembler"), true);
+    let (frontend, frontend_calls) = probe_tool(cell::routing_key::derive(b"frontend"), false);
+    let tools = Tools {
+        generation,
+        mode: Mode::Wat,
+        driver,
+        frontend: Some(frontend),
+        assembler,
+    };
+    tools.verify().await?;
+    assert_eq!(driver_calls.get(), 1);
+    assert_eq!(frontend_calls.get(), 0);
+    assert_eq!(assembler_calls.get(), 1);
+    Ok(())
+}
+
+struct BoundProbe {
+    client: executor::Client,
+    driver: Rc<Cell<usize>>,
+    frontend: Rc<Cell<usize>>,
+    assembler: Rc<Cell<usize>>,
+    _sender: watch::Sender<Epoch>,
+}
+
+fn bound_probe(mode: Mode, allow: bool) -> BoundProbe {
+    let (generation, sender) = test_generation();
+    let (driver, driver_calls) = probe_tool(cell::routing_key::derive(b"driver"), allow);
+    let (assembler, assembler_calls) = probe_tool(cell::routing_key::derive(b"assembler"), allow);
+    let (frontend, frontend_calls) = probe_tool(cell::routing_key::derive(b"frontend"), allow);
+    let tools = Tools {
+        generation,
+        mode,
+        driver,
+        frontend: (mode == Mode::Source).then_some(frontend),
+        assembler,
+    };
+    let client: executor::Client =
+        capnp_rpc::new_client(binding::Bound(Rc::new(tools), Default::default()));
+    BoundProbe {
+        client,
+        driver: driver_calls,
+        frontend: frontend_calls,
+        assembler: assembler_calls,
+        _sender: sender,
+    }
+}
+
+async fn spawn_bound(client: &executor::Client, mode_arg: &str) -> bool {
+    let mut request = client.spawn_request();
+    request.get().set_pipe_stderr(true);
+    let mut args = request.get().init_args(2);
+    args.set(0, "command-driver");
+    args.set(1, mode_arg);
+    match request.send().promise.await {
+        Ok(response) => response.get().is_err(),
+        Err(_) => true,
+    }
+}
+
+#[tokio::test]
+async fn bound_mode_rejects_substituted_grants_and_wrong_argv() -> Result<()> {
+    let wat = bound_probe(Mode::Wat, false);
+    assert!(spawn_bound(&wat.client, "source").await);
+    assert_eq!(wat.driver.get(), 0);
+    assert_eq!(wat.assembler.get(), 0);
+    assert!(spawn_bound(&wat.client, "wat").await);
+    assert_eq!(wat.driver.get(), 1);
+    assert_eq!(wat.frontend.get(), 0);
+    assert_eq!(wat.assembler.get(), 0);
+    assert_eq!(binding::LAUNCHES.available_permits(), 3);
+
+    let source = bound_probe(Mode::Source, false);
+    assert!(spawn_bound(&source.client, "wat").await);
+    assert_eq!(source.driver.get(), 0);
+    assert_eq!(source.frontend.get(), 0);
+    assert_eq!(source.assembler.get(), 0);
+    assert_eq!(binding::LAUNCHES.available_permits(), 3);
+
+    let substituted = bound_probe(Mode::Source, false);
+    let report = one_extra_report(
+        WAT_GRANT,
+        substituted.client.clone(),
+        Mode::Wat,
+        b"(module)".to_vec(),
+    )
+    .await;
+    assert_eq!(report.cleanup, Cleanup::Unconfirmed);
+    assert_eq!(report.stage, super::super::dispatch::UNCONFIRMED_DRIVER);
+    assert_eq!(substituted.driver.get(), 0);
+    assert_eq!(substituted.frontend.get(), 0);
+    assert_eq!(substituted.assembler.get(), 0);
+    let error = report.result.err().expect("expected error");
+    assert_eq!(format!("{error:#}"), "scoped launch refused");
+    assert_eq!(binding::LAUNCHES.available_permits(), 3);
+
+    let substituted = bound_probe(Mode::Wat, false);
+    let report = one_extra_report(
+        GRANT,
+        substituted.client.clone(),
+        Mode::Source,
+        b"let main () = ()".to_vec(),
+    )
+    .await;
+    assert_eq!(report.cleanup, Cleanup::Unconfirmed);
+    assert_eq!(report.stage, super::super::dispatch::UNCONFIRMED_DRIVER);
+    assert_eq!(substituted.driver.get(), 0);
+    assert_eq!(substituted.frontend.get(), 0);
+    assert_eq!(substituted.assembler.get(), 0);
+    let error = report.result.err().expect("expected error");
+    assert_eq!(format!("{error:#}"), "scoped launch refused");
+    assert_eq!(binding::LAUNCHES.available_permits(), 3);
+    Ok(())
+}
+
+#[test]
+fn wat_paths_and_limits_are_distinct_from_source() {
+    assert_eq!(WAT_GRANT, admission::Grant::Wat.name());
+    assert_eq!(GRANT, admission::Grant::Source.name());
+    assert_ne!(WAT_GRANT, GRANT);
+    assert_eq!(
+        WAT_PATHS,
+        [
+            admission::ToolRole::Driver.path(),
+            admission::ToolRole::Assembler.path()
+        ]
+    );
+    assert!(!WAT_PATHS.contains(&admission::ToolRole::Frontend.path()));
+    assert_eq!(Mode::Wat.roles(), 2);
+    assert_eq!(Mode::Source.roles(), 3);
+    assert_eq!(Mode::Wat.driver_args(), ["command-driver", "wat"]);
+    assert_eq!(Mode::Source.driver_args(), ["command-driver", "source"]);
+    assert_eq!(Mode::Wat.input_limit(), cell::sched::MAX_COMPONENT_BYTES);
+    assert_eq!(Mode::Source.input_limit(), SOURCE_LIMIT);
+}
+
+#[test]
+fn wat_present_failure_uses_grant_specific_control_phrases() {
+    let cases = [
+        (
+            capnp::Error::failed(
+                "ww-membrane/permission-denied interface=0x1 ordinal=0: secret".into(),
+            ),
+            "WAT access was denied.",
+        ),
+        (
+            capnp::Error::failed("wetware/call-guard/target-revoked: secret".into()),
+            "The WAT grant was revoked.",
+        ),
+        (
+            capnp::Error::failed("wetware/call-guard/staleEpoch: retired".into()),
+            "The WAT session was retired.",
+        ),
+        (
+            capnp::Error {
+                kind: capnp::ErrorKind::Unimplemented,
+                extra: "unsupported".into(),
+            },
+            "The installed compiler does not support WAT compilation.",
+        ),
+        (
+            capnp::Error::failed(String::new()),
+            "session lacks installed WAT grant",
+        ),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(
+            format!("{:#}", present_failure_for(admission::Grant::Wat, error)),
+            expected
+        );
+    }
 }

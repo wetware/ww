@@ -1,88 +1,40 @@
-# Cookbook
+# How-to guides
 
-## Keep a validator pure
+Run a program, work with a stream or plan a download. Each recipe includes a way to check your work.
 
-Suppose a block validator must check transactions against a local snapshot. You want the compiler to catch a future change that adds a network request or writes a log.
+## Run programs
 
-### Declare the boundary
+- [Save a shell function](/docs/how-to/shell-function/) · Reuse a definition from the prompt in a command you can run again.
+- [Run a command in a pipe](/docs/how-to/pipes/) · Read one byte from standard input and send it to the next command.
+- [Keep a reusable binary](/docs/how-to/binary/) · Compile a script once and run the same WebAssembly component with different inputs.
 
-Place `!pure` between the final parameter and the equals sign. In this illustrative excerpt, your application supplies `check`.
+## Work with bytes and text
 
-```
-let validate snapshot block !pure =
-  check snapshot block
-```
+- [Read a binary header](/docs/how-to/binary-header/) · Tell a zero byte apart from an incomplete header.
+- [Delay a fallback](/docs/how-to/fallback/) · Read a second byte only when the preferred value is missing.
+- [Print bytes as hex](/docs/how-to/hex/) · Inspect arbitrary input, including zero bytes and invalid UTF-8.
+- [Filter a log](/docs/how-to/filter/) · Keep lines containing a search term, in the order they arrived.
+- [Count words from a pipe](/docs/how-to/words/) · Build a frequency table and print the words in sorted order.
 
-The check includes effects that reach the validator through functions it calls. Giving a remote lookup a warm cache does not remove its potential network effect.
+## Plan a download
 
-### Move the operation
+- [Find the first missing block](/docs/how-to/missing-block/) · Stop searching as soon as you know which piece to request.
+- [Stay within a budget](/docs/how-to/budget/) · Choose how many blocks to fetch before reaching a transfer limit.
+- [Try a different peer](/docs/how-to/peer/) · Compare two plans without losing the original or contacting either peer.
 
-1. Obtain the missing blocks before calling `validate`. Handle unavailable data separately from an invalid transaction.
-2. Pass the validator a snapshot it can read entirely from memory.
-3. Return a decision. Let the caller handle logging, publishing and storage.
+## Share data across cells
 
-### Verify the change
+- [Pass a snapshot](/docs/how-to/share-snapshot/) · Give two workers the same starting point and let each propose a different edit.
+- [Read a shared map](/docs/how-to/shared-map/) · Look up one entry without mistaking an unavailable block for a missing key.
+- [Edit a shared vector](/docs/how-to/shared-vector/) · Replace an element by index while preserving the original vector.
+- [Work offline](/docs/how-to/materialize/) · Materialize shared data for local processing without network access.
 
-Open the [validation exercise](/#local). Choose **Fetch a block** and then **Write a log**. Both violate the promise. Choose **Local state** to see a check that stays within the boundary.
+## Control access
 
-A pure calculation can still be wrong or fail to finish. Test the protocol’s decisions against expected outcomes as well.
+- [Keep a validator pure](/docs/how-to/pure/) · Have the compiler catch a network request hidden inside a helper.
+- [Share a reader](/docs/how-to/reader/) · Let a helper check a block store while you keep the right to write.
 
-## Count words from a pipe
+## Troubleshoot
 
-**R3 preview.** The library names and signatures are provisional. The examples show intended behavior and haven’t been verified with an installed release.
-
-You want a count for each distinct word in a small text file, with one line per word in sorted order. Keep the spelling as written. For this recipe, use lowercase ASCII words separated by spaces or newlines.
-
-Save this as **frequencies.glia**.
-
-```
-let increment previous =
-  match previous {
-    case None -> Some 1
-    case Some n -> Some (n + 1)
-  }
-
-let count counts id =
-  counts | Map::update id increment
-
-let format entry =
-  let (word, n) = entry in
-  f"{word} {n}"
-
-let main () =
-  let totals =
-    stdin
-    | Text::words
-    | Stream::fold count {}
-  in
-  totals
-  | Map::entries
-  | List::sort_by Pair::first
-  | List::map format
-  | IO::write_lines stdout
-```
-
-Try a short input first.
-
-```sh
-printf 'pear apple pear\n' | ww run frequencies.glia
-```
-
-Expected result
-
-```
-apple 1
-pear 2
-```
-
-Now use a file.
-
-```sh
-cat input.txt | ww run frequencies.glia
-```
-
-The program receives standard input. It never needs a path to the file. The same `count` function that folded a list in the tutorial now folds a stream.
-
-The sort is deliberate. A map tells you how many pears you have. If you want apples before pears, ask for that order.
-
-**Limits.** The count table grows with the number of distinct words. This version also materializes the entries and formatted lines. Use it when the table fits in memory and each count fits in a signed 32-bit integer. Ordinary i32 addition wraps. An empty input produces no lines. A read or decoding failure stops the fold before printing begins. An output failure can leave a partial report.
+- [Diagnose a failed command](/docs/how-to/failed-command/) · Find out whether compilation, authorization or execution failed.
+- [Check the library version](/docs/how-to/library/) · Trace a name that resolves in one session and fails in another.

@@ -39,6 +39,15 @@ them. Every recognized event includes numeric `contract_version=1`.
 | 112 | host | listen | completed | bound | INFO |
 | 113 | host | listen | changed | address_added | DEBUG |
 | 114 | host | listen | changed | address_expired | DEBUG |
+| 115 | host | accept_connection | rejected | inbound_connection_limit | WARN |
+| 116 | host | accept_stream | rejected | registration_full | WARN |
+| 117 | host | accept_stream | rejected | aggregate_full | WARN |
+| 118 | host | accept_stream | timed_out | pending_expired | WARN |
+| 119 | host | accept_stream | discarded | pending_closed | WARN |
+| 120 | host | accept_stream | rejected | registration_closed | WARN |
+| 121 | host | accept_stream | changed | queue_activity | DEBUG |
+| 122 | host | accept_stream | discarded | pending_evicted | WARN |
+| 123 | host | accept_stream | rejected | application_pending_full | WARN |
 | 200 | cell | run | completed | process_exited | TRACE |
 | 201 | cell | run | failed | process_failed | WARN or ERROR |
 | 202 | cell | teardown | failed | cleanup_failed | ERROR |
@@ -57,6 +66,8 @@ them. Every recognized event includes numeric `contract_version=1`.
 | 403 | rpc | accept | failed | listener_ended | WARN |
 | 404 | rpc | authenticate | timed_out | login_deadline | WARN |
 | 405 | rpc | teardown | timed_out | cleanup_deadline | WARN |
+| 406 | rpc | authenticate | rejected | proof_capacity_exhausted | WARN |
+| 407 | rpc | accept | rejected | application_vat_full | WARN |
 | 500 | rpc | register_route | completed | route_registered | TRACE |
 | 501 | rpc | remove_route | completed | route_unregistered | TRACE |
 | 600 | host | advance_epoch | completed | authority_revoked | INFO |
@@ -78,6 +89,37 @@ Changing a code's meaning or a field's type requires a new code or contract
 version. Consumers must tolerate unknown codes and absent optional fields.
 Cell-local codes 300–302 use the same documented numeric values without adding a
 Cell dependency on RPC. The subscriber resolves these codes through the same catalog.
+
+### Inbound admission
+
+The Host samples inbound counters once per second and on swarm teardown.
+Codes 115–120, 122 and 123 report each nonzero `count` since the previous sample.
+Code 115 counts only inbound connections that libp2p rejected with
+`connection_limits::Exceeded`. It groups counts by the configured `capacity`
+(16 pending or 64 established). Caller transport errors cannot identify the
+cause. Codes 116 and 117 count negotiated streams that exceeded a
+registration or Host limit. Code 118 counts expired pending streams.
+Code 119 counts pending streams discarded when a registration, connection
+or swarm closed. Code 120 counts negotiations that finished after their
+registration closed, even if a successor registered the same protocol.
+
+Code 121 reports queue activity, including `terminal_pending` within
+`pending`. Code 123 counts ordinary arrivals refused at 95 pending streams
+to retain the last slot for the user Terminal. A per-registration refusal
+still takes precedence. At 96 pending, an aggregate refusal uses code 117.
+Code 122 counts streams displaced at either limit to admit work for a
+shorter queue. A displaced stream counts as an earlier acceptance and
+one eviction. These events do not affect active work.
+See the [admission rule](dependencies/libp2p-stream.md#contention-at-the-host-limit).
+
+A listener still needs a live permit after delivery. Code 402 reports
+aggregate live permit exhaustion. Code 407 reports application VAT
+exhaustion with aggregate headroom. The VAT
+listener records `application_active`, `application_capacity`, `active`
+and `capacity`. The two active counts are independent samples.
+Code 406 reports per-Terminal or aggregate proof exhaustion.
+These events do not report policy denial. A disconnect does not authorize
+an operation replay.
 
 ## Fields and correlation
 
@@ -107,6 +149,9 @@ compact output retains `field=value` pairs, including numeric
 | `elapsed_ms`, `teardown_ms`, `duration_us` | integer | Authoritative measured duration, with units in the name |
 | `timeout_ms`, `retry_ms` | integer | Configured deadline or retry delay; not measured elapsed time |
 | `capacity`, `active` | integer | Connection budget capacity and observed active connections |
+| `pending`, `high_water` | integer | Current and peak pending streams over the swarm lifetime (121) |
+| `max_wait_us` | integer | Longest queue residence in microseconds among streams delivered since Swarm start (121) |
+| `accepted`, `delivered` | integer | Streams queued and handed to listeners since the previous sample (121) |
 | `workers`, `worker` | integer | Executor count or process-local worker identity |
 | `count`, `bytes`, `grant`, `current_epoch`, `generation` | integer | Explicitly permitted bounded numeric diagnostics |
 | `active`, `completed` | boolean | Explicitly permitted boolean diagnostics |

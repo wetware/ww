@@ -20,11 +20,11 @@ pub(super) enum AuthAction {
 
 const DEFAULT_PORT: NonZeroU16 = NonZeroU16::new(2025).unwrap();
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Clone, Copy, Debug)]
 pub(super) struct LocalHost {
     /// Local Host TCP port on 127.0.0.1.
     #[arg(long, default_value_t = DEFAULT_PORT)]
-    port: NonZeroU16,
+    pub(super) port: NonZeroU16,
 }
 
 impl Default for LocalHost {
@@ -86,6 +86,7 @@ impl LocalHost {
         interrupt: impl Future<Output = std::io::Result<()>>,
         operation: impl AsyncFnOnce(UserSession<'_>) -> Result<T>,
     ) -> Result<T> {
+        crate::installation::reject_obsolete_command_configuration()?;
         let key = local_key()?;
         // Never learn the expected PeerID from the server or admin endpoint.
         let pin = key.public().to_peer_id();

@@ -162,6 +162,14 @@ bytes remain distinct A/B evidence. Existing fields are compared as exact
 case-sensitive bytes with no normalization. The table exposes no authority,
 transport, mutation or grant API.
 
+## Non-module source registration
+
+Non-module source records (entry text, prelude and scheme evidence) and their
+deterministic canonical registration alongside snapshot module evidence are
+specified in [source-registration.md](source-registration.md). They use a
+distinct logical kind/key record shape and never alter the canonical
+`source-evidence` schema 1 fields or golden vectors here.
+
 ## Future BuildIdentity boundary
 
 A future `BuildIdentity`/artifact record must use its own domain separator and

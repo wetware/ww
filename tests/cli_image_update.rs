@@ -7,7 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use ww::installation_state::Receipt;
+use ww::installation_state::{glia_shim_bytes, Receipt};
 use ww::release::descriptor::{
     platform_path, Artifact, DeploymentArtifact, Descriptor, HostArtifact, Provenance,
     COMPATIBILITY_PROFILE, SOURCE_REPOSITORY,
@@ -28,6 +28,29 @@ fn file(path: &str, bytes: &[u8]) -> Artifact {
         sha256: root.hash().digest().try_into().unwrap(),
         size: bytes.len() as u64,
     }
+}
+
+fn dag_pb_link(name: &str, target: cid::Cid) -> Vec<u8> {
+    let raw = target.to_bytes();
+    assert!(raw.len() < 128 && name.len() < 128);
+    let mut link = vec![0x0a, raw.len() as u8];
+    link.extend(raw);
+    link.push(0x12);
+    link.push(name.len() as u8);
+    link.extend(name.as_bytes());
+    link
+}
+
+fn dag_pb_directory(links: &[(&str, cid::Cid)]) -> Vec<u8> {
+    let mut bytes = vec![0x0a, 2, 8, 1];
+    for (name, target) in links {
+        let link = dag_pb_link(name, *target);
+        assert!(link.len() < 128);
+        bytes.push(0x12);
+        bytes.push(link.len() as u8);
+        bytes.extend(link);
+    }
+    bytes
 }
 
 fn keyring(key: &SigningKey) -> Vec<u8> {
@@ -95,6 +118,7 @@ impl Fixture {
         kernel_bytes: &[u8],
         status_bytes: &[u8],
         welcome_bytes: Option<&[u8]>,
+        auth_bytes: Option<&[u8]>,
     ) -> Self {
         let key = SigningKey::from_bytes(&[7; 32]);
         let name = libp2p::identity::Keypair::generate_ed25519()
@@ -106,8 +130,42 @@ impl Fixture {
             builder: "test".into(),
         };
         let welcome = welcome_bytes.map(|bytes| file("fhs/bin/welcome.wasm", bytes));
+        let auth = auth_bytes.map(|bytes| file("fhs/boot/auth.wasm", bytes));
         let kernel = file("fhs/boot/kernel.wasm", kernel_bytes);
         let status = file("fhs/bin/status.wasm", status_bytes);
+        let mut files: Vec<Artifact> = [
+            Some(status.clone()),
+            welcome.clone(),
+            auth.clone(),
+            Some(kernel.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+
+        let mut bin_links = vec![("status.wasm", status.root)];
+        if let Some(file) = &welcome {
+            bin_links.push(("welcome.wasm", file.root));
+        }
+        let bin_bytes = dag_pb_directory(&bin_links);
+        let bin_root = cid(0x70, &bin_bytes);
+        let mut boot_links = Vec::new();
+        if let Some(file) = &auth {
+            boot_links.push(("auth.wasm", file.root));
+        }
+        boot_links.push(("kernel.wasm", kernel.root));
+        let boot_bytes = dag_pb_directory(&boot_links);
+        let boot_root = cid(0x70, &boot_bytes);
+        let fhs_bytes = dag_pb_directory(&[("bin", bin_root), ("boot", boot_root)]);
+        let fhs_root = cid(0x70, &fhs_bytes);
+
+        let schema = if auth.is_some() { 2 } else { 1 };
+        let deployment_root = if schema == 1 {
+            cid(0x70, b"FHS graph")
+        } else {
+            fhs_root
+        };
         let descriptor = Descriptor {
             channel: ww::ipns::canonical_name(name),
             sequence: 3,
@@ -120,25 +178,16 @@ impl Fixture {
                 compatibility: COMPATIBILITY_PROFILE.into(),
             }],
             deployment: DeploymentArtifact {
-                root: cid(0x70, b"FHS graph"),
-                schema: 1,
-                files: [Some(status.clone()), welcome.clone(), Some(kernel.clone())]
-                    .into_iter()
-                    .flatten()
-                    .collect(),
+                root: deployment_root,
+                schema,
+                files,
                 compatibility: COMPATIBILITY_PROFILE.into(),
             },
         };
         let (binding, manifest) = Self::manifest(&descriptor);
         let descriptor_cid = descriptor.cid().unwrap();
-        // One plain UnixFS directory link. This is protocol fixture data;
-        // production root parsing uses verify_transport_root.
-        let mut link = vec![0x0a, descriptor_cid.to_bytes().len() as u8];
-        link.extend(descriptor_cid.to_bytes());
-        link.extend([0x12, 18]);
-        link.extend(b"release-descriptor");
-        let mut root_bytes = vec![0x0a, 2, 8, 1, 0x12, link.len() as u8];
-        root_bytes.extend(link);
+        let root_bytes =
+            dag_pb_directory(&[("fhs", fhs_root), ("release-descriptor", descriptor_cid)]);
         let root = cid(0x70, &root_bytes);
         let mut routes = BTreeMap::from([
             (format!("cat:/ipfs/{root}/CHECKSUMS.txt"), manifest.clone()),
@@ -152,10 +201,17 @@ impl Fixture {
                 descriptor.encode().unwrap(),
             ),
             (format!("block/get:{root}"), root_bytes),
+            (format!("block/get:{fhs_root}"), fhs_bytes),
+            (format!("block/get:{bin_root}"), bin_bytes),
+            (format!("block/get:{boot_root}"), boot_bytes),
             (format!("cat:/ipfs/{}", kernel.root), kernel_bytes.to_vec()),
             (format!("cat:/ipfs/{}", status.root), status_bytes.to_vec()),
         ]);
-        if let Some((artifact, bytes)) = welcome.zip(welcome_bytes) {
+        for (artifact, bytes) in welcome
+            .iter()
+            .zip(welcome_bytes)
+            .chain(auth.iter().zip(auth_bytes))
+        {
             routes.insert(format!("cat:/ipfs/{}", artifact.root), bytes.to_vec());
         }
         Self {
@@ -298,12 +354,12 @@ mod glia_cli;
 mod isolated_kubo;
 
 // Use a fresh Host for each signed image. Nothing in the parent environment
-// may supply the grant being tested.
+// may supply authority beyond the installed owner policy and identity.
 async fn check_welcome(
     home: &Path,
     kubo: &isolated_kubo::Kubo,
     overlay: Option<&str>,
-    allowed: bool,
+    expected_error: Option<&str>,
 ) {
     use std::process::Stdio;
     use std::time::Duration;
@@ -356,7 +412,6 @@ async fn check_welcome(
     })
     .await
     .expect("Host readiness");
-    // Only the port comes from admin. Use the original installed Host key.
     let addrs = http
         .get(format!("http://{admin}/host/addrs"))
         .send()
@@ -365,33 +420,36 @@ async fn check_welcome(
         .text()
         .await
         .unwrap();
-    let key = ww::keys::load(home.join(".ww/identity").to_str().unwrap()).unwrap();
-    let peer = ww::keys::to_libp2p(&key).unwrap().public().to_peer_id();
-    let address = format!("{}/p2p/{peer}", addrs.lines().next().unwrap());
+    let port: u16 = addrs
+        .lines()
+        .next()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let port = port.to_string();
     let result = timeout(
         Duration::from_secs(45),
-        ww().args(["run", "welcome"])
-            .env("WW_COMMAND_HOST", address)
-            .output(),
+        ww().args(["run", "--port", &port, "welcome"]).output(),
     )
     .await
     .unwrap()
     .unwrap();
     host.kill().await.unwrap();
-    if allowed {
+    if let Some(error) = expected_error {
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(error), "{result:?}: {stderr}");
+    } else {
         isolated_kubo::success(&result);
         assert!(String::from_utf8_lossy(&result.stdout).contains("Welcome to Wetware"));
-    } else {
-        assert_eq!(result.status.code(), Some(1), "{result:?}");
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("open command grant service"),
-            "{result:?}"
-        );
     }
 }
 
 #[tokio::test]
-async fn signed_image_upgrade_preserves_only_the_original_welcome_grant() {
+async fn signed_image_upgrade_preserves_only_the_original_authorization_policy() {
     let Some(kubo) = isolated_kubo::Kubo::start() else {
         return;
     };
@@ -401,43 +459,56 @@ async fn signed_image_upgrade_preserves_only_the_original_welcome_grant() {
     let kernel = std::fs::read(repo.join("std/kernel/bin/main.wasm")).unwrap();
     let status = std::fs::read(repo.join("std/status/bin/status.wasm")).unwrap();
     let welcome = std::fs::read(repo.join("examples/welcome/bin/welcome.wasm")).unwrap();
+    let policy = std::fs::read(repo.join("target/fhs/boot/auth.wasm")).unwrap();
     let host = file(
         platform_path(platform()).unwrap(),
         &std::fs::read(env!("CARGO_BIN_EXE_ww")).unwrap(),
     );
-    let original = Fixture::new(&host, &kernel, &status, Some(&welcome));
+    let original = Fixture::new(&host, &kernel, &status, Some(&welcome), Some(&policy));
     install(&home, &original).await;
-    let grant = home.join(".ww/welcome-grant.json");
-    let issued = std::fs::read(&grant).unwrap();
-    let old_cid = String::from_utf8(kubo.bytes(&[
-        "add",
-        "-Q",
-        home.join("fhs/bin/welcome.wasm").to_str().unwrap(),
-    ]))
-    .unwrap();
+    let auth = home.join(".ww/fhs/boot/auth.wasm");
+    let issued = std::fs::read(&auth).unwrap();
+    assert_eq!(issued, policy);
+    check_welcome(&home, &kubo, None, None).await;
 
-    // A custom section changes the digest without changing executable behavior.
+    // A release with the same policy may update the other signed baseline bytes.
     let changed = |bytes: &[u8]| [bytes, b"\0\x02\x01x"].concat();
+    let next_kernel = changed(&kernel);
     let next_status = changed(&status);
     let next_welcome = changed(&welcome);
-    let next_kernel = changed(&kernel);
-    for (kernel_bytes, welcome_bytes, allowed) in [
-        (&kernel, Some(welcome.as_slice()), true),
-        (&kernel, Some(next_welcome.as_slice()), false),
-        (&next_kernel, Some(welcome.as_slice()), false),
-        (&kernel, None, false),
-    ] {
-        let image = Fixture::new(&host, kernel_bytes, &next_status, welcome_bytes);
+    let updated = Fixture::new(
+        &host,
+        &next_kernel,
+        &next_status,
+        Some(&next_welcome),
+        Some(&policy),
+    );
+    let server = Server::start(updated.routes.clone()).await;
+    let applied = update(&home, &server, &updated, false).await;
+    assert!(!applied["changed_paths"].as_array().unwrap().is_empty());
+    assert_eq!(std::fs::read(&auth).unwrap(), issued);
+    check_welcome(&home, &kubo, None, None).await;
+
+    // A release that changes or omits the installed policy fails closed.
+    let next_policy = changed(&policy);
+    for replacement in [Some(next_policy.as_slice()), None] {
+        let image = Fixture::new(
+            &host,
+            &next_kernel,
+            &next_status,
+            Some(&next_welcome),
+            replacement,
+        );
         let server = Server::start(image.routes.clone()).await;
-        let result = update(&home, &server, &image, false).await;
-        assert!(!result["changed_paths"].as_array().unwrap().is_empty());
-        assert_eq!(std::fs::read(&grant).unwrap(), issued);
-        check_welcome(&home, &kubo, None, allowed).await;
-        if welcome_bytes == Some(next_welcome.as_slice()) {
-            // Even mounting the old bytes cannot override the new receipt.
-            let mount = format!("/ipfs/{}:/bin/welcome.wasm", old_cid.trim());
-            check_welcome(&home, &kubo, Some(&mount), false).await;
-        }
+        let receipt = std::fs::read(home.join(".ww/installation.json")).unwrap();
+        let error = try_update(&home, &server, &image, false).await.unwrap_err();
+        assert!(error.contains("authorization policy"), "{error}");
+        assert_eq!(std::fs::read(&auth).unwrap(), issued);
+        assert_eq!(
+            std::fs::read(home.join(".ww/installation.json")).unwrap(),
+            receipt
+        );
+        check_welcome(&home, &kubo, None, None).await;
     }
 }
 
@@ -448,12 +519,13 @@ async fn signed_image_update_adds_welcome_without_replacing_the_installed_host()
     let status = std::fs::read(repo.join("std/status/bin/status.wasm")).unwrap();
     let welcome = std::fs::read(repo.join("examples/welcome/bin/welcome.wasm"))
         .expect("build canonical payloads with make fhs");
+    let policy = std::fs::read(repo.join("target/fhs/boot/auth.wasm")).unwrap();
     let host_bytes = std::fs::read(env!("CARGO_BIN_EXE_ww")).unwrap();
     let host_digest = blake3::hash(&host_bytes);
     let host = file(platform_path(platform()).unwrap(), &host_bytes);
     let host_route = format!("cat:/ipfs/{}", host.root);
-    let legacy = Fixture::new(&host, &kernel, &status, None);
-    let expanded = Fixture::new(&host, &kernel, &status, Some(&welcome));
+    let legacy = Fixture::new(&host, &kernel, &status, None, Some(&policy));
+    let expanded = Fixture::new(&host, &kernel, &status, Some(&welcome), Some(&policy));
     drop(host_bytes);
     let server = Server::start(expanded.routes.clone()).await;
 
@@ -463,14 +535,26 @@ async fn signed_image_update_adds_welcome_without_replacing_the_installed_host()
     let installed_host = || blake3::hash(&std::fs::read(root.join("bin/ww")).unwrap());
     assert_eq!(installed_host(), host_digest);
     let path = root.join("fhs/bin/welcome.wasm");
+    let auth = root.join("fhs/boot/auth.wasm");
     assert!(!path.exists());
+    assert_eq!(std::fs::read(&auth).unwrap(), policy);
     let unmanaged = root.join("fhs/bin/local.wasm");
     std::fs::write(&unmanaged, b"local").unwrap();
     let receipt = std::fs::read(root.join("installation.json")).unwrap();
+    let shim = root.join("bin/glia");
+    let expected_shim = glia_shim_bytes(home.path()).unwrap();
+    assert_eq!(std::fs::read(&shim).unwrap(), expected_shim);
+    std::fs::remove_file(&shim).unwrap();
 
     // Corrupt a same-length payload while retaining the signed descriptor and manifest.
     let mut corrupted = expanded.routes.clone();
-    let artifact = expanded.descriptor.deployment.files.get(1).unwrap();
+    let artifact = expanded
+        .descriptor
+        .deployment
+        .files
+        .iter()
+        .find(|file| file.path == "fhs/bin/welcome.wasm")
+        .unwrap();
     corrupted
         .get_mut(&format!("cat:/ipfs/{}", artifact.root))
         .unwrap()[0] ^= 1;
@@ -488,6 +572,7 @@ async fn signed_image_update_adds_welcome_without_replacing_the_installed_host()
         std::fs::read(root.join("installation.json")).unwrap(),
         receipt
     );
+    assert!(!shim.exists());
 
     let checked = update(home.path(), &server, &expanded, true).await;
     assert_eq!(checked["operation"], "image update");
@@ -498,7 +583,17 @@ async fn signed_image_update_adds_welcome_without_replacing_the_installed_host()
         receipt
     );
     assert!(!root.join("fhs-release.json").exists());
+    assert!(checked["changed_paths"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(shim.to_string_lossy())));
+    assert!(!shim.exists());
     let applied = update(home.path(), &server, &expanded, false).await;
+    assert_eq!(std::fs::read(&shim).unwrap(), expected_shim);
+    assert_eq!(
+        std::fs::metadata(&shim).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
     assert_eq!(applied["activation"], false);
     assert_eq!(applied["fhs"], checked["fhs"]);
     assert_eq!(
@@ -510,6 +605,7 @@ async fn signed_image_update_adds_welcome_without_replacing_the_installed_host()
     assert!(!root.join("installed-release.json").exists());
     assert_eq!(std::fs::read(&unmanaged).unwrap(), b"local");
     assert_eq!(std::fs::read(&path).unwrap(), welcome);
+    assert_eq!(std::fs::read(&auth).unwrap(), policy);
 
     // Recreate the interruption after journaling but before installing welcome.
     std::fs::copy(
@@ -545,6 +641,7 @@ async fn signed_image_update_adds_welcome_without_replacing_the_installed_host()
     assert!(!fresh.path().join(".ww/installed-release.json").exists());
     for (name, bytes) in [
         ("boot/kernel.wasm", &kernel),
+        ("boot/auth.wasm", &policy),
         ("bin/status.wasm", &status),
         ("bin/welcome.wasm", &welcome),
     ] {
@@ -555,6 +652,37 @@ async fn signed_image_update_adds_welcome_without_replacing_the_installed_host()
             );
         }
     }
+}
+
+#[tokio::test]
+async fn image_upgrade_never_silently_adds_authorization_policy_to_existing_installation() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let kernel = std::fs::read(repo.join("std/kernel/bin/main.wasm")).unwrap();
+    let status = std::fs::read(repo.join("std/status/bin/status.wasm")).unwrap();
+    let welcome = std::fs::read(repo.join("examples/welcome/bin/welcome.wasm")).unwrap();
+    let policy = std::fs::read(repo.join("target/fhs/boot/auth.wasm")).unwrap();
+    let host = file(
+        platform_path(platform()).unwrap(),
+        &std::fs::read(env!("CARGO_BIN_EXE_ww")).unwrap(),
+    );
+    let legacy = Fixture::new(&host, &kernel, &status, Some(&welcome), None);
+    install(&home, &legacy).await;
+    let auth = home.join(".ww/fhs/boot/auth.wasm");
+    assert!(!auth.exists());
+    let receipt = std::fs::read(home.join(".ww/installation.json")).unwrap();
+    let expanded = Fixture::new(&host, &kernel, &status, Some(&welcome), Some(&policy));
+    let server = Server::start(expanded.routes.clone()).await;
+    let error = try_update(&home, &server, &expanded, false)
+        .await
+        .unwrap_err();
+    assert!(error.contains("adds an authorization policy"), "{error}");
+    assert!(!auth.exists());
+    assert_eq!(
+        std::fs::read(home.join(".ww/installation.json")).unwrap(),
+        receipt
+    );
 }
 
 #[tokio::test]
@@ -569,7 +697,7 @@ async fn signed_image_update_changes_only_baseline_and_retains_complete_recovery
     // Valid component custom section; the resulting artifact has a distinct identity.
     next_status.extend_from_slice(&[0, 4, 3, b'7', b'4', b'0']);
     let host = file(platform_path(platform()).unwrap(), b"authenticated Host");
-    let fixture = Fixture::new(&host, &kernel, &next_status, None);
+    let fixture = Fixture::new(&host, &kernel, &next_status, None, None);
     let server = Server::start(fixture.routes.clone()).await;
     std::fs::write(home.path().join("release-keys"), keyring(&fixture.key)).unwrap();
     let software = ["bin/ww", "fhs/boot/kernel.wasm", "fhs/bin/status.wasm"];
@@ -611,6 +739,12 @@ async fn signed_image_update_changes_only_baseline_and_retains_complete_recovery
     let preflight = update(home.path(), &server, &fixture, true).await;
     assert_eq!(preflight["check"], true);
     assert_eq!(preflight["activation"], false);
+    let shim = root.join("bin/glia");
+    assert!(preflight["changed_paths"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(shim.to_string_lossy())));
+    assert!(!shim.exists());
     assert_eq!(std::fs::read(root.join(software[2])).unwrap(), status);
     assert_eq!(
         std::fs::read(root.join("installation.json")).unwrap(),
@@ -619,6 +753,12 @@ async fn signed_image_update_changes_only_baseline_and_retains_complete_recovery
     assert!(!root.join("image-update.json").exists());
 
     let applied = update(home.path(), &server, &fixture, false).await;
+    let expected_shim = glia_shim_bytes(home.path()).unwrap();
+    assert_eq!(std::fs::read(&shim).unwrap(), expected_shim);
+    assert_eq!(
+        std::fs::metadata(&shim).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
     assert_eq!(applied["activation"], false);
     assert_eq!(applied["release"], fixture.root.to_string());
     assert_eq!(applied["previous_fhs"]["status_blake3"], receipt.hashes[2]);
@@ -664,6 +804,15 @@ async fn signed_image_update_changes_only_baseline_and_retains_complete_recovery
         fixture.descriptor.hosts[0].artifact.root
     )));
     assert!(root.join("fhs-release.json").is_file());
+    let alias = root.join("bin/glia-alias");
+    std::fs::hard_link(&shim, &alias).unwrap();
+    let error = try_update(home.path(), &server, &fixture, true)
+        .await
+        .unwrap_err();
+    assert!(error.contains("hardlinks"), "{error}");
+    assert_eq!(std::fs::read(&shim).unwrap(), expected_shim);
+    assert_eq!(std::fs::read(&alias).unwrap(), expected_shim);
+    std::fs::remove_file(&alias).unwrap();
     let repeated = update(home.path(), &server, &fixture, false).await;
     assert_eq!(repeated["changed_paths"], serde_json::json!([]));
 
@@ -677,11 +826,26 @@ async fn signed_image_update_changes_only_baseline_and_retains_complete_recovery
     .unwrap();
     std::fs::remove_file(root.join(".fhs-recovery").join(&after.hashes[2])).unwrap();
     let requests_before = server.requests.lock().unwrap().len();
+    std::fs::remove_file(&shim).unwrap();
     let recovery_check = update(home.path(), &server, &fixture, true).await;
+    assert!(recovery_check["changed_paths"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(shim.to_string_lossy())));
+    assert!(!shim.exists());
     assert!(recovery_check["release"].is_null());
     assert_eq!(recovery_check["fhs"]["status_blake3"], receipt.hashes[2]);
     assert_eq!(std::fs::read(root.join(software[2])).unwrap(), next_status);
     let recovered = update(home.path(), &server, &fixture, false).await;
+    assert_eq!(std::fs::read(&shim).unwrap(), expected_shim);
+    assert_eq!(
+        std::fs::metadata(&shim).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(recovered["changed_paths"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(shim.to_string_lossy())));
     assert!(recovered["release"].is_null());
     assert_eq!(recovered["fhs"]["status_blake3"], receipt.hashes[2]);
     assert_eq!(recovered["recovery"], "restored previous FHS baseline");

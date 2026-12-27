@@ -17,6 +17,9 @@ use std::{
 };
 use tokio::{sync::Notify, task::JoinHandle};
 
+mod view;
+pub use view::InterfaceView;
+
 #[cfg(test)]
 mod tests;
 

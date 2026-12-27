@@ -3,6 +3,7 @@ use crate::{managed_rpc::ManagedRpc, tracing_tests::memory_swarm, NetworkState};
 use authority::Epoch;
 use capnp::traits::HasTypeId;
 use libp2p::swarm::SwarmEvent;
+use std::sync::Arc;
 use tokio::sync::watch;
 
 const SERVICE: &str = "command";
@@ -105,14 +106,18 @@ async fn connected_controls() -> (
 
 #[tokio::test]
 async fn replacement_counts_live_session_until_teardown() {
+    // One ordinary slot, first without and then with a Terminal reservation.
+    for ceiling in [1, 3] {
+        check_replacement(ceiling).await;
+    }
+}
+
+async fn check_replacement(ceiling: usize) {
     tokio::time::timeout(
         Duration::from_secs(10),
         tokio::task::LocalSet::new().run_until(async {
             let (mut server_control, mut dial, peer) = connected_controls().await;
-            let network = NetworkState {
-                vat_budget: ConnectionBudget::new(1).unwrap(),
-                ..NetworkState::new()
-            };
+            let network = budgeted_network(peer, ceiling, 2);
             let (tx, rx) = watch::channel(Epoch::zero());
             let guard = |issued_seq| EpochGuard {
                 issued_seq,
@@ -148,7 +153,7 @@ async fn replacement_counts_live_session_until_teardown() {
                 membrane::call_failure_code(&stale),
                 Some(membrane::CallFailureCode::StaleEpoch)
             );
-            assert_eq!(network.vat_budget.active(), 1);
+            assert_eq!(network.vat_usage(), (1, 1));
             let rejected = connect(&mut dial, peer, &signer)
                 .await
                 .err()
@@ -156,12 +161,15 @@ async fn replacement_counts_live_session_until_teardown() {
             assert_eq!(rejected.kind, capnp::ErrorKind::Disconnected);
 
             original.shutdown_and_join().await.unwrap().unwrap();
-            while network.vat_budget.active() != 0 {
+            while network.vat_usage() != (0, 0) {
                 tokio::task::yield_now().await;
             }
             let (mut current, session) = connect(&mut dial, peer, &signer).await.unwrap();
             session.graft_request().send().promise.await.unwrap();
             current.shutdown_and_join().await.unwrap().unwrap();
+            while network.vat_usage() != (0, 0) {
+                tokio::task::yield_now().await;
+            }
         }),
     )
     .await
@@ -220,7 +228,8 @@ async fn user_terminal_never_negotiates_the_legacy_service() {
 
 #[test]
 fn invalid_local_peer_id_does_not_reserve_the_user_terminal() {
-    let mut control = memory_swarm().behaviour().new_control();
+    let swarm = memory_swarm();
+    let mut control = swarm.behaviour().new_control();
     let guard = EpochGuard::fixed(Epoch::zero());
     let ready = Arc::new(authority::KernelReadyGate::new(guard.receiver.clone()));
     let result = NetworkState::from_peer_id(vec![]).bind_user_terminal(
@@ -235,79 +244,194 @@ fn invalid_local_peer_id_does_not_reserve_the_user_terminal() {
         .is_ok());
 }
 
+fn bind_policy(
+    network: &NetworkState,
+    server: &libp2p_stream::Control,
+    gate: &authority::KernelReadyGate,
+    rx: &watch::Receiver<Epoch>,
+    key: [u8; 32],
+    issued_seq: u64,
+) -> capnp::Result<(
+    crate::user_terminal::UserTerminal,
+    Arc<authority::KernelReadyGate>,
+)> {
+    use std::{cell::OnceCell, rc::Rc};
+    let ready = Arc::new(gate.for_generation(issued_seq, true));
+    let policy = Rc::new(OnceCell::new());
+    let owner = network.bind_user_terminal(
+        server.clone(),
+        EpochGuard {
+            issued_seq,
+            receiver: rx.clone(),
+        },
+        ready.clone(),
+        policy.clone(),
+    )?;
+    ready.bind_generation(issued_seq);
+    ready.begin_registration().unwrap();
+    ready
+        .register_policy(
+            &policy,
+            authority::RegisteredPolicy {
+                issuer: None,
+                policy: capnp_rpc::new_client(Policy {
+                    key,
+                    session: authority::membrane_client(
+                        EpochGuard::fixed(Epoch::zero()).receiver,
+                        b"application",
+                    ),
+                }),
+            },
+        )
+        .unwrap();
+    Ok((owner, ready))
+}
+
+#[test]
+fn incompatible_terminal_budget_fails_before_registration() {
+    let control = memory_swarm();
+    let mut server = control.behaviour().new_control();
+    let network = budgeted_network(*control.local_peer_id(), 1, 2);
+    let guard = EpochGuard::fixed(Epoch::zero());
+    let ready = Arc::new(authority::KernelReadyGate::new(guard.receiver.clone()));
+    let failure = network
+        .bind_user_terminal(server.clone(), guard, ready, Default::default())
+        .err()
+        .expect("one permit cannot support both classes");
+    assert!(failure
+        .to_string()
+        .contains("WW_MAX_INBOUND_RPC_CONNECTIONS"));
+    assert!(server
+        .accept(libp2p::StreamProtocol::new(crate::user_terminal::PROTOCOL))
+        .is_ok());
+    assert_eq!(network.vat_usage(), (0, 0));
+}
+
+fn budgeted_network(peer: libp2p::PeerId, capacity: usize, reserve: usize) -> NetworkState {
+    NetworkState {
+        vat_budget: crate::connection_budget::VatBudget::new(
+            ConnectionBudget::new(capacity).unwrap(),
+            reserve,
+        ),
+        ..NetworkState::from_peer_id(peer.to_bytes())
+    }
+}
+
+#[tokio::test]
+async fn application_saturation_limits_simultaneous_user_sessions_to_the_reserve() {
+    for reserve in [1, 2] {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::task::LocalSet::new().run_until(compare_reservation(reserve)),
+        )
+        .await
+        .expect("admission and retirement completed");
+    }
+}
+
+async fn compare_reservation(reserve: usize) {
+    let (server, mut dial, peer) = connected_controls().await;
+    let total = crate::DEFAULT_MAX_INBOUND_CONNECTIONS;
+    let network = budgeted_network(peer, total, reserve);
+    let fixed = EpochGuard::fixed(Epoch::zero());
+    let app = authority::membrane_client(fixed.receiver.clone(), b"application");
+    let (key, signer) = crate::graft::terminal_test_signer(fixed.clone());
+    let listener = network.vat_listener(server.clone(), fixed);
+    publish(capnp_rpc::new_client(listener), app, &key).await;
+
+    // Fill the ordinary allocation before the protected registration exists.
+    let mut held = Vec::new();
+    for _ in 0..total - reserve {
+        held.push(connect(&mut dial, peer, &signer).await.unwrap());
+    }
+    assert_eq!(network.vat_usage(), (held.len(), held.len()));
+    // Offer exactly 64 applications under each policy.
+    for _ in held.len()..total {
+        assert_eq!(
+            connect(&mut dial, peer, &signer).await.err().unwrap().kind,
+            capnp::ErrorKind::Disconnected
+        );
+    }
+
+    let credential = libp2p::identity::Keypair::generate_ed25519();
+    let key = credential.public().try_into_ed25519().unwrap().to_bytes();
+    let (tx, rx) = watch::channel(Epoch::zero());
+    let gate = authority::KernelReadyGate::new(rx.clone());
+    for seq in 0..2 {
+        let (owner, ready) = bind_policy(&network, &server, &gate, &rx, key, seq).unwrap();
+        ready.kernel_ready().unwrap();
+        let mut sessions = Vec::new();
+        let protocol = libp2p::StreamProtocol::new(crate::user_terminal::PROTOCOL);
+        for i in 0..3 {
+            let (rpc, terminal) = open_terminal(&mut dial, peer, protocol.clone()).await;
+            let result = login(
+                &terminal,
+                &authority::user_terminal_signer(&peer, credential.clone()),
+            )
+            .await;
+            if i >= reserve {
+                assert_eq!(result.err().unwrap().kind, capnp::ErrorKind::Disconnected);
+            } else {
+                let session = result.unwrap().unwrap();
+                session.graft_request().send().promise.await.unwrap();
+                sessions.push((rpc, session));
+            }
+        }
+        assert_eq!(network.vat_usage(), (held.len(), total));
+        println!(
+            "epoch={seq} ordinary={} reserve={reserve} granted={} refused={} active={total}",
+            held.len(),
+            sessions.len(),
+            3 - sessions.len()
+        );
+        tx.send_modify(|e| e.seq += 1);
+        owner.shutdown().await.unwrap();
+        for (rpc, session) in sessions {
+            let _ = rpc.await.unwrap();
+            assert!(session.graft_request().send().promise.await.is_err());
+        }
+        assert_eq!(network.vat_usage(), (held.len(), held.len()));
+    }
+    for (mut rpc, _) in held {
+        rpc.shutdown_and_join().await.unwrap().unwrap();
+    }
+    while network.vat_usage() != (0, 0) {
+        tokio::task::yield_now().await;
+    }
+}
+
 #[tokio::test]
 async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
     use crate::user_terminal::PROTOCOL;
-    use std::{cell::OnceCell, rc::Rc, sync::Arc};
 
     tokio::time::timeout(
         Duration::from_secs(10),
         tokio::task::LocalSet::new().run_until(async {
             let (server, mut dial, peer) = connected_controls().await;
-            let network = NetworkState {
-                vat_budget: ConnectionBudget::new(2).unwrap(),
-                ..NetworkState::from_peer_id(peer.to_bytes())
-            };
+            let network = budgeted_network(peer, 2, 2);
             let (tx, rx) = watch::channel(Epoch::zero());
             let gate = authority::KernelReadyGate::new(rx.clone());
             let fixed = EpochGuard::fixed(Epoch::zero());
             let credential = libp2p::identity::Keypair::generate_ed25519();
             let key = credential.public().try_into_ed25519().unwrap().to_bytes();
             let signer = || authority::user_terminal_signer(&peer, credential.clone());
-            let bind = |issued_seq| -> capnp::Result<_> {
-                let ready = Arc::new(gate.for_generation(issued_seq, true));
-                let policy = Rc::new(OnceCell::new());
-                let owner = network.bind_user_terminal(
-                    server.clone(),
-                    EpochGuard {
-                        issued_seq,
-                        receiver: rx.clone(),
-                    },
-                    ready.clone(),
-                    policy.clone(),
-                )?;
-                ready.bind_generation(issued_seq);
-                ready.begin_registration().unwrap();
-                ready
-                    .register_policy(
-                        &policy,
-                        authority::RegisteredPolicy {
-                            issuer: None,
-                            policy: capnp_rpc::new_client(Policy {
-                                key,
-                                session: authority::membrane_client(
-                                    fixed.receiver.clone(),
-                                    b"application",
-                                ),
-                            }),
-                        },
-                    )
-                    .unwrap();
-                Ok((owner, ready))
-            };
+            let bind = |seq| bind_policy(&network, &server, &gate, &rx, key, seq);
             let (owner, ready) = bind(0).unwrap();
             assert!(bind(0).is_err());
             let (command_key, command_signer) = crate::graft::terminal_test_signer(fixed.clone());
-            let commands = network
-                .vat_listener(
-                    server.clone(),
-                    EpochGuard {
-                        issued_seq: 0,
-                        receiver: rx.clone(),
-                    },
-                )
-                .with_command_gate(Some(ready.clone()));
+            let commands = network.vat_listener(
+                server.clone(),
+                EpochGuard {
+                    issued_seq: 0,
+                    receiver: rx.clone(),
+                },
+            );
             publish(
                 capnp_rpc::new_client(commands),
                 authority::membrane_client(fixed.receiver.clone(), b"command"),
                 &command_key,
             )
             .await;
-            let early = connect(&mut dial, peer, &command_signer)
-                .await
-                .err()
-                .expect("unready command");
-            assert_eq!(early.kind, capnp::ErrorKind::Disconnected);
             assert_ne!(crate::vat_protocol("terminal").unwrap().as_ref(), PROTOCOL);
             assert_ne!(
                 crate::stream_protocol("terminal").unwrap().as_ref(),
@@ -342,7 +466,7 @@ async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
             let (mut command, session) = connect(&mut dial, peer, &command_signer).await.unwrap();
             session.graft_request().send().promise.await.unwrap();
             command.shutdown_and_join().await.unwrap().unwrap();
-            while network.vat_budget.active() != 0 {
+            while network.vat_usage() != (0, 0) {
                 tokio::task::yield_now().await;
             }
             let (first, original) = open_terminal(&mut dial, peer, protocol.clone()).await;
@@ -354,7 +478,7 @@ async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
             assert!(login(&original, &signer()).await.unwrap().is_none());
             let (second, fresh) = open_terminal(&mut dial, peer, protocol.clone()).await;
             assert!(login(&fresh, &signer()).await.unwrap().is_some());
-            assert_eq!(network.vat_budget.active(), 2);
+            assert_eq!(network.vat_usage(), (0, 2));
             let (_excess, excess) = open_terminal(&mut dial, peer, protocol.clone()).await;
             assert_eq!(
                 login(&excess, &signer())
@@ -369,12 +493,12 @@ async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
             let _ = first.await.unwrap();
             let _ = second.await.unwrap();
             owner.shutdown().await.unwrap();
-            assert_eq!(network.vat_budget.active(), 0);
+            assert_eq!(network.vat_usage(), (0, 0));
             assert!(bind(0).is_err());
             let (successor, ready) = bind(1).unwrap();
             ready.kernel_ready().unwrap();
             let (pending, _terminal) = open_terminal(&mut dial, peer, protocol.clone()).await;
-            while network.vat_budget.active() == 0 {
+            while network.vat_usage().1 == 0 {
                 tokio::task::yield_now().await;
             }
             // The final value stays authoritative after the sender closes,
@@ -382,10 +506,10 @@ async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
             drop(tx);
             let (fixed_rpc, terminal) = open_terminal(&mut dial, peer, protocol).await;
             assert!(login(&terminal, &signer()).await.unwrap().is_some());
-            assert_eq!(network.vat_budget.active(), 2);
+            assert_eq!(network.vat_usage(), (0, 2));
             successor.shutdown().await.unwrap();
             let _ = fixed_rpc.await.unwrap();
-            assert_eq!(network.vat_budget.active(), 0);
+            assert_eq!(network.vat_usage(), (0, 0));
             let _ = pending.await.unwrap();
         }),
     )
@@ -523,7 +647,7 @@ async fn cancellation_and_disconnect_discard_pending_issuance() {
             committed.await.unwrap();
             let _ = driver.shutdown_and_join().await.unwrap();
             owner.shutdown().await.unwrap();
-            assert_eq!(network.vat_budget.active(), 0);
+            assert_eq!(network.vat_usage(), (0, 0));
         }),
     )
     .await

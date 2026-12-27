@@ -65,6 +65,7 @@ pub enum Detail<'a> {
     Conflict(Effect<'a>),
     Resource(&'a Error),
     InvalidHandle,
+    InconsistentAnalysis,
     Ir(&'a command::IrFailure),
     Specialization(&'a command::SpecializationFailure),
     Emission(&'a command::EmitFailure),
@@ -140,11 +141,13 @@ impl analysis::Failure {
             Conflict(c) => (Some(c.primary.clone()), Detail::Conflict(c.evidence())),
             Resource(e) => (None, Detail::Resource(e)),
             InvalidHandle => (None, Detail::InvalidHandle),
+            InconsistentAnalysis(o) => (Some(o.clone()), Detail::InconsistentAnalysis),
         };
         let class = match self {
             _ if self.is_resource() => Class::Resource,
             Unsupported(_) => Class::Unsupported,
             InvalidHandle => Class::InvalidHandle,
+            InconsistentAnalysis(_) => Class::InconsistentAnalysis,
             _ => Class::SourceError,
         };
         Observation {

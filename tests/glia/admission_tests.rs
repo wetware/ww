@@ -70,7 +70,7 @@ async fn with_generation(
         Duration::from_secs(90),
         Deployment::bootstrap(
             Config {
-                installed_baseline: Some(FrozenMount::new(source, GuestTarget::root())?),
+                installed_baseline: Some(FrozenMount::new(source, GuestTarget::root())?.into()),
                 runtime_engine: engine.clone(),
                 source: None,
                 candidates: None,
@@ -232,7 +232,7 @@ pub(super) fn signed(images: &[Vec<u8>; 3]) -> Result<AuthenticatedRelease> {
         key,
         mut descriptor,
         ..
-    } = Fixture::new(&host, b"kernel", b"status", None);
+    } = Fixture::new(&host, b"kernel", b"status", None, Some(b"policy"));
     let deployment = &mut descriptor.deployment;
     deployment.schema = 2;
     for (index, (role, _)) in TOOLS.iter().enumerate() {

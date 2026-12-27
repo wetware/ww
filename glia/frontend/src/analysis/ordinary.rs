@@ -1,6 +1,7 @@
 //! Caller-selected bootstrap schemes, independent of operation signatures.
 //! The caller supplies and authenticates declaration sites. A kind determines
 //! the spelling and type, never the binding identity or runtime authority.
+use super::modules::LinkedModule;
 use super::pinned::{self, PinnedDeclaration};
 use super::{Analysis, Binding, Problem, Tables};
 use crate::types::{BindingId, Error, Initializer, Judgment, Origin, Row, Shape, Transaction, Ty};
@@ -20,7 +21,7 @@ pub enum OrdinaryKind {
 }
 
 impl OrdinaryKind {
-    fn name(self) -> (&'static str, &'static str) {
+    pub(crate) fn name(self) -> (&'static str, &'static str) {
         match self {
             Self::Projection(ProjectionField::First) => ("Pair", "first"),
             Self::Projection(ProjectionField::Second) => ("Pair", "second"),
@@ -188,6 +189,7 @@ impl Tables {
         tx: &mut Transaction<'_>,
         module: &str,
         member: &str,
+        linked: Option<&[LinkedModule]>,
     ) -> Result<BindingId, Problem> {
         // Compare each module name once, including on misses. The Pair path
         // keeps the original module check followed by one check per member.
@@ -229,6 +231,28 @@ impl Tables {
                         tx.charge(member.len())?;
                         if candidate == member {
                             return Ok(registered.id);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        if let Some(linked_modules) = linked {
+            for linked in linked_modules.iter() {
+                tx.charge(1)?;
+                if linked.module.len() != module.len() {
+                    continue;
+                }
+                tx.charge(module.len())?;
+                if linked.module != module {
+                    continue;
+                }
+                for export in &linked.exports {
+                    tx.charge(1)?;
+                    if export.name.len() == member.len() {
+                        tx.charge(member.len())?;
+                        if export.name == member {
+                            return Ok(export.binding);
                         }
                     }
                 }

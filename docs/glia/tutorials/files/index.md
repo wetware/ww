@@ -228,7 +228,7 @@ Try these at the same prompt, one line at a time.
 | `needed complete` | `[]` |
 | `needed retry` | `["A", "B", "A"]` |
 
-You can keep working from any of the three versions. [How do they share data?](/docs/explanation/#why-keep-the-old-version) That’s what *persistent* means here. Versions can share unchanged parts in memory. Keeping a second version doesn’t save anything to disk.
+You can keep working from any of the three versions. [How do they share data?](/docs/explanation/versions/#why-keep-the-old-version) That’s what *persistent* means here. Versions can share unchanged parts in memory. Keeping a second version doesn’t save anything to disk.
 
 **Try it.** Make `retry` from `complete` instead. Which label drops out of the list of missing pieces?
 
@@ -468,7 +468,7 @@ Remove both occurrences of `"jo"`, save and run the same command again. You shou
 
 The file uses the installed Wetware toolchain. You need permission to compile it and separate permission to run the result. The command writes to the output it receives. You only need an explicit build when you want a component to keep or share.
 
-Use the same counting function to [count words from a pipe](/docs/how-to/#count-words-from-a-pipe).
+Use the same counting function to [count words from a pipe](/docs/how-to/words/).
 
 ### Try a fold in the notebook
 
@@ -585,5 +585,7 @@ Start at `play`. It needs three actual bytes. Now follow the three anonymous fun
 **Checkpoint.** Change playback to C, A, B, A without touching the read order. The expected bytes are `20 08 10 08`. Now make A repeat three times in a row. Do you need to read it three times?
 
 For a full-size recording, keep verified chunks on disk and publish a completed file only after final validation. This four-byte program can afford to keep everything in memory.
+
+What if two editors want to cut the same recording? [Share the recording across cells](/docs/explanation/sharing/) and change just the second appearance of A.
 
 [Next · Ask a peer →](/docs/tutorials/peers/)

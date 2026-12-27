@@ -7,6 +7,12 @@ use super::{
     check, Application, ArithmeticSteps, Binding, BindingKind, CollectionCall, Detail, Fact,
     Failure, MapItems, PairConstruction, ParameterFact, PipeSteps, ShortCircuitSteps, Tables,
 };
+use crate::source::{
+    copy_source_origin, resolve_origin, resolve_snapshot, resolve_source, snapshot_record_matches,
+    source_origin_cost, Dependency, EvidenceOrigin, NonModuleKind, NonModuleSource,
+    ProjectionError, RegisteredSource, Snapshot, SourceEvidence, SourceOrigin,
+    SourceRegistrationError, SourceRegistrationLimits, SourceRegistry,
+};
 use crate::types::{self, BindingId, Error, Graph, JoinOperand, Judgment, Origin, Planning};
 use crate::{Expr, ParsedPhrase, Phrase};
 
@@ -37,6 +43,67 @@ struct Entry {
     parent: Option<BindingId>,
     name: String,
     parameters: Option<Vec<ParameterFact>>,
+    origin: Option<Origin>,
+    evidence: Option<SourceOrigin>,
+}
+
+struct SessionSources {
+    snapshot: Snapshot,
+    dependencies: Vec<Dependency>,
+    non_modules: Vec<NonModuleSource>,
+    limits: SourceRegistrationLimits,
+    retained_bytes: usize,
+    next_phrase: u32,
+}
+
+fn registry_error(error: SourceRegistrationError) -> Failure {
+    match error {
+        SourceRegistrationError::AllocationFailed { .. } => Failure::Resource(Error::Allocation),
+        SourceRegistrationError::Projection(error) => match *error {
+            ProjectionError::AllocationFailed { .. } => Failure::Resource(Error::Allocation),
+            ProjectionError::LimitExceeded { .. } | ProjectionError::LengthOverflow { .. } => {
+                Failure::Resource(Error::SchemeLimit)
+            }
+            ProjectionError::Canonical(_) => Failure::InvalidHandle,
+        },
+        SourceRegistrationError::LimitExceeded { .. }
+        | SourceRegistrationError::LengthOverflow { .. } => Failure::Resource(Error::SchemeLimit),
+        SourceRegistrationError::InvalidKey { .. }
+        | SourceRegistrationError::InvalidUtf8 { .. }
+        | SourceRegistrationError::DigestMismatch { .. }
+        | SourceRegistrationError::DuplicateSource { .. }
+        | SourceRegistrationError::ConflictingSource { .. } => Failure::InvalidHandle,
+    }
+}
+
+fn snapshot_metadata_bytes(snapshot: &Snapshot) -> usize {
+    let identity = snapshot.identity();
+    let identity_len = identity
+        .root
+        .len()
+        .saturating_add(identity.descriptor.len())
+        .saturating_add(identity.inventory.len())
+        .saturating_add(identity.profile.len());
+    let mut total = 0usize;
+    for module in snapshot.modules() {
+        let base = identity_len.saturating_add(module.name().len());
+        for file in module.files() {
+            total = total.saturating_add(base.saturating_add(file.path().len()));
+        }
+    }
+    total
+}
+
+fn build_session_registry(
+    snapshot: &Snapshot,
+    dependencies: &[Dependency],
+    non_modules: &[NonModuleSource],
+    limits: SourceRegistrationLimits,
+) -> Result<SourceRegistry, Failure> {
+    let graph = snapshot
+        .resolve(snapshot.profile(), dependencies)
+        .map_err(|_| Failure::InvalidHandle)?;
+    SourceRegistry::new(&graph, non_modules.iter().cloned(), limits).map_err(registry_error)
 }
 
 pub(super) struct History<'a> {
@@ -71,6 +138,8 @@ pub struct Session<V> {
     revision: Option<u32>,
     active: bool,
     planning: Planning,
+    sources: Option<SessionSources>,
+    registry: Option<SourceRegistry>,
 }
 
 impl<V> Default for Session<V> {
@@ -86,6 +155,8 @@ impl<V> Default for Session<V> {
             revision: None,
             active: false,
             planning: Planning::Guarded,
+            sources: None,
+            registry: None,
         }
     }
 }
@@ -102,6 +173,8 @@ pub struct Checked<'a, V> {
     pub target: Option<BindingId>,
     tables: &'a Tables,
     directory: &'a Directory<V>,
+    registry: Option<&'a SourceRegistry>,
+    source_key: u32,
 }
 
 impl Tables {
@@ -191,11 +264,47 @@ impl<V> Checked<'_, V> {
         if !self.parsed.owns(expr) {
             return None;
         }
-        self.tables.collection(expr, self.graph, self.revision)
+        self.tables.collection(expr, self.graph, self.source_key)
     }
 
     pub fn pair<'a>(&'a self, expr: Expr<'a>) -> Option<PairConstruction<'a>> {
         self.tables.pair(expr, self.fact(expr)?)
+    }
+
+    /// Exact registered source for an origin, validating half-open bounds.
+    pub fn registered_source(&self, origin: &Origin) -> Option<RegisteredSource<'_>> {
+        let registry = self.registry?;
+        resolve_source(registry, origin)
+    }
+
+    /// Deterministic provenance summary without source bytes or registry tokens.
+    pub fn source_origin(&self, origin: &Origin) -> Option<SourceOrigin> {
+        let registry = self.registry?;
+        resolve_origin(registry, origin)
+    }
+
+    /// Exact snapshot evidence for a registered origin.
+    pub fn source_evidence(&self, origin: &Origin) -> Option<SourceEvidence<'_>> {
+        let registry = self.registry?;
+        resolve_snapshot(registry, origin)
+    }
+
+    /// Snapshot provenance summary without source bytes or SourceId tokens.
+    pub fn evidence_origin(&self, origin: &Origin) -> Option<EvidenceOrigin> {
+        let registry = self.registry?;
+        match resolve_source(registry, origin)? {
+            RegisteredSource::Snapshot(record) => Some(record.origin()),
+            RegisteredSource::NonModule(_) => None,
+        }
+    }
+
+    /// Exact validated non-module source record for an origin.
+    pub fn non_module(&self, origin: &Origin) -> Option<&NonModuleSource> {
+        let registry = self.registry?;
+        match resolve_source(registry, origin)? {
+            RegisteredSource::NonModule(source) => Some(source),
+            RegisteredSource::Snapshot(_) => None,
+        }
     }
 
     /// Published entries remain sorted by graph slot, with gaps for locals
@@ -214,10 +323,47 @@ impl<V> Checked<'_, V> {
             return Ok(None);
         };
         let entry = &entries[i];
-        Ok((entry.id == id).then(|| Published {
+        if entry.id != id {
+            return Ok(None);
+        }
+        if let Some(origin) = &entry.origin {
+            let Some(expected) = &entry.evidence else {
+                return Ok(None);
+            };
+            let Some(registry) = self.registry else {
+                return Ok(None);
+            };
+            let Some(current) = resolve_source(registry, origin) else {
+                return Ok(None);
+            };
+            let matches = match (current, expected) {
+                (RegisteredSource::Snapshot(record), SourceOrigin::Snapshot(evidence)) => {
+                    snapshot_record_matches(record, evidence)
+                }
+                (RegisteredSource::NonModule(source), SourceOrigin::NonModule(evidence)) => {
+                    source.kind() == evidence.kind
+                        && source.key() == evidence.key
+                        && source.digest() == evidence.digest
+                        && source.length() == evidence.length
+                }
+                _ => false,
+            };
+            if !matches {
+                return Ok(None);
+            }
+            let Ok((_, binding_origin, _)) = self.graph.initializer(entry.id) else {
+                return Ok(None);
+            };
+            if binding_origin != origin {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Published {
             name: &entry.name,
             value: &self.directory.values[i],
             parameters: entry.parameters.as_deref(),
+            origin: entry.origin.as_ref(),
+            evidence: entry.evidence.as_ref(),
         }))
     }
 }
@@ -227,6 +373,8 @@ pub struct Published<'a, V> {
     pub name: &'a str,
     pub value: &'a V,
     pub parameters: Option<&'a [ParameterFact]>,
+    pub origin: Option<&'a Origin>,
+    pub evidence: Option<&'a SourceOrigin>,
 }
 
 impl<V> Directory<V> {
@@ -243,12 +391,19 @@ impl<V> Directory<V> {
         name: &str,
         binding: &Binding,
         tables: &Tables,
+        provenance: Option<(Origin, SourceOrigin)>,
     ) -> Result<Pending, Error> {
         let parameters = match binding.kind {
             BindingKind::Function { parameters } => Some(&tables.parameters[parameters.range()]),
             _ => None,
         };
-        types::charge(work, 1 + name.len() + parameters.map_or(0, <[_]>::len))?;
+        let provenance_cost = provenance
+            .as_ref()
+            .map_or(0, |(_, evidence)| source_origin_cost(evidence));
+        types::charge(
+            work,
+            1 + name.len() + parameters.map_or(0, <[_]>::len) + provenance_cost,
+        )?;
         if name.len() > MAX_NAME_BYTES - self.bytes {
             return Err(Error::SchemeLimit);
         }
@@ -270,11 +425,20 @@ impl<V> Directory<V> {
         } else {
             None
         };
+        let (origin, evidence) = match provenance {
+            Some((origin, evidence)) => {
+                let evidence = copy_source_origin(&evidence)?;
+                (Some(origin), Some(evidence))
+            }
+            None => (None, None),
+        };
         let entry = Entry {
             id: binding.id,
             parent: binding.parent,
             name: owned,
             parameters,
+            origin,
+            evidence,
         };
         Ok(Pending { entry, position })
     }
@@ -335,6 +499,258 @@ impl<V> Evaluation<'_, V> {
 }
 
 impl<V> Session<V> {
+    /// Current retained registry for exact registered source lookup.
+    pub fn registry(&self) -> Option<&SourceRegistry> {
+        self.registry.as_ref()
+    }
+
+    /// Exact registered source for an origin, including rejected phrases.
+    pub fn registered_source(&self, origin: &Origin) -> Option<RegisteredSource<'_>> {
+        let registry = self.registry.as_ref()?;
+        resolve_source(registry, origin)
+    }
+
+    /// Deterministic provenance summary without source bytes or registry tokens.
+    pub fn source_origin(&self, origin: &Origin) -> Option<SourceOrigin> {
+        let registry = self.registry.as_ref()?;
+        resolve_origin(registry, origin)
+    }
+
+    /// Exact snapshot evidence for a registered origin, including rejected phrases.
+    pub fn source_evidence(&self, origin: &Origin) -> Option<SourceEvidence<'_>> {
+        let registry = self.registry.as_ref()?;
+        resolve_snapshot(registry, origin)
+    }
+
+    /// Snapshot provenance summary without source bytes or SourceId tokens.
+    pub fn evidence_origin(&self, origin: &Origin) -> Option<EvidenceOrigin> {
+        let registry = self.registry.as_ref()?;
+        match resolve_source(registry, origin)? {
+            RegisteredSource::Snapshot(record) => Some(record.origin()),
+            RegisteredSource::NonModule(_) => None,
+        }
+    }
+
+    /// Create a session that retains an owned immutable snapshot and module
+    /// graph dependency edges for all future phrases. Ordinary software
+    /// upgrades do not mutate this retained evidence; a new snapshot uses a
+    /// separate session.
+    pub fn with_snapshot(
+        snapshot: &Snapshot,
+        dependencies: &[Dependency],
+        limits: SourceRegistrationLimits,
+    ) -> Result<Self, Failure> {
+        Self::with_snapshot_and_planning(snapshot, dependencies, limits, Planning::Guarded)
+    }
+
+    pub fn with_snapshot_and_planning(
+        snapshot: &Snapshot,
+        dependencies: &[Dependency],
+        limits: SourceRegistrationLimits,
+        planning: Planning,
+    ) -> Result<Self, Failure> {
+        let snapshot = snapshot.clone();
+        let mut owned_dependencies = Vec::new();
+        owned_dependencies
+            .try_reserve_exact(dependencies.len())
+            .map_err(|_| Failure::Resource(Error::Allocation))?;
+        owned_dependencies.extend_from_slice(dependencies);
+        let non_modules = Vec::new();
+        let registry =
+            build_session_registry(&snapshot, &owned_dependencies, &non_modules, limits)?;
+        let retained_bytes = snapshot_metadata_bytes(&snapshot);
+        Ok(Self {
+            planning,
+            registry: Some(registry),
+            sources: Some(SessionSources {
+                snapshot,
+                dependencies: owned_dependencies,
+                non_modules,
+                limits,
+                retained_bytes,
+                next_phrase: 0,
+            }),
+            ..Self::default()
+        })
+    }
+
+    /// Parse and check one registered shell phrase against retained evidence.
+    /// Every phrase receives a fresh deterministic source slot; old bindings
+    /// remain valid only while their exact evidence is retained in the session.
+    #[allow(
+        clippy::result_large_err,
+        reason = "report allocation failure and owned conflict evidence without boxing either error"
+    )]
+    pub fn prepare_source<'a, A, E>(
+        &'a mut self,
+        source: &str,
+        revision: u32,
+        work: &'a mut u32,
+        admit: impl FnOnce(&Checked<'_, V>, &mut u32) -> Result<A, E>,
+    ) -> Result<Prepared<'a, V, A>, Rejected<E>> {
+        if self.sources.is_none()
+            || self.active
+            || self.revision.is_some_and(|last| revision <= last)
+        {
+            return Err(Rejected::Check(Failure::InvalidHandle));
+        }
+        let (slot, registry) = {
+            let sources = self
+                .sources
+                .as_mut()
+                .expect("checked registered source state");
+            let phrase = sources.next_phrase;
+            let next = phrase
+                .checked_add(1)
+                .ok_or(Rejected::Check(Failure::Resource(Error::SchemeLimit)))?;
+            let cost = source
+                .len()
+                .saturating_add(sources.retained_bytes)
+                .saturating_add(64)
+                .max(1);
+            types::charge(work, cost).map_err(|error| Rejected::Check(Failure::Resource(error)))?;
+            let mut key = String::new();
+            key.try_reserve_exact(16)
+                .map_err(|_| Rejected::Check(Failure::Resource(Error::Allocation)))?;
+            key.push_str("shell/");
+            let mut digits = [b'0'; 10];
+            let mut number = phrase;
+            for slot in digits.iter_mut().rev() {
+                *slot = b'0' + (number % 10) as u8;
+                number /= 10;
+            }
+            key.push_str(std::str::from_utf8(&digits).expect("ASCII digits"));
+            let source_record = NonModuleSource::new(
+                NonModuleKind::Entry,
+                key.clone(),
+                source.as_bytes().to_vec(),
+            )
+            .map_err(|error| Rejected::Check(registry_error(error)))?;
+            let mut candidate = Vec::new();
+            candidate
+                .try_reserve_exact(sources.non_modules.len() + 1)
+                .map_err(|_| Rejected::Check(Failure::Resource(Error::Allocation)))?;
+            for retained in &sources.non_modules {
+                candidate.push(retained.clone());
+            }
+            candidate.push(source_record.clone());
+            let registry = build_session_registry(
+                &sources.snapshot,
+                &sources.dependencies,
+                &candidate,
+                sources.limits,
+            )
+            .map_err(Rejected::Check)?;
+            let slot = registry
+                .iter()
+                .find_map(|(id, registered)| match registered {
+                    RegisteredSource::NonModule(non_module)
+                        if non_module.kind() == NonModuleKind::Entry && non_module.key() == key =>
+                    {
+                        Some(id.get())
+                    }
+                    _ => None,
+                })
+                .ok_or(Rejected::Check(Failure::InvalidHandle))?;
+            let metadata = key.len().saturating_add(source.len());
+            let retained_bytes = sources
+                .retained_bytes
+                .checked_add(metadata)
+                .ok_or(Rejected::Check(Failure::Resource(Error::SchemeLimit)))?;
+            sources
+                .non_modules
+                .try_reserve(1)
+                .map_err(|_| Rejected::Check(Failure::Resource(Error::Allocation)))?;
+            sources.non_modules.push(source_record);
+            sources.retained_bytes = retained_bytes;
+            sources.next_phrase = next;
+            (slot, registry)
+        };
+        self.registry = Some(registry);
+        self.revision = Some(revision);
+        let parsed = crate::parse_phrase(source).map_err(|diagnostic| {
+            Rejected::Check(Failure::Parse {
+                revision: slot,
+                diagnostic,
+            })
+        })?;
+        let mut tx = self.graph.begin_with_planning(work, self.planning)?;
+        let mut span = 0..0;
+        let tables = check::phrase_at(
+            &mut tx,
+            &parsed,
+            slot,
+            revision,
+            &mut span,
+            self.directory.history(),
+        )
+        .map_err(|problem| Rejected::Check(problem.at(Origin { source: slot, span })))?;
+        let registry = self.registry.as_ref();
+        let directory = &mut self.directory;
+        let mut pending = None;
+        let tx = tx.prepare(|graph, work| {
+            let (judgment, effect) = match parsed.root() {
+                Phrase::Expression(expr) => {
+                    let fact = tables.facts[expr.index()].ok_or(Error::InvalidHandle)?;
+                    (fact.judgment, fact.effect)
+                }
+                Phrase::Definition(def) => {
+                    let binding = tables.definition().ok_or(Error::InvalidHandle)?;
+                    if let Some(name) = &def.binder.value {
+                        let (_, origin, _) = graph.initializer(binding.id)?;
+                        if origin.source != slot {
+                            return Err(Rejected::Check(Failure::InvalidHandle));
+                        }
+                        let origin = origin.clone();
+                        let registry = registry.ok_or(Error::InvalidHandle)?;
+                        let evidence =
+                            resolve_origin(registry, &origin).ok_or(Error::InvalidHandle)?;
+                        let evidence = copy_source_origin(&evidence)?;
+                        pending = Some(directory.reserve(
+                            work,
+                            name,
+                            binding,
+                            &tables,
+                            Some((origin, evidence)),
+                        )?);
+                    }
+                    let judgment = graph.initializer(binding.id)?.0;
+                    let effect = match binding.kind {
+                        BindingKind::Value => {
+                            tables.facts[def.body.index()]
+                                .ok_or(Error::InvalidHandle)?
+                                .effect
+                        }
+                        _ => judgment.evaluation.into(),
+                    };
+                    (judgment, effect)
+                }
+            };
+            let view = Checked {
+                parsed: &parsed,
+                revision,
+                graph,
+                judgment,
+                effect,
+                target: pending.as_ref().map(|b| b.entry.id),
+                tables: &tables,
+                directory,
+                registry,
+                source_key: slot,
+            };
+            admit(&view, work).map_err(Rejected::Admission)
+        })?;
+        self.active = true;
+        Ok(Prepared {
+            tx,
+            evaluation: Evaluation {
+                directory: &mut self.directory,
+                pending,
+                _active: Active(&mut self.active),
+            },
+        })
+    }
+
     /// Supply the parsed owner and a fresh increasing revision, even on retry.
     /// Admission must reserve its own resources and return owned output or error.
     /// The remaining work allowance is shared across checking and admission.
@@ -349,7 +765,10 @@ impl<V> Session<V> {
         work: &'a mut u32,
         admit: impl FnOnce(&Checked<'_, V>, &mut u32) -> Result<A, E>,
     ) -> Result<Prepared<'a, V, A>, Rejected<E>> {
-        if self.active || self.revision.is_some_and(|last| revision <= last) {
+        if self.sources.is_some()
+            || self.active
+            || self.revision.is_some_and(|last| revision <= last)
+        {
             return Err(Rejected::Check(Failure::InvalidHandle));
         }
         self.revision = Some(revision);
@@ -378,7 +797,7 @@ impl<V> Session<V> {
                 Phrase::Definition(def) => {
                     let binding = tables.definition().ok_or(Error::InvalidHandle)?;
                     if let Some(name) = &def.binder.value {
-                        pending = Some(self.directory.reserve(work, name, binding, &tables)?);
+                        pending = Some(self.directory.reserve(work, name, binding, &tables, None)?);
                     }
                     let judgment = graph.initializer(binding.id)?.0;
                     let effect = match binding.kind {
@@ -401,6 +820,8 @@ impl<V> Session<V> {
                 target: pending.as_ref().map(|b| b.entry.id),
                 tables: &tables,
                 directory: &self.directory,
+                registry: None,
+                source_key: revision,
             };
             admit(&view, work).map_err(Rejected::Admission)
         })?;

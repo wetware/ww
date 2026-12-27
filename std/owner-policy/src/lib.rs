@@ -76,6 +76,7 @@ impl auth_policy::Server for Policy {
 struct OwnerSession {
     runtime: Option<sys::runtime::Client>,
     peer_id: Vec<u8>,
+    command_path: Vec<Vec<u8>>,
     stat: sys::stat::Client,
     stream_listener: Option<sys::stream_listener::Client>,
     stream_dialer: Option<sys::stream_dialer::Client>,
@@ -103,6 +104,7 @@ impl Policy {
         let base = OwnerSession {
             runtime: None,
             peer_id: host.to_bytes(),
+            command_path: system::command_path(grant)?,
             stat: grant.get_stat()?,
             stream_listener: stream
                 .has_listener()
@@ -144,6 +146,7 @@ impl membrane::Server for OwnerSession {
     ) -> capnp::Result<()> {
         let mut grant = results.get();
         grant.set_peer_id(&self.peer_id);
+        system::set_command_path(grant.reborrow(), &self.command_path)?;
         grant.set_stat(self.stat.clone());
         if cfg!(feature = "glia-source") {
             return Ok(());

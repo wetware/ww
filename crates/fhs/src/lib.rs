@@ -4,6 +4,7 @@
 use anyhow::{ensure, Result};
 
 pub const KERNEL_PATH: &str = "boot/kernel.wasm";
+pub const AUTH_PATH: &str = "boot/auth.wasm";
 pub const STATUS_PATH: &str = "bin/status.wasm";
 pub const MAX_FILES: usize = 128;
 pub const MAX_FILE_SIZE: u64 = 256 << 20;

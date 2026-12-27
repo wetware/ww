@@ -22,10 +22,10 @@ def main():
         probe = root / 'target/authority-probe/wasm32-wasip3/release/authority_probe.wasm'
         env = dict(os.environ, **kubo, WW_COMMAND_PROBE=str(probe), WW_COMMAND_FIXTURE=str(fixture),
                    WW_PACKAGED_FHS=str((root / "target/fhs").resolve()))
-        # Both tests compile Wasm from a cold cache. Run them sequentially so
-        # that the stream fixture does not compete with the Host startup deadline.
+        # Run all CLI admission tests, including the booted Host case, sequentially
+        # so the stream fixture does not compete with the Host startup deadline.
         subprocess.run(['cargo', 'test', '--locked', '--test', 'cli_run', '--',
-                        '--ignored', '--test-threads=1'],
+                        '--include-ignored', '--test-threads=1'],
                        cwd=root, env=env, check=True)
 
 

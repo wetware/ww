@@ -1,6 +1,8 @@
-//! The authenticated Terminal path for classified local files.
-use super::{CommandIo, Execution, RunArgs};
-use crate::auth_cmd::{interruptible, Interrupt, LocalHost, UserSession};
+//! Local Glia source compilation through the authenticated user Terminal.
+//! Saved components use the ordinary explicit operand path.
+use super::execution::{CommandIo, Execution};
+use super::RunArgs;
+use crate::auth_cmd::{interruptible, Interrupt, UserSession};
 use anyhow::{ensure, Context, Result};
 use futures::{future::FusedFuture, FutureExt};
 use std::path::{Path, PathBuf};
@@ -68,13 +70,12 @@ impl LocalOperand {
 
 #[cfg(unix)]
 impl RunArgs {
-    /// Internal entry point for a local file. The compiler hook must finish
-    /// its own cleanup and return only the accepted component. An inherited
-    /// descriptor bypasses login entirely and cannot supply compiler grants.
+    /// Internal entry point for local Glia source. The compiler hook must
+    /// finish its own cleanup and return only the accepted component. The same
+    /// authenticated user Terminal session authorizes execution of those bytes.
     pub(super) fn execute_local(
         self,
         local: LocalOperand,
-        host: LocalHost,
         compile_local: impl AsyncFnOnce(
             membrane::graft_results::Reader<'_>,
             &Path,
@@ -83,28 +84,29 @@ impl RunArgs {
     ) -> Result<ExitCode> {
         use std::io::IsTerminal;
 
-        let socket = super::inherited_socket()?;
-        let inherited = if let Some(socket) = socket {
-            ensure!(
-                matches!(local, LocalOperand::Component(_)),
-                "inherited execution does not authorize compilation"
-            );
-            Some((socket, super::transport::Host::configured()?.peer))
-        } else {
-            None
-        };
-        self.execute_with(inherited, async move |command| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let result = runtime.block_on(tokio::task::LocalSet::new().run_until(async move {
+            let host = self.host;
             host.with_session(tokio::signal::ctrl_c(), async move |session| {
+                let mut stdin = tokio::io::stdin();
+                let mut stdout = tokio::io::stdout();
+                let mut stderr = tokio::io::stderr();
                 let io = CommandIo {
-                    stdin: &mut tokio::io::stdin(),
-                    stdout: &mut tokio::io::stdout(),
-                    stderr: &mut tokio::io::stderr(),
+                    stdin: &mut stdin,
+                    stdout: &mut stdout,
+                    stderr: &mut stderr,
                     terminal: std::io::stdout().is_terminal(),
                 };
-                local.run(session, command, io, compile_local).await
+                local.run(session, self, io, compile_local).await
             })
             .await
-        })
+        }));
+        // A command may finish without consuming terminal stdin. Tokio implements
+        // stdin with a blocking read that can outlive its cancelled Future.
+        runtime.shutdown_background();
+        result
     }
 }
 
@@ -147,25 +149,5 @@ mod tests {
         ] {
             assert!(LocalOperand::classify(source).is_err(), "{source}");
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn losing_an_inherited_grant_never_opens_a_user_session() {
-        let (socket, other) = std::os::unix::net::UnixStream::pair().unwrap();
-        socket.set_nonblocking(true).unwrap();
-        drop(other);
-        let command = RunArgs {
-            argv: vec!["hello.wasm".into()],
-        };
-        let pin = libp2p::identity::Keypair::generate_ed25519()
-            .public()
-            .to_peer_id();
-        let error = command
-            .execute_with(Some((socket, pin)), async |_| {
-                panic!("inherited grant loss attempted ordinary login")
-            })
-            .unwrap_err();
-        assert!(error.to_string().contains("grant refused"), "{error:#}");
     }
 }

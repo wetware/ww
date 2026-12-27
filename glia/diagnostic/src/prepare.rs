@@ -312,6 +312,10 @@ fn prepare_observation(
             prepared.code = "check.invalid_handle";
             prepared.message = "invalid checker handle".into();
         }
+        Detail::InconsistentAnalysis => {
+            prepared.code = "check.inconsistent_analysis";
+            prepared.message = "checked provenance does not match its source evidence".into();
+        }
         Detail::Ir(failure) => prepare_ir(&mut prepared, failure),
         Detail::Specialization(failure) => prepare_specialization(&mut prepared, failure),
         Detail::Emission(failure) => prepare_emission(&mut prepared, failure),
@@ -704,6 +708,13 @@ fn apply_brief(prepared: &mut Prepared, detail: &Detail<'_>) {
         Detail::Conflict(effect) => conflict_brief(effect),
         Detail::Resource(error) => resource_brief(error),
         Detail::InvalidHandle => internal_failure_brief(),
+        Detail::InconsistentAnalysis => (
+            "the checked analysis no longer matches its retained source evidence".into(),
+            Some(
+                "Retry with a fresh analysis over the same retained source table; this is a compiler failure."
+                    .into(),
+            ),
+        ),
         Detail::Ir(failure) => ir_brief(failure),
         Detail::Specialization(failure) => specialization_brief(failure),
         Detail::Emission(failure) => emission_brief(failure),
@@ -1001,6 +1012,11 @@ fn apply_guidance(prepared: &mut Prepared, detail: &Detail<'_>) {
         Detail::InvalidHandle => (
             "The checker received an invalid internal handle.".into(),
             "Retry with a fresh analysis session; this is a compiler failure.".into(),
+        ),
+        Detail::InconsistentAnalysis => (
+            "The checked analysis does not match its retained source evidence.".into(),
+            "Retry with a fresh analysis over the same retained source table; this is a compiler failure."
+                .into(),
         ),
         Detail::Ir(failure) => ir_guidance(failure),
         Detail::Specialization(failure) => specialization_guidance(failure),

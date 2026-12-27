@@ -119,6 +119,7 @@ impl Kubo {
         command
     }
 
+    #[allow(dead_code)]
     pub fn bytes(&self, args: &[&str]) -> Vec<u8> {
         let output = self.command_api().args(args).output().unwrap();
         success(&output);

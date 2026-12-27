@@ -17,7 +17,7 @@ use rand::Rng;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
-use crate::cell::image::{CompositionError, FrozenMount};
+use crate::cell::image::{CompositionError, FrozenLayer};
 use crate::cell::vfs::CidTree;
 use crate::image::{bounded, OperationTimeout, PermanentPreparationError, OPERATION_TIMEOUT};
 use crate::ipfs::cid_identity::decode_cid;
@@ -156,10 +156,10 @@ enum Prewarm<'a> {
 #[allow(clippy::too_many_arguments)]
 async fn prepare_root(
     head: Option<Head>,
-    installed_baseline: Option<&FrozenMount>,
+    installed_baseline: Option<&FrozenLayer>,
     runtime_engine: &RuntimeEngine,
     compilation: &kernel::Compilation,
-    frozen_mounts: &[FrozenMount],
+    frozen_mounts: &[FrozenLayer],
     ipfs_client: &crate::ipfs::HttpClient,
     prewarm: Prewarm<'_>,
     pins: &mut PinSet,
@@ -168,19 +168,13 @@ async fn prepare_root(
     if *cancel.borrow() {
         anyhow::bail!("deployment preparation cancelled");
     }
-    if let Some(head) = &head {
-        let cid = head.cid;
-        if !pins.contains(&cid) {
-            bounded("head pin", ipfs_client.pin_add(&cid.to_string()))
-                .await
-                .context("pinning deployment head")?;
-            pins.insert(cid);
-        }
-    }
-    if *cancel.borrow() {
-        anyhow::bail!("deployment preparation cancelled");
-    }
+    let selected =
+        crate::image::selected_root(head.as_ref().map(|head| head.cid), installed_baseline)?;
     let boot_client = crate::ipfs::BootClient::one_attempt(ipfs_client.clone(), OPERATION_TIMEOUT);
+    if head.is_some() && !pins.contains(&selected) {
+        crate::image::retain_head_image(selected, &boot_client, cancel).await?;
+        pins.insert(selected);
+    }
     let effective = crate::image::compose_root(
         head.as_ref().map(|head| head.cid),
         installed_baseline,
@@ -239,10 +233,10 @@ struct PreparationOutput {
 #[allow(clippy::too_many_arguments)]
 async fn prepare_root_owned(
     head: Head,
-    installed_baseline: Option<FrozenMount>,
+    installed_baseline: Option<FrozenLayer>,
     runtime_engine: RuntimeEngine,
     compilation: kernel::Compilation,
-    frozen_mounts: Vec<FrozenMount>,
+    frozen_mounts: Vec<FrozenLayer>,
     ipfs_client: crate::ipfs::HttpClient,
     cid_tree: Arc<CidTree>,
     mut pins: PinSet,
@@ -356,15 +350,15 @@ async fn next_source_update(source_rx: &mut mpsc::Receiver<SourceMessage>) -> Re
 
 /// Inputs used to establish deployment epoch zero.
 pub struct Config {
-    /// Frozen installed FHS root, below Stem, namespaces, and CLI operations.
-    pub installed_baseline: Option<FrozenMount>,
+    /// Frozen installed or explicit image root, exclusive with a Stem source.
+    pub installed_baseline: Option<FrozenLayer>,
     /// The same engine used by the ExecutorPool and every generation.
     pub runtime_engine: RuntimeEngine,
     pub source: Option<Box<dyn Source>>,
     /// Latest observed Atom `HeadUpdated` CID bytes. These values are advisory only.
     pub candidates: Option<watch::Receiver<Option<Vec<u8>>>>,
     /// Ordered, inspected sources retained before deployment preparation.
-    pub frozen_mounts: Vec<FrozenMount>,
+    pub frozen_mounts: Vec<FrozenLayer>,
     /// Acknowledged source pins, including immutable subpath parent roots.
     /// These are shared native pins, not independent reference-counted claims.
     pub retained_source_roots: Vec<Cid>,
@@ -579,12 +573,12 @@ impl Target {
 pub struct Deployment {
     compilation: kernel::Compilation,
     runtime_engine: RuntimeEngine,
-    installed_baseline: Option<FrozenMount>,
+    installed_baseline: Option<FrozenLayer>,
     active_kernel: kernel::PreparedKernel,
     epoch_tx: watch::Sender<Epoch>,
     epoch_rx: watch::Receiver<Epoch>,
     epoch_seq: u64,
-    frozen_mounts: Vec<FrozenMount>,
+    frozen_mounts: Vec<FrozenLayer>,
     frozen_pins: PinSet,
     active_pins: PinSet,
     retained_pins: Vec<PinSet>,
@@ -604,6 +598,15 @@ impl Deployment {
         epoch_tx: watch::Sender<Epoch>,
         epoch_rx: watch::Receiver<Epoch>,
     ) -> Result<Self> {
+        if config.source.is_some() == config.installed_baseline.is_some() {
+            return Err(PermanentPreparationError(
+                "deployment requires exactly one image root".to_owned(),
+            )
+            .into());
+        }
+        if let Some(root) = &config.installed_baseline {
+            cell::image::validate_image_root_cid(root.cid())?;
+        }
         let frozen_mounts = config.frozen_mounts;
         let mut frozen_pins = PinSet::default();
         for cid in config.retained_source_roots {
@@ -612,19 +615,15 @@ impl Deployment {
         // Resolution has already acknowledged retention. Repeating pin/add
         // would not create another owner and must not authorize later unpinning.
         for mount in config.installed_baseline.iter().chain(frozen_mounts.iter()) {
-            if !frozen_pins.contains(&mount.source().cid()) {
+            if !frozen_pins.contains(&mount.cid()) {
                 return Err(PermanentPreparationError(format!(
                     "frozen mount source {} has no acknowledged retention",
-                    mount.source().cid()
+                    mount.cid()
                 ))
                 .into());
             }
         }
-        if frozen_mounts.len()
-            + usize::from(config.source.is_some())
-            + usize::from(config.installed_baseline.is_some())
-            > 128
-        {
+        if frozen_mounts.len() + 1 > cell::mount::MAX_MOUNT_OPERATIONS {
             return Err(CompositionError::ResourceLimit(
                 "deployment source operation limit exceeded",
             )
@@ -1691,14 +1690,14 @@ impl Drop for Deployment {
 }
 
 struct BootstrapState {
-    installed_baseline: Option<FrozenMount>,
+    installed_baseline: Option<FrozenLayer>,
     runtime_engine: RuntimeEngine,
     compilation: kernel::Compilation,
     epoch_tx: watch::Sender<Epoch>,
     epoch_rx: watch::Receiver<Epoch>,
     epoch_seq: u64,
     target: Target,
-    frozen_mounts: Vec<FrozenMount>,
+    frozen_mounts: Vec<FrozenLayer>,
     frozen_pins: PinSet,
     retained_pins: Vec<PinSet>,
     ipfs_client: crate::ipfs::HttpClient,
@@ -2055,7 +2054,7 @@ mod tests {
     ];
     const ROOT: &str = kernel::test_support::ROOT;
 
-    async fn frozen_root(cid: &str) -> FrozenMount {
+    async fn frozen_root(cid: &str) -> FrozenLayer {
         let (client, _, _requests, shutdown, server) = recording_kubo().await;
         let client = crate::ipfs::BootClient::one_attempt(client, OPERATION_TIMEOUT);
         let (_cancel, mut cancel) = watch::channel(false);
@@ -2064,7 +2063,9 @@ mod tests {
             .unwrap();
         shutdown.send(()).unwrap();
         server.await.unwrap();
-        FrozenMount::new(source, crate::cell::image::GuestTarget::root()).unwrap()
+        cell::image::FrozenMount::new(source, crate::cell::image::GuestTarget::root())
+            .unwrap()
+            .into()
     }
 
     fn test_filesystem_host() -> Arc<cache::HostResources> {
@@ -2220,19 +2221,21 @@ mod tests {
 
     #[tokio::test]
     async fn unretained_frozen_mount_fails_before_any_pin() {
-        let mount = frozen_root(ROOT).await;
+        let root = frozen_root(ROOT).await;
+        let root_cid = root.cid();
+        let overlay = frozen_root(DIRECTORY_BLOCKS[1].0).await;
         let (client, calls, _requests, shutdown, server) = recording_kubo().await;
         let staging = tempfile::tempdir().unwrap();
         let (epoch_tx, epoch_rx) = watch::channel(Epoch::zero());
         let observer = epoch_rx.clone();
         let result = Deployment::bootstrap(
             Config {
-                installed_baseline: None,
+                installed_baseline: Some(root),
                 runtime_engine: kernel::test_support::runtime(),
                 source: None,
                 candidates: None,
-                frozen_mounts: vec![mount],
-                retained_source_roots: Vec::new(),
+                frozen_mounts: vec![overlay],
+                retained_source_roots: vec![root_cid],
                 ipfs_client: client,
                 staging_dir: staging.path().to_owned(),
                 filesystem_host: test_filesystem_host(),
@@ -2447,9 +2450,10 @@ mod tests {
         assert_ne!(old_head, old_effective);
         assert_ne!(old_head, frozen);
         assert_ne!(old_effective, frozen);
+        let old_cid = old_head.parse::<Cid>().unwrap();
         let server = tokio::spawn(async move {
             let mut stalled = None;
-            for (index, (expected, expected_cid)) in [
+            for (expected, expected_cid) in [
                 ("/api/v0/pin/add", Some(old_head)),
                 ("/api/v0/block/get", Some(old_head)),
                 ("/api/v0/block/get", Some(KERNEL_BLOCKS[0].0)),
@@ -2469,10 +2473,7 @@ mod tests {
                 ("/api/v0/block/get", Some(KERNEL_BLOCKS[0].0)),
                 ("/api/v0/block/get", Some(KERNEL_BLOCKS[1].0)),
                 ("/api/v0/block/get", Some(KERNEL_BLOCKS[1].0)),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let request = read_request(&mut stream).await;
                 let path = request
@@ -2487,7 +2488,7 @@ mod tests {
                 if let Some(expected_cid) = expected_cid {
                     assert!(path.contains(expected_cid), "wrong CID for {path}");
                 }
-                if index == 5 {
+                if path.starts_with("/api/v0/block/get") && path.contains(old_effective) {
                     stalled = Some(stream);
                     request_tx.send(path).unwrap();
                     continue;
@@ -2497,9 +2498,7 @@ mod tests {
             }
             drop(stalled);
         });
-        let initial = Head {
-            cid: old_head.parse().unwrap(),
-        };
+        let initial = Head { cid: old_cid };
         let (epoch_tx, epoch_rx) = watch::channel(Epoch {
             seq: 0,
             head: initial.bytes(),
@@ -2546,7 +2545,10 @@ mod tests {
             .await
             .unwrap();
         let removed_head = next_request(&mut requests).await;
-        assert!(removed_head.contains(old_head), "{removed_head}");
+        assert!(
+            removed_head.contains(&old_cid.to_string()),
+            "{removed_head}"
+        );
         let removed_effective = next_request(&mut requests).await;
         assert!(
             removed_effective.contains(old_effective),
@@ -2962,11 +2964,11 @@ mod tests {
         let staging = tempfile::tempdir().unwrap();
         let deployment = Deployment::bootstrap(
             Config {
-                installed_baseline: None,
+                installed_baseline: Some(frozen_root(ROOT).await),
                 runtime_engine: kernel::test_support::runtime(),
                 source: None,
                 candidates: None,
-                frozen_mounts: vec![frozen_root(ROOT).await],
+                frozen_mounts: Vec::new(),
                 retained_source_roots: vec![ROOT.parse().unwrap()],
                 ipfs_client: crate::ipfs::HttpClient::new(format!("http://{address}")),
                 staging_dir: staging.path().to_owned(),
@@ -3590,6 +3592,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bin_directory_tracks_replacement_and_rollback_with_identical_kernel_bytes() {
+        let mut blocks = PreparationBlocks::default();
+        let kernel = blocks.block(0x55, KERNEL_BLOCKS[1].1.to_vec());
+        let boot = blocks.directory(&[("kernel.wasm", kernel)]);
+        let first = blocks.directory(&[]);
+        let tool = blocks.block(0x55, b"command".to_vec());
+        let second = blocks.directory(&[("tool.wasm", tool)]);
+        let a = blocks.directory(&[("bin", first), ("boot", boot)]).0;
+        let b = blocks.directory(&[("bin", second), ("boot", boot)]).0;
+        let absent = blocks.directory(&[("boot", boot)]).0;
+        let (client, stop, server) = blocks.clone().serve(a).await;
+        let staging = tempfile::tempdir().unwrap();
+        let (_source, rx) = mpsc::channel(1);
+        let (_candidate, candidates) = watch::channel(None);
+        let (mut deployment, tree, epoch) =
+            test_deployment(client, staging.path().to_owned(), rx, candidates);
+        let (_cancel, mut cancel) = watch::channel(false);
+        for (root, expected) in [
+            (a, Some(first.0)),
+            (b, Some(second.0)),
+            (absent, None),
+            (a, Some(first.0)),
+        ] {
+            let head = Head { cid: root };
+            deployment
+                .accept_update(Update::Head(head.clone()))
+                .unwrap();
+            let previous = deployment.active_kernel.bin_directory();
+            // The import fixture acknowledges only its designated root.
+            let (client, shutdown, task) = blocks.clone().serve(root).await;
+            let prepared = prepare_root(
+                Some(head.clone()),
+                None,
+                &deployment.runtime_engine,
+                &deployment.compilation,
+                &[],
+                &client,
+                Prewarm::Existing(&tree),
+                &mut PinSet::default(),
+                &mut cancel,
+            )
+            .await
+            .unwrap();
+            shutdown.send(()).unwrap();
+            task.await.unwrap();
+            assert_eq!(epoch.borrow().root, None);
+            assert_eq!(deployment.active_kernel.bin_directory(), previous);
+            assert_eq!(prepared.pins.cids, [root]);
+            assert!(deployment
+                .activate(
+                    deployment.epoch_seq,
+                    Some(&head),
+                    prepared,
+                    GenerationStopped(())
+                )
+                .is_ok());
+            assert_eq!(epoch.borrow().root, Some(root));
+            assert_eq!(deployment.active_kernel.effective_root(), root);
+            assert_eq!(deployment.active_kernel.bin_directory(), expected);
+        }
+        stop.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn standalone_and_boot_agree_on_dag_faults_and_p3_contracts() {
         use PreparationExpectation::*;
         let valid =
@@ -3877,6 +3944,8 @@ mod tests {
         let (client, _, _requests, shutdown, server) = recording_kubo().await;
         let boot_client = crate::ipfs::BootClient::one_attempt(client.clone(), OPERATION_TIMEOUT);
         let (_cancel, mut cancel) = watch::channel(false);
+        let (descriptor, _) =
+            cell::image::encode_whiteout_layer(None, &["/boot/kernel.wasm"]).unwrap();
         let source = crate::cell::image::inspect_source(
             KERNEL_BLOCKS[1].0.parse().unwrap(),
             &boot_client,
@@ -3885,8 +3954,12 @@ mod tests {
         .await
         .unwrap();
         let obstructed = vec![
-            FrozenMount::new(source.clone(), GuestTarget::new("/boot").unwrap()).unwrap(),
-            FrozenMount::new(source, GuestTarget::new("/boot/kernel.wasm").unwrap()).unwrap(),
+            cell::image::FrozenMount::new(source.clone(), GuestTarget::new("/boot").unwrap())
+                .unwrap()
+                .into(),
+            cell::image::FrozenMount::new(source, GuestTarget::new("/boot/kernel.wasm").unwrap())
+                .unwrap()
+                .into(),
         ];
         let staging = tempfile::tempdir().unwrap();
         let tree = Arc::new(CidTree::new(
@@ -3899,18 +3972,25 @@ mod tests {
         let runtime = kernel::test_support::runtime();
         let compilation = kernel::Compilation::default();
         for (head, baseline, mounts, expected) in [
-            (None, None, vec![], "empty"),
+            (None, None, vec![baseline.clone()], "missing root"),
+            (
+                Some(baseline.cid()),
+                Some(&baseline),
+                vec![],
+                "conflicting roots",
+            ),
             (
                 Some(KERNEL_BLOCKS[1].0.parse().unwrap()),
-                Some(&baseline),
+                None,
                 vec![],
                 "source",
             ),
+            (Some(descriptor), None, vec![], "source"),
             (None, Some(&baseline), obstructed, "obstruction"),
             (
                 None,
-                None,
-                vec![baseline.clone(); cell::mount::MAX_MOUNT_OPERATIONS + 1],
+                Some(&baseline),
+                vec![baseline.clone(); cell::mount::MAX_MOUNT_OPERATIONS],
                 "limit",
             ),
         ] {
@@ -3938,7 +4018,9 @@ mod tests {
                     "{expected}: {error:#}"
                 );
                 match expected {
-                    "empty" => assert!(error.downcast_ref::<PermanentPreparationError>().is_some()),
+                    "missing root" | "conflicting roots" => {
+                        assert!(error.downcast_ref::<PermanentPreparationError>().is_some())
+                    }
                     "obstruction" => assert!(matches!(
                         error.downcast_ref::<CompositionError>(),
                         Some(CompositionError::TargetObstruction { .. })
@@ -3952,6 +4034,42 @@ mod tests {
                 }
             }
         }
+        assert_eq!(*tree.root_cid(), OLD_ROOT.parse::<Cid>().unwrap());
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stem_rejects_descriptor_before_kubo_requests_or_root_activation() {
+        let (descriptor, _) =
+            cell::image::encode_whiteout_layer(Some(ROOT.parse().unwrap()), &["/boot"]).unwrap();
+        let (client, calls, _, shutdown, server) = recording_kubo().await;
+        let staging = tempfile::tempdir().unwrap();
+        let tree = Arc::new(CidTree::new(
+            OLD_ROOT.parse().unwrap(),
+            client.clone(),
+            staging.path().to_owned(),
+            test_filesystem_host(),
+            test_filesystem_scope(),
+        ));
+        let (_tx, mut cancel) = watch::channel(false);
+        let mut pins = PinSet::default();
+        let error = prepare_root(
+            Some(Head { cid: descriptor }),
+            None,
+            &kernel::test_support::runtime(),
+            &kernel::Compilation::default(),
+            &[],
+            &client,
+            Prewarm::Existing(&tree),
+            &mut pins,
+            &mut cancel,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(classify_failure(&error), FailureClass::Permanent);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(pins.is_empty());
         assert_eq!(*tree.root_cid(), OLD_ROOT.parse::<Cid>().unwrap());
         shutdown.send(()).unwrap();
         server.await.unwrap();
@@ -3996,8 +4114,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn installed_baseline_is_below_head_and_frozen_operations() {
-        let baseline = frozen_root(COMPOSED_DIRECTORY_BLOCKS[0].0).await;
+    async fn stem_preserves_exact_image_identity_without_overlays() {
+        let overlay = frozen_root(COMPOSED_DIRECTORY_BLOCKS[0].0).await;
         let head = Head {
             cid: COMPOSED_DIRECTORY_BLOCKS[1].0.parse().unwrap(),
         };
@@ -4014,12 +4132,12 @@ mod tests {
         let compilation = kernel::Compilation::default();
         let (_cancel, mut cancel) = watch::channel(false);
         for (mounts, expected) in [
-            (Vec::new(), COMPOSED_DIRECTORY_BLOCKS[2].0),
-            (vec![baseline.clone()], COMPOSED_DIRECTORY_BLOCKS[0].0),
+            (Vec::new(), COMPOSED_DIRECTORY_BLOCKS[1].0),
+            (vec![overlay.clone()], COMPOSED_DIRECTORY_BLOCKS[0].0),
         ] {
             let prepared = prepare_root(
                 Some(head.clone()),
-                Some(&baseline),
+                None,
                 &runtime,
                 &compilation,
                 &mounts,
@@ -4034,7 +4152,7 @@ mod tests {
                 crate::ipfs::BootClient::one_attempt(client.clone(), OPERATION_TIMEOUT);
             let standalone_root = crate::image::compose_root(
                 Some(head.cid),
-                Some(&baseline),
+                None,
                 &mounts,
                 &boot_client,
                 &mut cancel,
@@ -4076,8 +4194,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn head_inherits_missing_kernel_but_invalid_selected_kernel_never_falls_back() {
-        let baseline = frozen_root(ROOT).await;
+    async fn stem_with_missing_or_invalid_kernel_never_falls_back() {
         let (client, _, _requests, shutdown, server) = recording_kubo().await;
         let staging = tempfile::tempdir().unwrap();
         let tree = Arc::new(CidTree::new(
@@ -4090,11 +4207,11 @@ mod tests {
         let runtime = kernel::test_support::runtime();
         let compilation = kernel::Compilation::default();
         let (_cancel, mut cancel) = watch::channel(false);
-        let inherited = prepare_root(
+        let missing = prepare_root(
             Some(Head {
                 cid: kernel::test_support::EMPTY_ROOT.parse().unwrap(),
             }),
-            Some(&baseline),
+            None,
             &runtime,
             &compilation,
             &[],
@@ -4104,14 +4221,21 @@ mod tests {
             &mut cancel,
         )
         .await
-        .unwrap();
-        assert_eq!(inherited.effective, ROOT.parse::<Cid>().unwrap());
+        .unwrap_err();
+        assert_eq!(classify_failure(&missing), FailureClass::Permanent);
+        assert_eq!(
+            missing
+                .downcast_ref::<cell::image::KernelFileError>()
+                .unwrap()
+                .kind(),
+            cell::image::KernelFileFailure::MissingPath
+        );
         let mut pins = PinSet::default();
         let invalid = prepare_root(
             Some(Head {
                 cid: kernel::test_support::INVALID_ROOT.parse().unwrap(),
             }),
-            Some(&baseline),
+            None,
             &runtime,
             &compilation,
             &[],
@@ -4625,6 +4749,9 @@ mod tests {
         let server_calls = calls.clone();
         let (request_tx, mut requests) = mpsc::unbounded_channel();
         let (release_first_tx, release_first_rx) = oneshot::channel();
+        let first = Head {
+            cid: DIRECTORY_BLOCKS[1].0.parse().unwrap(),
+        };
         let server = tokio::spawn(async move {
             let mut release_first_rx = Some(release_first_rx);
             for index in 1..=PREPARATION_REQUESTS.len() + 3 {
@@ -4651,9 +4778,6 @@ mod tests {
         let (mut deployment, tree, epoch_observer) =
             test_deployment(client, staging.path().to_owned(), source_rx, candidate_rx);
         let (running, result_tx, terminate_rx) = test_running_generation();
-        let first = Head {
-            cid: DIRECTORY_BLOCKS[1].0.parse().unwrap(),
-        };
         let intermediate = Head {
             cid: DIRECTORY_BLOCKS[2].0.parse().unwrap(),
         };
@@ -5234,9 +5358,10 @@ mod tests {
         crate::ipns::RecordStore::follower(state.path(), name)
             .persist(&current)
             .unwrap();
+        let replacement: Cid = DIRECTORY_BLOCKS[1].0.parse().unwrap();
         let recovery = Record::new(
             &keypair,
-            format!("/ipfs/{root}"),
+            format!("/ipfs/{replacement}"),
             Utc::now() + chrono::Duration::hours(1),
             2,
             Duration::from_millis(1),
@@ -5324,7 +5449,9 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(deployment.current_epoch().root, Some(ROOT.parse().unwrap()));
+        assert_eq!(deployment.current_epoch().root, Some(replacement));
+        assert_eq!(deployment.current_epoch().head, replacement.to_bytes());
+        assert_eq!(*deployment.cid_tree.root_cid(), replacement);
         assert!(
             deployment.source_task.is_some(),
             "host follower must remain alive"

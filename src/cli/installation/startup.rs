@@ -88,7 +88,7 @@ pub(crate) async fn resolve(
             images,
             descriptor,
             signed,
-            captured: resolved.mounts[0].source().cid(),
+            captured: resolved.mounts[0].cid(),
         });
     Ok((resolved, provenance))
 }

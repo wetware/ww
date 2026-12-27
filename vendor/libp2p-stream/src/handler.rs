@@ -13,17 +13,14 @@ use libp2p_swarm::{
 };
 
 use crate::{
-    OpenStreamError,
-    queue::{RequestQueue, lock},
-    shared::{Inbound, Shared},
-    upgrade::Upgrade,
+    OpenStreamError, inbound::Inbound, queue::RequestQueue, shared::Shared, upgrade::Upgrade,
 };
 
 pub struct Handler {
     remote: PeerId,
     connection_id: swarm::ConnectionId,
     shared: Arc<Mutex<Shared>>,
-    inbound: Arc<Mutex<Inbound>>,
+    inbound: Arc<Inbound>,
 
     receiver: Arc<RequestQueue>,
     pending_upgrade: Option<(
@@ -37,7 +34,7 @@ impl Handler {
         remote: PeerId,
         connection_id: swarm::ConnectionId,
         shared: Arc<Mutex<Shared>>,
-        inbound: Arc<Mutex<Inbound>>,
+        inbound: Arc<Inbound>,
         receiver: Arc<RequestQueue>,
     ) -> Self {
         Self {
@@ -56,15 +53,18 @@ impl ConnectionHandler for Handler {
     type ToBehaviour = Infallible;
     type InboundProtocol = Upgrade;
     type OutboundProtocol = Upgrade;
-    type InboundOpenInfo = ();
+    type InboundOpenInfo = u64;
     type OutboundOpenInfo = ();
 
-    fn listen_protocol(&self) -> swarm::SubstreamProtocol<Self::InboundProtocol> {
+    fn listen_protocol(
+        &self,
+    ) -> swarm::SubstreamProtocol<Self::InboundProtocol, Self::InboundOpenInfo> {
+        let (supported_protocols, snapshot) = self.inbound.snapshot();
         swarm::SubstreamProtocol::new(
             Upgrade {
-                supported_protocols: lock(&self.inbound).supported_inbound_protocols(),
+                supported_protocols,
             },
-            (),
+            snapshot,
         )
     }
 
@@ -94,14 +94,19 @@ impl ConnectionHandler for Handler {
 
     fn on_connection_event(
         &mut self,
-        event: ConnectionEvent<Self::InboundProtocol, Self::OutboundProtocol>,
+        event: ConnectionEvent<
+            Self::InboundProtocol,
+            Self::OutboundProtocol,
+            Self::InboundOpenInfo,
+        >,
     ) {
         match event {
             ConnectionEvent::FullyNegotiatedInbound(FullyNegotiatedInbound {
                 protocol: (stream, protocol),
-                info: (),
+                info,
             }) => {
-                lock(&self.inbound).on_inbound_stream(self.remote, stream, protocol);
+                self.inbound
+                    .submit(info, protocol, self.connection_id, self.remote, stream);
             }
             ConnectionEvent::FullyNegotiatedOutbound(FullyNegotiatedOutbound {
                 protocol: (stream, actual_protocol),
@@ -156,6 +161,7 @@ pub(crate) struct NewStream {
 impl Drop for Handler {
     fn drop(&mut self) {
         Shared::lock(&self.shared).remove_handler(self.connection_id);
+        self.inbound.disconnect(self.connection_id);
         self.receiver.drain(None);
         // pending_upgrade belongs to the Swarm. Losing its response sender
         // supplies no completion evidence for a claimed request.

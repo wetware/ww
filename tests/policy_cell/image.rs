@@ -121,6 +121,36 @@ impl Image {
             (users.0.to_string(), config.len()),
             (setting.0.to_string(), mode.len()),
         ];
+        Self::serve(blocks, root, sizes).await
+    }
+
+    /// Keep both stock components identical while replacing only the command directory.
+    pub async fn owner(command: Option<&[u8]>) -> Result<(Self, Option<Cid>)> {
+        let mut blocks = Blocks::default();
+        let kernel = blocks.file(&std::fs::read("std/kernel/bin/main.wasm")?);
+        let wasm = std::fs::read("target/owner-policy.wasm")?;
+        let auth = blocks.file(&wasm);
+        let boot = blocks.node(&[("auth.wasm", auth), ("kernel.wasm", kernel)], &[8, 1]);
+        let bin = command.map(|bytes| {
+            let file = blocks.file(bytes);
+            blocks.node(&[("test.wasm", file)], &[8, 1])
+        });
+        let mut entries = vec![("boot", boot)];
+        if let Some(directory) = bin {
+            entries.insert(0, ("bin", directory));
+        }
+        let (root, _) = blocks.node(&entries, &[8, 1]);
+        Ok((
+            Self::serve(blocks, root, [(auth.0.to_string(), wasm.len())]).await?,
+            bin.map(|link| link.0),
+        ))
+    }
+
+    async fn serve<const N: usize>(
+        blocks: Blocks,
+        root: Cid,
+        sizes: [(String, usize); N],
+    ) -> Result<Self> {
         let blocks = std::sync::Arc::new(blocks.0);
         let routes = Router::new()
             .route(

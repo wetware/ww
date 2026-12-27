@@ -91,10 +91,16 @@ impl system_capnp::stream_listener::Server for StreamListenerImpl {
             let cancellation = CancellationToken::new();
             let _cancel_on_drop = cancellation.clone().drop_guard();
             let mut supervisors = futures::stream::FuturesUnordered::new();
-            let mut epoch_watch_open = true;
             loop {
                 tokio::select! {
-                    conn = incoming.next() => {
+                    biased;
+                    Ok(_) = epoch_rx.wait_for(|epoch| epoch.seq != issued_seq) => break,
+                    completed = supervisors.next(), if !supervisors.is_empty() => {
+                        if let Some(Err(error)) = completed {
+                            tracing::error!(event_code = EventCode::RpcFailed as u16, error = &error as &dyn std::error::Error, "accepted stream supervisor task failed");
+                        }
+                    }
+                    conn = tokio::task::coop::cooperative(incoming.next()) => {
                         let Some((peer_id, stream)) = conn else {
                             tracing::warn!(event_code = EventCode::RpcListenerStopped as u16, "Stream subprotocol accept loop ended unexpectedly");
                             break;
@@ -109,8 +115,7 @@ impl system_capnp::stream_listener::Server for StreamListenerImpl {
                         tracing::debug!("Incoming stream connection");
                         if let Err(error) = guard.check() {
                             tracing::debug!(%error, "rejecting stream connection from stale registration");
-                            drop(stream);
-                            continue;
+                            break;
                         }
                         let permit = match budget.try_acquire() {
                             Ok(permit) => permit,
@@ -156,25 +161,11 @@ impl system_capnp::stream_listener::Server for StreamListenerImpl {
                             }
                         }.instrument(handle_span.or_current())));
                     }
-                    completed = supervisors.next(), if !supervisors.is_empty() => {
-                        if let Some(Err(error)) = completed {
-                            tracing::error!(event_code = EventCode::RpcFailed as u16, error = &error as &dyn std::error::Error, "accepted stream supervisor task failed");
-                        }
-                    }
-                    changed = epoch_rx.changed(), if epoch_watch_open => {
-                        if epoch_rx.borrow().seq != issued_seq {
-                            tracing::trace!(
-                                "Epoch became stale, closing stream accept loop"
-                            );
-                            break;
-                        }
-                        if changed.is_err() {
-                            epoch_watch_open = false;
-                        }
-                    }
                 }
             }
 
+            // Release the protocol and all pending streams before joining active work.
+            drop(incoming);
             cancellation.cancel();
             while let Some(result) = supervisors.next().await {
                 if let Err(error) = result {
@@ -1488,11 +1479,10 @@ mod tests {
                 let observed_membranes = Rc::new(RefCell::new(Vec::new()));
                 let executor: system_capnp::executor::Client =
                     capnp_rpc::new_client(RecordingExecutor { observed_membranes });
-                let listener: system_capnp::stream_listener::Client =
-                    capnp_rpc::new_client(StreamListenerImpl::new(
-                        libp2p_stream::Behaviour::new().new_control(),
-                        test_guard(),
-                    ));
+                let behaviour = libp2p_stream::Behaviour::new();
+                let listener: system_capnp::stream_listener::Client = capnp_rpc::new_client(
+                    StreamListenerImpl::new(behaviour.new_control(), test_guard()),
+                );
                 let mut request = listener.listen_request();
                 request.get().set_executor(executor);
                 request.get().set_protocol("stateful-forwarding-test");

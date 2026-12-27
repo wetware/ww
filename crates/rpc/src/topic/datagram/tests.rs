@@ -22,7 +22,7 @@ const LIMITS: DatagramLimits = DatagramLimits {
     egress_bytes: 5,
 };
 
-async fn run(test: impl std::future::Future<Output = capnp::Result<()>>) {
+pub(super) async fn run(test: impl std::future::Future<Output = capnp::Result<()>>) {
     LocalSet::new()
         .run_until(tokio::time::timeout(Duration::from_secs(5), test))
         .await
@@ -30,7 +30,7 @@ async fn run(test: impl std::future::Future<Output = capnp::Result<()>>) {
         .unwrap();
 }
 
-fn owner() -> capnp::Result<DatagramTopic> {
+pub(super) fn owner() -> capnp::Result<DatagramTopic> {
     DatagramTopic::new("same", GROUP, EpochGuard::fixed(Epoch::zero()), LIMITS)
 }
 

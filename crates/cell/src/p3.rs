@@ -1106,7 +1106,7 @@ mod tests {
     async fn filesystem_state(
         transport: GrantedTransport,
         pinner: Arc<CountingPinner>,
-    ) -> Result<(HarnessState, FilesystemPaths)> {
+    ) -> Result<(HarnessState, FilesystemPaths, cache::FsCompletion)> {
         let tree_staging = TempDir::new()?;
         let scratch = TempDir::new()?;
         let (host_owner, host) = cache::HostFsOwner::start(
@@ -1115,7 +1115,7 @@ mod tests {
         )?;
         let filesystem_resources =
             cache::CellResources::new(Arc::clone(&host), cache::CellLimits::default());
-        let (filesystem_scope, filesystem_owner, filesystem_finalizer, _) =
+        let (filesystem_scope, filesystem_owner, filesystem_finalizer, filesystem_completion) =
             host.try_filesystem_scope()?;
         let file = |name, bytes: &[u8]| (name, test_blocks::cid(0x55, bytes), bytes.len() as u64);
         let dir = |name, links: &[(&str, Cid, u64)]| {
@@ -1196,6 +1196,7 @@ mod tests {
                 _scratch: scratch,
             },
             paths,
+            filesystem_completion,
         ))
     }
 
@@ -1207,7 +1208,7 @@ mod tests {
             contents: filesystem_contents(),
             fetches: AtomicUsize::new(0),
         });
-        let (state, paths) = filesystem_state(grant, Arc::clone(&pinner)).await?;
+        let (state, paths, completion) = filesystem_state(grant, Arc::clone(&pinner)).await?;
         assert_eq!(pinner.fetches.load(Ordering::Acquire), 0);
         let (mut store, instance) = instantiate(state).await?;
         let observed = store
@@ -1236,8 +1237,12 @@ mod tests {
         );
         drop(store);
         assert!(!paths.scratch.exists());
-        assert!(!paths.cache_staging.exists());
         assert!(!paths.tree_staging.exists());
+        // The filesystem reaper closes the isolated cache directory asynchronously.
+        tokio::time::timeout(TEST_TIMEOUT, completion.wait())
+            .await
+            .context("timed out waiting for fixture filesystem cleanup")??;
+        assert!(!paths.cache_staging.exists());
         Ok(())
     }
 

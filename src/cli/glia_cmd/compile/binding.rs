@@ -1,6 +1,6 @@
 //! Private composition of ordinary Executors. The dispatcher owns every
 //! backend reply and wait independently of the exported Process.
-use super::{Generation, Tools};
+use super::{Generation, Mode, Tools};
 use anyhow::{ensure, Context, Result};
 use cell::sched::MAX_COMPONENT_BYTES;
 use rpc::{CellInstanceId, CleanupObserver};
@@ -19,9 +19,8 @@ use stage::{Stage, Transfer};
 const DRIVER: usize = 0;
 const FRONTEND: usize = 1;
 const ASSEMBLER: usize = 2;
-const NAMES: [&str; 2] = ["glia.frontend", "glia.assembler"];
-// Admit one complete source pipeline per process. A lost lifecycle result
-// consumes its slot until an operator reconciles the backend offline.
+// Admit one complete pipeline per process. A lost lifecycle result consumes
+// its slots until an operator reconciles the backend offline.
 pub(super) static LAUNCHES: Semaphore = Semaphore::const_new(3);
 type Slot = SemaphorePermit<'static>;
 
@@ -61,11 +60,18 @@ impl Build {
         cancelled: watch::Receiver<bool>,
     ) -> Result<Rc<Self>> {
         let mut budget = pool
-            .try_acquire_many(3)
+            .try_acquire_many(tools.mode.roles() as u32)
             .context("launch capacity exhausted")?;
+        let driver = budget.split(1);
+        let frontend = if tools.mode == Mode::Source {
+            budget.split(1)
+        } else {
+            None
+        };
+        let assembler = budget.split(1);
         Ok(Rc::new(Self {
             tools,
-            unused: RefCell::new(std::array::from_fn(|_| budget.split(1))),
+            unused: RefCell::new([driver, frontend, assembler]),
             observers: RefCell::new(Vec::new()),
             stop: CancellationToken::new(),
             cancelled,
@@ -92,8 +98,11 @@ impl Build {
         membrane: membrane::Client,
     ) -> Result<(process::Client, CellInstanceId)> {
         let (tool, args): (_, &[&str]) = match role {
-            DRIVER => (&self.tools.driver, &["command-driver", "source"]),
-            FRONTEND => (&self.tools.frontend, &["frontend"]),
+            DRIVER => (&self.tools.driver, self.tools.mode.driver_args()),
+            FRONTEND => match (self.tools.mode, &self.tools.frontend) {
+                (Mode::Source, Some(frontend)) => (frontend, &["frontend"]),
+                _ => anyhow::bail!("unknown stage"),
+            },
             ASSEMBLER => (&self.tools.assembler, &["assembler"]),
             _ => anyhow::bail!("unknown stage"),
         };
@@ -108,10 +117,9 @@ impl Build {
         {
             let _live = self.generation().live()?;
             ensure!(self.active(), "launch cancelled");
-            ensure!(
-                role != ASSEMBLER || self.transfers[0].complete(),
-                "frontend incomplete"
-            );
+            if self.tools.mode == Mode::Source && role == ASSEMBLER {
+                ensure!(self.transfers[0].complete(), "frontend incomplete");
+            }
             let slot = self.unused.borrow_mut()[role]
                 .take()
                 .context("launch unavailable")?;
@@ -205,20 +213,35 @@ impl membrane::Server for Empty {
     }
 }
 
-struct Roles([executor::Client; 2]);
+enum Roles {
+    Source([executor::Client; 2]),
+    Wat(executor::Client),
+}
 impl membrane::Server for Roles {
     async fn graft(
         self: Rc<Self>,
         _: membrane::GraftParams,
         mut results: membrane::GraftResults,
     ) -> capnp::Result<()> {
-        results.get().set_peer_id(b"glia");
-        let mut extras = results.get().init_extras(2);
-        for (i, name) in NAMES.iter().enumerate() {
-            let mut item = extras.reborrow().get(i as u32);
-            item.set_name(*name);
-            item.init_cap()
-                .set_as_capability(self.0[i].client.clone().hook);
+        let mut out = results.get();
+        out.set_peer_id(b"glia");
+        match self.as_ref() {
+            Roles::Source(clients) => {
+                let mut extras = out.init_extras(2);
+                for (i, name) in ["glia.frontend", "glia.assembler"].into_iter().enumerate() {
+                    let mut item = extras.reborrow().get(i as u32);
+                    item.set_name(name);
+                    item.init_cap()
+                        .set_as_capability(clients[i].client.clone().hook);
+                }
+            }
+            Roles::Wat(assembler) => {
+                let mut extras = out.init_extras(1);
+                let mut item = extras.reborrow().get(0);
+                item.set_name("glia.assembler");
+                item.init_cap()
+                    .set_as_capability(assembler.client.clone().hook);
+            }
         }
         Ok(())
     }
@@ -247,14 +270,15 @@ impl executor::Server for Bound {
         mut r: executor::SpawnResults,
     ) -> capnp::Result<()> {
         let args = p.get()?;
+        let expected = self.0.mode.driver_args();
         // Never graft caller authority or accept a caller-selected program.
         if args.has_membrane()
             || !args.get_env()?.is_empty()
             || !args.get_pipe_stderr()
             || args.has_fuel_policy()
             || args.get_args()?.len() != 2
-            || args.get_args()?.get(0)?.to_str()? != "command-driver"
-            || args.get_args()?.get(1)?.to_str()? != "source"
+            || args.get_args()?.get(0)?.to_str()? != expected[0]
+            || args.get_args()?.get(1)?.to_str()? != expected[1]
         {
             return Err(denied());
         }
@@ -263,9 +287,12 @@ impl executor::Server for Bound {
             .map_err(|_| capnp::Error::overloaded("launch capacity exhausted".into()))?;
         let scope = Scope(build.clone());
         self.0.verify().await.map_err(|_| denied())?;
-        let roles = Roles(
-            [FRONTEND, ASSEMBLER].map(|role| capnp_rpc::new_client(Stage(build.clone(), role))),
-        );
+        let roles = match self.0.mode {
+            Mode::Source => Roles::Source(
+                [FRONTEND, ASSEMBLER].map(|role| capnp_rpc::new_client(Stage(build.clone(), role))),
+            ),
+            Mode::Wat => Roles::Wat(capnp_rpc::new_client(Stage(build.clone(), ASSEMBLER))),
+        };
         let (driver, id) = build
             .dispatch(DRIVER, capnp_rpc::new_client(roles))
             .await

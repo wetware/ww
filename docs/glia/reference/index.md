@@ -16,7 +16,7 @@ Look up a name, check what a call can do, or find out why a program was rejected
 
 ## Standard library
 
-- [API reference](/docs/reference/api/) · Look up byte conversions and I/O or explore the proposed list and map operations.
+- [API reference](/docs/reference/api/) · Find functions by task and check their effects, imports and required capabilities.
 
 | Name | Use |
 | --- | --- |
@@ -28,14 +28,22 @@ Look up a name, check what a call can do, or find out why a program was rejected
 
 These five names make up the [first-command API](/docs/reference/api/). The profile supplies them before it checks your code. This initial set of names is called the **prelude**.
 
-## Collections preview
+## Collections and streams
 
-[Lists](/docs/reference/api/#list) preserve playback order. [Maps](/docs/reference/api/#map) keep an inventory of available blocks. These proposed APIs are outside the first-command profile.
+[Lists](/docs/reference/api/#list) preserve playback order. [Maps](/docs/reference/api/#map) keep an inventory of available blocks. See [streams and text](/docs/reference/api/#streams-and-text) for the corresponding operations on incremental input. The R3 library extends the five-entry command profile. Example spellings for the wider inventory remain provisional.
+
+[Shared collections](/docs/reference/api/#shared-collections) let cells work from the same immutable version. See how [a shared map and a shared vector](/docs/explanation/sharing/) describe one recording.
 
 ## What works where
 
-**Browser.** Select **Run** to evaluate one example at a time using Glia’s syntax parser and a separate teaching evaluator. Every run starts fresh. The evaluator supplies byte streams and reports errors as it encounters them. It does no static type or effect checking.
+| Environment | What a successful example establishes |
+| --- | --- |
+| [Homepage](/#shell) and [guided playground](/play/) | The scripted example followed its demonstration path. |
+| Editable notebook | The bundled parser accepted the source and the teaching evaluator produced the displayed outcome for this input. |
+| Source checked | The unchanged file passed static analysis at the revision identified under [Diagnostics](/docs/reference/diagnostics/#checked-subset). |
+| Installed shell | The submission was accepted in that session, with its profile, existing bindings and grants. |
+| Installed command | The selected toolchain built the program and the Host allowed this execution with these inputs. |
 
-**Source checker.** The [checked subset](/docs/reference/diagnostics/#checked-subset) covers a smaller set of programs. It can infer types and effects without running the program. **Source checked** applies to the original example at that revision. Edits run only in the teaching evaluator. **Phrase** marks interactive input. **Contract example** shows behavior specified for the first command beyond the current checker’s subset.
+Each notebook Run starts fresh. A **Phrase** is an expression or definition you can explore on its own. A **Contract example** demonstrates intended behavior. Editing a source-checked example clears its check label. The notebook does no static type or effect checking.
 
-**First command.** The examples describe the [language contract](https://github.com/wetware/ww/blob/33d1a53b1ecb802beb169889649909d212e764df/doc/glia/README.md). Compiler and shell pages mark planned installed behavior. A working browser example alone says nothing about installed support.
+**Reading R3 examples.** The installed workflows describe the R3 release contract. The first-command profile has a smaller grammar and a fixed five-entry prelude. Extended syntax follows the [language design](https://github.com/wetware/ww/blob/42e467f78d06cb6e6bc2bc6e24229bbd633fd81b/doc/glia/language-design.md). Library sketches show how those pieces fit together while names are under review. A browser result alone doesn’t qualify an installed example.
