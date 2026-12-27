@@ -2376,7 +2376,7 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
                     return Err(self.unsupported(&span));
                 }
                 let default = self.compile_expr(args[0], env, subst)?;
-                let callable = self.compile_callback_argument(args[1], env, subst, &span)?;
+                let callable = self.compile_callback_argument(args[1], env, subst, &span, false)?;
                 if callable.params.len() != 1 {
                     return Err(self.unsupported(&span));
                 }
@@ -2465,6 +2465,7 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
         env: &Env,
         subst: &Subst,
         span: &Span,
+        require_closed: bool,
     ) -> GcResult<CallableInfo<'a>> {
         loop {
             while let Expression::Group(child) = expr.kind() {
@@ -2477,6 +2478,24 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
                     expr = tail;
                 }
                 _ => break,
+            }
+        }
+        if require_closed {
+            if let Expression::Name(_) = expr.kind() {
+                let reference = self
+                    .analysis
+                    .fact(expr)
+                    .and_then(|fact| fact.reference)
+                    .ok_or_else(|| self.unsupported(span))?;
+                let instance = self
+                    .analysis
+                    .graph()
+                    .instance(reference)
+                    .map_err(|e| self.graph_error(e, span))?;
+                let binding = instance.binding;
+                if !self.analysis.definitions().any(|(_, b)| b.id == binding) {
+                    return Err(self.unsupported(span));
+                }
             }
         }
         self.callable_from_expr(expr).map_err(|error| match error {
@@ -2563,7 +2582,7 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
                 self.callback_from_schema(&callback)?
             }
             CallbackTarget::Unsupported { .. } => {
-                self.compile_callback_argument(arg_exprs[0], env, subst, &callback.span)?
+                self.compile_callback_argument(arg_exprs[0], env, subst, &callback.span, true)?
             }
         };
         match kind {
@@ -3197,6 +3216,13 @@ let main () =
         let computed = "let main () = let _ = (1, 2) in let f = if true then (func x -> x + 1) else (func x -> x + 2) in let _ = List::map f [1] in ()";
         let origin = unsupported(computed, "list");
         assert_eq!(&computed[origin.span], "List::map f [1]");
+
+        let local_capture = "let main () = let _ = (1, 2) in let k = 1 in let f x = x + k in let _ = List::map (let _ = perform IO::write_string \"b\" in f) [1] in ()";
+        let origin = unsupported(local_capture, "list");
+        assert_eq!(
+            &local_capture[origin.span],
+            "(let _ = perform IO::write_string \"b\" in f)"
+        );
 
         let built = "let visit n = let _ = perform IO::write_string \"c\" in n let main () = let _ = (1, 2) in let xs = List::map (let _ = perform IO::write_string \"b\" in visit) [] in let _ = List::fold (func acc n -> acc + n) 0 xs in ()";
         assert!(compile(built, "list").is_ok());
