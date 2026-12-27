@@ -49,7 +49,7 @@ requires byte-identical output.
 
 `std/discovery/fhs-sources.json` is an opt-in source manifest that adds
 `boot/discovery.wasm` to the stock FHS inputs. `make fhs-discovery` stages it
-under `target/fhs-discovery/` with a separate inventory; `scripts/producer_artifacts.py validate-fhs --sources std/discovery/fhs-sources.json` validates it. The stock `fhs-sources.json` intentionally omits the component. Signed schema-2 inventories accept, validate and install an optional `fhs/boot/discovery.wasm` component, and image upgrades can add or remove it; shell schema-2 installation still requires separately pinned verifiers.
+under `target/fhs-discovery/` with a separate inventory; `scripts/producer_artifacts.py validate-fhs --root <package-root> --sources std/discovery/fhs-sources.json` validates it. The stock `fhs-sources.json` intentionally omits the component. Signed schema-2 inventories accept, validate and install an optional `fhs/boot/discovery.wasm` component, and image upgrades can add or remove it; shell schema-2 installation still requires separately pinned verifiers.
 
 ## Inactive production scope
 

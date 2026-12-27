@@ -8,7 +8,19 @@ repo_root="$(cd -- "$script_dir/.." && pwd)"
 cd "$repo_root"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/ww-discovery-repro.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+  status=$?
+  if [[ $status -ne 0 ]]; then
+    for log in "$work"/*.log; do
+      [[ -f "$log" ]] || continue
+      echo "--- $log" >&2
+      tail -50 "$log" >&2
+    done
+  fi
+  rm -rf "$work"
+  exit "$status"
+}
+trap cleanup EXIT
 
 for label in a b; do
   make --no-print-directory discovery-cell \

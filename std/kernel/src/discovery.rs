@@ -62,6 +62,15 @@ fn discovery_component_path(root: &str) -> Result<PathBuf, capnp::Error> {
     Ok(Path::new(root).join(DISCOVERY_COMPONENT_PATH))
 }
 
+fn component_exists(fhs: &str) -> capnp::Result<bool> {
+    let path = discovery_component_path(fhs)?;
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn load_component(fhs: &str) -> capnp::Result<Option<Vec<u8>>> {
     let path = discovery_component_path(fhs)?;
     let mut file = match File::open(&path) {
@@ -100,7 +109,15 @@ pub(super) async fn activate(
         // Without an FHS root there is no operator-selected component.
         _ => return Ok(None),
     };
-    let discover = std::env::var("WW_DISCOVER").ok();
+    let discover = match std::env::var("WW_DISCOVER") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(capnp::Error::failed(
+                "WW_DISCOVER is not valid UTF-8".into(),
+            ));
+        }
+    };
     activate_with(root, &fhs, discover.as_deref()).await
 }
 
@@ -111,10 +128,15 @@ async fn activate_with(
 ) -> capnp::Result<Option<Supervisor>> {
     // Absence of the operator-selected component disables discovery before
     // endpoint configuration or root authority is required.
-    let Some(wasm) = load_component(fhs)? else {
+    if !component_exists(fhs)? {
+        return Ok(None);
+    }
+    // Explicit opt-out disables launch before the component is opened or
+    // validated, so an unreadable, directory or oversized file cannot defeat it.
+    let Some(endpoint) = resolve_discovery_endpoint(discover)? else {
         return Ok(None);
     };
-    let Some(endpoint) = resolve_discovery_endpoint(discover)? else {
+    let Some(wasm) = load_component(fhs)? else {
         return Ok(None);
     };
     let peer_id = root.get_peer_id()?.to_vec();
@@ -498,6 +520,44 @@ mod tests {
             "{error}"
         );
         std::fs::remove_dir_all(root_dir).unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_opt_out_precedes_invalid_component_errors() -> capnp::Result<()> {
+        for kind in ["directory", "oversized"] {
+            let root_dir = temp_root(&format!("opt-out-{kind}"));
+            let boot = root_dir.join("boot");
+            std::fs::create_dir_all(&boot).unwrap();
+            let component = boot.join("discovery.wasm");
+            if kind == "directory" {
+                std::fs::create_dir(&component).unwrap();
+            } else {
+                let file = std::fs::File::create(&component).unwrap();
+                file.set_len(MAX_BYTES as u64 + 1).unwrap();
+            }
+            let root: sys::membrane::Client = capnp_rpc::new_client(Root {
+                runtime: None,
+                interfaces: capnp_rpc::new_client(Stub),
+                connectivity: capnp_rpc::new_client(Stub),
+                extras: false,
+            });
+            let reply = futures::executor::block_on(root.graft_request().send().promise)?;
+            let grant = reply.get()?;
+            let disabled = futures::executor::block_on(activate_with(
+                grant,
+                root_dir.to_str().unwrap(),
+                Some("off"),
+            ))?;
+            assert!(disabled.is_none(), "{kind} defeated opt-out");
+            assert!(futures::executor::block_on(activate_with(
+                grant,
+                root_dir.to_str().unwrap(),
+                None,
+            ))
+            .is_err());
+            std::fs::remove_dir_all(root_dir).unwrap();
+        }
         Ok(())
     }
 

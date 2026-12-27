@@ -408,7 +408,12 @@ async fn production_cell_rejects_broad_membrane_and_missing_extras() {
                     connectivity: caps.connectivity.client(),
                 });
             let process = spawn_with_membrane(&executor, membrane).await?;
-            let wait = process.wait_request().send().promise.await?;
+            let wait = tokio::time::timeout(
+                Duration::from_secs(5),
+                process.wait_request().send().promise,
+            )
+            .await
+            .unwrap_or_else(|_| panic!("Cell did not exit after {name} membrane"))?;
             assert_ne!(
                 wait.get()?.get_exit_code(),
                 0,

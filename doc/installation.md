@@ -406,6 +406,7 @@ signed release, including the release you started from.
 `make fhs-discovery` stages the same stock inputs plus `boot/discovery.wasm` from
 `std/discovery/fhs-sources.json` under `target/fhs-discovery/` with a separate
 inventory; stock activation remains separate.
+
 `make fhs` builds the components listed in `fhs-sources.json` and stages `target/fhs` through one
 validator. The producer remaps checkout, Cargo cache and pinned Rust sysroot
 paths so release WASM does not embed builder-specific absolute paths.
