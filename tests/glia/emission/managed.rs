@@ -191,6 +191,18 @@ let main () =
             b"Y".as_slice(),
         ),
         (
+            "option-fold-construction",
+            r#"let main () =
+  let _ = (1, 2) in
+  let r = Option::fold
+    (let _ = perform IO::write_string "d" in 0)
+    (let _ = perform IO::write_string "c" in
+     func n -> let _ = perform IO::write_string "s" in n + 1)
+    (let _ = perform IO::write_string "o" in Some 1) in
+  if r == 2 then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"dcosY".as_slice(),
+        ),
+        (
             "escaped-unicode",
             r#"let main () = let _ = (1, 2) in let s = "⚗️\n\t\"\\é" in if s == "⚗️\n\t\"\\é" then perform IO::write_string s else ()"#,
             "⚗️\n\t\"\\é".as_bytes(),
@@ -296,6 +308,64 @@ let main () =
   if s == 234 then perform IO::write_string "Y" else perform IO::write_string "N""#,
             b"Y".as_slice(),
         ),
+        (
+            "callback-construction",
+            r#"let visit n = let _ = perform IO::write_string "c" in n + 1
+let main () =
+  let xs = List::map (let _ = perform IO::write_string "b" in visit) [] in
+  let empty = List::fold (func acc n -> acc + n) 0 xs in
+  let total = List::fold
+    (let _ = perform IO::write_string "d" in
+     func acc n -> let _ = perform IO::write_string "f" in acc + n)
+    (let _ = perform IO::write_string "s" in 0)
+    (let _ = perform IO::write_string "l" in [1, 2]) in
+  if empty == 0 && total == 3 then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"bdslffY".as_slice(),
+        ),
+        (
+            "nested-callback-effects",
+            r#"let inner n = let _ = perform IO::write_string "i" in n + 1
+let outer xs =
+  let ys = List::map inner xs in
+  let _ = perform IO::write_string "s" in
+  ys
+let main () =
+  let _ = List::map outer [[1, 2], [3]] in
+  perform IO::write_string "Y""#,
+            b"iisisY".as_slice(),
+        ),
+        (
+            "map-types-strings",
+            r#"let main () =
+  let paths = ["/about", "/docs"] in
+  let mapped = List::map (func path -> path) paths in
+  let _ = List::fold (func acc path ->
+    let _ = perform IO::write_string path in acc) () mapped in
+  perform IO::write_string "Y""#,
+            b"/about/docsY".as_slice(),
+        ),
+        (
+            "fold-types-mixed",
+            r#"let keep acc s = acc
+let main () =
+  let total = List::fold (func acc n -> acc + n) 0 [1, 2, 3] in
+  let joined = List::fold keep "seed" ["a", "b"] in
+  if total == 6 then perform IO::write_string joined else perform IO::write_string "N""#,
+            b"seed".as_slice(),
+        ),
+        (
+            "conditional-step",
+            r#"let step acc n =
+  let _ = perform IO::write_string "p" in
+  if n == 2 then
+    let _ = perform IO::write_string "x" in acc + n
+  else
+    let _ = perform IO::write_string "n" in acc + n
+let main () =
+  let total = List::fold step 0 [1, 2] in
+  if total == 3 then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"pnpxY".as_slice(),
+        ),
     ];
     for (name, source, expected) in list_cases {
         let (text, component) = build_list(p, source).await;
@@ -344,6 +414,61 @@ async fn callback_failures(p: &Pipeline<'_>) {
     .await;
     assert_eq!(blocked.bytes, b"m");
     assert_eq!(blocked.attempts, 1);
+
+    let constructed = r#"let main () =
+  let _ = List::map
+    (let _ = perform IO::write_string "b" in
+     func x -> perform IO::write_string "c")
+    (let _ = perform IO::write_string "l" in [1]) in ()"#;
+    let (text, component) = build_list(p, constructed).await;
+    verify(p, &text, &component).await;
+    let full = check(
+        p.pool.runtime_engine(),
+        &component,
+        Outcome::Unit,
+        Inject::Accept,
+    )
+    .await;
+    assert_eq!(full.bytes, b"blc");
+    assert_eq!(full.attempts, 3);
+    for (n, prefix) in [(1, &b""[..]), (2, b"b"), (3, b"bl")] {
+        let observed = check(
+            p.pool.runtime_engine(),
+            &component,
+            Outcome::Failure,
+            Inject::FailTransfer(n),
+        )
+        .await;
+        assert_eq!(observed.attempts, n);
+        assert_eq!(observed.bytes, prefix);
+    }
+}
+
+async fn callback_failure_prefix() {
+    let engine = wasm_engine().unwrap();
+    let source = r#"let visit n =
+  let _ = perform IO::write_string "v" in
+  if n == 2 then
+    let _ = perform IO::read_byte () in n
+  else n
+let main () =
+  let _ = List::map visit [1, 2, 3] in ()"#;
+    let text = list_wat(source);
+    let (mut store, instance) = instantiate_core(
+        &engine,
+        &text,
+        CoreState {
+            fail_read: true,
+            ..CoreState::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 1);
+    assert_eq!(store.data().output, b"vv");
+    store.data_mut().fail_read = false;
+    store.data_mut().output.clear();
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+    assert_eq!(store.data().output, b"vvv");
 }
 
 #[derive(Default)]
@@ -947,6 +1072,7 @@ pub(super) async fn test(p: &Pipeline<'_>) {
     run_concurrent_cancellation_reproducer().await;
     component_matrix(p).await;
     callback_failures(p).await;
+    callback_failure_prefix().await;
     forced_gc_and_replacement().await;
     let (text, component) = build_source(
         p,

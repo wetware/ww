@@ -32,11 +32,17 @@ using one recursive group of private WasmGC struct types:
   saturated `List::map` and `List::fold` are inlined. Calls preserve
   left-to-right evaluation, invoke each callback at most once per visited
   element, stop immediately on an escaping failure and never replay a failed
-  write. Pinned collection callback classification remains checker-owned:
-  captured `List::map`/`List::fold` targets, function values and partial
-  collection applications remain `Unsupported` at their source spans.
-  `Option::fold` and directly applied function literals are inlined against
-  their lexical environment; they do not escape as function values.
+  write. Callback construction arguments for `List::map`, `List::fold` and
+  `Option::fold` are evaluated once left-to-right before the seed/list/option
+  arguments. Leading discarded `let` forms may carry construction effects
+  before a closed literal or referenced callback; empty lists still evaluate
+  construction effects but invoke the callback zero times, and a construction
+  failure stops later arguments. Pinned collection callback classification
+  remains checker-owned: captured `List::map`/`List::fold` targets, function
+  values, computed targets and partial collection applications remain
+  `Unsupported` at their source spans. `Option::fold` and directly applied
+  function literals are inlined against their lexical environment; they do
+  not escape as function values.
 - Polymorphic empty-list and `None` definitions that are pure are specialized
   at each ground use. Non-ground runtime values, map literals, pinned
   `Map::get`/`Map::update`, and pipes containing managed forms remain
@@ -78,6 +84,9 @@ the pinned fixtures). It covers:
   collections, exact write/read failure propagation and retry in the same
   Store, and sustained replacement across a fold that GC-collects each
   iteration with bounded heap capacity;
+- callback construction effects and evaluation order for `List::map`,
+  `List::fold` and `Option::fold`, including empty lists, nested callbacks,
+  conditional steps and failure prefixes;
 - callback failure injection at every write attempt and cancellation during a
   blocked write, checking exact prefixes and no callback replay;
 - P3 component read suspension, resume and Store-drop cancellation while
