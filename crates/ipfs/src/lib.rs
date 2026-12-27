@@ -2344,6 +2344,32 @@ impl HttpClient {
         Ok(())
     }
 
+    /// Store one block with an explicit CID codec and require the exact
+    /// expected CID back.
+    ///
+    /// Calls Kubo's `/api/v0/block/put?cid-codec=<codec>` with the block as
+    /// the multipart file part.
+    pub async fn block_put(&self, expected: &cid::Cid, codec: &str, bytes: &[u8]) -> Result<()> {
+        let url = format!("{}/api/v0/block/put?cid-codec={codec}", self.base_url);
+        let part = reqwest::multipart::Part::bytes(bytes.to_vec()).file_name("block");
+        let form = reqwest::multipart::Form::new().part("file", part);
+        let request = self.http_client.post(&url).multipart(form);
+        let body = BoundedResponse::send(request, transfer::ERROR_BYTES, "ipfs block_put")
+            .await?
+            .collect()
+            .await?;
+        let body: serde_json::Value = serde_json::from_slice(&body)?;
+        let key = body
+            .get("Key")
+            .and_then(|key| key.as_str())
+            .ok_or_else(|| anyhow::anyhow!("ipfs block put: missing Key in response"))?;
+        anyhow::ensure!(
+            key == expected.to_string(),
+            "ipfs block put stored {key}, expected {expected}"
+        );
+        Ok(())
+    }
+
     /// Unpin a CID from the IPFS node.
     ///
     /// Calls Kubo's `/api/v0/pin/rm?arg=<cid>`.
