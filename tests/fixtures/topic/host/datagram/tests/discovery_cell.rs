@@ -5,7 +5,7 @@
 //! component and sources timing and origin randomness from WASI at runtime.
 use super::*;
 use crate::{check_discovery, check_exit, process, production::launch};
-use authority::discovery_capnp::Transport;
+use authority::discovery_capnp::{connectivity, interfaces, Transport};
 use authority::discovery_types::encode_listen_suffix;
 use std::net::SocketAddrV4;
 use std::time::Duration;
@@ -326,6 +326,102 @@ async fn production_cells_source_independent_random_origins() {
         check_exit("production discovery B", &process_b).await?;
         host_a.retire().await;
         host_b.retire().await;
+        Ok(())
+    })
+    .await;
+}
+
+struct StatStub;
+
+impl ww::system_capnp::stat::Server for StatStub {}
+
+struct TestMembrane {
+    stat: bool,
+    include_interfaces: bool,
+    include_connectivity: bool,
+    interfaces: interfaces::Client,
+    connectivity: connectivity::Client,
+}
+
+#[allow(refining_impl_trait)]
+impl ww::system_capnp::membrane::Server for TestMembrane {
+    async fn graft(
+        self: Rc<Self>,
+        _: ww::system_capnp::membrane::GraftParams,
+        mut results: ww::system_capnp::membrane::GraftResults,
+    ) -> capnp::Result<()> {
+        let mut grant = results.get();
+        grant.set_peer_id(b"topic-probe");
+        if self.stat {
+            grant.set_stat(capnp_rpc::new_client(StatStub));
+        }
+        let count = u32::from(self.include_interfaces) + u32::from(self.include_connectivity);
+        let mut extras = grant.reborrow().init_extras(count);
+        let mut index = 0;
+        if self.include_interfaces {
+            let mut item = extras.reborrow().get(index);
+            item.set_name("discovery.interfaces");
+            item.init_cap()
+                .set_as_capability(self.interfaces.client.clone().hook);
+            index += 1;
+        }
+        if self.include_connectivity {
+            let mut item = extras.reborrow().get(index);
+            item.set_name("discovery.connectivity");
+            item.init_cap()
+                .set_as_capability(self.connectivity.client.clone().hook);
+        }
+        Ok(())
+    }
+}
+
+async fn spawn_with_membrane(
+    executor: &executor::Client,
+    membrane: ww::system_capnp::membrane::Client,
+) -> capnp::Result<process::Client> {
+    let mut spawn = executor.spawn_request();
+    spawn.get().set_membrane(membrane);
+    let mut args = spawn.get().init_args(2);
+    args.set(0, "topic-probe");
+    args.set(1, "discovery");
+    spawn.send().promise.await?.get()?.get_process()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn production_cell_rejects_broad_membrane_and_missing_extras() {
+    check_discovery(async |executor| {
+        let caps = caps();
+        let host = Host::new(caps.epoch.clone(), recorder())?;
+        caps.view
+            .publish(None, host.topic(), host.native_sink(), &[tcp(43144)])?;
+        for (name, stat, has_interfaces, has_connectivity) in [
+            ("broad", true, true, true),
+            ("missing-connectivity", false, true, false),
+            ("missing-interfaces", false, false, true),
+        ] {
+            let membrane: ww::system_capnp::membrane::Client =
+                capnp_rpc::new_client(TestMembrane {
+                    stat,
+                    include_interfaces: has_interfaces,
+                    include_connectivity: has_connectivity,
+                    interfaces: caps.view.client(),
+                    connectivity: caps.connectivity.client(),
+                });
+            let process = spawn_with_membrane(&executor, membrane).await?;
+            let wait = tokio::time::timeout(
+                Duration::from_secs(5),
+                process.wait_request().send().promise,
+            )
+            .await
+            .unwrap_or_else(|_| panic!("Cell did not exit after {name} membrane"))?;
+            assert_ne!(
+                wait.get()?.get_exit_code(),
+                0,
+                "{name} membrane was accepted"
+            );
+        }
+        caps.epochs.send_modify(|epoch| epoch.seq += 1);
+        host.retire().await;
         Ok(())
     })
     .await;

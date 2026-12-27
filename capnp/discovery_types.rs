@@ -1,9 +1,30 @@
 //! Shared validation for discovery bindings in Host and guest crates.
 //! These helpers never confer authority. They only decode bounded data.
 use crate::discovery_capnp::{candidate_sink, interface, Transport};
+use std::net::SocketAddrV4;
 
 pub const MAX_LISTEN_SUFFIXES: usize = 8;
 pub const MAX_LISTEN_SUFFIX_BYTES: usize = 16;
+pub const DEFAULT_DISCOVERY_ENDPOINT: &str = "228.8.8.8:8822";
+
+/// Resolved IPv4 multicast endpoint or explicit operator opt-out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiscoveryEndpoint {
+    Disabled,
+    Multicast(SocketAddrV4),
+}
+
+/// Parse an explicit `off` sentinel (ASCII case-insensitive) or one IPv4
+/// multicast endpoint with a nonzero port. Surrounding whitespace is ignored.
+pub fn parse_discovery_endpoint(value: &str) -> Option<DiscoveryEndpoint> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("off") {
+        return Some(DiscoveryEndpoint::Disabled);
+    }
+    let endpoint: SocketAddrV4 = value.parse().ok()?;
+    (endpoint.ip().is_multicast() && endpoint.port() != 0)
+        .then_some(DiscoveryEndpoint::Multicast(endpoint))
+}
 
 /// Decode exactly `/tcp/<nonzero port>` or `/udp/<nonzero port>/quic-v1`.
 /// A suffix cannot supply a host, zone identifier or peer identity.
@@ -77,5 +98,44 @@ impl interface::Reader<'_> {
             suffixes.push(suffix.to_vec());
         }
         Ok(suffixes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_endpoint_accepts_multicast_and_explicit_opt_out() {
+        assert_eq!(
+            parse_discovery_endpoint(DEFAULT_DISCOVERY_ENDPOINT),
+            Some(DiscoveryEndpoint::Multicast(
+                DEFAULT_DISCOVERY_ENDPOINT.parse().unwrap()
+            ))
+        );
+        assert_eq!(
+            parse_discovery_endpoint(" 239.1.2.3:1234 "),
+            Some(DiscoveryEndpoint::Multicast(
+                "239.1.2.3:1234".parse().unwrap()
+            ))
+        );
+        for off in ["off", "OFF", " off "] {
+            assert_eq!(
+                parse_discovery_endpoint(off),
+                Some(DiscoveryEndpoint::Disabled)
+            );
+        }
+        for invalid in [
+            "",
+            "   ",
+            "228.8.8.8",
+            "192.0.2.1:8822",
+            "127.0.0.1:8822",
+            "228.8.8.8:0",
+            "[ff02::1]:8822",
+            "228.8.8.8:8822 extra",
+        ] {
+            assert_eq!(parse_discovery_endpoint(invalid), None, "{invalid:?}");
+        }
     }
 }

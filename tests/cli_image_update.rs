@@ -99,6 +99,42 @@ impl Fixture {
         welcome_bytes: Option<&[u8]>,
         auth_bytes: Option<&[u8]>,
     ) -> Self {
+        Self::new_optional(
+            host,
+            kernel_bytes,
+            status_bytes,
+            welcome_bytes,
+            auth_bytes,
+            None,
+        )
+    }
+
+    fn new_with_discovery(
+        host: &Artifact,
+        kernel_bytes: &[u8],
+        status_bytes: &[u8],
+        welcome_bytes: Option<&[u8]>,
+        auth_bytes: Option<&[u8]>,
+        discovery_bytes: &[u8],
+    ) -> Self {
+        Self::new_optional(
+            host,
+            kernel_bytes,
+            status_bytes,
+            welcome_bytes,
+            auth_bytes,
+            Some(discovery_bytes),
+        )
+    }
+
+    fn new_optional(
+        host: &Artifact,
+        kernel_bytes: &[u8],
+        status_bytes: &[u8],
+        welcome_bytes: Option<&[u8]>,
+        auth_bytes: Option<&[u8]>,
+        discovery_bytes: Option<&[u8]>,
+    ) -> Self {
         let key = SigningKey::from_bytes(&[7; 32]);
         let name = libp2p::identity::Keypair::generate_ed25519()
             .public()
@@ -110,12 +146,14 @@ impl Fixture {
         };
         let welcome = welcome_bytes.map(|bytes| file("fhs/bin/welcome.wasm", bytes));
         let auth = auth_bytes.map(|bytes| file("fhs/boot/auth.wasm", bytes));
+        let discovery = discovery_bytes.map(|bytes| file("fhs/boot/discovery.wasm", bytes));
         let kernel = file("fhs/boot/kernel.wasm", kernel_bytes);
         let status = file("fhs/bin/status.wasm", status_bytes);
         let mut files: Vec<Artifact> = [
             Some(status.clone()),
             welcome.clone(),
             auth.clone(),
+            discovery.clone(),
             Some(kernel.clone()),
         ]
         .into_iter()
@@ -132,6 +170,9 @@ impl Fixture {
         let mut boot_links = Vec::new();
         if let Some(file) = &auth {
             boot_links.push(("auth.wasm", file.root));
+        }
+        if let Some(file) = &discovery {
+            boot_links.push(("discovery.wasm", file.root));
         }
         boot_links.push(("kernel.wasm", kernel.root));
         let boot_bytes = dag_pb_directory(&boot_links);
@@ -172,6 +213,7 @@ impl Fixture {
             .into_iter()
             .chain(welcome.iter())
             .chain(auth.iter())
+            .chain(discovery.iter())
         {
             manifest.push_str(&format!(
                 "{}  {}\n",
@@ -206,6 +248,7 @@ impl Fixture {
             .iter()
             .zip(welcome_bytes)
             .chain(auth.iter().zip(auth_bytes))
+            .chain(discovery.iter().zip(discovery_bytes))
         {
             routes.insert(format!("cat:/ipfs/{}", artifact.root), bytes.to_vec());
         }
@@ -824,4 +867,47 @@ impl Server {
             task,
         }
     }
+}
+
+#[tokio::test]
+async fn signed_image_update_adds_and_removes_discovery_without_replacing_the_host() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let kernel = std::fs::read(repo.join("std/kernel/bin/main.wasm")).unwrap();
+    let status = std::fs::read(repo.join("std/status/bin/status.wasm")).unwrap();
+    let policy = std::fs::read(repo.join("target/fhs/boot/auth.wasm")).unwrap();
+    let discovery = std::fs::read(repo.join("std/discovery/bin/discovery.wasm")).unwrap();
+    let host_bytes = std::fs::read(env!("CARGO_BIN_EXE_ww")).unwrap();
+    let host_digest = blake3::hash(&host_bytes);
+    let host = file(platform_path(platform()).unwrap(), &host_bytes);
+    drop(host_bytes);
+    let legacy = Fixture::new(&host, &kernel, &status, None, Some(&policy));
+    let expanded =
+        Fixture::new_with_discovery(&host, &kernel, &status, None, Some(&policy), &discovery);
+    let server = Server::start(expanded.routes.clone()).await;
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".ww");
+    install(home.path(), &legacy).await;
+    let installed_host = || blake3::hash(&std::fs::read(root.join("bin/ww")).unwrap());
+    let path = root.join("fhs/boot/discovery.wasm");
+    assert_eq!(installed_host(), host_digest);
+    assert!(!path.exists());
+
+    let checked = update(home.path(), &server, &expanded, true).await;
+    assert_eq!(checked["check"], true);
+    assert!(!path.exists());
+    let applied = update(home.path(), &server, &expanded, false).await;
+    assert_eq!(applied["activation"], false);
+    assert_eq!(
+        applied["fhs"]["files_blake3"]["fhs/boot/discovery.wasm"],
+        blake3::hash(&discovery).to_hex().as_str()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), discovery);
+    assert_eq!(installed_host(), host_digest);
+
+    let legacy_server = Server::start(legacy.routes.clone()).await;
+    let removed = update(home.path(), &legacy_server, &legacy, false).await;
+    assert_eq!(removed["activation"], false);
+    assert!(!path.exists());
+    assert_eq!(installed_host(), host_digest);
 }

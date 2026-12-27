@@ -28,6 +28,14 @@ fn fixture_with_welcome(
     root: &Path,
     include_welcome: bool,
 ) -> (PathBuf, PathBuf, SigningKey, Descriptor) {
+    fixture_with_files(root, include_welcome, false)
+}
+
+fn fixture_with_files(
+    root: &Path,
+    include_welcome: bool,
+    include_discovery: bool,
+) -> (PathBuf, PathBuf, SigningKey, Descriptor) {
     let tree = root.join("tree");
     let spool = root.join("spool");
     fs::create_dir_all(tree.join("fhs/boot")).unwrap();
@@ -36,7 +44,12 @@ fn fixture_with_welcome(
     fs::write(tree.join("fhs/bin/status.wasm"), b"fixture status").unwrap();
     if include_welcome {
         fs::write(tree.join("fhs/bin/welcome.wasm"), b"fixture welcome").unwrap();
+    }
+    if include_welcome || include_discovery {
         fs::write(tree.join("fhs/boot/auth.wasm"), b"fixture auth").unwrap();
+    }
+    if include_discovery {
+        fs::write(tree.join("fhs/boot/discovery.wasm"), b"fixture discovery").unwrap();
     }
     fs::write(tree.join("VERSION"), b"0.1.1\n").unwrap();
     fs::write(tree.join("REVISION"), format!("{}\n", "b".repeat(40))).unwrap();
@@ -79,7 +92,11 @@ fn fixture_with_welcome(
             .collect(),
         deployment: DeploymentArtifact {
             root: builder.directories["fhs"].cid,
-            schema: if include_welcome { 2 } else { 1 },
+            schema: if include_welcome || include_discovery {
+                2
+            } else {
+                1
+            },
             files: builder
                 .files
                 .iter()
@@ -166,6 +183,29 @@ fn signed_package_binds_welcome_to_the_fhs_tree() {
     fs::write(tree.join(&welcome.path), b"replaced").unwrap();
     assert!(finalize(&tree, &spool, &keys).is_err());
     fs::remove_file(tree.join(&welcome.path)).unwrap();
+    assert!(finalize(&tree, &spool, &keys).is_err());
+}
+
+#[test]
+fn signed_package_binds_discovery_to_the_fhs_tree() {
+    let directory = tempfile::tempdir().unwrap();
+    let (tree, spool, key, descriptor) = fixture_with_files(directory.path(), false, true);
+    let keys = keyring(&key);
+    let package = finalize(&tree, &spool, &keys).unwrap();
+    let discovery = descriptor
+        .deployment
+        .files
+        .iter()
+        .find(|file| file.path == crate::descriptor::DISCOVERY_PATH)
+        .expect("discovery artifact");
+    assert_eq!(package.resolve(&discovery.path).unwrap(), discovery.root);
+    assert_eq!(
+        package.file_bytes(&discovery.path, 1024).unwrap(),
+        b"fixture discovery"
+    );
+    fs::write(tree.join(&discovery.path), b"replaced").unwrap();
+    assert!(finalize(&tree, &spool, &keys).is_err());
+    fs::remove_file(tree.join(&discovery.path)).unwrap();
     assert!(finalize(&tree, &spool, &keys).is_err());
 }
 
