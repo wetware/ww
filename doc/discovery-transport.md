@@ -176,3 +176,25 @@ remained connected (loopback separately verifies post-retirement stream bytes).
 
 The driver fails on unexpected outcomes/timeouts and removes its containers.
 It is container-routing evidence, not physical two-machine acceptance.
+
+## Multi-Host container fixture
+
+The [disconnected-LAN fixture](../tests/fixtures/topic/disconnected-lan.md)
+and its [driver](../tests/fixtures/topic/disconnected_lan_linux.py) run
+separate Host processes with production `Net`, the real Linux interface
+observer and multicast Topic, `DiscoverySink`, provider announcement/lookup
+and the compiled production discovery Cell across private veth namespaces.
+It covers TCP-only, stock QUIC-only and dual-transport cold discovery,
+provider registration before and after first contact, authenticated challenge
+calls in both directions with unauthorized denial, and TCP partition plus
+address replacement/restoration. Recorded evidence and provisional
+measurements are in
+[disconnected-lan-evidence.txt](../tests/fixtures/topic/disconnected-lan-evidence.txt).
+
+Observed dual-transport behavior in that fixture: both suffixes are
+advertised and nominated, but the TCP nomination reaches authenticated
+contact and the QUIC nomination is rejected synchronously while TCP is
+pending/established; no QUIC packets are observed. QUIC preference/fallback
+timing therefore remains a qualification gap. The fixture is container
+evidence only, does not require Kubo, and does not establish physical #1050
+acceptance or stock activation.

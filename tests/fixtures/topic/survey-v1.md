@@ -261,6 +261,12 @@ peer metadata, `WW_ROOT` and forwarded `WW_DISCOVER`.
 - Stock `/boot/discovery.wasm` installation, `WW_DISCOVER`/`--discover`
   resolution, default activation and opt-out are deferred to the activation
   slice. Stock FHS installations do not include the production component.
+- Multi-Host Linux namespace/veth container evidence for the inactive
+  production Cell, Host sink, LAN provider discovery and authenticated Vat
+  calls is recorded in [disconnected-lan.md](disconnected-lan.md) and
+  [disconnected-lan-evidence.txt](disconnected-lan-evidence.txt). It is
+  container evidence only; dual-transport selection currently reaches TCP,
+  and stock activation plus physical #1050 acceptance remain deferred.
 - Physical disconnected-LAN acceptance remains open under #1050. This
   fixture's controlled Topics and loopback tests are not physical evidence.
 - Numerical limits and timings remain provisional. Application counters

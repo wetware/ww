@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod disconnected_lan;
 mod discovery_cell;
 mod interfaces;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
