@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use axum::{body::Bytes, http::StatusCode, routing::get, Router};
+use sha2::{Digest, Sha256};
 
 use super::*;
 
@@ -60,6 +61,141 @@ async fn materialize_rejects_implicit_base_and_mutable_inputs() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(expected), "{stderr}");
     }
+}
+
+pub(super) fn whiteout(home: &Path, api: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ww"));
+    command
+        .args(["image", "whiteout", "--ipfs-url", api])
+        .env("HOME", home)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env_remove("WW_FHS_ROOT")
+        .env_remove("WW_IDENTITY")
+        .env_remove("IPFS_API")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+#[tokio::test]
+async fn whiteout_authoring_publishes_canonical_retained_descriptors() {
+    let Some(kubo) = Kubo::start() else { return };
+    let home = tempfile::tempdir().unwrap();
+    let home = real_path(&home);
+
+    // Deletion-only authoring prints the canonical descriptor CID, stores the
+    // exact canonical encoding, and retains the descriptor recursively.
+    let (expected, bytes) =
+        cell::image::encode_whiteout_layer(None, &["/boot/discovery.wasm"]).unwrap();
+    let output = run(whiteout(&home, &kubo.url).arg("/boot/discovery.wasm")).await;
+    success(&output);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        expected.to_string()
+    );
+    assert_eq!(
+        kubo.bytes(&["block", "get", &expected.to_string()]),
+        bytes,
+        "stored block must be the exact canonical encoding"
+    );
+    kubo.bytes(&["pin", "ls", "--type=recursive", &expected.to_string()]);
+
+    // Payload authoring references the payload and retains both DAGs.
+    let payload = home.join("payload");
+    write(&payload, "etc/service/new", b"replacement content");
+    let payload_cid = kubo.add(&payload).await;
+    let (descriptor, descriptor_bytes) =
+        cell::image::encode_whiteout_layer(Some(payload_cid), &["/etc/service"]).unwrap();
+    let output = run(whiteout(&home, &kubo.url).args([
+        "--payload",
+        &payload_cid.to_string(),
+        "/etc/service",
+    ]))
+    .await;
+    success(&output);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        descriptor.to_string()
+    );
+    assert_eq!(
+        kubo.bytes(&["block", "get", &descriptor.to_string()]),
+        descriptor_bytes
+    );
+    kubo.bytes(&["pin", "ls", "--type=recursive", &payload_cid.to_string()]);
+    kubo.bytes(&["pin", "ls", "--type=recursive", &descriptor.to_string()]);
+}
+
+#[tokio::test]
+async fn whiteout_authoring_fails_closed_without_publishing_a_cid() {
+    let Some(kubo) = Kubo::start() else { return };
+    let home = tempfile::tempdir().unwrap();
+    let home = real_path(&home);
+
+    // Root removal is rejected before any backend effect.
+    let output = run(whiteout(&home, &kubo.url).arg("/")).await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+
+    // A format-valid but absent payload fails before the descriptor is
+    // stored, so no orphan descriptor block remains.
+    let missing = cid::Cid::new_v1(
+        0x70,
+        cid::multihash::Multihash::wrap(0x12, Sha256::digest(b"never-added").as_slice()).unwrap(),
+    );
+    let (orphan, _) = cell::image::encode_whiteout_layer(Some(missing), &["/etc/service"]).unwrap();
+    let output =
+        run(whiteout(&home, &kubo.url).args(["--payload", &missing.to_string(), "/etc/service"]))
+            .await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains("not a retrievable directory"),
+        "{diagnostic}"
+    );
+    // Kubo v0.33.0 reports an absent block with HTTP 500, not 404.
+    let stored = reqwest::Client::new()
+        .post(format!("{}/api/v0/block/get?arg={}", kubo.url, orphan))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        !stored.status().is_success(),
+        "a dangling payload stored the descriptor block"
+    );
+}
+
+#[tokio::test]
+async fn authored_descriptor_masks_a_selected_base_image() {
+    let Some(kubo) = Kubo::start() else { return };
+    let home = tempfile::tempdir().unwrap();
+    let home = real_path(&home);
+    let baseline = home.join("baseline");
+    write(&baseline, "boot/kernel.wasm", &kernel());
+    write(&baseline, "etc/service/old", b"inherited content");
+    let base = kubo.add(&baseline).await;
+
+    let output = run(whiteout(&home, &kubo.url).arg("/etc/service")).await;
+    success(&output);
+    let descriptor = String::from_utf8_lossy(&output.stdout).trim().to_string();
+
+    // The authored descriptor consumes like any other whole-root overlay.
+    let checked = report(
+        &run(command(&home, &kubo.url, None).args([
+            "--root-cid",
+            &base.to_string(),
+            &format!("/ipfs/{descriptor}"),
+        ]))
+        .await,
+    );
+    let root = checked["effective_root"].as_str().unwrap();
+    assert_ne!(root, base.to_string());
+    let listing = String::from_utf8(kubo.bytes(&["ls", &format!("/ipfs/{root}/etc")])).unwrap();
+    assert!(!listing.contains("service"), "{listing}");
+    assert_eq!(
+        kubo.bytes(&["cat", &format!("/ipfs/{root}/boot/kernel.wasm")]),
+        kernel()
+    );
 }
 
 struct PublishedImage {

@@ -14,9 +14,68 @@ pub enum ImageAction {
     Check(Box<Check>),
     /// Compose, validate, and recursively pin the image. Print its root CID for publication.
     Materialize(Materialize),
+    /// Author one Composer whiteout layer, retain it, and print its CID.
+    Whiteout(Whiteout),
     /// Upgrade the installed FHS from a signed release without replacing or restarting the Host.
     #[command(alias = "update")]
     Upgrade(super::installation::ImageUpgradeArgs),
+}
+
+#[derive(Args)]
+pub struct Whiteout {
+    /// Guest paths to remove. Absolute and canonical, for example
+    /// /boot/discovery.wasm. Up to 128 non-overlapping paths.
+    #[arg(required = true, value_name = "PATH")]
+    paths: Vec<String>,
+    /// Optional UnixFS directory payload merged after the removals. The
+    /// payload must already be present in the configured Kubo.
+    #[arg(long, value_name = "CID")]
+    payload: Option<cid::Cid>,
+    #[arg(long, default_value = "http://localhost:5001", env = "IPFS_API")]
+    ipfs_url: String,
+}
+
+impl Whiteout {
+    /// Canonical encoding and path validation. Fails before any backend
+    /// effect for invalid paths, excessive counts, or an invalid payload CID.
+    fn encode(&self) -> Result<(cid::Cid, Vec<u8>)> {
+        let paths: Vec<&str> = self.paths.iter().map(String::as_str).collect();
+        image::encode_whiteout_layer(self.payload, &paths)
+    }
+
+    async fn run(self) -> Result<()> {
+        let (descriptor, bytes) = self.encode()?;
+        let client = ipfs::HttpClient::new(self.ipfs_url);
+        if let Some(payload) = self.payload {
+            // Verify the payload is a retrievable directory before storing
+            // the descriptor, so a dangling payload never leaves an orphan
+            // block behind.
+            client
+                .ls(&format!("/ipfs/{payload}"))
+                .await
+                .with_context(|| {
+                    format!("whiteout payload {payload} is not a retrievable directory")
+                })?;
+        }
+        client
+            .block_put(&descriptor, "dag-cbor", &bytes)
+            .await
+            .with_context(|| format!("store whiteout descriptor {descriptor}"))?;
+        if let Some(payload) = self.payload {
+            // Retain the payload DAG alongside the descriptor so both survive
+            // Kubo GC for later composition.
+            client
+                .pin_add(&payload.to_string())
+                .await
+                .with_context(|| format!("retain whiteout payload {payload}"))?;
+        }
+        client
+            .pin_add(&descriptor.to_string())
+            .await
+            .with_context(|| format!("retain whiteout descriptor {descriptor}"))?;
+        println!("{descriptor}");
+        Ok(())
+    }
 }
 
 #[derive(Args)]
@@ -141,6 +200,7 @@ impl ImageAction {
                 Ok(())
             }
             Self::Materialize(materialize) => materialize.run().await,
+            Self::Whiteout(whiteout) => whiteout.run().await,
             Self::Upgrade(args) => super::installation::image_upgrade(args).await,
         }
     }
@@ -482,6 +542,47 @@ mod tests {
                 .to_string()
                 .contains("--fhs-root requires a local path"));
         }
+    }
+
+    #[test]
+    fn whiteout_authoring_validates_before_backend_effects() {
+        fn authoring(paths: &[&str], payload: Option<cid::Cid>) -> Whiteout {
+            Whiteout {
+                paths: paths.iter().map(|path| (*path).to_string()).collect(),
+                payload,
+                ipfs_url: String::new(),
+            }
+        }
+
+        // Invalid paths and excessive counts fail inside encode(), before any
+        // backend effect.
+        for paths in [
+            vec!["/"],
+            vec!["relative"],
+            vec!["/a", "/a/b"],
+            vec!["/a", "/a"],
+            vec!["/a", ""],
+        ] {
+            assert!(authoring(&paths, None).encode().is_err(), "{paths:?}");
+        }
+        let many: Vec<String> = (0..129).map(|index| format!("/p-{index}")).collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(authoring(&refs, None).encode().is_err());
+
+        // The payload must be a Composer v1 CID; a descriptor-codec CID fails.
+        let (descriptor, _) = image::encode_whiteout_layer(None, &["/a"]).unwrap();
+        assert!(authoring(&["/b"], Some(descriptor)).encode().is_err());
+
+        // Valid authoring is order-independent and canonical.
+        let (cid, bytes) = authoring(&["/z", "/a"], None).encode().unwrap();
+        assert_eq!(
+            (cid, bytes.clone()),
+            image::encode_whiteout_layer(None, &["/a", "/z"]).unwrap()
+        );
+        assert_eq!(
+            cid.to_string(),
+            "bafyreibpttgcz2tvba3fexjyt3v2kc6v7kuclpyvsg7gylodslimptix4e"
+        );
     }
 
     fn config() -> ww::ns::NamespaceConfig {

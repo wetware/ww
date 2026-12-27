@@ -137,6 +137,34 @@ descriptor must occupy a whole-root overlay position. Subpath selection and non-
 specified inherited paths, then merges its optional UnixFS payload. Regular
 UnixFS names such as `.wh.example` remain ordinary entries.
 
+Withdrawing the overlay restores the inherited tree: composition without the
+descriptor reproduces the selected root identity, and a later layer or the
+descriptor payload can recreate a masked path without restoring its removed
+descendants. Masking removes the directory entry, not the blocks: the masked
+content stays retrievable by CID until its own pins are removed.
+
+### Author a whiteout descriptor
+
+`ww image whiteout` encodes one canonical descriptor, stores it in the
+configured Kubo, and retains it recursively. It prints the descriptor CID and
+fails before storing anything when the paths are invalid or the payload is
+not a retrievable directory.
+
+```sh
+# Disable the bundled discovery service without rebuilding the base image.
+whiteouts=$(ww image whiteout /boot/discovery.wasm)
+
+# Mask and recreate one subtree in a single layer.
+payload=<a UnixFS directory CID already in Kubo>
+whiteouts=$(ww image whiteout --payload "$payload" /etc/service)
+```
+
+Use the CID as a whole-root overlay for `ww boot`, `ww image check`, or
+[`ww image materialize`](images.md#materialize-an-image-for-a-stem), and never
+publish it as a Stem head. The command reference
+([`ww image whiteout`](cli.md#ww-image-whiteout)) documents retention,
+failure, and validation limits.
+
 ### Materialize an image for a Stem
 
 On the publisher's Kubo, apply the whiteout descriptor and any other overlays
