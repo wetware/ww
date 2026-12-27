@@ -1,7 +1,10 @@
 //! Decode physical input only. The Cell decides whether Enter can submit.
 use super::tty::Terminal;
 use anyhow::{bail, ensure, Result};
-use glia_shell::{transport::SOURCE_BYTES, PasteFraming};
+use glia_shell::{
+    transport::{COMPLETION_EXPERIMENTAL, SOURCE_BYTES},
+    PasteFraming,
+};
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -24,6 +27,8 @@ pub(super) enum Key {
     Newer,
     Search,
     Escape,
+    Tab,
+    BackTab,
 }
 
 #[derive(Default)]
@@ -186,6 +191,7 @@ impl Keys {
                             b"\x1b[D" | b"\x1bOD" => Some(Key::Left),
                             b"\x1b[H" | b"\x1bOH" => Some(Key::Home),
                             b"\x1b[F" | b"\x1bOF" => Some(Key::End),
+                            b"\x1b[Z" if COMPLETION_EXPERIMENTAL => Some(Key::BackTab),
                             b"\x1b[3~" => Some(Key::Delete),
                             _ => None,
                         };
@@ -241,6 +247,7 @@ impl Keys {
                 8 | 127 => Key::Backspace,
                 18 => Key::Search,
                 21 => Key::Clear,
+                9 if COMPLETION_EXPERIMENTAL => Key::Tab,
                 9 => Key::Insert("\t".into()),
                 26 | 28 => bail!("shell terminated"),
                 _ => continue,
