@@ -38,6 +38,27 @@ pub const SOURCE_BYTES: usize = 1 << 20;
 #[cfg(feature = "session")]
 const _: () = assert!(SOURCE_BYTES == glia_frontend::SOURCE_BYTES);
 
+/// Disposable #1256 completion experiment. Experimental matched builds only;
+/// default GS v1 builds never encode or decode the completion frame tags.
+pub const COMPLETION_EXPERIMENTAL: bool = cfg!(completion_experimental);
+
+/// One bounded read-only completion candidate. The executable identity stays
+/// inside the shell Cell; only spelling and display shape cross the wire.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub name: String,
+    pub function: bool,
+    pub arity: u16,
+}
+
+/// A bounded read-only completion answer for one exact draft cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletionReply {
+    pub range: Range<usize>,
+    pub candidates: Vec<Candidate>,
+    pub truncated: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     /// Local flow control. No part of the new action was accepted.
@@ -70,6 +91,12 @@ pub enum Action<'a> {
     /// Lost confidence in paste boundaries. Disable automatic Enter for
     /// this session, including after resetting the current draft.
     Explicit,
+    /// Disposable #1256 experiment: ask the Cell for bounded candidates at
+    /// one exact cursor. It never submits, evaluates or advances a revision.
+    Complete {
+        at: usize,
+        query: u32,
+    },
     Close,
 }
 
@@ -96,6 +123,13 @@ pub enum Event {
     Pending(u32),
     /// Receipt only. Keep the timer and the pending ticket.
     Cancelling(u32),
+    /// Disposable #1256 experiment: bounded candidates for one pending query.
+    Candidates {
+        query: u32,
+        range: Range<usize>,
+        candidates: Vec<Candidate>,
+        truncated: bool,
+    },
     Finished(u32, Outcome),
     Discarded,
     Closed,

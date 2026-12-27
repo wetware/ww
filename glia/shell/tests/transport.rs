@@ -2,8 +2,8 @@
 #![cfg(feature = "session")]
 
 use glia_shell::transport::{
-    Action, Change, Client, Control, Endpoint, Event, Fault, FinishError, FRAME_BYTES, GRACE,
-    SOURCE_BYTES,
+    Action, Candidate, Change, Client, CompletionReply, Control, Endpoint, Event, Fault,
+    FinishError, COMPLETION_EXPERIMENTAL, FRAME_BYTES, GRACE, SOURCE_BYTES,
 };
 use glia_shell::{Mode, Outcome, PasteFraming, Submission};
 use std::num::NonZeroU64;
@@ -483,4 +483,316 @@ fn second_interrupt_after_receipt_terminates_without_a_second_frame() {
     assert!(!p.client.editing());
     p.cell.disconnect();
     assert_eq!(p.cell.cancellation(), None);
+}
+
+#[test]
+fn completion_extension_is_gated_and_does_not_disturb_submissions() {
+    let mut p = Pair::reliable();
+    p.edit("let val");
+    if !COMPLETION_EXPERIMENTAL {
+        assert!(matches!(
+            p.client.request(Action::Complete { at: 7, query: 1 }),
+            Err(Fault::Protocol)
+        ));
+        return;
+    }
+
+    assert!(p
+        .client
+        .request(Action::Complete { at: 7, query: 1 })
+        .is_ok());
+    assert!(p.send().is_none());
+    assert!(p.recv().is_empty());
+    let (at, query) = p.cell.take_completion().expect("pending completion");
+    assert_eq!((at, query), (7, 1));
+    p.cell
+        .respond_completion(
+            1,
+            CompletionReply {
+                range: 4..7,
+                candidates: vec![
+                    Candidate {
+                        name: "value".into(),
+                        function: false,
+                        arity: 0,
+                    },
+                    Candidate {
+                        name: "value_count".into(),
+                        function: true,
+                        arity: 1,
+                    },
+                ],
+                truncated: false,
+            },
+        )
+        .unwrap();
+    let events = p.recv();
+    let [Event::Candidates {
+        query: 1,
+        range,
+        candidates,
+        truncated,
+    }] = events.as_slice()
+    else {
+        panic!("expected one completion event, got {events:?}");
+    };
+    assert_eq!(range, &(4..7));
+    assert!(!truncated);
+    assert_eq!(candidates.len(), 2);
+
+    // The query consumed no revision or ticket: the next real submission is
+    // still the session's first.
+    p.client
+        .request(Action::Edit {
+            range: 4..7,
+            text: "value = 21",
+        })
+        .unwrap();
+    assert!(p.send().is_none());
+    assert_eq!(p.recv(), [Event::Draft(Change::Applied)]);
+    p.client.request(Action::Submit).unwrap();
+    let submission = p.send().expect("submission after completion");
+    assert_eq!(submission.ticket().revision(), 1);
+}
+
+#[test]
+fn completion_flow_control_keeps_one_outstanding_query() {
+    let mut p = Pair::reliable();
+    p.edit("let val");
+    if !COMPLETION_EXPERIMENTAL {
+        assert!(matches!(
+            p.client.request(Action::Complete { at: 7, query: 1 }),
+            Err(Fault::Protocol)
+        ));
+        return;
+    }
+
+    p.client
+        .request(Action::Complete { at: 7, query: 1 })
+        .unwrap();
+    assert!(p.send().is_none());
+    // The pending query owns the request slot: another query or edit is
+    // Busy, never queued behind it.
+    assert!(matches!(
+        p.client.request(Action::Complete { at: 7, query: 2 }),
+        Err(Fault::Busy)
+    ));
+    assert!(matches!(
+        p.client.request(Action::Edit {
+            range: 0..0,
+            text: "x"
+        }),
+        Err(Fault::Busy)
+    ));
+
+    // Answering the pending query releases the slot.
+    let (at, query) = p.cell.take_completion().expect("pending completion");
+    assert_eq!((at, query), (7, 1));
+    p.cell
+        .respond_completion(
+            1,
+            CompletionReply {
+                range: 4..7,
+                candidates: vec![],
+                truncated: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        p.recv().as_slice(),
+        [Event::Candidates { query: 1, .. }]
+    ));
+    assert!(p.client.editing());
+}
+
+#[test]
+fn a_mismatched_completion_reply_fails_closed() {
+    let mut p = Pair::reliable();
+    p.edit("let val");
+    if !COMPLETION_EXPERIMENTAL {
+        assert!(matches!(
+            p.client.request(Action::Complete { at: 7, query: 1 }),
+            Err(Fault::Protocol)
+        ));
+        return;
+    }
+
+    p.client
+        .request(Action::Complete { at: 7, query: 1 })
+        .unwrap();
+    p.send();
+    p.cell.take_completion().expect("pending completion");
+    // A reply that does not match the pending query — a stale or foreign
+    // candidate stream — is a protocol violation, never applied.
+    p.cell
+        .respond_completion(
+            2,
+            CompletionReply {
+                range: 4..7,
+                candidates: vec![Candidate {
+                    name: "stale".into(),
+                    function: false,
+                    arity: 0,
+                }],
+                truncated: false,
+            },
+        )
+        .unwrap();
+    let mut bytes = Vec::new();
+    while let Some(frame) = p.cell.next_write().unwrap() {
+        bytes.extend(frame);
+    }
+    let mut input = bytes.as_slice();
+    assert!(matches!(p.client.receive(&mut input), Err(Fault::Protocol)));
+}
+
+#[test]
+fn completion_slots_and_replies_are_isolated_per_endpoint() {
+    let mut a = Pair::reliable();
+    let mut b = Pair::reliable();
+    a.edit("let val");
+    b.edit("let val");
+    if !COMPLETION_EXPERIMENTAL {
+        for p in [&mut a, &mut b] {
+            assert!(matches!(
+                p.client.request(Action::Complete { at: 7, query: 1 }),
+                Err(Fault::Protocol)
+            ));
+        }
+        return;
+    }
+
+    a.client
+        .request(Action::Complete { at: 7, query: 1 })
+        .unwrap();
+    a.send();
+    b.client
+        .request(Action::Complete { at: 7, query: 2 })
+        .unwrap();
+    b.send();
+    // Each endpoint holds only its own slot, with its own query sequence.
+    assert_eq!(a.cell.take_completion(), Some((7, 1)));
+    assert_eq!(b.cell.take_completion(), Some((7, 2)));
+
+    // Answering A delivers only to A; B waits for its own answer.
+    a.cell
+        .respond_completion(
+            1,
+            CompletionReply {
+                range: 4..7,
+                candidates: vec![Candidate {
+                    name: "value".into(),
+                    function: false,
+                    arity: 0,
+                }],
+                truncated: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        a.recv().as_slice(),
+        [Event::Candidates { query: 1, .. }]
+    ));
+    assert!(b.recv().is_empty());
+    b.cell
+        .respond_completion(
+            2,
+            CompletionReply {
+                range: 4..7,
+                candidates: vec![],
+                truncated: true,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        b.recv().as_slice(),
+        [Event::Candidates {
+            query: 2,
+            truncated: true,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn a_repeated_completion_frame_resolves_to_the_last_query() {
+    let mut p = Pair::reliable();
+    p.edit("let val");
+    if !COMPLETION_EXPERIMENTAL {
+        assert!(matches!(
+            p.client.request(Action::Complete { at: 7, query: 1 }),
+            Err(Fault::Protocol)
+        ));
+        return;
+    }
+
+    p.client
+        .request(Action::Complete { at: 7, query: 1 })
+        .unwrap();
+    let frame = p.client.next_write().unwrap().unwrap();
+    assert!(p.cell.receive(&mut frame.as_slice()).unwrap().is_none());
+    // A nonconforming peer repeats the action with the next sequence
+    // number. The endpoint resolves to the last query and the session
+    // stays healthy: revision, ticket and state are undisturbed.
+    let mut repeat = frame.clone();
+    let sequence = u64::from_be_bytes(repeat[16..24].try_into().unwrap());
+    repeat[16..24].copy_from_slice(&(sequence + 1).to_be_bytes());
+    repeat[36..40].copy_from_slice(&2u32.to_be_bytes());
+    assert!(p.cell.receive(&mut repeat.as_slice()).unwrap().is_none());
+    assert_eq!(p.cell.take_completion(), Some((7, 2)));
+    assert!(!p.cell.is_closed());
+}
+
+#[test]
+fn a_disconnected_client_cannot_be_handed_a_stray_completion_reply() {
+    let mut p = Pair::reliable();
+    p.edit("let val");
+    if !COMPLETION_EXPERIMENTAL {
+        assert!(matches!(
+            p.client.request(Action::Complete { at: 7, query: 1 }),
+            Err(Fault::Protocol)
+        ));
+        return;
+    }
+
+    p.client
+        .request(Action::Complete { at: 7, query: 1 })
+        .unwrap();
+    p.send();
+    assert_eq!(p.cell.take_completion(), Some((7, 1)));
+    // The client abandons the session while the query is pending. The
+    // client-side slot clears, so a late answer can never resurrect or
+    // corrupt it.
+    p.client.disconnect();
+    assert!(!p.client.editing());
+    p.cell
+        .respond_completion(
+            1,
+            CompletionReply {
+                range: 4..7,
+                candidates: vec![Candidate {
+                    name: "value".into(),
+                    function: false,
+                    arity: 0,
+                }],
+                truncated: false,
+            },
+        )
+        .unwrap();
+    let mut bytes = Vec::new();
+    while let Some(frame) = p.cell.next_write().unwrap() {
+        bytes.extend(frame);
+    }
+    let mut input = bytes.as_slice();
+    assert!(!input.is_empty());
+    assert!(matches!(
+        p.client.receive(&mut input),
+        Err(Fault::Disconnected)
+    ));
+
+    // The Cell side is terminal too: no work is accepted after a disconnect
+    // and the taken query is inert endpoint data.
+    p.cell.disconnect();
+    assert!(p.cell.is_closed());
+    assert_eq!(p.cell.eof(), Err(Fault::Disconnected));
 }

@@ -14,7 +14,11 @@ pub use shell::{EvalError, Report, Scalar, Shell};
 mod tests;
 
 use super::{Session, State, Submission, Ticket};
+#[cfg(completion_experimental)]
+use crate::transport::{Candidate, CompletionReply};
 use body::Body;
+#[cfg(completion_experimental)]
+use glia_frontend::analysis::session::CompletionLimits;
 use glia_frontend::analysis::session::{self, Rejected};
 use glia_frontend::types::{BindingId, Error, Origin};
 use glia_frontend::SOURCE_BYTES;
@@ -117,6 +121,30 @@ impl<V> Scalars<V> {
 
     pub(crate) fn source(&self, revision: u32) -> Option<&str> {
         self.store.source(revision)
+    }
+
+    /// Disposable #1256 experiment: answer one read-only query from the
+    /// authoritative frontend directory. It never prepares, evaluates,
+    /// publishes or advances a revision. Gated so default guests link no
+    /// completion discovery at all.
+    #[cfg(completion_experimental)]
+    pub(crate) fn completion(&self, editor: &Session, at: usize) -> CompletionReply {
+        let result = self
+            .checker
+            .completion(editor.draft(), at, CompletionLimits::default());
+        CompletionReply {
+            range: result.range,
+            candidates: result
+                .candidates
+                .into_iter()
+                .map(|candidate| Candidate {
+                    name: candidate.name,
+                    function: candidate.function,
+                    arity: candidate.arity.min(u16::MAX as usize) as u16,
+                })
+                .collect(),
+            truncated: result.truncated,
+        }
     }
 
     pub(crate) fn prepare<'a>(

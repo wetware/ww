@@ -1,5 +1,8 @@
 use super::wire::{Frame, Kind, Wire, MAX};
-use super::{bounded, bounds, Action, Change, Display, Event, Fault, DISPLAY_BYTES, SOURCE_BYTES};
+use super::{
+    bounded, bounds, number, Action, Candidate, Change, Display, Event, Fault,
+    COMPLETION_EXPERIMENTAL, DISPLAY_BYTES, SOURCE_BYTES,
+};
 use crate::{Mode, Outcome, PasteFraming};
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
@@ -39,6 +42,7 @@ pub struct Client {
     handoff: Handoff,
     display: Option<Display>,
     deadline: Option<Instant>,
+    completion: Option<(u32, usize)>,
     closed: bool,
     lost: bool,
 }
@@ -63,6 +67,7 @@ impl Client {
             handoff: Handoff::None,
             display: None,
             deadline: None,
+            completion: None,
             closed: false,
             lost: false,
         }
@@ -107,6 +112,7 @@ impl Client {
 
     fn queue(&mut self, action: Action<'_>) -> Result<(), Fault> {
         let mut payload = bounded(12)?;
+        let mut advance_revision = true;
         let kind = match action {
             Action::Edit { ref range, text } | Action::Paste { ref range, text } => {
                 if range.start > range.end || range.end > SOURCE_BYTES || text.len() > SOURCE_BYTES
@@ -145,9 +151,21 @@ impl Client {
             }
             Action::Submit => Kind::Submit,
             Action::Explicit => Kind::Explicit,
+            Action::Complete { at, query } => {
+                if !COMPLETION_EXPERIMENTAL || at > SOURCE_BYTES {
+                    return Err(Fault::Protocol);
+                }
+                payload.extend_from_slice(&(at as u32).to_be_bytes());
+                payload.extend_from_slice(&query.to_be_bytes());
+                self.completion = Some((query, at));
+                advance_revision = false;
+                Kind::Complete
+            }
             Action::Close => Kind::Close,
         };
-        self.revision = self.revision.checked_add(1).ok_or(Fault::Exhausted)?;
+        if advance_revision {
+            self.revision = self.revision.checked_add(1).ok_or(Fault::Exhausted)?;
+        }
         self.request = Some(kind);
         self.outgoing = Some((kind, payload));
         Ok(())
@@ -177,6 +195,7 @@ impl Client {
     /// even if the first frame has not yet reached the Process.
     pub fn interrupt(&mut self, received: Instant) -> Control {
         self.display = None;
+        self.completion = None;
         if self.deadline.is_some()
             || self.closed
             || matches!(self.request, Some(Kind::Hello | Kind::Close))
@@ -417,6 +436,61 @@ impl Client {
                     message: String::from_utf8(payload).map_err(|_| Fault::Protocol)?,
                 }
             }
+            (Kind::Candidates, _) if request == Kind::Complete && COMPLETION_EXPERIMENTAL => {
+                let Some((query, _at)) = self.completion else {
+                    return Err(Fault::Protocol);
+                };
+                let bytes = std::mem::take(&mut payload);
+                if bytes.len() < 15 {
+                    return Err(Fault::Protocol);
+                }
+                if number(&bytes[..4])? as u32 != query {
+                    return Err(Fault::Protocol);
+                }
+                let start = number(&bytes[4..8])?;
+                let end = number(&bytes[8..12])?;
+                if start > end || end > SOURCE_BYTES || bytes[12] > 1 {
+                    return Err(Fault::Protocol);
+                }
+                let count = u16::from_be_bytes(bytes[13..15].try_into().unwrap()) as usize;
+                let mut offset = 15;
+                let mut candidates = Vec::with_capacity(count);
+                for _ in 0..count {
+                    if bytes.len() < offset + 2 {
+                        return Err(Fault::Protocol);
+                    }
+                    let len =
+                        u16::from_be_bytes(bytes[offset..offset + 2].try_into().unwrap()) as usize;
+                    offset += 2;
+                    if bytes.len() < offset + len + 3 {
+                        return Err(Fault::Protocol);
+                    }
+                    let name = String::from_utf8(bytes[offset..offset + len].to_vec())
+                        .map_err(|_| Fault::Protocol)?;
+                    offset += len;
+                    let function = bytes[offset];
+                    let arity =
+                        u16::from_be_bytes(bytes[offset + 1..offset + 3].try_into().unwrap());
+                    offset += 3;
+                    if function > 1 {
+                        return Err(Fault::Protocol);
+                    }
+                    candidates.push(Candidate {
+                        name,
+                        function: function == 1,
+                        arity,
+                    });
+                }
+                if offset != bytes.len() {
+                    return Err(Fault::Protocol);
+                }
+                Event::Candidates {
+                    query,
+                    range: start..end,
+                    candidates,
+                    truncated: bytes[12] == 1,
+                }
+            }
             _ => return Err(Fault::Protocol),
         };
         if self.deadline.is_some()
@@ -432,6 +506,7 @@ impl Client {
         self.handoff = Handoff::None;
         self.outgoing = None;
         self.deadline = None;
+        self.completion = None;
         Ok(Some(event))
     }
 
@@ -443,6 +518,7 @@ impl Client {
         self.deadline = None;
         self.paste = None;
         self.outgoing = None;
+        self.completion = None;
         self.snapshot.clear();
     }
 
