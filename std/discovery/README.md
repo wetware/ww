@@ -27,24 +27,38 @@ and virtual clock are not used by this Cell.
 
 ```sh
 make discovery-cell
+make fhs-discovery
+make discovery-cell-reproducible
 cargo test --locked --manifest-path std/discovery/Cargo.toml
 cargo test --locked --manifest-path std/kernel/Cargo.toml
 make -f Makefile -f tests/fixtures/topic/probe.mk topic-fanout
 ```
 
 Native library tests pin the published wire vectors, bounds, eligibility and
-scheduling defaults. `std/kernel` tests cover discovery absence and PID0
-composition against controlled runtime, Executor and Process capabilities.
-The topic fanout P3 suite launches the compiled production component against
-the controlled production `InterfaceView`, `ConnectivityView`, `DatagramTopic`
-and native `CandidateSink` servers.
+scheduling defaults. `std/kernel` tests cover discovery absence, endpoint
+default/override/opt-out, narrow PID0 composition and child supervision against
+controlled runtime, Executor and Process capabilities. The topic fanout P3
+suite launches the compiled production component against the controlled
+production `InterfaceView`, `ConnectivityView`, `DatagramTopic` and native
+`CandidateSink` servers, including broad-membrane and missing-extra
+confinement rejections. `make discovery-cell-reproducible` builds the component
+twice into independent clean target directories with the pinned toolchain and
+requires byte-identical output.
+
+## Optional staging and signed inventory
+
+`std/discovery/fhs-sources.json` is an opt-in source manifest that adds
+`boot/discovery.wasm` to the stock FHS inputs. `make fhs-discovery` stages it
+under `target/fhs-discovery/` with a separate inventory; `scripts/producer_artifacts.py validate-fhs --root <package-root> --sources std/discovery/fhs-sources.json` validates it. The stock `fhs-sources.json` intentionally omits the component. Signed schema-2 inventories accept, validate and install an optional `fhs/boot/discovery.wasm` component, and image upgrades can add or remove it; shell schema-2 installation still requires separately pinned verifiers.
 
 ## Inactive production scope
 
 PID0 composes one operator-selected `/boot/discovery.wasm` when that file exists
 in `WW_ROOT`, forwards `discovery.interfaces` and
-`discovery.connectivity` directly through the child bootstrap extras, forwards
-`WW_DISCOVER` when set, and supervises the child Process. Stock installations
-do not include `/boot/discovery.wasm`. Host event production is implemented;
-root/PID0 capability delivery, CLI/default activation and physical LAN
-acceptance remain separate slices.
+`discovery.connectivity` directly through the child bootstrap extras, resolves
+`WW_DISCOVER` to the default `228.8.8.8:8822` when absent, treats `off` as an
+explicit opt-out, forwards the effective endpoint to the child, and supervises
+the child Process. Absence or opt-out disables launch before root authority is
+required. Stock installations do not include `/boot/discovery.wasm`. Host
+event production is implemented; root/PID0 capability delivery, CLI/default
+stock activation and physical LAN acceptance remain separate slices.

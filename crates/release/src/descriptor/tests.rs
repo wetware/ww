@@ -960,6 +960,37 @@ fn retired_signing_key_still_proves_floor_but_cannot_authorize_new_discovery() {
 }
 
 #[test]
+fn signed_inventory_accepts_optional_discovery_component() {
+    let fixture = Fixture::new();
+    let discovery = b"discovery component";
+    let mut d = descriptor(fixture.name(), 1);
+    d.deployment.schema = 2;
+    d.deployment.files = vec![
+        file(STATUS_PATH, STATUS),
+        file(AUTH_PATH, AUTH),
+        file(DISCOVERY_PATH, discovery),
+        file(KERNEL_PATH, KERNEL),
+    ];
+    d.deployment.files.sort_by(|a, b| a.path.cmp(&b.path));
+    let release = authenticate(&d, &fixture.release_key);
+    let selection = release.select(TARGET, COMPATIBILITY_PROFILE).unwrap();
+    let mut files = inventory_payload(KERNEL, STATUS, None, AUTH);
+    assert!(selection.verify_deployment(&files).is_err());
+    files.insert(DISCOVERY_PATH.into(), discovery.to_vec());
+    selection.verify_deployment(&files).unwrap();
+    files.insert(DISCOVERY_PATH.into(), b"wrong discovery bytes".to_vec());
+    assert!(selection.verify_deployment(&files).is_err());
+
+    let mut legacy = descriptor(fixture.name(), 2);
+    legacy
+        .deployment
+        .files
+        .push(file(DISCOVERY_PATH, discovery));
+    legacy.deployment.files.sort_by(|a, b| a.path.cmp(&b.path));
+    assert!(legacy.encode().is_err());
+}
+
+#[test]
 fn signed_inventory_rejects_ambiguous_names_and_unlisted_links() {
     let fixture = Fixture::new();
     let mut d = descriptor(fixture.name(), 1);

@@ -8,6 +8,7 @@
 use std::{
     fs::File,
     io::{self, Read},
+    net::SocketAddrV4,
     path::{Path, PathBuf},
 };
 
@@ -61,6 +62,15 @@ fn discovery_component_path(root: &str) -> Result<PathBuf, capnp::Error> {
     Ok(Path::new(root).join(DISCOVERY_COMPONENT_PATH))
 }
 
+fn component_exists(fhs: &str) -> capnp::Result<bool> {
+    let path = discovery_component_path(fhs)?;
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn load_component(fhs: &str) -> capnp::Result<Option<Vec<u8>>> {
     let path = discovery_component_path(fhs)?;
     let mut file = match File::open(&path) {
@@ -80,6 +90,17 @@ fn load_component(fhs: &str) -> capnp::Result<Option<Vec<u8>>> {
     Ok(Some(wasm))
 }
 
+fn resolve_discovery_endpoint(value: Option<&str>) -> capnp::Result<Option<SocketAddrV4>> {
+    let value = value.unwrap_or(system::discovery_types::DEFAULT_DISCOVERY_ENDPOINT);
+    match system::discovery_types::parse_discovery_endpoint(value) {
+        Some(system::discovery_types::DiscoveryEndpoint::Multicast(endpoint)) => Ok(Some(endpoint)),
+        Some(system::discovery_types::DiscoveryEndpoint::Disabled) => Ok(None),
+        None => Err(capnp::Error::failed(format!(
+            "invalid WW_DISCOVER endpoint: {value:?}"
+        ))),
+    }
+}
+
 pub(super) async fn activate(
     root: sys::membrane::graft_results::Reader<'_>,
 ) -> capnp::Result<Option<Supervisor>> {
@@ -88,15 +109,33 @@ pub(super) async fn activate(
         // Without an FHS root there is no operator-selected component.
         _ => return Ok(None),
     };
-    let discover = std::env::var("WW_DISCOVER").ok();
-    activate_from(root, &fhs, discover.as_deref()).await
+    let discover = match std::env::var("WW_DISCOVER") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(capnp::Error::failed(
+                "WW_DISCOVER is not valid UTF-8".into(),
+            ));
+        }
+    };
+    activate_with(root, &fhs, discover.as_deref()).await
 }
 
-async fn activate_from(
+async fn activate_with(
     root: sys::membrane::graft_results::Reader<'_>,
     fhs: &str,
     discover: Option<&str>,
 ) -> capnp::Result<Option<Supervisor>> {
+    // Absence of the operator-selected component disables discovery before
+    // endpoint configuration or root authority is required.
+    if !component_exists(fhs)? {
+        return Ok(None);
+    }
+    // Explicit opt-out disables launch before the component is opened or
+    // validated, so an unreadable, directory or oversized file cannot defeat it.
+    let Some(endpoint) = resolve_discovery_endpoint(discover)? else {
+        return Ok(None);
+    };
     let Some(wasm) = load_component(fhs)? else {
         return Ok(None);
     };
@@ -116,13 +155,11 @@ async fn activate_from(
     let mut spawn = executor.spawn_request();
     spawn.get().set_membrane(capnp_rpc::new_client(grant));
     spawn.get().init_args(1).set(0, "discovery");
-    let mut env = spawn.get().init_env(1 + u32::from(discover.is_some()));
+    let mut env = spawn.get().init_env(2);
     let fhs_env = format!("WW_ROOT={fhs}");
     env.set(0, fhs_env.as_str());
-    if let Some(value) = discover {
-        let discover_env = format!("WW_DISCOVER={value}");
-        env.set(1, discover_env.as_str());
-    }
+    let discover_env = format!("WW_DISCOVER={endpoint}");
+    env.set(1, discover_env.as_str());
     let child = spawn.send().promise.await?.get()?.get_process()?;
     Ok(Some(Box::pin(supervise(child))))
 }
@@ -315,7 +352,7 @@ mod tests {
         let reply = futures::executor::block_on(root.graft_request().send().promise)?;
         let grant = reply.get()?;
         let result =
-            futures::executor::block_on(activate_from(grant, root_dir.to_str().unwrap(), None))?;
+            futures::executor::block_on(activate_with(grant, root_dir.to_str().unwrap(), None))?;
         assert!(result.is_none());
         std::fs::remove_dir_all(root_dir).unwrap();
         Ok(())
@@ -344,10 +381,10 @@ mod tests {
         });
         let reply = futures::executor::block_on(root.graft_request().send().promise)?;
         let grant = reply.get()?;
-        let supervisor = futures::executor::block_on(activate_from(
+        let supervisor = futures::executor::block_on(activate_with(
             grant,
             root_dir.to_str().unwrap(),
-            Some("228.8.8.8:8822"),
+            Some("239.1.2.3:1234"),
         ))?
         .expect("discovery component spawned");
         {
@@ -357,7 +394,7 @@ mod tests {
                 observed.env,
                 [
                     format!("WW_ROOT={}", root_dir.display()),
-                    "WW_DISCOVER=228.8.8.8:8822".to_string(),
+                    "WW_DISCOVER=239.1.2.3:1234".to_string(),
                 ]
             );
             let membrane = observed.membrane.clone().unwrap();
@@ -380,6 +417,147 @@ mod tests {
         let error = futures::executor::block_on(supervisor);
         assert!(error.to_string().contains("status 42"), "{error}");
         std::fs::remove_dir_all(root_dir).unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_endpoint_resolution_defaults_overrides_and_opts_out() -> capnp::Result<()> {
+        assert_eq!(
+            resolve_discovery_endpoint(None)?,
+            Some("228.8.8.8:8822".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_discovery_endpoint(Some("239.1.2.3:1234"))?,
+            Some("239.1.2.3:1234".parse().unwrap())
+        );
+        assert_eq!(resolve_discovery_endpoint(Some(" off "))?, None);
+        assert_eq!(resolve_discovery_endpoint(Some("OFF"))?, None);
+        for invalid in ["", "192.0.2.1:8822", "228.8.8.8:0", "bad"] {
+            assert!(
+                resolve_discovery_endpoint(Some(invalid)).is_err(),
+                "{invalid:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_absent_component_ignores_invalid_endpoint_without_authority() -> capnp::Result<()>
+    {
+        let root_dir = temp_root("absent-invalid");
+        let root: sys::membrane::Client = capnp_rpc::new_client(Root {
+            runtime: None,
+            interfaces: capnp_rpc::new_client(Stub),
+            connectivity: capnp_rpc::new_client(Stub),
+            extras: false,
+        });
+        let reply = futures::executor::block_on(root.graft_request().send().promise)?;
+        let grant = reply.get()?;
+        let result = futures::executor::block_on(activate_with(
+            grant,
+            root_dir.to_str().unwrap(),
+            Some("invalid-endpoint"),
+        ))?;
+        assert!(result.is_none());
+        std::fs::remove_dir_all(root_dir).unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_opt_out_disables_existing_component_without_authority() -> capnp::Result<()> {
+        let root_dir = temp_root("opt-out");
+        let boot = root_dir.join("boot");
+        std::fs::create_dir_all(&boot).unwrap();
+        std::fs::write(boot.join("discovery.wasm"), b"fake-discovery-cell").unwrap();
+        let root: sys::membrane::Client = capnp_rpc::new_client(Root {
+            runtime: None,
+            interfaces: capnp_rpc::new_client(Stub),
+            connectivity: capnp_rpc::new_client(Stub),
+            extras: false,
+        });
+        let reply = futures::executor::block_on(root.graft_request().send().promise)?;
+        let grant = reply.get()?;
+        let result = futures::executor::block_on(activate_with(
+            grant,
+            root_dir.to_str().unwrap(),
+            Some(" off "),
+        ))?;
+        assert!(result.is_none());
+        std::fs::remove_dir_all(root_dir).unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_invalid_endpoint_or_missing_extras_fail_closed() -> capnp::Result<()> {
+        let root_dir = temp_root("fail-closed");
+        let boot = root_dir.join("boot");
+        std::fs::create_dir_all(&boot).unwrap();
+        std::fs::write(boot.join("discovery.wasm"), b"fake-discovery-cell").unwrap();
+        let root: sys::membrane::Client = capnp_rpc::new_client(Root {
+            runtime: None,
+            interfaces: capnp_rpc::new_client(Stub),
+            connectivity: capnp_rpc::new_client(Stub),
+            extras: false,
+        });
+        let reply = futures::executor::block_on(root.graft_request().send().promise)?;
+        let grant = reply.get()?;
+        assert!(futures::executor::block_on(activate_with(
+            grant,
+            root_dir.to_str().unwrap(),
+            Some("192.0.2.1:8822"),
+        ))
+        .is_err());
+        let error = match futures::executor::block_on(activate_with(
+            grant,
+            root_dir.to_str().unwrap(),
+            None,
+        )) {
+            Err(error) => error,
+            Ok(_) => panic!("missing extras must fail closed"),
+        };
+        assert!(
+            error.to_string().contains("discovery.interfaces"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(root_dir).unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_opt_out_precedes_invalid_component_errors() -> capnp::Result<()> {
+        for kind in ["directory", "oversized"] {
+            let root_dir = temp_root(&format!("opt-out-{kind}"));
+            let boot = root_dir.join("boot");
+            std::fs::create_dir_all(&boot).unwrap();
+            let component = boot.join("discovery.wasm");
+            if kind == "directory" {
+                std::fs::create_dir(&component).unwrap();
+            } else {
+                let file = std::fs::File::create(&component).unwrap();
+                file.set_len(MAX_BYTES as u64 + 1).unwrap();
+            }
+            let root: sys::membrane::Client = capnp_rpc::new_client(Root {
+                runtime: None,
+                interfaces: capnp_rpc::new_client(Stub),
+                connectivity: capnp_rpc::new_client(Stub),
+                extras: false,
+            });
+            let reply = futures::executor::block_on(root.graft_request().send().promise)?;
+            let grant = reply.get()?;
+            let disabled = futures::executor::block_on(activate_with(
+                grant,
+                root_dir.to_str().unwrap(),
+                Some("off"),
+            ))?;
+            assert!(disabled.is_none(), "{kind} defeated opt-out");
+            assert!(futures::executor::block_on(activate_with(
+                grant,
+                root_dir.to_str().unwrap(),
+                None,
+            ))
+            .is_err());
+            std::fs::remove_dir_all(root_dir).unwrap();
+        }
         Ok(())
     }
 

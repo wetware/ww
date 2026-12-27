@@ -5,7 +5,8 @@ use std::fs;
 use std::path::Path;
 
 use ww::packaging::{
-    read_payload, stage_fhs, validate_files, verify_inventory, KERNEL_PATH, STATUS_PATH,
+    read_payload, stage_fhs, validate_files, verify_inventory, DISCOVERY_PATH, KERNEL_PATH,
+    STATUS_PATH,
 };
 
 const WELCOME_PATH: &str = "bin/welcome.wasm";
@@ -27,6 +28,31 @@ fn payloads() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         read_payload(Path::new("std/status/bin/status.wasm")).expect("run make std"),
         read_payload(Path::new("examples/welcome/bin/welcome.wasm")).expect("run make fhs"),
     )
+}
+
+#[test]
+fn stock_manifest_omits_discovery_component() {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read("fhs-sources.json").unwrap()).unwrap();
+    let paths: Vec<&str> = manifest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert!(!paths.contains(&"boot/discovery.wasm"));
+    assert!(paths.contains(&"boot/kernel.wasm"));
+
+    let opt_in: serde_json::Value =
+        serde_json::from_slice(&fs::read("std/discovery/fhs-sources.json").unwrap()).unwrap();
+    let discovery = opt_in["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == "boot/discovery.wasm")
+        .expect("opt-in manifest selects discovery");
+    assert_eq!(discovery["build"], "discovery-cell");
+    assert_eq!(discovery["source"], "std/discovery/bin/discovery.wasm");
 }
 
 #[test]
@@ -93,6 +119,35 @@ fn canonical_payloads_stage_exact_bytes_and_reject_invalid_packages() {
         fs::read(root.join("identity.key")).unwrap(),
         b"private sentinel"
     );
+}
+
+#[test]
+#[ignore = "requires canonical P3 producers; run make package-check"]
+fn opt_in_manifest_stages_validated_discovery_component() {
+    let discovery = read_payload(Path::new("std/discovery/bin/discovery.wasm"))
+        .expect("run make discovery-cell");
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("fhs-discovery");
+    let inventory = temporary.path().join("fhs-discovery-inventory.json");
+    let sources = Path::new("std/discovery/fhs-sources.json");
+    stage_fhs(sources, &inventory, &root).unwrap();
+    assert_eq!(fs::read(root.join(DISCOVERY_PATH)).unwrap(), discovery);
+    let files = verify_inventory(&inventory, &root).unwrap();
+    assert_eq!(files[DISCOVERY_PATH], discovery);
+    let mut invalid = files.clone();
+    invalid.insert(DISCOVERY_PATH.into(), b"not a wasm component".to_vec());
+    assert!(validate_files(&invalid).is_err());
+
+    let default_root = temporary.path().join("fhs-stock");
+    let default_inventory = temporary.path().join("fhs-stock-inventory.json");
+    stage_fhs(
+        Path::new("fhs-sources.json"),
+        &default_inventory,
+        &default_root,
+    )
+    .unwrap();
+    let default_files = verify_inventory(&default_inventory, &default_root).unwrap();
+    assert!(!default_files.contains_key(DISCOVERY_PATH));
 }
 
 #[cfg(unix)]
