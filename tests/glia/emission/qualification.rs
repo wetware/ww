@@ -99,7 +99,7 @@ async fn boundaries(front: &Frontend) {
             "parse LiteralOutOfRange",
         ),
         ("let unused x = x + () let main () = ()", "check Mismatch"),
-        ("let main () = let _ = (1 + 2, ()) in ()", "IR Unsupported"),
+        ("let main () = let _ = ((func x -> x), ()) in ()", "IR Unsupported"),
         (
             "let inc x = x + 1 let p = (inc, ()) let main () = ()",
             "IR Unsupported",
@@ -299,7 +299,7 @@ pub(super) async fn test(p: &Pipeline<'_>) {
     p.production
         .reject(
             "source",
-            b"let main () = let _ = (1 + 2, ()) in ()",
+            b"let main () = let _ = ((func x -> x), ()) in ()",
             "IR Unsupported",
         )
         .await;

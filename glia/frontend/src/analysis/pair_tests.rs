@@ -97,7 +97,9 @@ fn pair_views_are_ordered_local_and_allocation_free() {
                             output_bytes: 0,
                         },
                     ),
-                    Err(ir::command::Failure::Ir(ir::Failure::Unsupported(_)))
+                    Err(ir::command::Failure::Emission(
+                        ir::command::EmitFailure::FunctionLimit
+                    ))
                 ),
                 "{name}"
             );

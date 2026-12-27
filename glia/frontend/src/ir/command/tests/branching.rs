@@ -242,11 +242,14 @@ fn branch_actions_require_exact_markers_and_order() {
 }
 
 #[test]
-fn crawler_probe_with_products_keeps_ir_unsupported_boundary() {
+fn crawler_probe_with_products_uses_managed_lowering() {
     for planner in [Full, Guarded] {
         let mut work = 100_000;
         let a = check(LINKS, planner, &mut work);
-        let error = core_wat(&a, &mut work, SpecializationLimits::default(), LIMITS).unwrap_err();
-        assert!(matches!(error, Failure::Ir(IrFailure::Unsupported(_))));
+        let ir = Program::build(&a, &mut work).unwrap();
+        assert!(ir.first_pair.is_some());
+        let wat = core_wat(&a, &mut work, SpecializationLimits::default(), LIMITS).unwrap();
+        assert!(wat.contains("struct.new"));
+        assert!(wat.contains("$bytes_equal"));
     }
 }
