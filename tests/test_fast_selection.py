@@ -64,6 +64,9 @@ class FastSelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unclassified.*new_guest"):
             selection.check_fixtures(paths + ["tests/fixtures/new_guest/Cargo.toml"])
 
+    def test_discovery_delivery_is_deferred_to_full_host_tests(self):
+        self.assertIn("test:discovery_delivery", selection.DEFERRED_TARGETS["ww"])
+
     def test_new_package_or_deferred_target(self):
         # Minimal metadata for the explicitly deferred packages.
         packages = [

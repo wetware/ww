@@ -29,7 +29,7 @@ DEFERRED_TARGETS = {
         *("test:" + name for name in """
             canonical_package child_authority_confinement cli_daemon_integration
             cli_image_contract cli_image_update cli_lifecycle_contract cli_run
-            discovery_integration executor_liveness executor_overhead finite_wagi_output
+            discovery_delivery discovery_integration executor_liveness executor_overhead finite_wagi_output
             fuel_overhead gate2b_cell_sessions image_check inbound_admission installation_mutation
             ipfs_integration ipns_kubo_interop kad_integration kernel_preparation
             lifecycle_observed lifecycle_overhead lifecycle_service logging_contract
