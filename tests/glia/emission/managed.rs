@@ -1244,6 +1244,19 @@ pub(super) async fn test(p: &Pipeline<'_>) {
     let (text, component) = build_list(p, callback_suspend).await;
     verify(p, &text, &component).await;
     component_suspension(p, &component, b"c", b"Z", b"cY").await;
+
+    let fold_suspend = r#"let main () =
+  let total = List::fold (func acc n ->
+    let _ = perform IO::write_string "f" in
+    let inc = match perform IO::read_byte () {
+      case None -> 0
+      case Some b -> 1
+    } in
+    acc + n + inc) 0 [1] in
+  if total == 2 then perform IO::write_string "Y" else perform IO::write_string "N""#;
+    let (text, component) = build_list(p, fold_suspend).await;
+    verify(p, &text, &component).await;
+    component_suspension(p, &component, b"f", b"Z", b"fY").await;
     async_suspension_and_cancellation().await;
     exhaustion_and_limits().await;
 }
