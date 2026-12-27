@@ -15,6 +15,8 @@ use crate::source::{
 };
 use crate::types::{self, BindingId, Error, Graph, JoinOperand, Judgment, Origin, Planning};
 use crate::{Expr, ParsedPhrase, Phrase};
+use glia_lex::{lexical_observation, LexicalClass};
+use std::ops::Range;
 
 /// Aggregate UTF-8 bytes retained for published names, including shadowed names.
 pub const MAX_NAME_BYTES: usize = crate::SOURCE_BYTES;
@@ -157,6 +159,150 @@ impl<V> Default for Session<V> {
             planning: Planning::Guarded,
             sources: None,
             registry: None,
+        }
+    }
+}
+
+/// Explicit bounds for the disposable #1256 completion experiment. These are
+/// read-only projection limits; they never charge or advance checking work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompletionLimits {
+    pub max_candidates: usize,
+    pub max_entries: usize,
+    pub max_response_bytes: usize,
+    pub max_observation_bytes: usize,
+    pub max_observation_tokens: usize,
+}
+
+impl Default for CompletionLimits {
+    fn default() -> Self {
+        Self {
+            max_candidates: 32,
+            max_entries: 128,
+            max_response_bytes: 8 * 1024,
+            max_observation_bytes: 4096,
+            max_observation_tokens: 512,
+        }
+    }
+}
+
+/// One bounded read-only published-name candidate. Values, graph handles and
+/// capability data never cross this boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletionCandidate {
+    pub name: String,
+    pub function: bool,
+    pub arity: usize,
+}
+
+/// A bounded completion answer for one exact draft cursor. `range` is the
+/// replacement byte range for the current token; an empty prefix may use
+/// `cursor..cursor`. A scan-bound result is truncated, never a definitive miss.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Completion {
+    pub range: Range<usize>,
+    pub prefix: String,
+    pub candidates: Vec<CompletionCandidate>,
+    pub truncated: bool,
+    pub scanned: usize,
+}
+
+impl Completion {
+    fn suppressed(cursor: usize, truncated: bool) -> Self {
+        Self {
+            range: cursor..cursor,
+            prefix: String::new(),
+            candidates: Vec::new(),
+            truncated,
+            scanned: 0,
+        }
+    }
+}
+
+impl<V> Session<V> {
+    /// Authoritative read-only candidate discovery for the shell Cell. It
+    /// never calls `prepare`, advances a revision, publishes a binding,
+    /// replays an initializer or runs inference on the live graph.
+    pub fn completion(&self, source: &str, cursor: usize, limits: CompletionLimits) -> Completion {
+        // Callers pass a valid cursor. An out-of-range or mid-character
+        // position is suppressed at the floored boundary, never returned as
+        // a range that would panic on slicing.
+        if cursor > source.len() || !source.is_char_boundary(cursor) {
+            let safe = source.floor_char_boundary(cursor.min(source.len()));
+            return Completion::suppressed(safe, false);
+        }
+        let observation = lexical_observation(
+            source,
+            limits.max_observation_bytes,
+            limits.max_observation_tokens,
+        );
+        if observation.truncated {
+            return Completion::suppressed(cursor, true);
+        }
+        let mut range = cursor..cursor;
+        let mut prefix = String::new();
+        for token in &observation.tokens {
+            if token.span.start < cursor && cursor <= token.span.end {
+                if token.class != LexicalClass::Identifier {
+                    return Completion::suppressed(cursor, false);
+                }
+                range = token.span.clone();
+                prefix = source[token.span.start..cursor].to_owned();
+            } else if token.span.start == cursor && cursor < token.span.end {
+                return Completion::suppressed(cursor, false);
+            }
+        }
+
+        let mut candidates: Vec<CompletionCandidate> = Vec::new();
+        let mut scanned = 0;
+        let mut projected = 0usize;
+        let mut truncated = false;
+        for entry in self.directory.entries.iter().rev() {
+            if scanned == limits.max_entries {
+                truncated = true;
+                break;
+            }
+            scanned += 1;
+            if !entry.name.starts_with(&prefix)
+                || candidates
+                    .iter()
+                    .any(|candidate: &CompletionCandidate| candidate.name == entry.name)
+            {
+                continue;
+            }
+            if candidates.len() == limits.max_candidates {
+                truncated = true;
+                break;
+            }
+            // Conservative envelope for the bounded wire shape: 2 name-length
+            // bytes, 1 function flag, 2 arity bytes per candidate, plus the
+            // shared frame header and headroom. This is exact for one
+            // candidate and conservative above, deliberately decoupled from
+            // the concrete frame encoding.
+            let bytes = entry.name.len() + 20;
+            if projected.saturating_add(bytes) > limits.max_response_bytes {
+                truncated = true;
+                break;
+            }
+            projected += bytes;
+            candidates.push(CompletionCandidate {
+                name: entry.name.clone(),
+                function: entry.parameters.is_some(),
+                arity: entry.parameters.as_ref().map_or(0, Vec::len),
+            });
+        }
+        // Defensive: every break path above already reports truncation, and
+        // a completed scan cannot truncate. This keeps a future break from
+        // silently claiming a definitive answer.
+        if self.directory.entries.len() > scanned {
+            truncated = true;
+        }
+        Completion {
+            range,
+            prefix,
+            candidates,
+            truncated,
+            scanned,
         }
     }
 }

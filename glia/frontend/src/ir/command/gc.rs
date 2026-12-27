@@ -829,8 +829,12 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
                     .and_then(|n| n.checked_add(16))
                     .ok_or(Failure::Specialization(SpecializationFailure::StorageLimit))?;
                 if !self.temps.contains_key(&storage) {
+                    let initial_pool = 4usize
+                        .checked_mul(size_of::<String>() + 16)
+                        .ok_or(Failure::Specialization(SpecializationFailure::StorageLimit))?;
                     extra = extra
                         .checked_add(storage.len() + 32)
+                        .and_then(|n| n.checked_add(initial_pool))
                         .ok_or(Failure::Specialization(SpecializationFailure::StorageLimit))?;
                 }
                 if let Some(pool) = self.temps.get(&storage) {
