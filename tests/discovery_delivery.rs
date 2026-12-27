@@ -662,3 +662,125 @@ async fn component_presence_tracks_discovery_entry_for_opt_out_ordering() -> Res
     assert!(discovery_component_present(&tree).await?);
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn production_pid0_opt_out_skips_discovery_without_extras() -> Result<()> {
+    if !std::path::Path::new(KERNEL_WASM_PATH).exists()
+        || !std::path::Path::new(DISCOVERY_WASM_PATH).exists()
+    {
+        eprintln!(
+            "skipping: build {KERNEL_WASM_PATH} and {DISCOVERY_WASM_PATH} with `make std discovery-cell`"
+        );
+        return Ok(());
+    }
+    let kernel = std::fs::read(KERNEL_WASM_PATH)?;
+    let tasks = LocalTaskScope::enter();
+    let result = timeout(
+        Duration::from_secs(120),
+        tokio::task::LocalSet::new().run_until(async {
+            // A directory at the component path is invalid, but explicit
+            // opt-out must disable launch before opening or validating it.
+            let image = Image::root(Some(DiscoveryEntry::Directory)).await?;
+            let activation =
+                ww::host::discovery::HostDiscoveryActivation::for_value(true, Some("off"))?;
+            assert!(activation.config().is_none());
+            let discover = activation.discovery_env().expect("off is forwarded");
+            assert_eq!(discover, "off");
+
+            let signing_key = Arc::new(ed25519_dalek::SigningKey::from_bytes(&[11; 32]));
+            let peer_id = ww::keys::to_libp2p(&signing_key)?.public().to_peer_id();
+            let network_state = NetworkState::from_peer_id(peer_id.to_bytes());
+            let (epochs, epoch_rx) = watch::channel(Epoch {
+                seq: 1,
+                head: vec![],
+                root: Some(image.root),
+            });
+            let _epochs = epochs;
+            let guard = EpochGuard {
+                issued_seq: 1,
+                receiver: epoch_rx.clone(),
+            };
+            let gate = Arc::new(KernelReadyGate::new(epoch_rx.clone()));
+            let ticked = ticked_executor::TickedExecutor::new();
+            let host = support::filesystem_resources();
+            let ownership = support::filesystem_ownership();
+            let tree = Arc::new(cell::vfs::CidTree::new(
+                image.root,
+                image.backend.clone(),
+                image.staging.path().to_owned(),
+                host.clone(),
+                ownership.test_scope().clone(),
+            ));
+            assert!(discovery_component_present(&tree).await?);
+            let cache = cache::PinsetCache::new(
+                Arc::new(ww::deployment::RetainedPinner::new(image.backend.clone())),
+                1024,
+                host.clone(),
+            )
+            .await?;
+            let (builder, mut handles) = cell::Builder::kernel(
+                cell::Program::Bytes(kernel),
+                tokio::io::empty(),
+                tokio::io::sink(),
+                tokio::io::stderr(),
+                tree,
+                gate.clone(),
+                ownership,
+            );
+            let filesystem = builder.filesystem_completion();
+            let mut pid0 = builder
+                .with_runtime_engine(ticked.runtime_engine())
+                .with_cache(cache::CacheMode::Shared(Arc::new(cache)))
+                .with_env(vec![
+                    "PATH=/bin".to_string(),
+                    format!("WW_ROOT=/ipfs/{}", image.root),
+                    "WW_TTY=1".to_string(),
+                    format!("WW_DISCOVER={discover}"),
+                ])
+                .build()
+                .await?;
+            let (reader, writer) = handles
+                .take_host_split()
+                .context("missing PID0 transport")?;
+            let runtime = ww::launcher::create_runtime_client(
+                false,
+                guard.clone(),
+                ticked.runtime_engine(),
+                None,
+                rpc::CachePolicy::Shared,
+                host,
+            );
+            let (_scope, scope_rx) = watch::channel(());
+            let mut rpc = rpc::graft::build_kernel_membrane_rpc(
+                reader,
+                writer,
+                network_state,
+                mpsc::channel(1).0,
+                epoch_rx,
+                gate,
+                Some(signing_key),
+                libp2p_stream::Behaviour::new().new_control(),
+                None,
+                runtime,
+                rpc::NamedCapabilities::default(),
+                Vec::new(),
+                guard.issued_seq,
+                scope_rx,
+            );
+            let mut worker =
+                tokio::task::spawn_local(async move { pid0.run_status_borrowed(|| {}).await });
+            let status = timeout(Duration::from_secs(30), &mut worker)
+                .await
+                .context("PID0 did not exit after opt-out")???;
+            assert_eq!(status, 0, "PID0 failed while discovery was opted out");
+            let _ = rpc.shutdown_and_join().await?;
+            filesystem.wait().await?;
+            Ok::<_, anyhow::Error>(())
+        }),
+    )
+    .await
+    .context("discovery opt-out qualification timed out")?;
+    tasks.shutdown();
+    tasks.wait().await;
+    result
+}
