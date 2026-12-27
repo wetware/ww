@@ -224,8 +224,12 @@ impl<V> Session<V> {
     /// never calls `prepare`, advances a revision, publishes a binding,
     /// replays an initializer or runs inference on the live graph.
     pub fn completion(&self, source: &str, cursor: usize, limits: CompletionLimits) -> Completion {
+        // Callers pass a valid cursor. An out-of-range or mid-character
+        // position is suppressed at the floored boundary, never returned as
+        // a range that would panic on slicing.
         if cursor > source.len() || !source.is_char_boundary(cursor) {
-            return Completion::suppressed(cursor.min(source.len()), false);
+            let safe = source.floor_char_boundary(cursor.min(source.len()));
+            return Completion::suppressed(safe, false);
         }
         let observation = lexical_observation(
             source,
@@ -270,7 +274,12 @@ impl<V> Session<V> {
                 truncated = true;
                 break;
             }
-            let bytes = entry.name.len() + 16;
+            // Conservative envelope for the bounded wire shape: 2 name-length
+            // bytes, 1 function flag, 2 arity bytes per candidate, plus the
+            // shared frame header and headroom. This is exact for one
+            // candidate and conservative above, deliberately decoupled from
+            // the concrete frame encoding.
+            let bytes = entry.name.len() + 20;
             if projected.saturating_add(bytes) > limits.max_response_bytes {
                 truncated = true;
                 break;
@@ -282,6 +291,9 @@ impl<V> Session<V> {
                 arity: entry.parameters.as_ref().map_or(0, Vec::len),
             });
         }
+        // Defensive: every break path above already reports truncation, and
+        // a completed scan cannot truncate. This keeps a future break from
+        // silently claiming a definitive answer.
         if self.directory.entries.len() > scanned {
             truncated = true;
         }

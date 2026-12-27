@@ -177,15 +177,16 @@ fn completion_response_byte_budget_truncates_candidates() {
         );
     }
 
-    // Each candidate projects name+16 bytes. A 28-byte name projects 44, so
-    // an 88-byte budget fits exactly two and reports honest truncation.
+    // Each candidate projects name+20 bytes (the bounded wire-shape
+    // envelope). A 28-byte name projects 48, so a 96-byte budget fits
+    // exactly two and reports honest truncation.
     let completion = s.completion(
         "let abcdefghijklmnopqr",
         22,
         CompletionLimits {
             max_candidates: 32,
             max_entries: 128,
-            max_response_bytes: 88,
+            max_response_bytes: 96,
             max_observation_bytes: 4096,
             max_observation_tokens: 512,
         },
@@ -200,6 +201,63 @@ fn completion_response_byte_budget_truncates_candidates() {
         completion.candidates[1].name,
         "abcdefghijklmnopqrstuvwxyz08"
     );
+}
+
+#[test]
+fn completion_inside_a_token_answers_the_whole_token_range() {
+    let mut s = State::default();
+    bind(&mut s, "let level = 1");
+    bind(&mut s, "let lever x = x");
+
+    // Cursor strictly inside the identifier: the range covers the whole
+    // token, so acceptance replaces it atomically; the prefix is the text
+    // before the cursor.
+    let completion = s.completion("let level", 7, CompletionLimits::default());
+    assert_eq!(completion.range, 4..9);
+    assert_eq!(completion.prefix, "lev");
+    assert_eq!(
+        candidates(&completion),
+        vec![
+            ("lever".to_owned(), true, 1),
+            ("level".to_owned(), false, 0),
+        ]
+    );
+}
+
+#[test]
+fn completion_suppresses_invalid_cursors_at_a_valid_boundary() {
+    let mut s = State::default();
+    bind(&mut s, "let value = 21");
+    let text = "let café = 21";
+
+    // A cursor inside a multibyte character is suppressed at the floored
+    // boundary, never as a range that would panic on slicing.
+    let inside = text.find('é').unwrap() + 1;
+    assert!(!text.is_char_boundary(inside));
+    let completion = s.completion(text, inside, CompletionLimits::default());
+    assert!(completion.candidates.is_empty());
+    assert!(text.is_char_boundary(completion.range.start));
+    assert_eq!(
+        completion.range,
+        completion.range.start..completion.range.start
+    );
+
+    // A cursor past the end is suppressed at the (valid) end boundary.
+    let past = s.completion(text, text.len() + 5, CompletionLimits::default());
+    assert!(past.candidates.is_empty());
+    assert!(text.is_char_boundary(past.range.start));
+    assert_eq!(past.range, past.range.start..past.range.start);
+}
+
+#[test]
+fn completion_shadowing_across_kinds_reports_the_newest_metadata() {
+    let mut s = State::default();
+    bind(&mut s, "let dual = 1");
+    bind(&mut s, "let dual x = x");
+
+    // The name is bound once: the newest publication's kind and arity win.
+    let completion = s.completion("let dual", 8, CompletionLimits::default());
+    assert_eq!(candidates(&completion), vec![("dual".to_owned(), true, 1)]);
 }
 
 #[test]
