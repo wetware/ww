@@ -2,10 +2,13 @@
 //!
 //! Runs the compiled production PID0 and production Survey v1 Cell against the
 //! production HostDiscovery runtime, actual NetworkState listener/connectivity
-//! events, InterfaceManager generations, multicast Topic and DiscoverySink
-//! admission. The only qualification seam replaces the OS multicast observer
-//! with deterministic interface assignments; the in-memory filesystem image
-//! is disposable and no stock activation occurs.
+//! events, InterfaceManager generations, an in-memory DatagramTopic and the
+//! production DiscoverySink wired through serve_host. The qualification seam
+//! replaces the OS observer and multicast socket/Topic driver with
+//! deterministic interface assignments while retaining HostDiscovery views,
+//! connectivity, extras, epoch and shutdown lifecycle. Native CandidateSink
+//! admission and stock QUIC dialing are covered separately. The in-memory
+//! filesystem image is disposable and no stock activation occurs.
 mod support;
 #[path = "support/ticked_executor.rs"]
 mod ticked_executor;
@@ -48,6 +51,20 @@ use ww::{
 const KERNEL_WASM_PATH: &str = "std/kernel/bin/main.wasm";
 const DISCOVERY_WASM_PATH: &str = "std/discovery/bin/discovery.wasm";
 const PACKET_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn required_artifact(path: &str) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("required WASM artifact {path} is missing; run `make std`"))?;
+    anyhow::ensure!(!bytes.is_empty(), "required WASM artifact {path} is empty");
+    Ok(bytes)
+}
+
+fn required_artifacts() -> Result<(Vec<u8>, Vec<u8>)> {
+    Ok((
+        required_artifact(KERNEL_WASM_PATH)?,
+        required_artifact(DISCOVERY_WASM_PATH)?,
+    ))
+}
 
 #[derive(Default)]
 struct Blocks(HashMap<String, Vec<u8>>);
@@ -598,16 +615,7 @@ fn sorted(mut values: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn production_pid0_delivers_host_discovery_to_survey_cell() -> Result<()> {
-    if !std::path::Path::new(KERNEL_WASM_PATH).exists()
-        || !std::path::Path::new(DISCOVERY_WASM_PATH).exists()
-    {
-        eprintln!(
-            "skipping: build {KERNEL_WASM_PATH} and {DISCOVERY_WASM_PATH} with `make std discovery-cell`"
-        );
-        return Ok(());
-    }
-    let kernel = std::fs::read(KERNEL_WASM_PATH)?;
-    let discovery = std::fs::read(DISCOVERY_WASM_PATH)?;
+    let (kernel, discovery) = required_artifacts()?;
     let tasks = LocalTaskScope::enter();
     let result = timeout(
         Duration::from_secs(120),
@@ -665,15 +673,7 @@ async fn component_presence_tracks_discovery_entry_for_opt_out_ordering() -> Res
 
 #[tokio::test(flavor = "current_thread")]
 async fn production_pid0_opt_out_skips_discovery_without_extras() -> Result<()> {
-    if !std::path::Path::new(KERNEL_WASM_PATH).exists()
-        || !std::path::Path::new(DISCOVERY_WASM_PATH).exists()
-    {
-        eprintln!(
-            "skipping: build {KERNEL_WASM_PATH} and {DISCOVERY_WASM_PATH} with `make std discovery-cell`"
-        );
-        return Ok(());
-    }
-    let kernel = std::fs::read(KERNEL_WASM_PATH)?;
+    let (kernel, _discovery) = required_artifacts()?;
     let tasks = LocalTaskScope::enter();
     let result = timeout(
         Duration::from_secs(120),

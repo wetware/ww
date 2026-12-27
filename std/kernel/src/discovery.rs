@@ -62,19 +62,26 @@ fn discovery_component_path(root: &str) -> Result<PathBuf, capnp::Error> {
     Ok(Path::new(root).join(DISCOVERY_COMPONENT_PATH))
 }
 
+fn component_absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
 fn component_exists(fhs: &str) -> capnp::Result<bool> {
     let path = discovery_component_path(fhs)?;
     match path.symlink_metadata() {
         Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        Err(error) if component_absent(&error) => {
             // CidTree virtual paths resolve through open_at, while path
             // metadata is delegated to the staging directory and may report
             // NotFound before the virtual entry is materialized. Fall back to
             // open_at without reading.
             match File::open(&path) {
                 Ok(_) => Ok(true),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-                Err(_) => Ok(true),
+                Err(error) if component_absent(&error) => Ok(false),
+                Err(error) => Err(error.into()),
             }
         }
         Err(error) => Err(error.into()),
@@ -123,6 +130,9 @@ pub(super) async fn activate(
         Ok(value) => Some(value),
         Err(std::env::VarError::NotPresent) => None,
         Err(std::env::VarError::NotUnicode(_)) => {
+            if !component_exists(&fhs)? {
+                return Ok(None);
+            }
             return Err(capnp::Error::failed(
                 "WW_DISCOVER is not valid UTF-8".into(),
             ));

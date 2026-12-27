@@ -360,12 +360,14 @@ CLI/default activation, custom-kernel composition beyond filtering and
 physical LAN acceptance remain separate slices. The
 [production delivery test](../tests/discovery_delivery.rs) starts the
 production `HostDiscovery` runtime with a deterministic interface-driver seam
-that replaces only the OS multicast observer, feeds its named extras into
-compiled production PID0 and the production Survey Cell in a disposable
-in-memory image, and exercises actual `NetworkState` listener/connectivity
-events, `InterfaceManager` generations, a per-interface `DatagramTopic`,
-`DiscoverySink` admission, listener updates, passive/active transitions,
-generation replacement, shutdown and epoch retirement.
+that replaces the OS observer and multicast socket/Topic driver, feeds its
+named extras into compiled production PID0 and the production Survey Cell in a
+disposable in-memory image, and exercises actual `NetworkState`
+listener/connectivity events, `InterfaceManager` generations, a per-interface
+`DatagramTopic`, production `DiscoverySink` wiring through `serve_host`,
+listener updates, passive/active transitions, generation replacement, shutdown
+and epoch retirement. Native `CandidateSink` admission and stock QUIC dialing
+are covered separately by the Host discovery tests.
 
 ### Production discovery Cell
 
