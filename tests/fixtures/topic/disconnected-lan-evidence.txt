@@ -1,7 +1,7 @@
 Multi-Host disconnected-LAN container/veth fixture | 2026-12-27
-Base commit fbec8f23; Linux arm64 Docker runtime (Debian 13 + iproute2); Rust 1.99.1
+Base commit c239c98a (origin/master) plus harness changes; Linux arm64 Docker runtime (Debian 13 + iproute2); Rust 1.99.1
 Production discovery component SHA-256 db53f80807fd4c4dd09f700e601c0f8a8c57a644c7302c735a0ae8a7f1d16a03
-Selected driver stdout SHA-256 d5ab4a0989af89e339972b436fdb20092b53df841c7f3a4158df4d414f2d76b7
+Selected driver stdout SHA-256 ece3cd726063aa80cbe12ad1dda01cd3c5edbc272b505eef69100ec8fa73af92
 Topology: private bridge lan0 with one veth pair per Host network namespace; 10.42.0.0/24
 No ipfs executable or IPFS_API in either Host namespace; Net::new(kubo_bootstrap=None, kubo_peers=[])
 A=10.42.0.1, B=10.42.0.2; TCP scenario replaces B with 10.42.0.3 after link partition
@@ -11,55 +11,55 @@ LISTEN host=b address=/ip4/127.0.0.1/tcp/43144
 LISTEN host=b address=/ip4/10.42.0.2/tcp/43144
 IDENTITY host=b peer_id=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E peer_hex=00240801122055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207 public_key=55154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207
 EVENT CONNECTED host=b value=false elapsed_ms=14
+EVENT CELL_STARTED host=b elapsed_ms=17
+READY host=b elapsed_ms=17
 EVENT GENERATION host=b elapsed_ms=17
-EVENT CELL_STARTED host=b elapsed_ms=18
-READY host=b elapsed_ms=18
-PROVIDED host=b cid=bafkr4ifcoue3f52zpzpz2xei7dqhs3gajm326llyljbwisxkwea7hbowyy elapsed_ms=19
+PROVIDED host=b cid=bafkr4ifcoue3f52zpzpz2xei7dqhs3gajm326llyljbwisxkwea7hbowyy elapsed_ms=18
 LISTEN host=a address=/ip4/127.0.0.1/tcp/43144
 LISTEN host=a address=/ip4/10.42.0.1/tcp/43144
 IDENTITY host=a peer_id=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak peer_hex=002408011220bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5 public_key=bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5
-EVENT CONNECTED host=a value=false elapsed_ms=14
-EVENT GENERATION host=a elapsed_ms=16
-EVENT CELL_STARTED host=a elapsed_ms=17
-READY host=a elapsed_ms=17
-SUBMIT host=b transport=tcp destination=10.42.0.1:43144 peer=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak elapsed_ms=701
-SUBMIT_RESULT host=b transport=tcp outcome=ok elapsed_ms=701
-EVENT CONNECTED host=a value=true elapsed_ms=29
-EVENT CONNECTED host=b value=true elapsed_ms=704
-SUBMIT host=a transport=tcp destination=10.42.0.2:43144 peer=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=55
-SUBMIT_RESULT host=a transport=tcp outcome=error:Failed elapsed_ms=55
+EVENT CONNECTED host=a value=false elapsed_ms=12
+EVENT CELL_STARTED host=a elapsed_ms=14
+READY host=a elapsed_ms=14
+EVENT GENERATION host=a elapsed_ms=14
+SUBMIT host=b transport=tcp destination=10.42.0.1:43144 peer=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak elapsed_ms=674
+SUBMIT_RESULT host=b transport=tcp outcome=ok elapsed_ms=674
+EVENT CONNECTED host=a value=true elapsed_ms=38
+EVENT CONNECTED host=b value=true elapsed_ms=678
+SUBMIT host=a transport=tcp destination=10.42.0.2:43144 peer=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=62
+SUBMIT_RESULT host=a transport=tcp outcome=error:Failed elapsed_ms=62
 CHALLENGE_COUNT host=a count=0
 CHALLENGE_COUNT host=b count=0
-SERVICE_READY host=a authorized=1 elapsed_ms=98
-SERVICE_READY host=b authorized=1 elapsed_ms=773
-CALL authorized granted peer=00240801122055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207 elapsed_ms=100
-CALL authorized granted peer=002408011220bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5 elapsed_ms=776
+SERVICE_READY host=a authorized=1 elapsed_ms=122
+SERVICE_READY host=b authorized=1 elapsed_ms=763
+CALL authorized granted peer=00240801122055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207 elapsed_ms=125
+CALL authorized granted peer=002408011220bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5 elapsed_ms=767
 CHALLENGE_COUNT host=b count=1
 CHALLENGE_COUNT host=a count=1
-CALL unauthorized status=Denied elapsed_ms=103
+CALL unauthorized status=Denied elapsed_ms=129
 CHALLENGE_COUNT host=b count=1
-FOUND host=a cid=bafkr4ifcoue3f52zpzpz2xei7dqhs3gajm326llyljbwisxkwea7hbowyy count=1 records=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E|/ip4/10.42.0.2/tcp/43144/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E,/ip4/127.0.0.1/tcp/43144/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=105
-PROVIDED host=a cid=bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy elapsed_ms=105
-FOUND host=b cid=bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy count=1 records=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak|/ip4/127.0.0.1/tcp/43144/p2p/12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak,/ip4/10.42.0.1/tcp/43144/p2p/12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak elapsed_ms=781
-EVENT CONNECTED host=a value=false elapsed_ms=152
-EVENT CONNECTED host=b value=false elapsed_ms=843
-EVENT GENERATION host=b elapsed_ms=1008
-SUBMIT host=a transport=tcp destination=10.42.0.3:43144 peer=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=344
-SUBMIT_RESULT host=a transport=tcp outcome=ok elapsed_ms=345
-EVENT CONNECTED host=b value=true elapsed_ms=1025
-EVENT CONNECTED host=a value=true elapsed_ms=352
-FOUND host=a cid=bafkr4ifcoue3f52zpzpz2xei7dqhs3gajm326llyljbwisxkwea7hbowyy count=1 records=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E|/ip4/127.0.0.1/tcp/43144/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E,/ip4/10.42.0.3/tcp/43144/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=380
-CALL authorized granted peer=00240801122055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207 elapsed_ms=383
-SUBMIT host=b transport=tcp destination=10.42.0.1:43144 peer=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak elapsed_ms=1060
-SUBMIT_RESULT host=b transport=tcp outcome=error:Failed elapsed_ms=1060
-CALL authorized granted peer=002408011220bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5 elapsed_ms=1061
+FOUND host=a cid=bafkr4ifcoue3f52zpzpz2xei7dqhs3gajm326llyljbwisxkwea7hbowyy count=1 records=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E|/ip4/10.42.0.2/tcp/43144/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E,/ip4/127.0.0.1/tcp/43144/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=130
+PROVIDED host=a cid=bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy elapsed_ms=131
+FOUND host=b cid=bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy count=1 records=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak|/ip4/127.0.0.1/tcp/43144/p2p/12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak,/ip4/10.42.0.1/tcp/43144/p2p/12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak elapsed_ms=773
+EVENT CONNECTED host=a value=false elapsed_ms=180
+EVENT CONNECTED host=b value=false elapsed_ms=836
+EVENT GENERATION host=b elapsed_ms=997
+SUBMIT host=a transport=tcp destination=10.42.0.3:43144 peer=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=363
+SUBMIT_RESULT host=a transport=tcp outcome=ok elapsed_ms=364
+EVENT CONNECTED host=a value=true elapsed_ms=377
+EVENT CONNECTED host=b value=true elapsed_ms=1019
+SUBMIT host=b transport=tcp destination=10.42.0.1:43144 peer=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak elapsed_ms=1033
+SUBMIT_RESULT host=b transport=tcp outcome=error:Failed elapsed_ms=1033
+FOUND host=a cid=bafkr4ifcoue3f52zpzpz2xei7dqhs3gajm326llyljbwisxkwea7hbowyy count=1 records=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E|/ip4/127.0.0.1/tcp/43144/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E,/ip4/10.42.0.3/tcp/43144/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=404
+CALL authorized granted peer=00240801122055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207 elapsed_ms=407
+CALL authorized granted peer=002408011220bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5 elapsed_ms=1049
 CHALLENGE_COUNT host=a count=2
 CHALLENGE_COUNT host=b count=2
-STATS elapsed_ms=387 rss_kb=137636 hwm_kb=137636 threads=25 fds=28 submit_attempted=2 submit_tcp=2 submit_quic=0 submit_failed=1
-STATS elapsed_ms=1062 rss_kb=133864 hwm_kb=133864 threads=25 fds=28 submit_attempted=2 submit_tcp=2 submit_quic=0 submit_failed=1
+STATS elapsed_ms=409 rss_kb=133040 hwm_kb=133040 threads=25 fds=28 submit_attempted=2 submit_tcp=2 submit_quic=0 submit_failed=1
+STATS elapsed_ms=1050 rss_kb=134768 hwm_kb=134768 threads=25 fds=28 submit_attempted=2 submit_tcp=2 submit_quic=0 submit_failed=1
 EXITING host=b
 EXITING host=a
-MEASUREMENT {"authorized_calls": {"a_to_b_driver_ms": 2.0, "b_to_a_driver_ms": 1.4, "unauthorized": "CALL unauthorized status=Denied elapsed_ms=103", "unauthorized_driver_ms": 1.3}, "cell_started_a_ms": 17, "cell_to_contact_ms": 12, "challenge_calls_before_invocation": {"a": 0, "b": 0}, "cold_contact_driver_ms": 685.4, "cold_contact_host_ms": 29, "connected_a_ms": 29, "connected_b_ms": 704, "contact_transports": ["tcp"], "exit_codes": {"a": 0, "b": 0}, "generation_a_ms": 16, "generation_to_contact_ms": 13, "hosts": {"a": {"listeners": ["/ip4/127.0.0.1/tcp/43144", "/ip4/10.42.0.1/tcp/43144"], "peer_hex": "002408011220bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5", "peer_id": "12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak"}, "b": {"listeners": ["/ip4/127.0.0.1/tcp/43144", "/ip4/10.42.0.2/tcp/43144"], "peer_hex": "00240801122055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207", "peer_id": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E"}}, "kubo_dependency": "absent: no ipfs executable or IPFS_API in either Host namespace; Net::new(kubo_bootstrap=None, kubo_peers=[])", "partition": {"calls_after_driver_ms": {"a_to_b": 3.5, "b_to_a": 3.1}, "disconnected_ms": {"a": 152, "b": 843}, "established_on_new_address": ["0      0      10.42.0.3:43144 10.42.0.1:43144", "0      0      10.42.0.3:43144 10.42.0.1:49977"], "healed_driver_ms": 121.4, "healed_ms": {"a": 352, "b": 1025}, "new_address": "10.42.0.3", "provider_found_driver_ms": 3.4, "provider_found_records": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E|/ip4/127.0.0.1/tcp/43144/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E,/ip4/10.42.0.3/tcp/43144/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E", "submits_a": [{"destination": "10.42.0.3:43144", "elapsed_ms": "344", "host": "a", "peer": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E", "transport": "tcp"}]}, "provider_after_contact": {"find_driver_ms": 1.4, "provide_driver_ms": 0.5}, "provider_before_contact": {"driver_ms": 0.6, "host_elapsed_ms": 19, "ok": true}, "provider_before_found_driver_ms": 1.3, "ready_a_ms": 17, "ready_to_contact_driver_ms": 12.8, "ready_to_contact_ms": 12, "scenario": "tcp", "service_ready": {"a_driver_ms": 0.2, "a_host_elapsed_ms": 98, "b_driver_ms": 0.2, "b_host_elapsed_ms": 773}, "spawn_to_ready_ms": 672.6, "stats": {"a": {"elapsed_ms": "387", "fds": "28", "hwm_kb": "137636", "rss_kb": "137636", "submit_attempted": "2", "submit_failed": "1", "submit_quic": "0", "submit_tcp": "2", "threads": "25"}, "b": {"elapsed_ms": "1062", "fds": "28", "hwm_kb": "133864", "rss_kb": "133864", "submit_attempted": "2", "submit_failed": "1", "submit_quic": "0", "submit_tcp": "2", "threads": "25"}}, "submits_a": [{"destination": "10.42.0.2:43144", "elapsed_ms": "55", "host": "a", "peer": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E", "transport": "tcp"}], "submits_b": [{"destination": "10.42.0.1:43144", "elapsed_ms": "701", "host": "b", "peer": "12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak", "transport": "tcp"}], "tc_after_contact": {"a": {"multicast_rx_bytes": 384, "multicast_rx_pkts": 4, "multicast_tx_bytes": 110, "multicast_tx_pkts": 1, "quic_bytes": 0, "quic_pkts": 0, "tcp_bytes": 1659, "tcp_pkts": 17, "tcp_syn_bytes": 60, "tcp_syn_pkts": 1}, "b": {"multicast_rx_bytes": 96, "multicast_rx_pkts": 1, "multicast_tx_bytes": 549, "multicast_tx_pkts": 5, "quic_bytes": 0, "quic_pkts": 0, "tcp_bytes": 0, "tcp_pkts": 0, "tcp_syn_bytes": 0, "tcp_syn_pkts": 0}}, "tc_final": {"a": {"multicast_rx_bytes": 575, "multicast_rx_pkts": 6, "multicast_tx_bytes": 439, "multicast_tx_pkts": 4, "quic_bytes": 0, "quic_pkts": 0, "tcp_bytes": 14636, "tcp_pkts": 139, "tcp_syn_bytes": 120, "tcp_syn_pkts": 2}, "b": {"multicast_rx_bytes": 287, "multicast_rx_pkts": 3, "multicast_tx_bytes": 659, "multicast_tx_pkts": 6, "quic_bytes": 0, "quic_pkts": 0, "tcp_bytes": 9031, "tcp_pkts": 86, "tcp_syn_bytes": 60, "tcp_syn_pkts": 1}}, "transports_seen": ["tcp"]}
+MEASUREMENT {"authorized_calls": {"a_to_b_driver_ms": 2.6, "b_to_a_driver_ms": 1.5, "unauthorized": "CALL unauthorized status=Denied elapsed_ms=129", "unauthorized_driver_ms": 1.7}, "cell_started_a_ms": 14, "cell_to_contact_ms": 24, "challenge_calls_before_invocation": {"a": 0, "b": 0}, "cold_contact_driver_ms": 659.6, "cold_contact_host_ms": 38, "connected_a_ms": 38, "connected_b_ms": 678, "contact_transports": ["tcp"], "exit_codes": {"a": 0, "b": 0}, "generation_a_ms": 14, "generation_to_contact_ms": 24, "hosts": {"a": {"listeners": ["/ip4/127.0.0.1/tcp/43144", "/ip4/10.42.0.1/tcp/43144"], "peer_hex": "002408011220bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5", "peer_id": "12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak"}, "b": {"listeners": ["/ip4/127.0.0.1/tcp/43144", "/ip4/10.42.0.2/tcp/43144"], "peer_hex": "00240801122055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207", "peer_id": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E"}}, "kubo_dependency": "absent: no ipfs executable or IPFS_API in either Host namespace; Net::new(kubo_bootstrap=None, kubo_peers=[])", "partition": {"calls_after_driver_ms": {"a_to_b": 2.1, "b_to_a": 2.0}, "disconnected_ms": {"a": 180, "b": 836}, "established_on_new_address": ["0      0      10.42.0.3:43144 10.42.0.1:43144", "0      0      10.42.0.3:43144 10.42.0.1:57051"], "healed_driver_ms": 120.8, "healed_ms": {"a": 377, "b": 1019}, "new_address": "10.42.0.3", "provider_found_driver_ms": 2.4, "provider_found_records": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E|/ip4/127.0.0.1/tcp/43144/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E,/ip4/10.42.0.3/tcp/43144/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E", "submits_a": [{"destination": "10.42.0.3:43144", "elapsed_ms": "363", "host": "a", "peer": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E", "transport": "tcp"}]}, "provider_after_contact": {"find_driver_ms": 1.7, "provide_driver_ms": 0.6}, "provider_before_contact": {"driver_ms": 0.8, "host_elapsed_ms": 18, "ok": true}, "provider_before_found_driver_ms": 1.4, "ready_a_ms": 14, "ready_to_contact_driver_ms": 23.4, "ready_to_contact_ms": 24, "scenario": "tcp", "service_ready": {"a_driver_ms": 0.3, "a_host_elapsed_ms": 122, "b_driver_ms": 0.2, "b_host_elapsed_ms": 763}, "spawn_to_ready_ms": 636.2, "stats": {"a": {"elapsed_ms": "409", "fds": "28", "hwm_kb": "133040", "rss_kb": "133040", "submit_attempted": "2", "submit_failed": "1", "submit_quic": "0", "submit_tcp": "2", "threads": "25"}, "b": {"elapsed_ms": "1050", "fds": "28", "hwm_kb": "134768", "rss_kb": "134768", "submit_attempted": "2", "submit_failed": "1", "submit_quic": "0", "submit_tcp": "2", "threads": "25"}}, "submits_a": [{"destination": "10.42.0.2:43144", "elapsed_ms": "62", "host": "a", "peer": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E", "transport": "tcp"}], "submits_b": [{"destination": "10.42.0.1:43144", "elapsed_ms": "674", "host": "b", "peer": "12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak", "transport": "tcp"}], "tc_after_contact": {"a": {"multicast_rx_bytes": 479, "multicast_rx_pkts": 5, "multicast_tx_bytes": 110, "multicast_tx_pkts": 1, "quic_bytes": 0, "quic_pkts": 0, "tcp_bytes": 1607, "tcp_pkts": 16, "tcp_syn_bytes": 60, "tcp_syn_pkts": 1}, "b": {"multicast_rx_bytes": 96, "multicast_rx_pkts": 1, "multicast_tx_bytes": 549, "multicast_tx_pkts": 5, "quic_bytes": 0, "quic_pkts": 0, "tcp_bytes": 0, "tcp_pkts": 0, "tcp_syn_bytes": 0, "tcp_syn_pkts": 0}}, "tc_final": {"a": {"multicast_rx_bytes": 575, "multicast_rx_pkts": 6, "multicast_tx_bytes": 439, "multicast_tx_pkts": 4, "quic_bytes": 0, "quic_pkts": 0, "tcp_bytes": 14764, "tcp_pkts": 140, "tcp_syn_bytes": 120, "tcp_syn_pkts": 2}, "b": {"multicast_rx_bytes": 287, "multicast_rx_pkts": 3, "multicast_tx_bytes": 659, "multicast_tx_pkts": 6, "quic_bytes": 0, "quic_pkts": 0, "tcp_bytes": 9135, "tcp_pkts": 88, "tcp_syn_bytes": 60, "tcp_syn_pkts": 1}}, "transports_seen": ["tcp"]}
 
 ## scenario quic
 LISTEN host=b address=/ip4/127.0.0.1/udp/43145/quic-v1
@@ -77,30 +77,30 @@ EVENT CONNECTED host=a value=false elapsed_ms=12
 EVENT GENERATION host=a elapsed_ms=13
 EVENT CELL_STARTED host=a elapsed_ms=14
 READY host=a elapsed_ms=14
-SUBMIT host=b transport=quic destination=10.42.0.1:43145 peer=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak elapsed_ms=724
-SUBMIT_RESULT host=b transport=quic outcome=ok elapsed_ms=724
-SUBMIT host=a transport=quic destination=10.42.0.2:43145 peer=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=55
-SUBMIT_RESULT host=a transport=quic outcome=ok elapsed_ms=55
-EVENT CONNECTED host=a value=true elapsed_ms=82
-EVENT CONNECTED host=b value=true elapsed_ms=775
+SUBMIT host=b transport=quic destination=10.42.0.1:43145 peer=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak elapsed_ms=659
+SUBMIT_RESULT host=b transport=quic outcome=ok elapsed_ms=659
+SUBMIT host=a transport=quic destination=10.42.0.2:43145 peer=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=75
+SUBMIT_RESULT host=a transport=quic outcome=ok elapsed_ms=75
+EVENT CONNECTED host=b value=true elapsed_ms=709
+EVENT CONNECTED host=a value=true elapsed_ms=80
 CHALLENGE_COUNT host=a count=0
 CHALLENGE_COUNT host=b count=0
-SERVICE_READY host=a authorized=1 elapsed_ms=150
-SERVICE_READY host=b authorized=1 elapsed_ms=843
-CALL authorized granted peer=00240801122055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207 elapsed_ms=152
-CALL authorized granted peer=002408011220bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5 elapsed_ms=846
+SERVICE_READY host=a authorized=1 elapsed_ms=161
+SERVICE_READY host=b authorized=1 elapsed_ms=791
+CALL authorized granted peer=00240801122055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207 elapsed_ms=164
+CALL authorized granted peer=002408011220bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5 elapsed_ms=796
 CHALLENGE_COUNT host=b count=1
 CHALLENGE_COUNT host=a count=1
-CALL unauthorized status=Denied elapsed_ms=155
+CALL unauthorized status=Denied elapsed_ms=167
 CHALLENGE_COUNT host=b count=1
-FOUND host=a cid=bafkr4ifcoue3f52zpzpz2xei7dqhs3gajm326llyljbwisxkwea7hbowyy count=1 records=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E|/ip4/127.0.0.1/udp/43145/quic-v1/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E,/ip4/10.42.0.2/udp/43145/quic-v1/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=157
-PROVIDED host=a cid=bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy elapsed_ms=157
-FOUND host=b cid=bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy count=1 records=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak|/ip4/127.0.0.1/udp/43145/quic-v1/p2p/12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak,/ip4/10.42.0.1/udp/43145/quic-v1/p2p/12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak elapsed_ms=852
-STATS elapsed_ms=159 rss_kb=137668 hwm_kb=137668 threads=25 fds=27 submit_attempted=1 submit_tcp=0 submit_quic=1 submit_failed=0
-STATS elapsed_ms=852 rss_kb=135864 hwm_kb=135864 threads=25 fds=27 submit_attempted=1 submit_tcp=0 submit_quic=1 submit_failed=0
+FOUND host=a cid=bafkr4ifcoue3f52zpzpz2xei7dqhs3gajm326llyljbwisxkwea7hbowyy count=1 records=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E|/ip4/10.42.0.2/udp/43145/quic-v1/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E,/ip4/127.0.0.1/udp/43145/quic-v1/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=169
+PROVIDED host=a cid=bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy elapsed_ms=170
+FOUND host=b cid=bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy count=1 records=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak|/ip4/127.0.0.1/udp/43145/quic-v1/p2p/12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak,/ip4/10.42.0.1/udp/43145/quic-v1/p2p/12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak elapsed_ms=802
+STATS elapsed_ms=172 rss_kb=134524 hwm_kb=134524 threads=25 fds=27 submit_attempted=1 submit_tcp=0 submit_quic=1 submit_failed=0
+STATS elapsed_ms=802 rss_kb=135184 hwm_kb=135184 threads=25 fds=27 submit_attempted=1 submit_tcp=0 submit_quic=1 submit_failed=0
 EXITING host=b
 EXITING host=a
-MEASUREMENT {"authorized_calls": {"a_to_b_driver_ms": 2.4, "b_to_a_driver_ms": 1.3, "unauthorized": "CALL unauthorized status=Denied elapsed_ms=155", "unauthorized_driver_ms": 1.1}, "cell_started_a_ms": 14, "cell_to_contact_ms": 68, "challenge_calls_before_invocation": {"a": 0, "b": 0}, "cold_contact_driver_ms": 760.1, "cold_contact_host_ms": 82, "connected_a_ms": 82, "connected_b_ms": 775, "contact_transports": ["quic"], "exit_codes": {"a": 0, "b": 0}, "generation_a_ms": 13, "generation_to_contact_ms": 69, "hosts": {"a": {"listeners": ["/ip4/127.0.0.1/udp/43145/quic-v1", "/ip4/10.42.0.1/udp/43145/quic-v1"], "peer_hex": "002408011220bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5", "peer_id": "12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak"}, "b": {"listeners": ["/ip4/127.0.0.1/udp/43145/quic-v1", "/ip4/10.42.0.2/udp/43145/quic-v1"], "peer_hex": "00240801122055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207", "peer_id": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E"}}, "kubo_dependency": "absent: no ipfs executable or IPFS_API in either Host namespace; Net::new(kubo_bootstrap=None, kubo_peers=[])", "provider_after_contact": {"find_driver_ms": 1.5, "provide_driver_ms": 0.5}, "provider_before_contact": {"driver_ms": 1.1, "host_elapsed_ms": 15, "ok": true}, "provider_before_found_driver_ms": 1.8, "ready_a_ms": 14, "ready_to_contact_driver_ms": 67.8, "ready_to_contact_ms": 68, "scenario": "quic", "service_ready": {"a_driver_ms": 0.2, "a_host_elapsed_ms": 150, "b_driver_ms": 0.2, "b_host_elapsed_ms": 843}, "spawn_to_ready_ms": 692.3, "stats": {"a": {"elapsed_ms": "159", "fds": "27", "hwm_kb": "137668", "rss_kb": "137668", "submit_attempted": "1", "submit_failed": "0", "submit_quic": "1", "submit_tcp": "0", "threads": "25"}, "b": {"elapsed_ms": "852", "fds": "27", "hwm_kb": "135864", "rss_kb": "135864", "submit_attempted": "1", "submit_failed": "0", "submit_quic": "1", "submit_tcp": "0", "threads": "25"}}, "submits_a": [{"destination": "10.42.0.2:43145", "elapsed_ms": "55", "host": "a", "peer": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E", "transport": "quic"}], "submits_b": [{"destination": "10.42.0.1:43145", "elapsed_ms": "724", "host": "b", "peer": "12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak", "transport": "quic"}], "tc_after_contact": {"a": {"multicast_rx_bytes": 494, "multicast_rx_pkts": 5, "multicast_tx_bytes": 113, "multicast_tx_pkts": 1, "quic_bytes": 19691, "quic_pkts": 30, "tcp_bytes": 0, "tcp_pkts": 0, "tcp_syn_bytes": 0, "tcp_syn_pkts": 0}, "b": {"multicast_rx_bytes": 99, "multicast_rx_pkts": 1, "multicast_tx_bytes": 564, "multicast_tx_pkts": 5, "quic_bytes": 19889, "quic_pkts": 33, "tcp_bytes": 0, "tcp_pkts": 0, "tcp_syn_bytes": 0, "tcp_syn_pkts": 0}}, "tc_final": {"a": {"multicast_rx_bytes": 494, "multicast_rx_pkts": 5, "multicast_tx_bytes": 113, "multicast_tx_pkts": 1, "quic_bytes": 24605, "quic_pkts": 60, "tcp_bytes": 0, "tcp_pkts": 0, "tcp_syn_bytes": 0, "tcp_syn_pkts": 0}, "b": {"multicast_rx_bytes": 99, "multicast_rx_pkts": 1, "multicast_tx_bytes": 564, "multicast_tx_pkts": 5, "quic_bytes": 25155, "quic_pkts": 63, "tcp_bytes": 0, "tcp_pkts": 0, "tcp_syn_bytes": 0, "tcp_syn_pkts": 0}}, "transports_seen": ["quic"]}
+MEASUREMENT {"authorized_calls": {"a_to_b_driver_ms": 2.8, "b_to_a_driver_ms": 1.6, "unauthorized": "CALL unauthorized status=Denied elapsed_ms=167", "unauthorized_driver_ms": 1.5}, "cell_started_a_ms": 14, "cell_to_contact_ms": 66, "challenge_calls_before_invocation": {"a": 0, "b": 0}, "cold_contact_driver_ms": 695.0, "cold_contact_host_ms": 80, "connected_a_ms": 80, "connected_b_ms": 709, "contact_transports": ["quic"], "exit_codes": {"a": 0, "b": 0}, "generation_a_ms": 13, "generation_to_contact_ms": 67, "hosts": {"a": {"listeners": ["/ip4/127.0.0.1/udp/43145/quic-v1", "/ip4/10.42.0.1/udp/43145/quic-v1"], "peer_hex": "002408011220bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5", "peer_id": "12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak"}, "b": {"listeners": ["/ip4/127.0.0.1/udp/43145/quic-v1", "/ip4/10.42.0.2/udp/43145/quic-v1"], "peer_hex": "00240801122055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207", "peer_id": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E"}}, "kubo_dependency": "absent: no ipfs executable or IPFS_API in either Host namespace; Net::new(kubo_bootstrap=None, kubo_peers=[])", "provider_after_contact": {"find_driver_ms": 1.9, "provide_driver_ms": 0.6}, "provider_before_contact": {"driver_ms": 0.7, "host_elapsed_ms": 15, "ok": true}, "provider_before_found_driver_ms": 1.6, "ready_a_ms": 14, "ready_to_contact_driver_ms": 66.0, "ready_to_contact_ms": 66, "scenario": "quic", "service_ready": {"a_driver_ms": 0.3, "a_host_elapsed_ms": 161, "b_driver_ms": 0.2, "b_host_elapsed_ms": 791}, "spawn_to_ready_ms": 629.0, "stats": {"a": {"elapsed_ms": "172", "fds": "27", "hwm_kb": "134524", "rss_kb": "134524", "submit_attempted": "1", "submit_failed": "0", "submit_quic": "1", "submit_tcp": "0", "threads": "25"}, "b": {"elapsed_ms": "802", "fds": "27", "hwm_kb": "135184", "rss_kb": "135184", "submit_attempted": "1", "submit_failed": "0", "submit_quic": "1", "submit_tcp": "0", "threads": "25"}}, "submits_a": [{"destination": "10.42.0.2:43145", "elapsed_ms": "75", "host": "a", "peer": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E", "transport": "quic"}], "submits_b": [{"destination": "10.42.0.1:43145", "elapsed_ms": "659", "host": "b", "peer": "12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak", "transport": "quic"}], "tc_after_contact": {"a": {"multicast_rx_bytes": 494, "multicast_rx_pkts": 5, "multicast_tx_bytes": 113, "multicast_tx_pkts": 1, "quic_bytes": 19551, "quic_pkts": 28, "tcp_bytes": 0, "tcp_pkts": 0, "tcp_syn_bytes": 0, "tcp_syn_pkts": 0}, "b": {"multicast_rx_bytes": 99, "multicast_rx_pkts": 1, "multicast_tx_bytes": 564, "multicast_tx_pkts": 5, "quic_bytes": 19605, "quic_pkts": 29, "tcp_bytes": 0, "tcp_pkts": 0, "tcp_syn_bytes": 0, "tcp_syn_pkts": 0}}, "tc_final": {"a": {"multicast_rx_bytes": 494, "multicast_rx_pkts": 5, "multicast_tx_bytes": 113, "multicast_tx_pkts": 1, "quic_bytes": 23862, "quic_pkts": 54, "tcp_bytes": 0, "tcp_pkts": 0, "tcp_syn_bytes": 0, "tcp_syn_pkts": 0}, "b": {"multicast_rx_bytes": 99, "multicast_rx_pkts": 1, "multicast_tx_bytes": 564, "multicast_tx_pkts": 5, "quic_bytes": 24417, "quic_pkts": 57, "tcp_bytes": 0, "tcp_pkts": 0, "tcp_syn_bytes": 0, "tcp_syn_pkts": 0}}, "transports_seen": ["quic"]}
 
 ## scenario dual
 LISTEN host=b address=/ip4/127.0.0.1/udp/43145/quic-v1
@@ -109,53 +109,53 @@ LISTEN host=b address=/ip4/127.0.0.1/tcp/43144
 LISTEN host=b address=/ip4/10.42.0.2/tcp/43144
 IDENTITY host=b peer_id=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E peer_hex=00240801122055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207 public_key=55154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207
 EVENT CONNECTED host=b value=false elapsed_ms=12
-EVENT CELL_STARTED host=b elapsed_ms=15
-READY host=b elapsed_ms=15
+EVENT CELL_STARTED host=b elapsed_ms=14
+READY host=b elapsed_ms=14
 EVENT GENERATION host=b elapsed_ms=15
-PROVIDED host=b cid=bafkr4ifcoue3f52zpzpz2xei7dqhs3gajm326llyljbwisxkwea7hbowyy elapsed_ms=16
+PROVIDED host=b cid=bafkr4ifcoue3f52zpzpz2xei7dqhs3gajm326llyljbwisxkwea7hbowyy elapsed_ms=15
 LISTEN host=a address=/ip4/127.0.0.1/udp/43145/quic-v1
 LISTEN host=a address=/ip4/10.42.0.1/udp/43145/quic-v1
 LISTEN host=a address=/ip4/127.0.0.1/tcp/43144
 LISTEN host=a address=/ip4/10.42.0.1/tcp/43144
 IDENTITY host=a peer_id=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak peer_hex=002408011220bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5 public_key=bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5
-EVENT CONNECTED host=a value=false elapsed_ms=13
-EVENT CELL_STARTED host=a elapsed_ms=15
-READY host=a elapsed_ms=15
-EVENT GENERATION host=a elapsed_ms=15
-SUBMIT host=b transport=tcp destination=10.42.0.1:43144 peer=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak elapsed_ms=683
-SUBMIT_RESULT host=b transport=tcp outcome=ok elapsed_ms=683
-SUBMIT host=b transport=quic destination=10.42.0.1:43145 peer=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak elapsed_ms=683
-SUBMIT_RESULT host=b transport=quic outcome=error:Failed elapsed_ms=683
-EVENT CONNECTED host=b value=true elapsed_ms=687
-SUBMIT host=a transport=tcp destination=10.42.0.2:43144 peer=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=25
-SUBMIT_RESULT host=a transport=tcp outcome=error:Failed elapsed_ms=25
-SUBMIT host=a transport=quic destination=10.42.0.2:43145 peer=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=26
-SUBMIT_RESULT host=a transport=quic outcome=error:Failed elapsed_ms=26
-EVENT CONNECTED host=a value=true elapsed_ms=26
+EVENT CONNECTED host=a value=false elapsed_ms=14
+EVENT CELL_STARTED host=a elapsed_ms=16
+READY host=a elapsed_ms=16
+EVENT GENERATION host=a elapsed_ms=16
+SUBMIT host=b transport=tcp destination=10.42.0.1:43144 peer=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak elapsed_ms=644
+SUBMIT_RESULT host=b transport=tcp outcome=ok elapsed_ms=644
+SUBMIT host=b transport=quic destination=10.42.0.1:43145 peer=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak elapsed_ms=644
+SUBMIT_RESULT host=b transport=quic outcome=error:Failed elapsed_ms=644
+EVENT CONNECTED host=b value=true elapsed_ms=648
+EVENT CONNECTED host=a value=true elapsed_ms=24
+SUBMIT host=a transport=tcp destination=10.42.0.2:43144 peer=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=50
+SUBMIT_RESULT host=a transport=tcp outcome=error:Failed elapsed_ms=50
+SUBMIT host=a transport=quic destination=10.42.0.2:43145 peer=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=50
+SUBMIT_RESULT host=a transport=quic outcome=error:Failed elapsed_ms=50
 CHALLENGE_COUNT host=a count=0
 CHALLENGE_COUNT host=b count=0
-SERVICE_READY host=a authorized=1 elapsed_ms=93
-SERVICE_READY host=b authorized=1 elapsed_ms=756
-CALL authorized granted peer=00240801122055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207 elapsed_ms=95
-CALL authorized granted peer=002408011220bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5 elapsed_ms=759
+SERVICE_READY host=a authorized=1 elapsed_ms=104
+SERVICE_READY host=b authorized=1 elapsed_ms=729
+CALL authorized granted peer=00240801122055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207 elapsed_ms=107
+CALL authorized granted peer=002408011220bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5 elapsed_ms=734
 CHALLENGE_COUNT host=b count=1
 CHALLENGE_COUNT host=a count=1
-CALL unauthorized status=Denied elapsed_ms=98
+CALL unauthorized status=Denied elapsed_ms=111
 CHALLENGE_COUNT host=b count=1
-FOUND host=a cid=bafkr4ifcoue3f52zpzpz2xei7dqhs3gajm326llyljbwisxkwea7hbowyy count=1 records=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E|/ip4/10.42.0.2/tcp/43144/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E,/ip4/127.0.0.1/tcp/43144/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E,/ip4/10.42.0.2/udp/43145/quic-v1/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E,/ip4/127.0.0.1/udp/43145/quic-v1/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=100
-PROVIDED host=a cid=bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy elapsed_ms=100
-FOUND host=b cid=bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy count=1 records=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak|/ip4/127.0.0.1/tcp/43144/p2p/12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak,/ip4/10.42.0.1/udp/43145/quic-v1/p2p/12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak,/ip4/127.0.0.1/udp/43145/quic-v1/p2p/12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak,/ip4/10.42.0.1/tcp/43144/p2p/12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak elapsed_ms=764
-STATS elapsed_ms=102 rss_kb=136612 hwm_kb=136612 threads=25 fds=30 submit_attempted=2 submit_tcp=1 submit_quic=1 submit_failed=2
-STATS elapsed_ms=765 rss_kb=133344 hwm_kb=133344 threads=25 fds=30 submit_attempted=2 submit_tcp=1 submit_quic=1 submit_failed=1
-EXITING host=a
+FOUND host=a cid=bafkr4ifcoue3f52zpzpz2xei7dqhs3gajm326llyljbwisxkwea7hbowyy count=1 records=12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E|/ip4/10.42.0.2/tcp/43144/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E,/ip4/127.0.0.1/udp/43145/quic-v1/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E,/ip4/127.0.0.1/tcp/43144/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E,/ip4/10.42.0.2/udp/43145/quic-v1/p2p/12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E elapsed_ms=113
+PROVIDED host=a cid=bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy elapsed_ms=113
+FOUND host=b cid=bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy count=1 records=12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak|/ip4/127.0.0.1/tcp/43144/p2p/12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak,/ip4/10.42.0.1/udp/43145/quic-v1/p2p/12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak,/ip4/127.0.0.1/udp/43145/quic-v1/p2p/12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak,/ip4/10.42.0.1/tcp/43144/p2p/12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak elapsed_ms=740
+STATS elapsed_ms=115 rss_kb=136476 hwm_kb=136476 threads=25 fds=30 submit_attempted=2 submit_tcp=1 submit_quic=1 submit_failed=2
+STATS elapsed_ms=740 rss_kb=135616 hwm_kb=135616 threads=25 fds=30 submit_attempted=2 submit_tcp=1 submit_quic=1 submit_failed=1
 EXITING host=b
-MEASUREMENT {"authorized_calls": {"a_to_b_driver_ms": 2.3, "b_to_a_driver_ms": 1.4, "unauthorized": "CALL unauthorized status=Denied elapsed_ms=98", "unauthorized_driver_ms": 1.3}, "cell_started_a_ms": 15, "cell_to_contact_ms": 11, "challenge_calls_before_invocation": {"a": 0, "b": 0}, "cold_contact_driver_ms": 672.8, "cold_contact_host_ms": 26, "connected_a_ms": 26, "connected_b_ms": 687, "contact_transports": ["tcp"], "exit_codes": {"a": 0, "b": 0}, "generation_a_ms": 15, "generation_to_contact_ms": 11, "hosts": {"a": {"listeners": ["/ip4/127.0.0.1/udp/43145/quic-v1", "/ip4/10.42.0.1/udp/43145/quic-v1", "/ip4/127.0.0.1/tcp/43144", "/ip4/10.42.0.1/tcp/43144"], "peer_hex": "002408011220bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5", "peer_id": "12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak"}, "b": {"listeners": ["/ip4/127.0.0.1/udp/43145/quic-v1", "/ip4/10.42.0.2/udp/43145/quic-v1", "/ip4/127.0.0.1/tcp/43144", "/ip4/10.42.0.2/tcp/43144"], "peer_hex": "00240801122055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207", "peer_id": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E"}}, "kubo_dependency": "absent: no ipfs executable or IPFS_API in either Host namespace; Net::new(kubo_bootstrap=None, kubo_peers=[])", "provider_after_contact": {"find_driver_ms": 1.4, "provide_driver_ms": 0.5}, "provider_before_contact": {"driver_ms": 0.5, "host_elapsed_ms": 16, "ok": true}, "provider_before_found_driver_ms": 1.2, "ready_a_ms": 15, "ready_to_contact_driver_ms": 11.3, "ready_to_contact_ms": 11, "scenario": "dual", "service_ready": {"a_driver_ms": 0.3, "a_host_elapsed_ms": 93, "b_driver_ms": 0.2, "b_host_elapsed_ms": 756}, "spawn_to_ready_ms": 661.5, "stats": {"a": {"elapsed_ms": "102", "fds": "30", "hwm_kb": "136612", "rss_kb": "136612", "submit_attempted": "2", "submit_failed": "2", "submit_quic": "1", "submit_tcp": "1", "threads": "25"}, "b": {"elapsed_ms": "765", "fds": "30", "hwm_kb": "133344", "rss_kb": "133344", "submit_attempted": "2", "submit_failed": "1", "submit_quic": "1", "submit_tcp": "1", "threads": "25"}}, "submits_a": [{"destination": "10.42.0.2:43144", "elapsed_ms": "25", "host": "a", "peer": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E", "transport": "tcp"}, {"destination": "10.42.0.2:43145", "elapsed_ms": "26", "host": "a", "peer": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E", "transport": "quic"}], "submits_b": [{"destination": "10.42.0.1:43144", "elapsed_ms": "683", "host": "b", "peer": "12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak", "transport": "tcp"}, {"destination": "10.42.0.1:43145", "elapsed_ms": "683", "host": "b", "peer": "12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak", "transport": "quic"}], "tc_after_contact": {"a": {"multicast_rx_bytes": 529, "multicast_rx_pkts": 5, "multicast_tx_bytes": 120, "multicast_tx_pkts": 1, "quic_bytes": 0, "quic_pkts": 0, "tcp_bytes": 1633, "tcp_pkts": 16, "tcp_syn_bytes": 60, "tcp_syn_pkts": 1}, "b": {"multicast_rx_bytes": 106, "multicast_rx_pkts": 1, "multicast_tx_bytes": 599, "multicast_tx_pkts": 5, "quic_bytes": 0, "quic_pkts": 0, "tcp_bytes": 0, "tcp_pkts": 0, "tcp_syn_bytes": 0, "tcp_syn_pkts": 0}}, "tc_final": {"a": {"multicast_rx_bytes": 529, "multicast_rx_pkts": 5, "multicast_tx_bytes": 120, "multicast_tx_pkts": 1, "quic_bytes": 0, "quic_pkts": 0, "tcp_bytes": 10669, "tcp_pkts": 100, "tcp_syn_bytes": 60, "tcp_syn_pkts": 1}, "b": {"multicast_rx_bytes": 106, "multicast_rx_pkts": 1, "multicast_tx_bytes": 599, "multicast_tx_pkts": 5, "quic_bytes": 0, "quic_pkts": 0, "tcp_bytes": 0, "tcp_pkts": 0, "tcp_syn_bytes": 0, "tcp_syn_pkts": 0}}, "transports_seen": ["quic", "tcp"]}
+EXITING host=a
+MEASUREMENT {"authorized_calls": {"a_to_b_driver_ms": 2.8, "b_to_a_driver_ms": 1.7, "unauthorized": "CALL unauthorized status=Denied elapsed_ms=111", "unauthorized_driver_ms": 1.7}, "cell_started_a_ms": 16, "cell_to_contact_ms": 8, "challenge_calls_before_invocation": {"a": 0, "b": 0}, "cold_contact_driver_ms": 632.9, "cold_contact_host_ms": 24, "connected_a_ms": 24, "connected_b_ms": 648, "contact_transports": ["tcp"], "exit_codes": {"a": 0, "b": 0}, "generation_a_ms": 16, "generation_to_contact_ms": 8, "hosts": {"a": {"listeners": ["/ip4/127.0.0.1/udp/43145/quic-v1", "/ip4/10.42.0.1/udp/43145/quic-v1", "/ip4/127.0.0.1/tcp/43144", "/ip4/10.42.0.1/tcp/43144"], "peer_hex": "002408011220bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5", "peer_id": "12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak"}, "b": {"listeners": ["/ip4/127.0.0.1/udp/43145/quic-v1", "/ip4/10.42.0.2/udp/43145/quic-v1", "/ip4/127.0.0.1/tcp/43144", "/ip4/10.42.0.2/tcp/43144"], "peer_hex": "00240801122055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207", "peer_id": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E"}}, "kubo_dependency": "absent: no ipfs executable or IPFS_API in either Host namespace; Net::new(kubo_bootstrap=None, kubo_peers=[])", "provider_after_contact": {"find_driver_ms": 1.7, "provide_driver_ms": 0.6}, "provider_before_contact": {"driver_ms": 0.9, "host_elapsed_ms": 15, "ok": true}, "provider_before_found_driver_ms": 1.6, "ready_a_ms": 16, "ready_to_contact_driver_ms": 7.9, "ready_to_contact_ms": 8, "scenario": "dual", "service_ready": {"a_driver_ms": 0.3, "a_host_elapsed_ms": 104, "b_driver_ms": 0.2, "b_host_elapsed_ms": 729}, "spawn_to_ready_ms": 625.0, "stats": {"a": {"elapsed_ms": "115", "fds": "30", "hwm_kb": "136476", "rss_kb": "136476", "submit_attempted": "2", "submit_failed": "2", "submit_quic": "1", "submit_tcp": "1", "threads": "25"}, "b": {"elapsed_ms": "740", "fds": "30", "hwm_kb": "135616", "rss_kb": "135616", "submit_attempted": "2", "submit_failed": "1", "submit_quic": "1", "submit_tcp": "1", "threads": "25"}}, "submits_a": [{"destination": "10.42.0.2:43144", "elapsed_ms": "50", "host": "a", "peer": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E", "transport": "tcp"}, {"destination": "10.42.0.2:43145", "elapsed_ms": "50", "host": "a", "peer": "12D3KooWFYVfnFKGTuL9KRfpGHyJXC48zqmwZnRLMiUcNGmGPA8E", "transport": "quic"}], "submits_b": [{"destination": "10.42.0.1:43144", "elapsed_ms": "644", "host": "b", "peer": "12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak", "transport": "tcp"}, {"destination": "10.42.0.1:43145", "elapsed_ms": "644", "host": "b", "peer": "12D3KooWNW98jY6oC8EEaFFbYCc24HPRaNAJaEY7eiAvspiAgFak", "transport": "quic"}], "tc_after_contact": {"a": {"multicast_rx_bytes": 424, "multicast_rx_pkts": 4, "multicast_tx_bytes": 120, "multicast_tx_pkts": 1, "quic_bytes": 0, "quic_pkts": 0, "tcp_bytes": 1789, "tcp_pkts": 19, "tcp_syn_bytes": 60, "tcp_syn_pkts": 1}, "b": {"multicast_rx_bytes": 106, "multicast_rx_pkts": 1, "multicast_tx_bytes": 599, "multicast_tx_pkts": 5, "quic_bytes": 0, "quic_pkts": 0, "tcp_bytes": 0, "tcp_pkts": 0, "tcp_syn_bytes": 0, "tcp_syn_pkts": 0}}, "tc_final": {"a": {"multicast_rx_bytes": 529, "multicast_rx_pkts": 5, "multicast_tx_bytes": 120, "multicast_tx_pkts": 1, "quic_bytes": 0, "quic_pkts": 0, "tcp_bytes": 10825, "tcp_pkts": 103, "tcp_syn_bytes": 60, "tcp_syn_pkts": 1}, "b": {"multicast_rx_bytes": 106, "multicast_rx_pkts": 1, "multicast_tx_bytes": 599, "multicast_tx_pkts": 5, "quic_bytes": 0, "quic_pkts": 0, "tcp_bytes": 0, "tcp_pkts": 0, "tcp_syn_bytes": 0, "tcp_syn_pkts": 0}}, "transports_seen": ["quic", "tcp"]}
 
 
 PASS container disconnected-LAN harness
 
-PASS scenario tcp nominated ['tcp'] contact ['tcp'] spawn_ready_ms 672.6 cold_ms 685.4 ready_contact_ms 12
+PASS scenario tcp nominated ['tcp'] contact ['tcp'] spawn_ready_ms 636.2 cold_ms 659.6 ready_contact_ms 24
 
-PASS scenario quic nominated ['quic'] contact ['quic'] spawn_ready_ms 692.3 cold_ms 760.1 ready_contact_ms 68
+PASS scenario quic nominated ['quic'] contact ['quic'] spawn_ready_ms 629.0 cold_ms 695.0 ready_contact_ms 66
 
-PASS scenario dual nominated ['quic', 'tcp'] contact ['tcp'] spawn_ready_ms 661.5 cold_ms 672.8 ready_contact_ms 11
+PASS scenario dual nominated ['quic', 'tcp'] contact ['tcp'] spawn_ready_ms 625.0 cold_ms 632.9 ready_contact_ms 8

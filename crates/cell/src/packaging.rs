@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use fhs::{
-    validate_paths, AUTH_PATH, KERNEL_PATH, MAX_FILES, MAX_FILE_SIZE, MAX_TOTAL_SIZE, STATUS_PATH,
+    validate_paths, AUTH_PATH, DISCOVERY_PATH, KERNEL_PATH, MAX_FILES, MAX_FILE_SIZE,
+    MAX_TOTAL_SIZE, STATUS_PATH,
 };
 
 #[derive(Deserialize, Serialize)]

@@ -258,9 +258,11 @@ peer metadata, `WW_ROOT` and forwarded `WW_DISCOVER`.
   preference/fallback timing, overlapping physical networks and transport
   isolation remain qualification gaps. This fixture verifies both suffixes are
   advertised and nominated; it does not dial either transport.
-- Stock `/boot/discovery.wasm` installation, `WW_DISCOVER`/`--discover`
-  resolution, default activation and opt-out are deferred to the activation
-  slice. Stock FHS installations do not include the production component.
+- Optional staging/signed-inventory support for `/boot/discovery.wasm` and
+  PID0 default/opt-out environment handling are implemented without changing
+  the stock FHS. Stock installation, `--discover` CLI resolution, default
+  activation and the Host opt-out path remain deferred to the activation
+  slice.
 - Multi-Host Linux namespace/veth container evidence for the inactive
   production Cell, Host sink, LAN provider discovery and authenticated Vat
   calls is recorded in [disconnected-lan.md](disconnected-lan.md) and
