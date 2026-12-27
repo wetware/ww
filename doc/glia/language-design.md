@@ -181,6 +181,25 @@ automatically invoke the function, delete the expression or change spacing.
 
 ## R3 library
 
+R3 prioritizes the language, compiler, interactive shell and a small,
+coherent standard library. Ship inspectable library source in the authenticated
+FHS alongside the compatible tools. A standalone command needs no project
+manifest, package installation or network lookup to use the installed library.
+
+Resolve logical module names against the library selected for the installation
+generation and profile. Keep the same source identities throughout a compilation
+or shell session. An upgrade must never mix generations. Retaining source
+evidence does not extend authority to execute.
+
+The preferred design gives the frontend and shell a restricted, immutable
+view of the verified library subtree. The exact filesystem wiring and offline
+behavior still need qualification under [#1120](https://github.com/wetware/ww/issues/1120)
+and [#1121](https://github.com/wetware/ww/issues/1121).
+
+Package management, user-supplied library roots and imports by CID, IPFS or
+IPNS address are outside R3. See the [software distribution exploration](../explorations/software-distribution.md)
+for open questions about these and other ways to publish software.
+
 Provide immutable persistent lists and resident maps. The R3 resident
 `Map` supports string keys. Additional key domains, including `i32`,
 require qualification. The
