@@ -412,6 +412,11 @@ impl Editor {
                 output.push_str("\r\n");
             }
             Event::Draft(Change::Explicit) => {}
+            // Slice 2 acknowledges the completion variant at compile time;
+            // the experimental editor (slice 3) implements the menu. This
+            // tree emits no query (keys.rs never produces Tab), so the arm
+            // is unreachable in every mode.
+            Event::Candidates { .. } => {}
             Event::Recalled(text) => {
                 self.edit = None;
                 self.nav = None;
