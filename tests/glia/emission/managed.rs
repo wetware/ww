@@ -203,6 +203,30 @@ let main () =
             b"dcosY".as_slice(),
         ),
         (
+            "poly-option",
+            r#"let identity value =
+  match value {
+    case None -> None
+    case Some inner -> Some inner
+  }
+let main () =
+  let number = identity (Some 1) in
+  let text = identity (Some "s") in
+  let n = match number { case Some n -> n case None -> 0 } in
+  let _ = n in
+  match text { case Some s -> perform IO::write_string s case None -> () }"#,
+            b"s".as_slice(),
+        ),
+        (
+            "poly-pair",
+            r#"let swap pair = let (a, b) = pair in (b, a)
+let main () =
+  let (word, amount) = swap (10, "ok") in
+  let (n, flag) = swap (true, 5) in
+  if flag && n == 5 && amount == 10 then perform IO::write_string word else ()"#,
+            b"ok".as_slice(),
+        ),
+        (
             "escaped-unicode",
             r#"let main () = let _ = (1, 2) in let s = "⚗️\n\t\"\\é" in if s == "⚗️\n\t\"\\é" then perform IO::write_string s else ()"#,
             "⚗️\n\t\"\\é".as_bytes(),
@@ -352,6 +376,18 @@ let main () =
   let joined = List::fold keep "seed" ["a", "b"] in
   if total == 6 then perform IO::write_string joined else perform IO::write_string "N""#,
             b"seed".as_slice(),
+        ),
+        (
+            "poly-helper",
+            r#"let same xs = List::map (func x -> x) xs
+let main () =
+  let ints = same [1, 2] in
+  let words = same ["a", "b"] in
+  let total = List::fold (func acc n -> acc + n) 0 ints in
+  let _ = List::fold (func acc s ->
+    let _ = perform IO::write_string s in acc) () words in
+  if total == 3 then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"abY".as_slice(),
         ),
         (
             "conditional-step",
