@@ -2,7 +2,10 @@
 use super::{check, compile, timeout, Duration, Inject, Outcome, Pipeline};
 use cell::{engine::wasm_engine, Builder, Program};
 use glia_frontend::{
-    analysis::{analyze_with_pinned, PinnedDeclaration, PinnedKind, Prelude, Retention},
+    analysis::{
+        analyze_with_ordinary, analyze_with_pinned, OrdinaryDeclaration, OrdinaryKind,
+        PinnedDeclaration, PinnedKind, Prelude, ProjectionField, Retention,
+    },
     command::{core_wat, STAGE_LIMIT},
     types::{Origin, Planning},
 };
@@ -93,6 +96,67 @@ fn list_wat(source: &str) -> String {
         }
     }
     first.unwrap()
+}
+
+const IO_PRELUDE: &str = "operation IO::read_byte : unit -> Option Byte !{input,suspend,fail(ReadError)}\noperation IO::write_byte : Byte -> unit !{output,suspend,fail(WriteError)}\noperation IO::write_string : string -> unit !{output,suspend,fail(WriteError)}";
+
+fn ordinary_wat(source: &str) -> String {
+    let declarations = [
+        (
+            OrdinaryKind::Projection(ProjectionField::First),
+            "Pair::first",
+        ),
+        (
+            OrdinaryKind::Projection(ProjectionField::Second),
+            "Pair::second",
+        ),
+        (OrdinaryKind::ByteOfI32, "Byte::of_i32"),
+        (OrdinaryKind::ByteToI32, "Byte::to_i32"),
+        (OrdinaryKind::OptionFold, "Option::fold"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (kind, _))| OrdinaryDeclaration {
+        kind,
+        origin: Origin {
+            source: 3,
+            span: index..index + 1,
+        },
+    })
+    .collect::<Vec<_>>();
+    let mut work = 10_000_000;
+    let analysis = analyze_with_ordinary(
+        source,
+        1,
+        Some(Prelude {
+            source: IO_PRELUDE,
+            revision: 4,
+        }),
+        &declarations,
+        &mut work,
+        Planning::Guarded,
+        Retention::Conservative,
+    )
+    .unwrap();
+    core_wat(
+        &analysis,
+        &mut work,
+        glia_frontend::command::SpecializationLimits {
+            bodies: 4096,
+            pending: 16384,
+            operations: 65536,
+            calls: 32768,
+            bytes: 8 << 20,
+        },
+        glia_frontend::command::Limits {
+            functions: 4097,
+            locals: 8192,
+            operations: 65536,
+            scratch_bytes: 1 << 20,
+            output_bytes: STAGE_LIMIT,
+        },
+    )
+    .unwrap()
 }
 
 async fn build_source(p: &Pipeline<'_>, source: &str) -> (String, Vec<u8>) {
@@ -225,6 +289,27 @@ let main () =
   let (n, flag) = swap (true, 5) in
   if flag && n == 5 && amount == 10 then perform IO::write_string word else ()"#,
             b"ok".as_slice(),
+        ),
+        (
+            "option-fold-none-construction",
+            r#"let main () =
+  let _ = (1, 2) in
+  let r = Option::fold
+    (let _ = perform IO::write_string "d" in 5)
+    (let _ = perform IO::write_string "c" in
+     func n -> let _ = perform IO::write_string "s" in n + 1)
+    (let _ = perform IO::write_string "o" in
+     if false then Some 1 else None) in
+  if r == 5 then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"dcoY".as_slice(),
+        ),
+        (
+            "option-byte-gc",
+            r#"let main () =
+  let _ = (1, 2) in
+  Option::fold () (func b -> perform IO::write_byte b)
+    (if true then Byte::of_i32 65 else Byte::of_i32 256)"#,
+            b"A".as_slice(),
         ),
         (
             "escaped-unicode",
@@ -410,6 +495,21 @@ let main () =
             let (_, _, out) = p.capture_command(&component, Some(name)).await;
             assert_eq!(out, expected, "{name} run {run}");
         }
+    }
+    let projections = r#"let both value = (Pair::first value, Pair::second value)
+let main () =
+  let _ = (1, 2) in
+  let pair = (7, "z") in
+  let a = Pair::first pair in
+  let b = Pair::second pair in
+  let (x, y) = both (a, b) in
+  if x == 7 then perform IO::write_string y else ()"#;
+    let text = ordinary_wat(projections);
+    let component = p.production.build("wat", text.as_bytes()).await;
+    verify(p, &text, &component).await;
+    for run in 0..2 {
+        let (_, _, out) = p.capture_command(&component, Some("projections")).await;
+        assert_eq!(out, b"z", "projections run {run}");
     }
 }
 

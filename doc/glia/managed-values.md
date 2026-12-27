@@ -87,7 +87,8 @@ the pinned fixtures). It covers:
 - callback construction effects and evaluation order for `List::map`,
   `List::fold` and `Option::fold`, including empty lists, nested callbacks,
   conditional steps and failure prefixes, plus polymorphic helpers specialized
-  at multiple ground Option, pair and list types;
+  at multiple ground Option, pair and list types, pair projections, Option Byte
+  fallback in the GC path, and absent-Option callback construction;
 - callback failure injection at every write attempt and cancellation during a
   blocked write, checking exact prefixes and no callback replay;
 - P3 component read suspension, resume and Store-drop cancellation while
