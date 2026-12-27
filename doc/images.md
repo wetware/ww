@@ -165,6 +165,11 @@ publish it as a Stem head. The command reference
 ([`ww image whiteout`](cli.md#ww-image-whiteout)) documents retention,
 failure, and validation limits.
 
+Masking the opt-in `/boot/discovery.wasm` component disables discovery for the
+composed image, and withdrawing the overlay restores it. Stock images do not
+include the component; stock inclusion and default activation remain separate
+decisions ([discovery transport](discovery-transport.md)).
+
 ### Materialize an image for a Stem
 
 On the publisher's Kubo, apply the whiteout descriptor and any other overlays
