@@ -17,7 +17,10 @@ capnp = "0.25.3"
 capnp-rpc = "0.25.0"
 enforcement = { package = "wetware-membrane", path = "../../../../crates/membrane" }
 futures = "0.3"
+hex = "0.4"
+libp2p = { version = "0.57.1", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "macros", "identify", "rsa", "request-response", "ed25519", "kad", "autonat", "relay", "dcutr", "quic", "peer-store"] }
 libp2p-identity = { version = "0.3", features = ["peerid"] }
+libp2p-stream = { path = "../../../../vendor/libp2p-stream" }
 tokio = { version = "1.48.0", features = ["full"] }
 topic-probe = { path = ".." }
 ww = { path = "../../../.." }
