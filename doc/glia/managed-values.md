@@ -48,9 +48,11 @@ legacy `OptionByte` path and its WAT remain selected when no managed form is
 present. The private backend validates selected IO operation names,
 signatures and declared effects before emitting ABI v2 calls. It applies the
 existing work, operation, local, scratch, function and output limits plus the
-specialization body, pending/nesting, operation, call and storage limits;
-string data growth is work-charged and bounded before allocation. Failed
-attempts publish no text and exact work retries reproduce the same WAT.
+specialization body, pending/nesting, operation, call and storage limits.
+Storage accounting covers output/body/data growth, definitions, polymorphic
+specializations, types, locals, temporaries and cloned environments; string
+data growth is work-charged and bounded before allocation. Failed attempts
+publish no text and exact work retries reproduce the same WAT.
 
 ## Qualification coverage
 

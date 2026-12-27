@@ -730,9 +730,14 @@ async fn instantiate_suspend(
         "glia.command.v2",
         "write",
         |mut caller: Caller<'_, SuspendState>, ptr: i32, len: i32| -> wasmtime::Result<i32> {
+            if ptr < 0 || len < 0 {
+                return Ok(1);
+            }
+            let Some(end) = (ptr as usize).checked_add(len as usize) else {
+                return Ok(1);
+            };
             let memory = caller.data().memory.unwrap();
             let data = memory.data(&caller);
-            let end = (ptr as usize).checked_add(len as usize).unwrap();
             if end > data.len() {
                 return Ok(1);
             }

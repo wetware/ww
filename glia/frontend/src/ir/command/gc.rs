@@ -140,6 +140,7 @@ struct GcCompiler<'a, 's, 'w> {
     poly_defs: HashMap<u32, PolyValue<'a>>,
     data: Vec<u8>,
     data_encoded_len: usize,
+    other_storage_bytes: usize,
     body: String,
     locals: Vec<(String, String)>,
     temps: HashMap<String, Vec<String>>,
@@ -186,6 +187,7 @@ pub(super) fn core_wat(
         poly_defs: HashMap::new(),
         data: Vec::new(),
         data_encoded_len: 0,
+        other_storage_bytes: 0,
         body: String::new(),
         locals: Vec::new(),
         temps: HashMap::new(),
@@ -250,8 +252,63 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
         Ok(())
     }
 
+    fn storage_total(
+        &self,
+        body_capacity: usize,
+        data_capacity: usize,
+        extra: usize,
+    ) -> GcResult<()> {
+        let total = body_capacity
+            .checked_add(data_capacity)
+            .and_then(|n| n.checked_add(self.other_storage_bytes))
+            .and_then(|n| n.checked_add(extra))
+            .ok_or(Failure::Specialization(SpecializationFailure::StorageLimit))?;
+        if total > self.specialization.bytes {
+            return Err(Failure::Specialization(SpecializationFailure::StorageLimit));
+        }
+        Ok(())
+    }
+
+    fn reserve_other(&mut self, bytes: usize) -> GcResult<()> {
+        let next = self
+            .other_storage_bytes
+            .checked_add(bytes)
+            .ok_or(Failure::Specialization(SpecializationFailure::StorageLimit))?;
+        self.storage_total(self.body.capacity(), self.data.capacity(), bytes)?;
+        self.other_storage_bytes = next;
+        Ok(())
+    }
+
+    fn check_env_storage(&self, len: usize) -> GcResult<()> {
+        let bytes = len
+            .checked_mul(size_of::<(u32, LocalValue)>() + 16)
+            .ok_or(Failure::Specialization(SpecializationFailure::StorageLimit))?;
+        self.storage_total(self.body.capacity(), self.data.capacity(), bytes)
+    }
+
+    fn clone_env(&self, env: &Env) -> GcResult<Env> {
+        self.check_env_storage(env.len())?;
+        Ok(env.clone())
+    }
+
+    fn register_poly(&mut self, binding: BindingId, value: PolyValue<'a>) -> GcResult<()> {
+        if !self.poly_defs.contains_key(&binding.index) {
+            if self.defs.len() + self.poly_defs.len() >= self.specialization.bodies {
+                return Err(Failure::Specialization(SpecializationFailure::BodyLimit));
+            }
+            self.reserve_other(size_of::<PolyValue<'a>>() + 64)?;
+        }
+        self.poly_defs.insert(binding.index, value);
+        Ok(())
+    }
+
     fn push_charged<T>(&mut self, values: &mut Vec<T>, value: T) -> GcResult<()> {
         if values.len() == values.capacity() {
+            let next = values.len().saturating_mul(2).max(4);
+            let bytes = next
+                .checked_mul(size_of::<T>())
+                .ok_or(Failure::Specialization(SpecializationFailure::StorageLimit))?;
+            self.reserve_other(bytes)?;
             self.charge(values.len())?;
         }
         self.charge(1)?;
@@ -259,19 +316,6 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
             .try_reserve(1)
             .map_err(|_| Failure::Emission(EmitFailure::Allocation))?;
         values.push(value);
-        Ok(())
-    }
-
-    fn storage_fits(&self, extra: usize) -> GcResult<()> {
-        let total = self
-            .body
-            .len()
-            .checked_add(self.data.len())
-            .and_then(|n| n.checked_add(extra))
-            .ok_or(Failure::Specialization(SpecializationFailure::StorageLimit))?;
-        if total > self.specialization.bytes {
-            return Err(Failure::Specialization(SpecializationFailure::StorageLimit));
-        }
         Ok(())
     }
 
@@ -285,17 +329,20 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
         if needed > cap {
             return Err(Failure::Emission(EmitFailure::OutputLimit));
         }
-        self.storage_fits(text.len())?;
+        let grow = if needed > self.body.capacity() {
+            let want = self.body.capacity().saturating_mul(2).max(128).max(needed);
+            let capped = want.min(cap).min(self.specialization.bytes);
+            if capped < needed {
+                return Err(Failure::Specialization(SpecializationFailure::StorageLimit));
+            }
+            capped
+        } else {
+            self.body.capacity()
+        };
+        self.storage_total(grow, self.data.capacity(), 0)?;
         self.charge(text.len())?;
-        if needed > self.body.capacity() {
+        if grow > self.body.capacity() {
             self.charge(self.body.len())?;
-            let grow = self
-                .body
-                .capacity()
-                .saturating_mul(2)
-                .max(128)
-                .max(needed)
-                .min(cap);
             self.body
                 .try_reserve_exact(grow - self.body.len())
                 .map_err(|_| Failure::Emission(EmitFailure::Allocation))?;
@@ -408,6 +455,17 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
                 }
             }
         };
+        if !self.defs.contains_key(&binding.index) {
+            if self.defs.len() >= self.specialization.bodies {
+                return Err(Failure::Specialization(SpecializationFailure::BodyLimit));
+            }
+            self.reserve_other(
+                size_of::<DefInfo<'a>>()
+                    .checked_add(params.len().saturating_mul(size_of::<ParamInfo>()))
+                    .and_then(|n| n.checked_add(64))
+                    .ok_or(Failure::Specialization(SpecializationFailure::StorageLimit))?,
+            )?;
+        }
         self.defs.insert(
             binding.index,
             DefInfo {
@@ -509,13 +567,26 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
         subst: &Subst,
         span: &Span,
     ) -> GcResult<Val> {
-        let mut inner = subst.clone();
-        self.unify_declared(poly.ty, actual, &mut inner, &poly.span)?;
-        let value = self.compile_expr(poly.body, env, &inner)?;
-        if value.key != *actual {
-            return Err(self.unsupported(span));
+        if self.calls >= self.specialization.calls {
+            return Err(Failure::Specialization(SpecializationFailure::CallLimit));
         }
-        Ok(value)
+        if self.pending >= self.specialization.pending {
+            return Err(Failure::Specialization(SpecializationFailure::PendingLimit));
+        }
+        self.calls += 1;
+        self.pending += 1;
+        let result = (|| -> GcResult<Val> {
+            self.check_env_storage(env.len())?;
+            let mut inner = subst.clone();
+            self.unify_declared(poly.ty, actual, &mut inner, &poly.span)?;
+            let value = self.compile_expr(poly.body, env, &inner)?;
+            if value.key != *actual {
+                return Err(self.unsupported(span));
+            }
+            Ok(value)
+        })();
+        self.pending -= 1;
+        result
     }
 
     fn unify_declared(
@@ -586,6 +657,12 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
             return Ok(name.clone());
         }
         let name = format!("$t{}", self.types.next);
+        self.reserve_other(
+            size_of::<(TypeKey, String)>()
+                .checked_add(name.len())
+                .and_then(|n| n.checked_add(64))
+                .ok_or(Failure::Specialization(SpecializationFailure::StorageLimit))?,
+        )?;
         self.types.next += 1;
         self.types.map.insert(key.clone(), name.clone());
         let def = match key {
@@ -622,6 +699,13 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
                 }
             }
         };
+        self.reserve_other(
+            size_of::<(String, String)>()
+                .checked_add(name.len())
+                .and_then(|n| n.checked_add(def.len()))
+                .and_then(|n| n.checked_add(32))
+                .ok_or(Failure::Specialization(SpecializationFailure::StorageLimit))?,
+        )?;
         self.types.defs.push((name.clone(), def));
         Ok(name)
     }
@@ -649,6 +733,13 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
             return Err(Failure::Emission(EmitFailure::ScratchLimit));
         }
         let name = format!("$l{}", self.next_local);
+        self.reserve_other(
+            size_of::<(String, String)>()
+                .checked_add(name.len())
+                .and_then(|n| n.checked_add(storage.len()))
+                .and_then(|n| n.checked_add(32))
+                .ok_or(Failure::Specialization(SpecializationFailure::StorageLimit))?,
+        )?;
         self.next_local += 1;
         self.locals.push((name.clone(), storage.to_string()));
         Ok(name)
@@ -677,6 +768,14 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
         }
         if let Some(local) = val.local {
             if let Some(storage) = self.storage(&val.key, span)? {
+                if !self.temps.contains_key(&storage) {
+                    self.reserve_other(
+                        storage
+                            .len()
+                            .checked_add(32)
+                            .ok_or(Failure::Specialization(SpecializationFailure::StorageLimit))?,
+                    )?;
+                }
                 self.temps.entry(storage).or_default().push(local);
             }
         }
@@ -787,14 +886,14 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
                     return Err(self.unsupported(&def.span));
                 }
                 if def.binder.value.is_some() {
-                    self.poly_defs.insert(
-                        binding.index,
+                    self.register_poly(
+                        binding,
                         PolyValue {
                             body: def.body,
                             ty: body_ty,
                             span: def.span.clone(),
                         },
-                    );
+                    )?;
                 }
                 continue;
             }
@@ -851,11 +950,35 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
         let offset = STRING_START
             .checked_add(self.data.len())
             .ok_or(Failure::Emission(EmitFailure::OutputLimit))?;
-        self.storage_fits(text.len())?;
-        self.charge(text.len())?;
-        self.data
-            .try_reserve(text.len())
-            .map_err(|_| Failure::Emission(EmitFailure::Allocation))?;
+        let needed = self
+            .data
+            .len()
+            .checked_add(text.len())
+            .ok_or(Failure::Specialization(SpecializationFailure::StorageLimit))?;
+        if needed > self.specialization.bytes {
+            return Err(Failure::Specialization(SpecializationFailure::StorageLimit));
+        }
+        let grow = if needed > self.data.capacity() {
+            self.data
+                .capacity()
+                .saturating_mul(2)
+                .max(16)
+                .max(needed)
+                .min(self.specialization.bytes)
+        } else {
+            self.data.capacity()
+        };
+        if grow < needed {
+            return Err(Failure::Specialization(SpecializationFailure::StorageLimit));
+        }
+        self.storage_total(self.body.capacity(), grow, 0)?;
+        self.charge(encoded)?;
+        if grow > self.data.capacity() {
+            self.charge(self.data.len())?;
+            self.data
+                .try_reserve_exact(grow - self.data.len())
+                .map_err(|_| Failure::Emission(EmitFailure::Allocation))?;
+        }
         self.data.extend_from_slice(text.as_bytes());
         self.data_encoded_len = next_encoded;
         Ok(offset)
@@ -929,7 +1052,10 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
         if total > limit {
             return Err(Failure::Emission(EmitFailure::OutputLimit));
         }
-        self.charge(prefix.len() + data_bytes + suffix.len() + closing.len())?;
+        let data_structure = data_start
+            .as_ref()
+            .map_or(0, |start| start.len() + data_suffix.len());
+        self.charge(prefix.len() + data_structure + suffix.len() + closing.len())?;
         let mut output = String::new();
         output
             .try_reserve_exact(total)
@@ -1149,7 +1275,7 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
                 for (pattern, body) in arms.iter() {
                     let fail = self.label("match_fail");
                     self.line(&format!("block {fail}"))?;
-                    let mut arm_env = env.clone();
+                    let mut arm_env = self.clone_env(env)?;
                     let mut arm_subst = subst.clone();
                     let subject_borrowed = if subject_val.key == TypeKey::Unit {
                         Val::unit()
@@ -1190,7 +1316,7 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
             }
             Expression::Destructure(pattern, rhs, body) => {
                 let rhs_val = self.compile_expr(rhs, env, subst)?;
-                let mut inner_env = env.clone();
+                let mut inner_env = self.clone_env(env)?;
                 let mut inner_subst = subst.clone();
                 let borrowed = if rhs_val.key == TypeKey::Unit {
                     Val::unit()
@@ -1249,19 +1375,19 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
                     }
                     if def.binder.value.is_some() {
                         let binding = binding.ok_or_else(|| self.unsupported(&span))?;
-                        self.poly_defs.insert(
-                            binding.index,
+                        self.register_poly(
+                            binding,
                             PolyValue {
                                 body: def.body,
                                 ty: initial_ty,
                                 span: def.span.clone(),
                             },
-                        );
+                        )?;
                     }
                     return self.compile_expr(tail, env, subst);
                 }
                 let value = self.compile_expr(def.body, env, subst)?;
-                let mut inner_env = env.clone();
+                let mut inner_env = self.clone_env(env)?;
                 if def.binder.value.is_some() {
                     let binding = binding.ok_or_else(|| self.unsupported(&span))?;
                     self.bind_local(&mut inner_env, binding, &value, &def.span)?;
@@ -1288,7 +1414,7 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
                 self.load_value(&cond, &span)?;
                 self.line("if")?;
                 {
-                    let mut branch_env = env.clone();
+                    let mut branch_env = self.clone_env(env)?;
                     let value = self.compile_expr(yes, &branch_env, subst)?;
                     if value.key != result_key {
                         return Err(self.unsupported(&yes.span()));
@@ -1301,7 +1427,7 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
                 }
                 self.line("else")?;
                 {
-                    let mut branch_env = env.clone();
+                    let mut branch_env = self.clone_env(env)?;
                     let value = self.compile_expr(no, &branch_env, subst)?;
                     if value.key != result_key {
                         return Err(self.unsupported(&no.span()));
@@ -1552,12 +1678,17 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
         {
             return Err(self.unsupported(span));
         }
-        for (effect, (expected_name, expected_arg)) in
-            signature.effects.value.iter().zip(shape.effects.iter())
-        {
-            if effect.name.value != *expected_name
-                || effect.argument.as_ref().map(|arg| arg.value.as_str()) != *expected_arg
-            {
+        for (expected_name, expected_arg) in shape.effects.iter() {
+            let matches = signature
+                .effects
+                .value
+                .iter()
+                .filter(|effect| {
+                    effect.name.value == *expected_name
+                        && effect.argument.as_ref().map(|arg| arg.value.as_str()) == *expected_arg
+                })
+                .count();
+            if matches != 1 {
                 return Err(self.unsupported(span));
             }
         }
@@ -1970,7 +2101,7 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
             self.unify_declared(param.ty, &arg.key, &mut subst, span)?;
         }
         self.unify_declared(callable.result_ty, result_key, &mut subst, span)?;
-        let mut env = caller_env.clone();
+        let mut env = self.clone_env(caller_env)?;
         for (param, arg) in callable.params.iter().zip(args.iter()) {
             if let Some(binding) = param.binding {
                 self.bind_local(&mut env, binding, arg, span)?;
@@ -2844,6 +2975,20 @@ let main () =
         )
         .unwrap();
         assert!(core_wat(&analysis, &mut 1_000_000, SPEC, LIMITS).is_ok());
+        let reordered = "operation IO::read_byte : unit -> Option Byte !{fail(ReadError),input,suspend}\noperation IO::write_byte : Byte -> unit !{output,suspend,fail(WriteError)}";
+        let mut work = 1 << 21;
+        let analysis = analyze_with_prelude_and_planning(
+            "let main () = let _ = (1, 2) in match perform IO::read_byte () { case None -> () case Some b -> perform IO::write_byte b }",
+            1,
+            Prelude {
+                source: reordered,
+                revision: 9,
+            },
+            &mut work,
+            Planning::Guarded,
+        )
+        .unwrap();
+        assert!(core_wat(&analysis, &mut 1_000_000, SPEC, LIMITS).is_ok());
 
         for (prelude, source, rejected) in [
             (
@@ -2954,6 +3099,10 @@ let main () =
                 SpecializationLimits { bytes: 0, ..SPEC },
                 SpecializationFailure::StorageLimit,
             ),
+            (
+                SpecializationLimits { bytes: 128, ..SPEC },
+                SpecializationFailure::StorageLimit,
+            ),
         ] {
             let mut work = 10_000_000;
             assert_eq!(
@@ -2961,6 +3110,22 @@ let main () =
                 Err(Failure::Specialization(error))
             );
         }
+        let mut work = 10_000_000;
+        assert!(core_wat(&analysis, &mut work, SPEC, LIMITS).is_ok());
+
+        let chain = "let a = [] let b = a let c = b let main () = let _ = (1, 2) in let x = c in let xs = List::map (func n -> n + 1) x in let _ = List::fold (func acc n -> acc + n) 0 xs in ()";
+        let mut check_work = 1 << 21;
+        let analysis = check(chain, "list", Planning::Guarded, 1, &mut check_work).unwrap();
+        let mut work = 10_000_000;
+        assert_eq!(
+            core_wat(
+                &analysis,
+                &mut work,
+                SpecializationLimits { pending: 3, ..SPEC },
+                LIMITS
+            ),
+            Err(Failure::Specialization(SpecializationFailure::PendingLimit))
+        );
         let mut work = 10_000_000;
         assert!(core_wat(&analysis, &mut work, SPEC, LIMITS).is_ok());
     }
