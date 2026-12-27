@@ -2,10 +2,12 @@
 #![cfg(feature = "session")]
 
 use glia_shell::transport::{
-    Action, Candidate, Change, Client, CompletionReply, Control, Endpoint, Event, Fault,
-    FinishError, COMPLETION_EXPERIMENTAL, FRAME_BYTES, GRACE, SOURCE_BYTES,
+    Action, Change, Client, Control, Endpoint, Event, Fault, FinishError, FRAME_BYTES, GRACE,
+    SOURCE_BYTES,
 };
-use glia_shell::{Mode, Outcome, PasteFraming, Submission};
+#[cfg(completion_experimental)]
+use glia_shell::transport::{Candidate, CompletionReply};
+use glia_shell::{Mode, Outcome, PasteFraming, Shell, Submission};
 use std::num::NonZeroU64;
 use std::time::Instant;
 
@@ -485,18 +487,79 @@ fn second_interrupt_after_receipt_terminates_without_a_second_frame() {
     assert_eq!(p.cell.cancellation(), None);
 }
 
+// Hand-built frames for gate, bound and stray-reply probes. Pair
+// connections are id 1; completion frames carry no ticket.
+
+fn raw_frame(tag: u8, sequence: u64, revision: u32, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    frame.extend_from_slice(b"GS\x01");
+    frame.push(tag);
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&1u64.to_be_bytes());
+    frame.extend_from_slice(&sequence.to_be_bytes());
+    frame.extend_from_slice(&revision.to_be_bytes());
+    frame.extend_from_slice(&0u32.to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn frame_sequence(frame: &[u8]) -> u64 {
+    u64::from_be_bytes(frame[16..24].try_into().unwrap())
+}
+
+fn complete_payload(at: u32, query: u32) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&at.to_be_bytes());
+    payload.extend_from_slice(&query.to_be_bytes());
+    payload
+}
+
+#[cfg(completion_experimental)]
+fn candidates_payload(query: u32, start: u32, end: u32, count: u16) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&query.to_be_bytes());
+    payload.extend_from_slice(&start.to_be_bytes());
+    payload.extend_from_slice(&end.to_be_bytes());
+    payload.push(0);
+    payload.extend_from_slice(&count.to_be_bytes());
+    payload
+}
+
+/// Feed one Edit to the Cell and return its sequence number, draining the
+/// Draft acknowledgement so the session is idle for the probe.
+fn edit_and_sequence(p: &mut Pair) -> u64 {
+    p.client
+        .request(Action::Edit {
+            range: 0..0,
+            text: "let val",
+        })
+        .unwrap();
+    let frame = p.client.next_write().unwrap().unwrap();
+    let sequence = frame_sequence(&frame);
+    assert!(p.cell.receive(&mut frame.as_slice()).unwrap().is_none());
+    assert!(p.cell.next_write().unwrap().is_some());
+    sequence
+}
+
 #[test]
-fn completion_extension_is_gated_and_does_not_disturb_submissions() {
+#[cfg(not(completion_experimental))]
+fn completion_extension_is_rejected_by_default() {
     let mut p = Pair::reliable();
     p.edit("let val");
-    if !COMPLETION_EXPERIMENTAL {
-        assert!(matches!(
-            p.client.request(Action::Complete { at: 7, query: 1 }),
-            Err(Fault::Protocol)
-        ));
-        return;
-    }
+    // The default client rejects the action outright; the rejection is
+    // terminal for the client and no completion slot exists.
+    assert!(matches!(
+        p.client.request(Action::Complete { at: 7, query: 1 }),
+        Err(Fault::Protocol)
+    ));
+    assert!(!p.client.editing());
+}
 
+#[test]
+#[cfg(completion_experimental)]
+fn completion_extension_round_trips_without_disturbing_submissions() {
+    let mut p = Pair::reliable();
+    p.edit("let val");
     assert!(p
         .client
         .request(Action::Complete { at: 7, query: 1 })
@@ -556,17 +619,10 @@ fn completion_extension_is_gated_and_does_not_disturb_submissions() {
 }
 
 #[test]
+#[cfg(completion_experimental)]
 fn completion_flow_control_keeps_one_outstanding_query() {
     let mut p = Pair::reliable();
     p.edit("let val");
-    if !COMPLETION_EXPERIMENTAL {
-        assert!(matches!(
-            p.client.request(Action::Complete { at: 7, query: 1 }),
-            Err(Fault::Protocol)
-        ));
-        return;
-    }
-
     p.client
         .request(Action::Complete { at: 7, query: 1 })
         .unwrap();
@@ -606,17 +662,10 @@ fn completion_flow_control_keeps_one_outstanding_query() {
 }
 
 #[test]
+#[cfg(completion_experimental)]
 fn a_mismatched_completion_reply_fails_closed() {
     let mut p = Pair::reliable();
     p.edit("let val");
-    if !COMPLETION_EXPERIMENTAL {
-        assert!(matches!(
-            p.client.request(Action::Complete { at: 7, query: 1 }),
-            Err(Fault::Protocol)
-        ));
-        return;
-    }
-
     p.client
         .request(Action::Complete { at: 7, query: 1 })
         .unwrap();
@@ -647,21 +696,13 @@ fn a_mismatched_completion_reply_fails_closed() {
 }
 
 #[test]
+#[cfg(completion_experimental)]
 fn completion_slots_and_replies_are_isolated_per_endpoint() {
     let mut a = Pair::reliable();
     let mut b = Pair::reliable();
     a.edit("let val");
     b.edit("let val");
-    if !COMPLETION_EXPERIMENTAL {
-        for p in [&mut a, &mut b] {
-            assert!(matches!(
-                p.client.request(Action::Complete { at: 7, query: 1 }),
-                Err(Fault::Protocol)
-            ));
-        }
-        return;
-    }
-
+    // Each endpoint holds only its own slot, with its own query sequence.
     a.client
         .request(Action::Complete { at: 7, query: 1 })
         .unwrap();
@@ -670,7 +711,6 @@ fn completion_slots_and_replies_are_isolated_per_endpoint() {
         .request(Action::Complete { at: 7, query: 2 })
         .unwrap();
     b.send();
-    // Each endpoint holds only its own slot, with its own query sequence.
     assert_eq!(a.cell.take_completion(), Some((7, 1)));
     assert_eq!(b.cell.take_completion(), Some((7, 2)));
 
@@ -715,17 +755,10 @@ fn completion_slots_and_replies_are_isolated_per_endpoint() {
 }
 
 #[test]
+#[cfg(completion_experimental)]
 fn a_repeated_completion_frame_resolves_to_the_last_query() {
     let mut p = Pair::reliable();
     p.edit("let val");
-    if !COMPLETION_EXPERIMENTAL {
-        assert!(matches!(
-            p.client.request(Action::Complete { at: 7, query: 1 }),
-            Err(Fault::Protocol)
-        ));
-        return;
-    }
-
     p.client
         .request(Action::Complete { at: 7, query: 1 })
         .unwrap();
@@ -735,7 +768,7 @@ fn a_repeated_completion_frame_resolves_to_the_last_query() {
     // number. The endpoint resolves to the last query and the session
     // stays healthy: revision, ticket and state are undisturbed.
     let mut repeat = frame.clone();
-    let sequence = u64::from_be_bytes(repeat[16..24].try_into().unwrap());
+    let sequence = frame_sequence(&repeat);
     repeat[16..24].copy_from_slice(&(sequence + 1).to_be_bytes());
     repeat[36..40].copy_from_slice(&2u32.to_be_bytes());
     assert!(p.cell.receive(&mut repeat.as_slice()).unwrap().is_none());
@@ -744,17 +777,10 @@ fn a_repeated_completion_frame_resolves_to_the_last_query() {
 }
 
 #[test]
+#[cfg(completion_experimental)]
 fn a_disconnected_client_cannot_be_handed_a_stray_completion_reply() {
     let mut p = Pair::reliable();
     p.edit("let val");
-    if !COMPLETION_EXPERIMENTAL {
-        assert!(matches!(
-            p.client.request(Action::Complete { at: 7, query: 1 }),
-            Err(Fault::Protocol)
-        ));
-        return;
-    }
-
     p.client
         .request(Action::Complete { at: 7, query: 1 })
         .unwrap();
@@ -795,4 +821,286 @@ fn a_disconnected_client_cannot_be_handed_a_stray_completion_reply() {
     p.cell.disconnect();
     assert!(p.cell.is_closed());
     assert_eq!(p.cell.eof(), Err(Fault::Disconnected));
+}
+
+#[test]
+#[cfg(completion_experimental)]
+fn an_interrupt_during_a_pending_completion_survives_either_ordering() {
+    let mut p = Pair::reliable();
+    p.edit("let val");
+    // Ordering A: the answer is in flight when the interrupt lands. The
+    // client holds the stale Candidates and the Discarded settles the
+    // interrupt; the session never faults.
+    p.client
+        .request(Action::Complete { at: 7, query: 1 })
+        .unwrap();
+    p.send();
+    p.cell.take_completion().expect("pending completion");
+    p.cell
+        .respond_completion(
+            1,
+            CompletionReply {
+                range: 4..7,
+                candidates: vec![Candidate {
+                    name: "value".into(),
+                    function: false,
+                    arity: 0,
+                }],
+                truncated: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        p.client.interrupt(Instant::now()),
+        Control::Deadline(_)
+    ));
+    assert!(p.send().is_none());
+    // The held Candidates is dropped; Discarded settles the interrupt.
+    assert_eq!(p.recv(), [Event::Discarded]);
+    assert!(p.client.editing());
+    // A fresh query works after the interrupt.
+    p.client
+        .request(Action::Complete { at: 7, query: 2 })
+        .unwrap();
+    p.send();
+    let (at, query) = p.cell.take_completion().expect("fresh completion");
+    assert_eq!((at, query), (7, 2));
+
+    // Ordering B: the interrupt lands before the answer. The endpoint
+    // abandons the query, so no stray Candidates can ever arrive.
+    let mut q = Pair::reliable();
+    q.edit("let val");
+    q.client
+        .request(Action::Complete { at: 7, query: 1 })
+        .unwrap();
+    q.send();
+    assert!(matches!(
+        q.client.interrupt(Instant::now()),
+        Control::Deadline(_)
+    ));
+    assert!(q.send().is_none());
+    assert_eq!(q.cell.take_completion(), None);
+    assert_eq!(q.recv(), [Event::Discarded]);
+    assert!(q.client.editing());
+}
+
+#[test]
+fn raw_completion_frames_fail_closed_outside_the_gate() {
+    let mut p = Pair::reliable();
+    let sequence = edit_and_sequence(&mut p) + 1;
+    let frame = raw_frame(25, sequence, 1, &complete_payload(7, 1));
+    #[cfg(not(completion_experimental))]
+    {
+        // A default Cell rejects the unknown tag and fails the session.
+        assert!(matches!(
+            p.cell.receive(&mut frame.as_slice()),
+            Err(Fault::Protocol)
+        ));
+        assert!(p.cell.is_closed());
+    }
+    #[cfg(completion_experimental)]
+    {
+        assert!(p.cell.receive(&mut frame.as_slice()).unwrap().is_none());
+        assert_eq!(p.cell.take_completion(), Some((7, 1)));
+    }
+}
+
+#[test]
+fn completion_bounds_reject_oversize_and_malformed_answers() {
+    #[cfg(not(completion_experimental))]
+    {
+        let mut p = Pair::reliable();
+        p.edit("let val");
+        assert!(matches!(
+            p.client.request(Action::Complete { at: 7, query: 1 }),
+            Err(Fault::Protocol)
+        ));
+    }
+    #[cfg(completion_experimental)]
+    #[allow(
+        clippy::reversed_empty_ranges,
+        reason = "negative test: an inverted reply range must be rejected before encoding"
+    )]
+    {
+        // The client rejects an out-of-range cursor.
+        let mut p = Pair::reliable();
+        p.edit("let val");
+        assert!(matches!(
+            p.client.request(Action::Complete {
+                at: SOURCE_BYTES + 1,
+                query: 1
+            }),
+            Err(Fault::Protocol)
+        ));
+
+        // The endpoint rejects an out-of-range cursor in a well-formed
+        // frame.
+        let mut p = Pair::reliable();
+        let sequence = edit_and_sequence(&mut p) + 1;
+        let frame = raw_frame(
+            25,
+            sequence,
+            1,
+            &complete_payload(SOURCE_BYTES as u32 + 1, 1),
+        );
+        assert!(matches!(
+            p.cell.receive(&mut frame.as_slice()),
+            Err(Fault::Oversize)
+        ));
+
+        // The endpoint rejects an oversize candidate count and invalid
+        // reply ranges before encoding.
+        let mut p = Pair::reliable();
+        p.edit("let val");
+        assert!(matches!(
+            p.cell.respond_completion(
+                1,
+                CompletionReply {
+                    range: 4..7,
+                    candidates: vec![
+                        Candidate {
+                            name: "a".into(),
+                            function: false,
+                            arity: 0,
+                        };
+                        u16::MAX as usize + 1
+                    ],
+                    truncated: false,
+                },
+            ),
+            Err(Fault::Oversize)
+        ));
+        assert!(matches!(
+            p.cell.respond_completion(
+                1,
+                CompletionReply {
+                    range: 7..4,
+                    candidates: vec![],
+                    truncated: false,
+                },
+            ),
+            Err(Fault::Protocol)
+        ));
+        assert!(matches!(
+            p.cell.respond_completion(
+                1,
+                CompletionReply {
+                    range: 0..(SOURCE_BYTES + 1),
+                    candidates: vec![],
+                    truncated: false,
+                },
+            ),
+            Err(Fault::Oversize)
+        ));
+
+        // A malformed candidate list at the client fails closed: the
+        // header claims two candidates the payload does not carry. The
+        // client has seen Ready(1) and Draft(2); the stray frame is 3.
+        let mut p = Pair::reliable();
+        p.edit("let val");
+        p.client
+            .request(Action::Complete { at: 7, query: 1 })
+            .unwrap();
+        p.send();
+        let frame = raw_frame(26, 3, 1, &candidates_payload(1, 4, 7, 2));
+        let mut input = frame.as_slice();
+        assert!(matches!(p.client.receive(&mut input), Err(Fault::Protocol)));
+    }
+}
+
+#[test]
+fn completion_shell_drain_answers_a_query_in_experimental_builds() {
+    let id = NonZeroU64::new(1).unwrap();
+    let mut client = Client::new(id, PasteFraming::Reliable);
+    let mut shell = Shell::new(id);
+    // Hello handshake: the client's first write is Hello; the Cell answers
+    // with Ready.
+    let hello = client.next_write().unwrap().expect("hello frame");
+    let mut input = hello.as_slice();
+    assert!(shell.receive(&mut input).unwrap().is_none());
+    let ready = shell.next_write().unwrap().expect("ready frame");
+    let mut input = ready.as_slice();
+    assert!(matches!(
+        client.receive(&mut input).unwrap(),
+        Some(Event::Ready)
+    ));
+    // A draft edit.
+    client
+        .request(Action::Edit {
+            range: 0..0,
+            text: "let val",
+        })
+        .unwrap();
+    let frame = client.next_write().unwrap().unwrap();
+    let mut input = frame.as_slice();
+    assert!(shell.receive(&mut input).unwrap().is_none());
+    let draft = shell.next_write().unwrap().unwrap();
+    let mut input = draft.as_slice();
+    assert!(matches!(
+        client.receive(&mut input).unwrap(),
+        Some(Event::Draft(Change::Applied))
+    ));
+
+    #[cfg(not(completion_experimental))]
+    {
+        // The default client never emits a query.
+        assert!(matches!(
+            client.request(Action::Complete { at: 7, query: 1 }),
+            Err(Fault::Protocol)
+        ));
+    }
+    #[cfg(completion_experimental)]
+    {
+        // The Shell drain answers the query from the session's own
+        // (empty) directory: a definitive empty answer, not a fault.
+        client
+            .request(Action::Complete { at: 7, query: 1 })
+            .unwrap();
+        let frame = client.next_write().unwrap().unwrap();
+        let mut input = frame.as_slice();
+        assert!(shell.receive(&mut input).unwrap().is_none());
+        let candidates = shell.next_write().unwrap().expect("Candidates reply");
+        let mut input = candidates.as_slice();
+        let Some(Event::Candidates {
+            query, candidates, ..
+        }) = client.receive(&mut input).unwrap()
+        else {
+            panic!("expected a Candidates event");
+        };
+        assert_eq!(query, 1);
+        assert!(candidates.is_empty());
+        assert!(client.editing());
+    }
+}
+
+#[test]
+#[cfg(completion_experimental)]
+fn a_stray_completion_reply_after_settlement_fails_closed() {
+    let mut p = Pair::reliable();
+    p.edit("let val");
+    p.client
+        .request(Action::Complete { at: 7, query: 1 })
+        .unwrap();
+    p.send();
+    p.cell.take_completion().expect("pending completion");
+    p.cell
+        .respond_completion(
+            1,
+            CompletionReply {
+                range: 4..7,
+                candidates: vec![],
+                truncated: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        p.recv().as_slice(),
+        [Event::Candidates { query: 1, .. }]
+    ));
+    // With no pending query, a well-formed but stray Candidates frame
+    // fails closed. The Cell has emitted Ready(1), Draft(2),
+    // Candidates(3); the stray frame is 4.
+    let frame = raw_frame(26, 4, 1, &candidates_payload(1, 4, 7, 0));
+    let mut input = frame.as_slice();
+    assert!(matches!(p.client.receive(&mut input), Err(Fault::Protocol)));
 }

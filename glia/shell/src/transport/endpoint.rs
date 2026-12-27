@@ -1,7 +1,7 @@
 use super::wire::{Frame, Kind, Wire, MAX};
-use super::{
-    bounded, bounds, number, CompletionReply, Display, Fault, DISPLAY_BYTES, SOURCE_BYTES,
-};
+#[cfg(completion_experimental)]
+use super::CompletionReply;
+use super::{bounded, bounds, number, Display, Fault, DISPLAY_BYTES, SOURCE_BYTES};
 use crate::{Error, Mode, Outcome, PasteFraming, Session, State, Submission, Ticket};
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
@@ -32,6 +32,9 @@ pub struct Endpoint {
     snapshot: Option<usize>,
     replies: VecDeque<Vec<u8>>,
     cancellation: Option<Ticket>,
+    // Inert data in default builds; only the gated completion methods read
+    // or write it.
+    #[allow(dead_code, reason = "the slot exists only for gated completion")]
     completion: Option<(usize, u32)>,
     finished: Option<u32>,
     closed: bool,
@@ -85,14 +88,22 @@ impl Endpoint {
     }
 
     /// Disposable #1256 experiment: take one pending read-only completion query.
+    #[cfg(completion_experimental)]
     pub fn take_completion(&mut self) -> Option<(usize, u32)> {
         self.completion.take()
     }
 
     /// Disposable #1256 experiment: answer one pending completion query with
     /// the query sequence taken by [`Self::take_completion`].
+    #[cfg(completion_experimental)]
     pub fn respond_completion(&mut self, query: u32, reply: CompletionReply) -> Result<(), Fault> {
         if reply.candidates.len() > u16::MAX as usize {
+            return Err(Fault::Oversize);
+        }
+        if reply.range.start > reply.range.end {
+            return Err(Fault::Protocol);
+        }
+        if reply.range.end > SOURCE_BYTES {
             return Err(Fault::Oversize);
         }
         let mut payload = bounded(15)?;
@@ -223,6 +234,10 @@ impl Endpoint {
             if at > SOURCE_BYTES {
                 return Err(Fault::Oversize);
             }
+            // Complete never advances the revision, so a finished
+            // submission's disposition must not swallow a later interrupt
+            // of this read-only query window.
+            self.finished = None;
             self.completion = Some((at, query as u32));
             return Ok(None);
         }
@@ -321,6 +336,8 @@ impl Endpoint {
                 self.reply(Kind::Error, 0, &payload)?;
             }
             Ok(Some(submission)) => {
+                // A submission boundary abandons any pre-submission query.
+                self.completion = None;
                 self.reply(Kind::Pending, submission.ticket().revision(), &[])?;
                 return Ok(Some(submission));
             }
@@ -343,6 +360,11 @@ impl Endpoint {
     }
 
     fn interrupt(&mut self, revision: u32, ticket: u32, explicit: bool) -> Result<(), Fault> {
+        // An interrupt abandons any pending completion query: the client
+        // holds or drops its in-flight answer, and a direct Endpoint
+        // consumer must never answer an interrupted query. In default
+        // builds the slot is inert (nothing fills it).
+        self.completion = None;
         let session = self.session.as_mut().unwrap();
         if revision == 0 {
             return Err(Fault::Protocol);

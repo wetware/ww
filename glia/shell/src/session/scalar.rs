@@ -132,18 +132,25 @@ impl<V> Scalars<V> {
         let result = self
             .checker
             .completion(editor.draft(), at, CompletionLimits::default());
+        let mut truncated = result.truncated;
+        let mut candidates = Vec::with_capacity(result.candidates.len());
+        for candidate in result.candidates {
+            // Arity is display-shape metadata: a value that does not fit
+            // the wire marks the answer truncated instead of misreporting.
+            if candidate.arity > u16::MAX as usize {
+                truncated = true;
+                continue;
+            }
+            candidates.push(Candidate {
+                name: candidate.name,
+                function: candidate.function,
+                arity: candidate.arity as u16,
+            });
+        }
         CompletionReply {
             range: result.range,
-            candidates: result
-                .candidates
-                .into_iter()
-                .map(|candidate| Candidate {
-                    name: candidate.name,
-                    function: candidate.function,
-                    arity: candidate.arity.min(u16::MAX as usize) as u16,
-                })
-                .collect(),
-            truncated: result.truncated,
+            candidates,
+            truncated,
         }
     }
 

@@ -152,6 +152,10 @@ impl Client {
             Action::Submit => Kind::Submit,
             Action::Explicit => Kind::Explicit,
             Action::Complete { at, query } => {
+                // Protocol covers both the build gate and an out-of-range
+                // cursor: Oversize would wrongly trigger the Explicit
+                // downgrade path, which is inappropriate for a read-only
+                // query that never touches a ticket.
                 if !COMPLETION_EXPERIMENTAL || at > SOURCE_BYTES {
                     return Err(Fault::Protocol);
                 }
@@ -195,7 +199,10 @@ impl Client {
     /// even if the first frame has not yet reached the Process.
     pub fn interrupt(&mut self, received: Instant) -> Control {
         self.display = None;
-        self.completion = None;
+        // Keep a pending completion slot: an in-flight Candidates answer is
+        // held by the deadline guard until Discarded settles and clears it.
+        // Dropping the slot here would turn that answer into a protocol
+        // fault and kill a healthy session.
         if self.deadline.is_some()
             || self.closed
             || matches!(self.request, Some(Kind::Hello | Kind::Close))
@@ -454,7 +461,9 @@ impl Client {
                 }
                 let count = u16::from_be_bytes(bytes[13..15].try_into().unwrap()) as usize;
                 let mut offset = 15;
-                let mut candidates = Vec::with_capacity(count);
+                // Every candidate consumes at least 5 payload bytes; bound
+                // the reservation by the payload instead of the wire count.
+                let mut candidates = Vec::with_capacity(count.min(bytes.len() / 5 + 1));
                 for _ in 0..count {
                     if bytes.len() < offset + 2 {
                         return Err(Fault::Protocol);

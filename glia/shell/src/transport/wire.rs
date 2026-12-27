@@ -329,4 +329,49 @@ mod tests {
         assert_eq!(tx.encode(0, 0, Kind::Close, &[]), Err(Fault::Exhausted));
         assert_eq!(rx.read(&mut &bytes[..]).unwrap_err(), Fault::Exhausted);
     }
+
+    #[test]
+    fn kind_tags_pin_the_documented_wire_values() {
+        // The decode arms restate the enum discriminants; pin every
+        // mapping so a drift fails here instead of misrouting confusingly.
+        let expected = [
+            (1, Kind::Hello),
+            (2, Kind::Edit),
+            (3, Kind::PasteStart),
+            (4, Kind::PasteChunk),
+            (5, Kind::PasteEnd),
+            (6, Kind::Enter),
+            (7, Kind::Newline),
+            (8, Kind::Submit),
+            (9, Kind::Recall),
+            (10, Kind::Eof),
+            (11, Kind::Interrupt),
+            (12, Kind::Close),
+            (13, Kind::Explicit),
+            (14, Kind::Ready),
+            (15, Kind::Draft),
+            (16, Kind::Snapshot),
+            (17, Kind::SnapshotEnd),
+            (18, Kind::Pending),
+            (19, Kind::Cancelling),
+            (20, Kind::Finished),
+            (21, Kind::Discarded),
+            (22, Kind::Closed),
+            (23, Kind::Error),
+            (24, Kind::Reported),
+        ];
+        for (tag, kind) in expected {
+            assert_eq!(Kind::decode(tag).unwrap(), kind, "tag {tag}");
+            assert_eq!(kind as u8, tag, "discriminant {tag}");
+        }
+        // The completion tags decode only under the build gate.
+        assert_eq!(Kind::decode(25).is_ok(), COMPLETION_EXPERIMENTAL);
+        assert_eq!(Kind::decode(26).is_ok(), COMPLETION_EXPERIMENTAL);
+        if COMPLETION_EXPERIMENTAL {
+            assert_eq!(Kind::decode(25).unwrap(), Kind::Complete);
+            assert_eq!(Kind::decode(26).unwrap(), Kind::Candidates);
+        }
+        assert_eq!(Kind::decode(0).unwrap_err(), Fault::Protocol);
+        assert_eq!(Kind::decode(27).unwrap_err(), Fault::Protocol);
+    }
 }
