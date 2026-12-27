@@ -1,0 +1,256 @@
+use super::*;
+use std::time::Instant;
+
+fn candidates(completion: &Completion) -> Vec<(String, bool, usize)> {
+    completion
+        .candidates
+        .iter()
+        .map(|c| (c.name.clone(), c.function, c.arity))
+        .collect()
+}
+
+#[test]
+fn completion_discovers_newest_visible_names_and_functions() {
+    let mut s = State::default();
+    bind(&mut s, "let value = 21");
+    bind(&mut s, "let value_count x = x");
+    bind(&mut s, "let double x = x * 2");
+    let revision = s.revision;
+    let head = s.directory.history().head();
+
+    let completion = s.completion("let val", 7, CompletionLimits::default());
+    assert_eq!(completion.range, 4..7);
+    assert_eq!(completion.prefix, "val");
+    assert_eq!(
+        candidates(&completion),
+        vec![
+            ("value_count".to_owned(), true, 1),
+            ("value".to_owned(), false, 0),
+        ]
+    );
+    assert!(!completion.truncated);
+    // A read-only query never advances the frontend revision or republishes.
+    assert_eq!(s.revision, revision);
+    assert_eq!(s.directory.history().head(), head);
+}
+
+#[test]
+fn completion_shadowing_returns_the_newest_publication_first() {
+    let mut s = State::default();
+    bind(&mut s, "let value = 21");
+    bind(&mut s, "let value_count x = x");
+    bind(&mut s, "let value = 22");
+
+    let completion = s.completion("let val", 7, CompletionLimits::default());
+    assert_eq!(
+        candidates(&completion),
+        vec![
+            ("value".to_owned(), false, 0),
+            ("value_count".to_owned(), true, 1),
+        ]
+    );
+}
+
+#[test]
+fn completion_suppresses_non_identifier_and_token_start_contexts() {
+    let mut s = State::default();
+    bind(&mut s, "let value = 21");
+
+    // Inside a string token.
+    let string = s.completion("let s = \"val", 12, CompletionLimits::default());
+    assert!(string.candidates.is_empty());
+    assert_eq!(string.range, 12..12);
+
+    // At the start of an identifier with a suffix present.
+    let start = s.completion("let value", 4, CompletionLimits::default());
+    assert!(start.candidates.is_empty());
+
+    // Leading whitespace before an identifier still completes that token.
+    let indent = s.completion("  val", 5, CompletionLimits::default());
+    assert_eq!(indent.range, 2..5);
+    assert_eq!(candidates(&indent), vec![("value".to_owned(), false, 0)]);
+}
+
+#[test]
+fn completion_scan_and_candidate_bounds_are_truncated_not_definitive() {
+    let mut s = State::default();
+    for i in 0..8 {
+        bind(&mut s, &format!("let value{i} = {i}"));
+    }
+
+    let limited = s.completion(
+        "let val",
+        7,
+        CompletionLimits {
+            max_candidates: 2,
+            max_entries: 128,
+            max_response_bytes: 8192,
+            max_observation_bytes: 4096,
+            max_observation_tokens: 512,
+        },
+    );
+    assert_eq!(limited.candidates.len(), 2);
+    assert!(limited.truncated);
+
+    let scan = s.completion(
+        "let val",
+        7,
+        CompletionLimits {
+            max_candidates: 32,
+            max_entries: 1,
+            max_response_bytes: 8192,
+            max_observation_bytes: 4096,
+            max_observation_tokens: 512,
+        },
+    );
+    assert!(scan.truncated);
+    assert!(scan.scanned <= 1);
+}
+
+#[test]
+fn completion_oversized_directory_stays_bounded_and_honest() {
+    let mut s = State::default();
+    for i in 0..2_000 {
+        bind(&mut s, &format!("let item{i:04} = {i}"));
+    }
+    assert!(s.directory.entries.len() > 1_000);
+
+    // The scan stays within max_entries regardless of directory size, and a
+    // scan-bound answer is never a definitive miss.
+    let start = Instant::now();
+    let completion = s.completion("let item19", 10, CompletionLimits::default());
+    let elapsed = start.elapsed();
+    assert!(completion.scanned <= 128);
+    assert!(completion.candidates.len() <= 32);
+    assert!(completion.truncated);
+    // Newest matching spellings still come first.
+    assert_eq!(
+        completion.candidates.first().map(|c| c.name.as_str()),
+        Some("item1999")
+    );
+    assert!(elapsed.as_millis() < 100, "{elapsed:?}");
+
+    // A prefix whose only match is older than the scan bound reports honest
+    // truncation instead of a definitive miss.
+    let old = s.completion("let item0000", 12, CompletionLimits::default());
+    assert!(old.candidates.is_empty());
+    assert!(old.truncated);
+}
+
+#[test]
+fn completion_empty_prefix_browses_recent_publications() {
+    let mut s = State::default();
+    bind(&mut s, "let alpha = 1");
+    bind(&mut s, "let beta x = x");
+    bind(&mut s, "let gamma = 3");
+
+    // An empty draft (cursor 0, no token at the cursor) browses the newest
+    // publications. The native editor routes whitespace-only prefixes to
+    // indentation, so this path arises from an empty draft or a cursor
+    // resting in trailing whitespace after the last token.
+    let completion = s.completion("", 0, CompletionLimits::default());
+    assert_eq!(completion.range, 0..0);
+    assert_eq!(completion.prefix, "");
+    assert_eq!(
+        candidates(&completion),
+        vec![
+            ("gamma".to_owned(), false, 0),
+            ("beta".to_owned(), true, 1),
+            ("alpha".to_owned(), false, 0),
+        ]
+    );
+    assert!(!completion.truncated);
+
+    let gap = s.completion("let alpha = 1  ", 15, CompletionLimits::default());
+    assert_eq!(gap.prefix, "");
+    assert_eq!(gap.candidates.len(), 3);
+    assert!(!gap.truncated);
+}
+
+#[test]
+fn completion_response_byte_budget_truncates_candidates() {
+    let mut s = State::default();
+    for i in 0..10 {
+        bind(
+            &mut s,
+            &format!("let abcdefghijklmnopqrstuvwxyz{i:02} = {i}"),
+        );
+    }
+
+    // Each candidate projects name+16 bytes. A 28-byte name projects 44, so
+    // an 88-byte budget fits exactly two and reports honest truncation.
+    let completion = s.completion(
+        "let abcdefghijklmnopqr",
+        22,
+        CompletionLimits {
+            max_candidates: 32,
+            max_entries: 128,
+            max_response_bytes: 88,
+            max_observation_bytes: 4096,
+            max_observation_tokens: 512,
+        },
+    );
+    assert_eq!(completion.candidates.len(), 2);
+    assert!(completion.truncated);
+    assert_eq!(
+        completion.candidates[0].name,
+        "abcdefghijklmnopqrstuvwxyz09"
+    );
+    assert_eq!(
+        completion.candidates[1].name,
+        "abcdefghijklmnopqrstuvwxyz08"
+    );
+}
+
+#[test]
+fn completion_is_isolated_per_session_directory() {
+    let mut a = State::default();
+    bind(&mut a, "let secret_value = 1");
+    let mut b = State::default();
+    bind(&mut b, "let public_value = 2");
+
+    let in_a = a.completion("let secret", 10, CompletionLimits::default());
+    assert_eq!(
+        candidates(&in_a),
+        vec![("secret_value".to_owned(), false, 0)]
+    );
+
+    // B's directory is fully scanned, so an empty answer is definitive: one
+    // session's publications never appear in another session's completion.
+    let in_b = b.completion("let secret", 10, CompletionLimits::default());
+    assert!(in_b.candidates.is_empty());
+    assert!(!in_b.truncated);
+}
+
+#[test]
+fn completion_probe_latency() {
+    let mut s = State::default();
+    for i in 0..256 {
+        bind(&mut s, &format!("let item{i:03} = {i}"));
+    }
+    for i in [3usize, 17, 99, 200] {
+        bind(&mut s, &format!("let item{i:03} = {}", i + 1));
+    }
+    let iterations = 10_000;
+    let start = Instant::now();
+    for _ in 0..iterations {
+        let completion = s.completion("let item1", 8, CompletionLimits::default());
+        std::hint::black_box((completion.candidates.len(), completion.truncated));
+    }
+    let hit = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..iterations {
+        let completion = s.completion("let zzzz", 8, CompletionLimits::default());
+        std::hint::black_box((completion.candidates.len(), completion.truncated));
+    }
+    let miss = start.elapsed();
+    let per = |d: std::time::Duration| d.as_nanos() as f64 / iterations as f64;
+    println!(
+        "candidate probe: entries={} hit_ns_per_query={:.0} scan_bound_miss_ns_per_query={:.0}",
+        s.directory.entries.len(),
+        per(hit),
+        per(miss)
+    );
+    assert!(per(hit) < 1_000_000.0);
+    assert!(per(miss) < 1_000_000.0);
+}
