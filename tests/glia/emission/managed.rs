@@ -1,0 +1,912 @@
+//! Managed-value lowering and generated-component qualification.
+use super::{check, compile, timeout, Duration, Inject, Outcome, Pipeline};
+use cell::{engine::wasm_engine, Builder, Program};
+use glia_frontend::{
+    analysis::{analyze_with_pinned, PinnedDeclaration, PinnedKind, Prelude, Retention},
+    command::{core_wat, STAGE_LIMIT},
+    types::{Origin, Planning},
+};
+use std::{
+    io,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+};
+use tokio::{
+    io::{duplex, AsyncWrite, AsyncWriteExt},
+    sync::Notify,
+};
+use wasmtime::{
+    component::{Component, Linker as ComponentLinker},
+    AsContextMut, Caller, Engine, Instance, Linker, Memory, MemoryType, Module, Store, StoreLimits,
+    StoreLimitsBuilder, Trap,
+};
+
+const LIST_PRELUDE: &str = concat!(
+    include_str!("../../../glia/frontend/tests/fixtures/collections/preludes/collections.prelude"),
+    "operation IO::read_byte : unit -> Option Byte !{input,suspend,fail(ReadError)}\n",
+    "operation IO::write_byte : Byte -> unit !{output,suspend,fail(WriteError)}\n",
+    "operation IO::write_string : string -> unit !{output,suspend,fail(WriteError)}\n"
+);
+const SCHEMES: &str = include_str!(
+    "../../../glia/frontend/tests/fixtures/collections/preludes/collections.schemes.tsv"
+);
+
+fn list_declarations() -> Vec<PinnedDeclaration> {
+    [
+        (PinnedKind::ListMap, "List::map"),
+        (PinnedKind::ListFold, "List::fold"),
+    ]
+    .into_iter()
+    .map(|(kind, name)| {
+        let start = SCHEMES.find(name).unwrap();
+        PinnedDeclaration {
+            kind,
+            origin: Origin {
+                source: 7,
+                span: start..start + name.len(),
+            },
+        }
+    })
+    .collect()
+}
+
+fn list_wat(source: &str) -> String {
+    let declarations = list_declarations();
+    let mut first = None;
+    for planner in [Planning::Full, Planning::Guarded] {
+        for revision in [1, 1, 7] {
+            let mut work = 10_000_000;
+            let analysis = analyze_with_pinned(
+                source,
+                revision,
+                Some(Prelude {
+                    source: LIST_PRELUDE,
+                    revision: 9,
+                }),
+                &declarations,
+                &mut work,
+                planner,
+                Retention::Conservative,
+            )
+            .unwrap();
+            let text = core_wat(
+                &analysis,
+                &mut work,
+                glia_frontend::command::SpecializationLimits {
+                    bodies: 4096,
+                    pending: 16384,
+                    operations: 65536,
+                    calls: 32768,
+                    bytes: 8 << 20,
+                },
+                glia_frontend::command::Limits {
+                    functions: 4097,
+                    locals: 8192,
+                    operations: 65536,
+                    scratch_bytes: 1 << 20,
+                    output_bytes: STAGE_LIMIT,
+                },
+            )
+            .unwrap();
+            assert_eq!(first.get_or_insert_with(|| text.clone()), &text);
+        }
+    }
+    first.unwrap()
+}
+
+async fn build_source(p: &Pipeline<'_>, source: &str) -> (String, Vec<u8>) {
+    let sample = p.frontend.run(source.as_bytes()).await;
+    let text = sample.output.unwrap();
+    assert_eq!(text, compile(source));
+    let component = p.production.build("source", source.as_bytes()).await;
+    assert_eq!(p.production.build("wat", text.as_bytes()).await, component);
+    (text, component)
+}
+
+async fn build_list(p: &Pipeline<'_>, source: &str) -> (String, Vec<u8>) {
+    let text = list_wat(source);
+    let component = p.production.build("wat", text.as_bytes()).await;
+    (text, component)
+}
+
+async fn verify(p: &Pipeline<'_>, text: &str, component: &[u8]) {
+    let read = text.contains("(import \"glia.command.v2\" \"read\"");
+    let write = text.contains("(import \"glia.command.v2\" \"write\"");
+    let mut imports = Vec::new();
+    if read || write {
+        imports.push("wasi:cli/types@0.3.0");
+    }
+    if read {
+        imports.push("wasi:cli/stdin@0.3.0");
+    }
+    if write {
+        imports.push("wasi:cli/stdout@0.3.0");
+    }
+    let (_, wrapped) = p.verify_imports(text, component, &imports).await;
+    assert_eq!(p.production.build("wat", &wrapped).await, component);
+}
+
+async fn component_matrix(p: &Pipeline<'_>) {
+    let cases = [
+        (
+            "entries",
+            r#"let bump previous =
+  match previous {
+    case None -> Some 1
+    case Some n -> Some (n + 1)
+  }
+let main () =
+  let (a, b) = (1, "bc") in
+  let p = (Some "x", Some "y") in
+  let (left, right) = p in
+  let _ = match left { case Some s -> perform IO::write_string s case None -> () } in
+  let _ = match right { case Some s -> perform IO::write_string s case None -> () } in
+  let r = match bump (Some 42) { case Some n -> n case None -> 0 } in
+  if r == 43 && a == 1 then perform IO::write_string b else ()"#,
+            b"xybc".as_slice(),
+        ),
+        (
+            "read-eof",
+            r#"let main () =
+  let _ = (1, 2) in
+  match perform IO::read_byte () {
+    case None -> perform IO::write_string "E"
+    case Some b -> perform IO::write_byte b
+  }"#,
+            b"E".as_slice(),
+        ),
+        (
+            "bool-match",
+            r#"let main () = let _ = (1, 2) in
+match 1 == 2 {
+  case true -> perform IO::write_string "T"
+  case false -> perform IO::write_string "F"
+}"#,
+            b"F".as_slice(),
+        ),
+    ];
+    for (name, source, expected) in cases {
+        let (text, component) = build_source(p, source).await;
+        verify(p, &text, &component).await;
+        for run in 0..2 {
+            let (_, _, out) = p.capture_command(&component, Some(name)).await;
+            assert_eq!(out, expected, "{name} run {run}");
+        }
+    }
+    let read = build_source(
+        p,
+        r#"let main () =
+  let xs = [1, 2, 3] in
+  match perform IO::read_byte () {
+    case None -> perform IO::write_string "N"
+    case Some b ->
+      let sum = match xs { case [a, c, d] -> a + c + d case _ -> 0 } in
+      if sum == 6 then perform IO::write_byte b else perform IO::write_string "X"
+  }"#,
+    )
+    .await;
+    verify(p, &read.0, &read.1).await;
+    for input in [b"Z".as_slice(), b"Q".as_slice()] {
+        let mut request = p.runtime.load_request();
+        request.get().init_executable().set_bytecode(&read.1);
+        let reply = request.send().promise.await.unwrap();
+        let command = ::cell::executable::loaded_bytecode(&read.1, reply.get().unwrap()).unwrap();
+        let (status, out, err) = timeout(
+            Duration::from_secs(30),
+            crate::invoke(&command, None, input, false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!((status, out, err.as_slice()), (0, input.to_vec(), &[][..]));
+    }
+
+    let list_cases = [
+        (
+            "map-fold",
+            r#"let main () =
+  let xs = List::map (func x -> x + 1) [1, 2, 3] in
+  let s = List::fold (func acc x -> acc * 10 + x) 0 xs in
+  if s == 234 then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"Y".as_slice(),
+        ),
+        (
+            "sharing",
+            r#"let main () =
+  let tail = [2, 3] in
+  let xs = [1, ..tail] in
+  let r = match xs {
+    case [x, ..rest] -> match rest { case [y, z] -> x * 100 + y * 10 + z case _ -> 0 }
+    case [] -> 0
+  } in
+  if r == 123 then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"Y".as_slice(),
+        ),
+        (
+            "empty-polymorphic",
+            r#"let empty = []
+let none = None
+let main () =
+  let xs = List::map (func x -> x + 1) empty in
+  let n = List::fold (func acc x -> acc + x) 0 xs in
+  let s = match none { case Some v -> v case None -> "" } in
+  if n == 0 && s == "" then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"Y".as_slice(),
+        ),
+        (
+            "nested",
+            r#"let main () =
+  let ps = [(1, 2), (3, 4)] in
+  let total = List::fold (func acc p ->
+    match p { case (a, b) -> acc + a + b }) 0 ps in
+  let rows = [[1, 2], [3]] in
+  let sums = List::map (func row -> List::fold (func acc x -> acc + x) 0 row) rows in
+  let nested = List::fold (func acc x -> acc + x) 0 sums in
+  if total == 10 && nested == 6 then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"Y".as_slice(),
+        ),
+        (
+            "order",
+            r#"let main () =
+  let xs = List::map (func x ->
+    let _ = perform IO::write_string "m" in x + 1) [1, 2, 3] in
+  let s = List::fold (func acc x ->
+    let _ = perform IO::write_string "f" in acc + x) 0 xs in
+  if s == 9 then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"mmmfffY".as_slice(),
+        ),
+    ];
+    for (name, source, expected) in list_cases {
+        let (text, component) = build_list(p, source).await;
+        verify(p, &text, &component).await;
+        for run in 0..2 {
+            let (_, _, out) = p.capture_command(&component, Some(name)).await;
+            assert_eq!(out, expected, "{name} run {run}");
+        }
+    }
+}
+
+async fn callback_failures(p: &Pipeline<'_>) {
+    let source = r#"let main () =
+  let xs = List::map (func x ->
+    let _ = perform IO::write_string "m" in x + 1) [1, 2, 3] in
+  let _ = List::fold (func acc x ->
+    let _ = perform IO::write_string "f" in acc + x) 0 xs in ()"#;
+    let (text, component) = build_list(p, source).await;
+    verify(p, &text, &component).await;
+    let full = check(
+        p.pool.runtime_engine(),
+        &component,
+        Outcome::Unit,
+        Inject::Accept,
+    )
+    .await;
+    assert_eq!(full.bytes, b"mmmfff");
+    assert_eq!(full.attempts, 6);
+    for n in 1..=6 {
+        let observed = check(
+            p.pool.runtime_engine(),
+            &component,
+            Outcome::Failure,
+            Inject::FailTransfer(n),
+        )
+        .await;
+        assert_eq!(observed.attempts, n, "failure at write {n}");
+        assert_eq!(observed.bytes, &b"mmmfff"[..n - 1]);
+    }
+    let blocked = check(
+        p.pool.runtime_engine(),
+        &component,
+        Outcome::Cancelled,
+        Inject::BlockTransfer(2),
+    )
+    .await;
+    assert_eq!(blocked.bytes, b"m");
+    assert_eq!(blocked.attempts, 1);
+}
+
+#[derive(Default)]
+struct CoreState {
+    memory: Option<Memory>,
+    input: Vec<u8>,
+    input_pos: usize,
+    output: Vec<u8>,
+    force_gc: bool,
+    fail_write: bool,
+    fail_read: bool,
+    gc_calls: usize,
+    write_calls: usize,
+    limits: Option<StoreLimits>,
+}
+
+fn core_store(engine: &Engine, state: CoreState) -> wasmtime::Result<Store<CoreState>> {
+    let mut store = Store::new(engine, state);
+    store.set_epoch_deadline(u64::MAX);
+    store.set_fuel(100_000_000)?;
+    let memory = Memory::new(&mut store, MemoryType::new(2, Some(128)))?;
+    store.data_mut().memory = Some(memory);
+    if store.data().limits.is_some() {
+        store.limiter(|state| state.limits.as_mut().unwrap());
+    }
+    Ok(store)
+}
+
+fn instantiate_core(
+    engine: &Engine,
+    wat: &str,
+    state: CoreState,
+) -> wasmtime::Result<(Store<CoreState>, Instance)> {
+    let module = Module::new(engine, wat)?;
+    let mut store = core_store(engine, state)?;
+    let mut linker = Linker::new(engine);
+    let memory = store.data().memory.unwrap();
+    linker.define(&mut store, "glia.data.v2", "memory", memory)?;
+    linker.func_wrap(
+        "glia.command.v2",
+        "write",
+        |mut caller: Caller<'_, CoreState>, ptr: i32, len: i32| -> wasmtime::Result<i32> {
+            caller.data_mut().write_calls += 1;
+            if caller.data().force_gc {
+                caller.as_context_mut().gc(None)?;
+                caller.data_mut().gc_calls += 1;
+            }
+            if ptr < 0 || len < 0 {
+                return Ok(1);
+            }
+            let Some(end) = (ptr as usize).checked_add(len as usize) else {
+                return Ok(1);
+            };
+            let memory = caller.data().memory.unwrap();
+            let data = memory.data(&caller);
+            if end > data.len() {
+                return Ok(1);
+            }
+            let bytes = data[ptr as usize..end].to_vec();
+            if caller.data().fail_write {
+                return Ok(1);
+            }
+            caller.data_mut().output.extend_from_slice(&bytes);
+            Ok(0)
+        },
+    )?;
+    linker.func_wrap(
+        "glia.command.v2",
+        "read",
+        |mut caller: Caller<'_, CoreState>, ptr: i32, len: i32| -> wasmtime::Result<i32> {
+            if caller.data().fail_read {
+                return Ok(-1);
+            }
+            if ptr < 0 || len < 0 {
+                return Ok(-1);
+            }
+            let memory = caller.data().memory.unwrap();
+            if (ptr as usize)
+                .checked_add(len as usize)
+                .map_or(true, |end| end > memory.data_size(&caller))
+            {
+                return Ok(-1);
+            }
+            let (pos, bytes) = {
+                let state = caller.data();
+                let remaining = state.input.len().saturating_sub(state.input_pos);
+                let n = (len as usize).min(remaining);
+                let bytes = state.input[state.input_pos..state.input_pos + n].to_vec();
+                (state.input_pos + n, bytes)
+            };
+            memory.write(&mut caller, ptr as usize, &bytes)?;
+            caller.data_mut().input_pos = pos;
+            Ok(bytes.len() as i32)
+        },
+    )?;
+    let instance = linker.instantiate(&mut store, &module)?;
+    Ok((store, instance))
+}
+
+fn call_main(store: &mut Store<CoreState>, instance: &Instance) -> wasmtime::Result<i32> {
+    let main = instance.get_typed_func::<(), i32>(&mut *store, "glia_main_v2")?;
+    main.call(&mut *store, ())
+}
+
+async fn forced_gc_and_replacement() {
+    let engine = wasm_engine().unwrap();
+    let source = r#"let main () =
+  let xs = List::map (func x -> x + 1) [1, 2, 3, 4, 5, 6, 7, 8] in
+  let sum = List::fold (func acc x ->
+    let _ = perform IO::write_string "g" in acc + x) 0 xs in
+  let again = List::fold (func acc x -> acc + x) 0 xs in
+  if sum == 44 && again == 44 then perform IO::write_string "Y" else perform IO::write_string "N""#;
+    let text = list_wat(source);
+    let (mut store, instance) = instantiate_core(
+        &engine,
+        &text,
+        CoreState {
+            force_gc: true,
+            ..CoreState::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+    assert_eq!(store.data().output, b"ggggggggY");
+    assert_eq!(store.data().gc_calls, 9);
+    assert!(store.data().write_calls == 9);
+    let forced_calls = store.data().gc_calls;
+    let forced_writes = store.data().write_calls;
+    let capacity = store.gc_heap_capacity();
+    assert!(capacity > 0);
+    store.gc(None).unwrap();
+    eprintln!("managed forced_gc calls={forced_calls} writes={forced_writes} capacity={capacity}");
+
+    let failure_source = r#"let main () =
+  let xs = List::map (func x -> x + 1) [1, 2, 3] in
+  let sum = List::fold (func acc x ->
+    let _ = perform IO::write_string "f" in acc + x) 0 xs in
+  if sum == 9 then perform IO::write_string "Y" else perform IO::write_string "N""#;
+    let text = list_wat(failure_source);
+    let (mut store, instance) = instantiate_core(
+        &engine,
+        &text,
+        CoreState {
+            force_gc: true,
+            fail_write: true,
+            ..CoreState::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 1);
+    assert!(store.data().output.is_empty());
+    assert_eq!(store.data().gc_calls, 1);
+    assert_eq!(store.data().write_calls, 1);
+    store.data_mut().fail_write = false;
+    store.data_mut().output.clear();
+    store.data_mut().gc_calls = 0;
+    store.data_mut().write_calls = 0;
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+    assert_eq!(store.data().output, b"fffY");
+    assert_eq!(store.data().gc_calls, 4);
+
+    let read_source = r#"let main () =
+  let _ = (1, 2) in
+  match perform IO::read_byte () {
+    case None -> perform IO::write_string "E"
+    case Some b -> perform IO::write_byte b
+  }"#;
+    let text = compile(read_source);
+    let (mut store, instance) = instantiate_core(
+        &engine,
+        &text,
+        CoreState {
+            fail_read: true,
+            ..CoreState::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 1);
+    assert!(store.data().output.is_empty());
+    store.data_mut().fail_read = false;
+    store.data_mut().input = b"Z".to_vec();
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+    assert_eq!(store.data().output, b"Z");
+    store.data_mut().output.clear();
+    store.data_mut().input.clear();
+    store.data_mut().input_pos = 0;
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+    assert_eq!(store.data().output, b"E");
+
+    let mut source =
+        String::from("let main () =\n  let acc = List::fold (func acc x ->\n    let next = [");
+    for i in 0..64 {
+        if i > 0 {
+            source.push_str(", ");
+        }
+        source.push_str(&format!("x + {i}"));
+    }
+    source.push_str("] in\n    let _ = perform IO::write_string \"r\" in\n    next) [0] [");
+    for x in 1..=64 {
+        if x > 1 {
+            source.push_str(", ");
+        }
+        source.push_str(&x.to_string());
+    }
+    source.push_str("] in\n  let total = List::fold (func acc x -> acc + x) 0 acc in\n");
+    source.push_str("  if total == 6112 then perform IO::write_string \"Y\" else perform IO::write_string \"N\"\n");
+    let text = list_wat(&source);
+    let (mut store, instance) = instantiate_core(
+        &engine,
+        &text,
+        CoreState {
+            force_gc: true,
+            ..CoreState::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+    let mut expected = vec![b'r'; 64];
+    expected.push(b'Y');
+    assert_eq!(store.data().output, expected);
+    assert_eq!(store.data().gc_calls, 65);
+    store.gc(None).unwrap();
+    let capacity = store.gc_heap_capacity();
+    assert!(
+        capacity <= 131_072,
+        "sustained replacement grew GC heap to {capacity} bytes"
+    );
+    eprintln!(
+        "managed sustained_replacement writes={} gc_calls={} capacity={capacity}",
+        store.data().write_calls,
+        store.data().gc_calls
+    );
+    drop(store);
+}
+
+struct Capture {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    ready: Arc<Notify>,
+}
+
+impl AsyncWrite for Capture {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.bytes.lock().unwrap().extend_from_slice(buf);
+        self.ready.notify_one();
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+async fn wait_for_output(bytes: &Arc<Mutex<Vec<u8>>>, ready: &Notify, len: usize) {
+    loop {
+        if bytes.lock().unwrap().len() >= len {
+            return;
+        }
+        ready.notified().await;
+    }
+}
+
+async fn component_suspension(p: &Pipeline<'_>, component: &[u8]) {
+    let engine = p.pool.runtime_engine();
+    let image = Arc::new(cell::engine::compile_component(&engine.engine(), component).unwrap());
+    let make = || {
+        let (tx, rx) = duplex(64);
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let ready = Arc::new(Notify::new());
+        let capture = Capture {
+            bytes: Arc::clone(&bytes),
+            ready: Arc::clone(&ready),
+        };
+        let (builder, handles) = Builder::ordinary(
+            Program::Precompiled(image.clone()),
+            rx,
+            capture,
+            tokio::io::sink(),
+            crate::support::filesystem_ownership(),
+        );
+        let cleanup = builder.filesystem_completion();
+        (
+            tx,
+            bytes,
+            ready,
+            builder.with_runtime_engine(engine.clone()),
+            cleanup,
+            handles,
+        )
+    };
+    // Resume after a real P3 read suspension while managed roots are live.
+    let (mut tx, bytes, ready, builder, cleanup, _handles) = make();
+    let mut proc = builder.build().await.unwrap();
+    let mut run = Box::pin(proc.run_status_borrowed(|| {}));
+    {
+        let written = wait_for_output(&bytes, &ready, 4);
+        tokio::pin!(written);
+        tokio::select! {
+            result = &mut run => panic!("guest completed before prefix: {result:?}"),
+            () = &mut written => {},
+        }
+    }
+    assert_eq!(&bytes.lock().unwrap()[..], b"wait");
+    assert!(
+        timeout(Duration::from_millis(50), &mut run).await.is_err(),
+        "guest did not suspend on read"
+    );
+    tx.write_all(b"Z").await.unwrap();
+    tx.shutdown().await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(5), &mut run)
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(&bytes.lock().unwrap()[..], b"waitZ");
+    drop(run);
+    drop(proc);
+    cleanup.wait().await.unwrap();
+
+    // Cancellation drops the single Store while the guest is suspended.
+    let (_tx, bytes, ready, builder, cleanup, _handles) = make();
+    let mut proc = builder.build().await.unwrap();
+    let mut run = Box::pin(proc.run_status_borrowed(|| {}));
+    {
+        let written = wait_for_output(&bytes, &ready, 4);
+        tokio::pin!(written);
+        tokio::select! {
+            result = &mut run => panic!("guest completed before prefix: {result:?}"),
+            () = &mut written => {},
+        }
+    }
+    assert_eq!(&bytes.lock().unwrap()[..], b"wait");
+    assert!(
+        timeout(Duration::from_millis(50), &mut run).await.is_err(),
+        "guest did not suspend before cancellation"
+    );
+    drop(run);
+    drop(proc);
+    cleanup.wait().await.unwrap();
+    assert_eq!(&bytes.lock().unwrap()[..], b"wait");
+}
+
+struct SuspendState {
+    memory: Option<Memory>,
+    output: Vec<u8>,
+    gc_calls: usize,
+    force_gc: bool,
+    release: Arc<Notify>,
+    immediate: bool,
+}
+
+async fn instantiate_suspend(
+    engine: &Engine,
+    wat: &str,
+) -> wasmtime::Result<(Store<SuspendState>, Instance)> {
+    let module = Module::new(engine, wat)?;
+    let mut store = Store::new(
+        engine,
+        SuspendState {
+            memory: None,
+            output: Vec::new(),
+            gc_calls: 0,
+            force_gc: true,
+            release: Arc::new(Notify::new()),
+            immediate: false,
+        },
+    );
+    store.set_epoch_deadline(u64::MAX);
+    store.set_fuel(100_000_000)?;
+    let memory = Memory::new(&mut store, MemoryType::new(2, Some(128)))?;
+    store.data_mut().memory = Some(memory);
+    let mut linker = Linker::new(engine);
+    linker.define(&mut store, "glia.data.v2", "memory", memory)?;
+    linker.func_wrap(
+        "glia.command.v2",
+        "write",
+        |mut caller: Caller<'_, SuspendState>, ptr: i32, len: i32| -> wasmtime::Result<i32> {
+            let memory = caller.data().memory.unwrap();
+            let data = memory.data(&caller);
+            let end = (ptr as usize).checked_add(len as usize).unwrap();
+            if end > data.len() {
+                return Ok(1);
+            }
+            let bytes = data[ptr as usize..end].to_vec();
+            caller.data_mut().output.extend_from_slice(&bytes);
+            Ok(0)
+        },
+    )?;
+    linker.func_wrap_async(
+        "glia.command.v2",
+        "read",
+        |mut caller: Caller<'_, SuspendState>, (ptr, len): (i32, i32)| {
+            let gc = caller.data().force_gc;
+            let immediate = caller.data().immediate;
+            if gc {
+                for _ in 0..3 {
+                    caller.as_context_mut().gc(None).unwrap();
+                    caller.data_mut().gc_calls += 1;
+                }
+            }
+            let memory = caller.data().memory.unwrap();
+            let byte = [b'Z'];
+            let n = (len as usize).min(byte.len());
+            memory.write(&mut caller, ptr as usize, &byte[..n]).unwrap();
+            let release = Arc::clone(&caller.data().release);
+            Box::new(async move {
+                if !immediate {
+                    release.notified().await;
+                }
+                wasmtime::Result::<i32>::Ok(n as i32)
+            })
+        },
+    )?;
+    let instance = linker.instantiate_async(&mut store, &module).await?;
+    Ok((store, instance))
+}
+
+async fn async_suspension_and_cancellation() {
+    let engine = wasm_engine().unwrap();
+    let source = r#"let main () =
+  let xs = [1, 2, 3] in
+  let _ = perform IO::write_string "P" in
+  match perform IO::read_byte () {
+    case None -> let _ = perform IO::write_string "N" in ()
+    case Some b ->
+      let sum = match xs { case [a, c, d] -> a + c + d case _ -> 0 } in
+      if sum == 6 then perform IO::write_byte b else let _ = perform IO::write_string "X" in ()
+  }"#;
+    let text = compile(source);
+    let (mut store, instance) = instantiate_suspend(&engine, &text).await.unwrap();
+    let main = instance
+        .get_typed_func::<(), i32>(&mut store, "glia_main_v2")
+        .unwrap();
+    let release = Arc::clone(&store.data().release);
+    let mut call = Box::pin(main.call_async(&mut store, ()));
+    let first = timeout(Duration::from_millis(30), &mut call).await;
+    assert!(first.is_err(), "host read did not suspend");
+    release.notify_one();
+    assert_eq!(
+        timeout(Duration::from_secs(5), call)
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(store.data().output, b"PZ");
+    assert_eq!(store.data().gc_calls, 3);
+
+    // Dropping a raw core call future cancels that activation; Store teardown
+    // remains valid. This differs from P3 run_concurrent, which requires Store
+    // drop to terminate the guest task.
+    let (mut store, instance) = instantiate_suspend(&engine, &text).await.unwrap();
+    let main = instance
+        .get_typed_func::<(), i32>(&mut store, "glia_main_v2")
+        .unwrap();
+    let mut call = Box::pin(main.call_async(&mut store, ()));
+    assert!(timeout(Duration::from_millis(30), &mut call).await.is_err());
+    drop(call);
+    store.gc_async(None).await.unwrap();
+    assert_eq!(store.data().gc_calls, 3);
+    store.data_mut().immediate = true;
+    store.data_mut().force_gc = false;
+    store.data_mut().output.clear();
+    let main = instance
+        .get_typed_func::<(), i32>(&mut store, "glia_main_v2")
+        .unwrap();
+    assert_eq!(main.call_async(&mut store, ()).await.unwrap(), 0);
+    assert_eq!(store.data().output, b"PZ");
+}
+
+async fn exhaustion_and_limits() {
+    let engine = wasm_engine().unwrap();
+    let source = r#"let main () =
+  let xs = List::map (func x -> x + 1) [1, 2, 3] in
+  let _ = List::fold (func acc x -> acc + x) 0 xs in ()"#;
+    let text = list_wat(source);
+    let (mut store, instance) = instantiate_core(&engine, &text, CoreState::default()).unwrap();
+    store.set_fuel(100).unwrap();
+    let error = call_main(&mut store, &instance).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Trap>(),
+        Some(&Trap::OutOfFuel),
+        "{error:#}"
+    );
+    store.set_fuel(1_000_000).unwrap();
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+
+    // Allocation failure under a Store limiter remains a trap and the Store
+    // can still be used after resetting limits/fuel for a fresh call.
+    let mut big = String::from("let main () = let xs = [");
+    for i in 0..2048 {
+        if i > 0 {
+            big.push_str(", ");
+        }
+        big.push_str("1");
+    }
+    big.push_str("] in let _ = List::map (func x -> x + 1) xs in ()");
+    let big_text = list_wat(&big);
+    let limits = StoreLimitsBuilder::new()
+        .memory_size(64 * 1024)
+        .instances(1)
+        .build();
+    let (mut store, instance) = instantiate_core(
+        &engine,
+        &big_text,
+        CoreState {
+            limits: Some(limits),
+            ..CoreState::default()
+        },
+    )
+    .unwrap();
+    let error = call_main(&mut store, &instance).unwrap_err();
+    let chain = format!("{error:#}");
+    assert!(
+        chain.contains("GC heap out of memory") || chain.contains("allocation size too large"),
+        "unexpected allocation failure: {chain}"
+    );
+    drop(store);
+}
+
+async fn run_concurrent_cancellation_reproducer() {
+    // Pinned Wasmtime 48: dropping a `run_concurrent` future only drops the
+    // host-side call handle. It does not cancel the suspended guest task or
+    // release that task's GC roots; only dropping the Store tears it down.
+    let wat = r#"(component
+      (core func $yield (canon thread.yield))
+      (core module $m
+        (import "" "yield" (func $yield (result i32)))
+        (type $s (struct (field i32)))
+        (func (export "run")
+          (local $s (ref null $s))
+          (local.set $s (struct.new $s (i32.const 4660)))
+          (loop $l
+            (drop (call $yield))
+            (br $l))))
+      (core instance $i (instantiate $m (with "" (instance
+        (export "yield" (func $yield))))))
+      (func (export "run") async (canon lift (core func $i "run"))))"#;
+    let engine = wasm_engine().unwrap();
+    let component = Component::new(&engine, wat).unwrap();
+    let linker = ComponentLinker::<()>::new(&engine);
+    let mut store = Store::new(&engine, ());
+    store.set_epoch_deadline(u64::MAX);
+    store.set_fuel(100_000_000).unwrap();
+    let instance = linker
+        .instantiate_async(&mut store, &component)
+        .await
+        .unwrap();
+    let run = instance
+        .get_typed_func::<(), ()>(&mut store, "run")
+        .unwrap();
+    let baseline = store.concurrent_state_table_size();
+    let call = run.start_call_concurrent(&mut store, ()).unwrap();
+    let mut concurrent = Box::pin(
+        store.run_concurrent(async move |access| run.finish_call_concurrent(access, call).await),
+    );
+    assert!(
+        timeout(Duration::from_millis(50), &mut concurrent)
+            .await
+            .is_err(),
+        "guest worker loop unexpectedly completed"
+    );
+    drop(concurrent);
+    let retained = store.concurrent_state_table_size();
+    assert!(
+        retained > baseline,
+        "dropping run_concurrent cancelled guest work: baseline {baseline}, retained {retained}"
+    );
+    store.gc(None).unwrap();
+    assert!(store.concurrent_state_table_size() > baseline);
+    // Store drop is the supported teardown path and must not panic or hang.
+    drop(store);
+}
+
+pub(super) async fn test(p: &Pipeline<'_>) {
+    run_concurrent_cancellation_reproducer().await;
+    component_matrix(p).await;
+    callback_failures(p).await;
+    forced_gc_and_replacement().await;
+    let (text, component) = build_source(
+        p,
+        r#"let main () =
+  let xs = [1, 2, 3] in
+  let _ = perform IO::write_string "wait" in
+  match perform IO::read_byte () {
+    case None -> let _ = perform IO::write_string "N" in ()
+    case Some b ->
+      let sum = match xs { case [a, c, d] -> a + c + d case _ -> 0 } in
+      if sum == 6 then perform IO::write_byte b else let _ = perform IO::write_string "X" in ()
+  }"#,
+    )
+    .await;
+    verify(p, &text, &component).await;
+    component_suspension(p, &component).await;
+    async_suspension_and_cancellation().await;
+    exhaustion_and_limits().await;
+}

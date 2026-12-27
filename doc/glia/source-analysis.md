@@ -171,7 +171,8 @@ right operands produce no runtime invocation or effects while still
 contributing static effects and purity constraints. Static effects and
 purity include both operands, and execution is left-once/right-selected
 without replay. The scalar shell adapter still reports short-circuit
-expressions as `Unsupported`. This slice makes no installed,
+expressions as `Unsupported`; managed programs route through the private
+backend ([managed values](managed-values.md)). This slice makes no installed,
 collection-lowering, representation or authority claim.
 
 ### Boolean short-circuit qualification
@@ -245,9 +246,12 @@ most two heads, so lengths zero through three cover all distinctions.
 
 Persistent tests retain polymorphic empty lists and check rollback of
 weak element refinements after a failed check or rejected admission.
-The command IR and scalar shell reject executable list forms as
-`Unsupported`. No test here establishes runtime list representation,
-evaluation order or execution of the crawler.
+The checked IR builder and scalar command path retain their earlier list
+rejection, while command emission lowers ground immutable-list construction,
+spread sharing, list patterns and saturated `List::map`/`List::fold` with
+closed callbacks through private WasmGC types
+([managed values](managed-values.md)). Map lowering and a production
+list/map representation or profile commitment remain deferred.
 
 ### List qualification
 
@@ -353,8 +357,10 @@ return the original type handle and optional source binding ID. Follow
 `PatternKind` children for the payload or specific field. On each case
 root, `PatternFact::arm_effect` identifies the cumulative join through
 that arm. The final join agrees with the enclosing expression even
-when several calls share one physical row. Execution still requires
-lowering that selects just the first matching arm.
+when several calls share one physical row. Command emission lowers
+exhaustive ground matches and local pair destructuring by selecting the
+first matching arm in the private WasmGC backend
+([managed values](managed-values.md)).
 
 The [coverage check](../../glia/frontend/src/analysis/check/patterns.rs)
 starts with one row per arm. Each column describes one remaining field.
@@ -892,8 +898,13 @@ as two ordered child indices and a borrow of the exact committed join.
 The child nodes retain their original judgments, including shared type
 handles and latent arrow effects. Construction charges two additional
 edges per product and requires no separate product table.
-The scalar command path rejects the first product in arena order as
-`IR Unsupported` before specialization, including in an unused body.
+The checked IR builder and legacy scalar command path reject the first
+product in arena order as `IR Unsupported` before specialization, including
+in an unused body. Command emission routes checked sources containing
+managed-value forms to the private WasmGC backend, which materializes ground
+pairs as private nullable structs; function-valued pairs, captures and
+non-ground runtime values remain `Unsupported`
+([managed values](managed-values.md)).
 
 The private [specializer](../../glia/frontend/src/ir/specialize.rs) can
 plan a flat pair within one activation. Each field resolves independently
@@ -907,7 +918,8 @@ reference occurrences. No physical product layout is selected.
 The [plan tests](../../glia/frontend/src/ir/specialize/tests/pairs.rs)
 observe field order, calls and binding reuse. An interrupted left call
 stops the test interpreter before the right field. Generated product
-execution and escaping failure behavior still require separate qualification.
+execution, forced collection, escaping failure and component behavior are
+qualified by the managed emission tests ([managed values](managed-values.md)).
 
 ## Staged calls
 
