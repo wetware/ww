@@ -199,6 +199,31 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_single_manifest_over_the_byte_limit() {
+        // 128 paths of 512 bytes exceed 64 KiB in aggregate, so the encoder
+        // must reject the manifest before any block exists.
+        let paths: Vec<String> = (0..MAX_PATHS)
+            .map(|index| format!("/{}{index:03}", "x".repeat(512)))
+            .collect();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let error = encode_whiteout_layer(None, &refs).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<CompositionError>(),
+                Some(CompositionError::ResourceLimit(message)) if message.contains("64 KiB")
+            ),
+            "{error:#}"
+        );
+
+        // The decoder rejects the same oversized manifest even with a
+        // matching CID; canonical-form verification never runs on it.
+        let bytes = serde_ipld_dagcbor::to_vec(&Manifest(WHITEOUT_PROFILE, None, refs)).unwrap();
+        assert!(bytes.len() > MAX_BYTES);
+        let cid = descriptor_cid(&bytes);
+        assert!(decode(&cid, &bytes).is_err());
+    }
+
+    #[test]
     fn rejects_unknown_profiles_and_malformed_wire_blocks() {
         let (cid, valid) = encode_whiteout_layer(None, &["/a"]).unwrap();
         let unknown = serde_ipld_dagcbor::to_vec(&Manifest("unknown", None, vec!["/a"])).unwrap();

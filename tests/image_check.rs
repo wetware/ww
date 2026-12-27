@@ -1,5 +1,6 @@
 //! Executable image-check contracts. Real backend cases require
-//! WW_TEST_REQUIRE_KUBO=1, Kubo 0.33.0, and std/kernel/bin/main.wasm.
+//! WW_TEST_REQUIRE_KUBO=1, Kubo 0.33.0, std/kernel/bin/main.wasm, and for the
+//! discovery-component case std/discovery/bin/discovery.wasm.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -70,6 +71,11 @@ fn real_path(directory: &tempfile::TempDir) -> PathBuf {
 fn kernel() -> Vec<u8> {
     std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("std/kernel/bin/main.wasm"))
         .expect("build std/kernel/bin/main.wasm before required image-check tests")
+}
+
+fn discovery() -> Vec<u8> {
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("std/discovery/bin/discovery.wasm"))
+        .expect("build std/discovery/bin/discovery.wasm before required image-check tests")
 }
 
 fn command(home: &Path, api: &str, baseline: Option<&Path>) -> tokio::process::Command {
@@ -787,6 +793,56 @@ async fn local_whiteout_overlay_retains_payload_and_masks_kernel() {
         "{diagnostic}"
     );
     assert!(diagnostic.contains("MissingPath"), "{diagnostic}");
+}
+
+#[tokio::test]
+async fn whiteout_masking_discovery_component_restores_on_withdrawal() {
+    let Some(kubo) = Kubo::start() else { return };
+    let home = tempfile::tempdir().unwrap();
+    let home = real_path(&home);
+    let baseline = home.join("baseline");
+    write(&baseline, "boot/kernel.wasm", &kernel());
+    write(&baseline, "boot/discovery.wasm", &discovery());
+    let base = kubo.add(&baseline).await;
+
+    // Selected alone, the effective root preserves the base identity and
+    // contains the opt-in discovery component.
+    let plain =
+        report(&run(command(&home, &kubo.url, None).args(["--root-cid", &base.to_string()])).await);
+    assert_eq!(plain["effective_root"], base.to_string());
+    let listing = String::from_utf8(kubo.bytes(&["ls", &format!("/ipfs/{base}/boot")])).unwrap();
+    assert!(listing.contains("discovery.wasm"), "{listing}");
+    assert!(listing.contains("kernel.wasm"), "{listing}");
+
+    // A whole-root whiteout removes the discovery component and keeps the
+    // kernel with its exact bytes.
+    let descriptor = put_whiteout(&kubo, None, &["/boot/discovery.wasm"]);
+    let masked = report(
+        &run(command(&home, &kubo.url, None).args([
+            "--root-cid",
+            &base.to_string(),
+            &format!("/ipfs/{descriptor}"),
+        ]))
+        .await,
+    );
+    assert_eq!(masked["composer_profile"], cell::image::WHITEOUT_PROFILE);
+    let root = masked["effective_root"].as_str().unwrap();
+    assert_ne!(root, base.to_string());
+    let listing = String::from_utf8(kubo.bytes(&["ls", &format!("/ipfs/{root}/boot")])).unwrap();
+    assert!(!listing.contains("discovery.wasm"), "{listing}");
+    assert!(listing.contains("kernel.wasm"), "{listing}");
+    assert_eq!(
+        kubo.bytes(&["cat", &format!("/ipfs/{root}/boot/kernel.wasm")]),
+        kernel()
+    );
+
+    // Withdrawing the overlay restores the selected base identity and the
+    // discovery component.
+    let withdrawn =
+        report(&run(command(&home, &kubo.url, None).args(["--root-cid", &base.to_string()])).await);
+    assert_eq!(withdrawn["effective_root"], base.to_string());
+    let listing = String::from_utf8(kubo.bytes(&["ls", &format!("/ipfs/{base}/boot")])).unwrap();
+    assert!(listing.contains("discovery.wasm"), "{listing}");
 }
 
 #[tokio::test]
