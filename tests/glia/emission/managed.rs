@@ -383,7 +383,7 @@ fn instantiate_core(
             let memory = caller.data().memory.unwrap();
             if (ptr as usize)
                 .checked_add(len as usize)
-                .map_or(true, |end| end > memory.data_size(&caller))
+                .is_none_or(|end| end > memory.data_size(&caller))
             {
                 return Ok(-1);
             }
@@ -714,7 +714,7 @@ async fn instantiate_suspend(
                 }
             }
             let memory = caller.data().memory.unwrap();
-            let byte = [b'Z'];
+            let byte = b"Z";
             let n = (len as usize).min(byte.len());
             memory.write(&mut caller, ptr as usize, &byte[..n]).unwrap();
             let release = Arc::clone(&caller.data().release);
@@ -807,7 +807,7 @@ async fn exhaustion_and_limits() {
         if i > 0 {
             big.push_str(", ");
         }
-        big.push_str("1");
+        big.push('1');
     }
     big.push_str("] in let _ = List::map (func x -> x + 1) xs in ()");
     let big_text = list_wat(&big);

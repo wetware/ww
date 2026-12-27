@@ -1733,12 +1733,13 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
                     .graph()
                     .instance(reference)
                     .map_err(|e| self.graph_error(e, &span))?;
-                let declaration = match {
+                let declaration = {
                     let graph = self.analysis.graph();
                     graph
                         .correspondence(instance.id, self.work)
                         .map(|map| map.declaration())
-                } {
+                };
+                let declaration = match declaration {
                     Ok(declaration) => declaration,
                     Err(error) => return Err(self.graph_error(error, &span)),
                 };
@@ -1810,12 +1811,13 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
                     .graph()
                     .instance(reference)
                     .map_err(|e| self.graph_error(e, &span))?;
-                let declaration = match {
+                let declaration = {
                     let graph = self.analysis.graph();
                     graph
                         .correspondence(instance.id, self.work)
                         .map(|map| map.declaration())
-                } {
+                };
+                let declaration = match declaration {
                     Ok(declaration) => declaration,
                     Err(error) => return Err(self.graph_error(error, &span)),
                 };
