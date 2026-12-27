@@ -165,6 +165,36 @@ match 1 == 2 {
 }"#,
             b"F".as_slice(),
         ),
+        (
+            "short-circuit-if",
+            r#"let main () =
+  let _ = (1, 2) in
+  let a = false && (let _ = perform IO::write_string "B" in true) in
+  let b = true || (let _ = perform IO::write_string "C" in false) in
+  let _ = if a then perform IO::write_string "X" else () in
+  let _ = if b then () else perform IO::write_string "X" in
+  let c = true && (let _ = perform IO::write_string "A" in true) in
+  let d = false || (let _ = perform IO::write_string "D" in true) in
+  if c && d then perform IO::write_string "Y" else ()"#,
+            b"ADY".as_slice(),
+        ),
+        (
+            "option-fold-capture",
+            r#"let bump n = n + 1
+let main () =
+  let _ = (1, 2) in
+  let k = 10 in
+  let a = Option::fold 0 bump (Some 4) in
+  let b = Option::fold 0 (func n -> n + k) (Some 7) in
+  let c = (func n -> n + k) 5 in
+  if a == 5 && b == 17 && c == 15 then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"Y".as_slice(),
+        ),
+        (
+            "escaped-unicode",
+            r#"let main () = let _ = (1, 2) in let s = "⚗️\n\t\"\\é" in if s == "⚗️\n\t\"\\é" then perform IO::write_string s else ()"#,
+            "⚗️\n\t\"\\é".as_bytes(),
+        ),
     ];
     for (name, source, expected) in cases {
         let (text, component) = build_source(p, source).await;
@@ -255,6 +285,16 @@ let main () =
     let _ = perform IO::write_string "f" in acc + x) 0 xs in
   if s == 9 then perform IO::write_string "Y" else perform IO::write_string "N""#,
             b"mmmfffY".as_slice(),
+        ),
+        (
+            "referenced-callbacks",
+            r#"let bump x = x + 1
+let add acc x = acc * 10 + x
+let main () =
+  let xs = List::map bump [1, 2, 3] in
+  let s = List::fold add 0 xs in
+  if s == 234 then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"Y".as_slice(),
         ),
     ];
     for (name, source, expected) in list_cases {
@@ -714,9 +754,20 @@ async fn instantiate_suspend(
                 }
             }
             let memory = caller.data().memory.unwrap();
+            if ptr < 0 || len < 0 {
+                return Box::new(async { wasmtime::Result::<i32>::Ok(-1) });
+            }
+            let Some(end) = (ptr as usize).checked_add(len as usize) else {
+                return Box::new(async { wasmtime::Result::<i32>::Ok(-1) });
+            };
+            if end > memory.data_size(&caller) {
+                return Box::new(async { wasmtime::Result::<i32>::Ok(-1) });
+            }
             let byte = b"Z";
             let n = (len as usize).min(byte.len());
-            memory.write(&mut caller, ptr as usize, &byte[..n]).unwrap();
+            if memory.write(&mut caller, ptr as usize, &byte[..n]).is_err() {
+                return Box::new(async { wasmtime::Result::<i32>::Ok(-1) });
+            }
             let release = Arc::clone(&caller.data().release);
             Box::new(async move {
                 if !immediate {

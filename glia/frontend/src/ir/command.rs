@@ -70,7 +70,7 @@ pub fn core_wat(
     limits: Limits,
 ) -> std::result::Result<String, Failure> {
     if gc::requires_gc(analysis) {
-        return gc::core_wat(analysis, work, limits);
+        return gc::core_wat(analysis, work, specialization, limits);
     }
     let ir = Program::build(analysis, work).map_err(Failure::Ir)?;
     if let Some(site) = ir.first_pair {

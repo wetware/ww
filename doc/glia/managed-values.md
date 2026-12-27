@@ -32,8 +32,11 @@ using one recursive group of private WasmGC struct types:
   saturated `List::map` and `List::fold` are inlined. Calls preserve
   left-to-right evaluation, invoke each callback at most once per visited
   element, stop immediately on an escaping failure and never replay a failed
-  write. Captured callbacks, function values and partial collection
-  applications remain `Unsupported` at their source spans.
+  write. Pinned collection callback classification remains checker-owned:
+  captured `List::map`/`List::fold` targets, function values and partial
+  collection applications remain `Unsupported` at their source spans.
+  `Option::fold` and directly applied function literals are inlined against
+  their lexical environment; they do not escape as function values.
 - Polymorphic empty-list and `None` definitions that are pure are specialized
   at each ground use. Non-ground runtime values, map literals, pinned
   `Map::get`/`Map::update`, and pipes containing managed forms remain
@@ -42,9 +45,12 @@ using one recursive group of private WasmGC struct types:
 
 Source-order evaluation and exact failure propagation are preserved. The
 legacy `OptionByte` path and its WAT remain selected when no managed form is
-present. The private backend applies the existing work, operation, local,
-scratch, function and output limits; failed attempts publish no text and
-exact work retries reproduce the same WAT.
+present. The private backend validates selected IO operation names,
+signatures and declared effects before emitting ABI v2 calls. It applies the
+existing work, operation, local, scratch, function and output limits plus the
+specialization body, pending/nesting, operation, call and storage limits;
+string data growth is work-charged and bounded before allocation. Failed
+attempts publish no text and exact work retries reproduce the same WAT.
 
 ## Qualification coverage
 

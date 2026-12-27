@@ -10,7 +10,7 @@ use crate::analysis::{
 };
 use crate::ir::Failure as IrFailure;
 use crate::types::{BindingId, Error, Origin, RowExpr, Shape, Ty};
-use crate::{Definition, Expr, Expression, Pattern, PatternKind, Span};
+use crate::{Definition, Expr, Expression, Operation, Pattern, PatternKind, Span, Type};
 use std::collections::HashMap;
 
 const STRING_START: usize = 32 + 4096;
@@ -83,6 +83,12 @@ struct PolyValue<'a> {
     span: Span,
 }
 
+struct OperationShape {
+    input: (bool, &'static str),
+    output: (bool, &'static str),
+    effects: &'static [(&'static str, Option<&'static str>)],
+}
+
 #[derive(Clone, Copy)]
 struct ParamInfo {
     binding: Option<BindingId>,
@@ -127,17 +133,21 @@ impl TypeRegistry {
 struct GcCompiler<'a, 's, 'w> {
     analysis: &'a Analysis<'s>,
     work: &'w mut u32,
+    specialization: SpecializationLimits,
     limits: Limits,
     types: TypeRegistry,
     defs: HashMap<u32, DefInfo<'a>>,
     poly_defs: HashMap<u32, PolyValue<'a>>,
     data: Vec<u8>,
+    data_encoded_len: usize,
     body: String,
     locals: Vec<(String, String)>,
     temps: HashMap<String, Vec<String>>,
     next_local: usize,
     next_label: usize,
     operations: usize,
+    calls: usize,
+    pending: usize,
     uses_read: bool,
     uses_write: bool,
     uses_memory: bool,
@@ -163,22 +173,27 @@ pub(super) fn requires_gc(analysis: &Analysis<'_>) -> bool {
 pub(super) fn core_wat(
     analysis: &Analysis<'_>,
     work: &mut u32,
+    specialization: SpecializationLimits,
     limits: Limits,
 ) -> GcResult<String> {
     let mut compiler = GcCompiler {
         analysis,
         work,
+        specialization,
         limits,
         types: TypeRegistry::new(),
         defs: HashMap::new(),
         poly_defs: HashMap::new(),
         data: Vec::new(),
+        data_encoded_len: 0,
         body: String::new(),
         locals: Vec::new(),
         temps: HashMap::new(),
         next_local: 0,
         next_label: 0,
         operations: 0,
+        calls: 0,
+        pending: 0,
         uses_read: false,
         uses_write: false,
         uses_memory: false,
@@ -226,7 +241,37 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
         if self.operations >= self.limits.operations {
             return Err(Failure::Emission(EmitFailure::OperationLimit));
         }
+        if self.operations >= self.specialization.operations {
+            return Err(Failure::Specialization(
+                SpecializationFailure::OperationLimit,
+            ));
+        }
         self.operations += 1;
+        Ok(())
+    }
+
+    fn push_charged<T>(&mut self, values: &mut Vec<T>, value: T) -> GcResult<()> {
+        if values.len() == values.capacity() {
+            self.charge(values.len())?;
+        }
+        self.charge(1)?;
+        values
+            .try_reserve(1)
+            .map_err(|_| Failure::Emission(EmitFailure::Allocation))?;
+        values.push(value);
+        Ok(())
+    }
+
+    fn storage_fits(&self, extra: usize) -> GcResult<()> {
+        let total = self
+            .body
+            .len()
+            .checked_add(self.data.len())
+            .and_then(|n| n.checked_add(extra))
+            .ok_or(Failure::Specialization(SpecializationFailure::StorageLimit))?;
+        if total > self.specialization.bytes {
+            return Err(Failure::Specialization(SpecializationFailure::StorageLimit));
+        }
         Ok(())
     }
 
@@ -240,6 +285,7 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
         if needed > cap {
             return Err(Failure::Emission(EmitFailure::OutputLimit));
         }
+        self.storage_fits(text.len())?;
         self.charge(text.len())?;
         if needed > self.body.capacity() {
             self.charge(self.body.len())?;
@@ -271,27 +317,56 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
     }
 
     fn collect_definitions(&mut self) -> GcResult<()> {
-        let definitions: Vec<(Definition<'a>, BindingId)> = self
-            .analysis
-            .definitions()
-            .map(|(def, binding)| (def, binding.id))
-            .collect();
+        let mut definitions = Vec::new();
+        for (def, binding) in self.analysis.definitions() {
+            self.push_charged(&mut definitions, (def, binding.id))?;
+        }
         for (def, binding) in definitions {
             self.register_definition(def, binding)?;
         }
-        let exprs: Vec<Expr<'a>> = self.analysis.file().expressions().collect();
+        if self.defs.len() > self.specialization.bodies {
+            return Err(Failure::Specialization(SpecializationFailure::BodyLimit));
+        }
+        let mut exprs = Vec::new();
+        for expr in self.analysis.file().expressions() {
+            self.push_charged(&mut exprs, expr)?;
+        }
         for expr in exprs {
-            if let Expression::Let(def, _) = expr.kind() {
-                let Some(binding) = self.analysis.fact(expr).and_then(|fact| fact.binding) else {
-                    continue;
-                };
-                if matches!(
-                    self.analysis.binding(binding).map(|b| &b.kind),
-                    Some(BindingKind::Function { .. })
-                ) {
-                    self.register_definition(def, binding)?;
+            match expr.kind() {
+                Expression::Map(..) | Expression::Pipe(..) => {
+                    return Err(self.unsupported(&expr.span()));
                 }
+                Expression::Apply(..) => {
+                    if let Some(call) = self.analysis.collection(expr) {
+                        let supported = matches!(
+                            call.declaration.kind,
+                            PinnedKind::ListMap | PinnedKind::ListFold
+                        ) && call.invocation.is_some()
+                            && call.callback.as_ref().is_some_and(|callback| {
+                                !matches!(callback.target, CallbackTarget::Unsupported { .. })
+                            });
+                        if !supported {
+                            return Err(self.unsupported(&expr.span()));
+                        }
+                    }
+                }
+                Expression::Let(def, _) => {
+                    let Some(binding) = self.analysis.fact(expr).and_then(|fact| fact.binding)
+                    else {
+                        continue;
+                    };
+                    if matches!(
+                        self.analysis.binding(binding).map(|b| &b.kind),
+                        Some(BindingKind::Function { .. })
+                    ) {
+                        self.register_definition(def, binding)?;
+                    }
+                }
+                _ => {}
             }
+        }
+        if self.defs.len() > self.specialization.bodies {
+            return Err(Failure::Specialization(SpecializationFailure::BodyLimit));
         }
         Ok(())
     }
@@ -678,11 +753,10 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
         }
         let mut env = Env::new();
         let subst = Subst::new();
-        let roots: Vec<(Definition<'a>, BindingId)> = self
-            .analysis
-            .definitions()
-            .map(|(def, binding)| (def, binding.id))
-            .collect();
+        let mut roots = Vec::new();
+        for (def, binding) in self.analysis.definitions() {
+            self.push_charged(&mut roots, (def, binding.id))?;
+        }
         for (def, binding) in roots {
             let Some(info) = self.analysis.binding(binding) else {
                 continue;
@@ -763,6 +837,30 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
         self.assemble_module()
     }
 
+    fn append_data(&mut self, text: &str, _span: &Span) -> GcResult<usize> {
+        let encoded =
+            encoded_len(text.as_bytes()).ok_or(Failure::Emission(EmitFailure::OutputLimit))?;
+        let cap = self.limits.output_bytes.min(STAGE_LIMIT);
+        let next_encoded = self
+            .data_encoded_len
+            .checked_add(encoded)
+            .ok_or(Failure::Emission(EmitFailure::OutputLimit))?;
+        if next_encoded > cap {
+            return Err(Failure::Emission(EmitFailure::OutputLimit));
+        }
+        let offset = STRING_START
+            .checked_add(self.data.len())
+            .ok_or(Failure::Emission(EmitFailure::OutputLimit))?;
+        self.storage_fits(text.len())?;
+        self.charge(text.len())?;
+        self.data
+            .try_reserve(text.len())
+            .map_err(|_| Failure::Emission(EmitFailure::Allocation))?;
+        self.data.extend_from_slice(text.as_bytes());
+        self.data_encoded_len = next_encoded;
+        Ok(offset)
+    }
+
     fn assemble_module(&mut self) -> GcResult<String> {
         let functions = 1
             + usize::from(self.uses_write)
@@ -771,74 +869,84 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
         if functions > self.limits.functions {
             return Err(Failure::Emission(EmitFailure::FunctionLimit));
         }
-        let mut header = String::new();
-        header.push_str("(module\n");
+        let mut prefix = String::new();
+        prefix.push_str("(module\n");
         if self.uses_read || self.uses_write {
             let pages = ((STRING_START + self.data.len()).div_ceil(65536)).max(1);
-            header.push_str(&format!(
+            prefix.push_str(&format!(
                 "  (import \"glia.data.v2\" \"memory\" (memory {pages}))\n"
             ));
         } else if self.uses_memory {
             let pages = ((STRING_START + self.data.len()).div_ceil(65536)).max(1);
-            header.push_str(&format!("  (memory {pages})\n"));
+            prefix.push_str(&format!("  (memory {pages})\n"));
         }
         if self.uses_write {
-            header.push_str(
+            prefix.push_str(
                 "  (import \"glia.command.v2\" \"write\" (func $write_call (param i32 i32) (result i32)))\n",
             );
         }
         if self.uses_read {
-            header.push_str(
+            prefix.push_str(
                 "  (import \"glia.command.v2\" \"read\" (func $refill (param i32 i32) (result i32)))\n",
             );
         }
-        if self.uses_memory && !self.data.is_empty() {
-            header.push_str(&format!("  (data (i32.const {STRING_START}) \""));
-            push_data(&mut header, &self.data);
-            header.push_str("\")\n");
-        }
+        let data_start = (self.uses_memory && !self.data.is_empty())
+            .then(|| format!("  (data (i32.const {STRING_START}) \""));
+        let data_suffix = "\")\n";
+        let mut suffix = String::new();
         if !self.types.defs.is_empty() {
-            header.push_str("  (rec\n");
+            suffix.push_str("  (rec\n");
             for (name, def) in &self.types.defs {
-                header.push_str(&format!("    (type {name} {def})\n"));
+                suffix.push_str(&format!("    (type {name} {def})\n"));
             }
-            header.push_str("  )\n");
+            suffix.push_str("  )\n");
         }
         if self.uses_read {
-            header.push_str(read::READER);
+            suffix.push_str(read::READER);
         }
         if self.uses_equal {
-            header.push_str(equal::HELPER);
+            suffix.push_str(equal::HELPER);
         }
-        header.push_str("  (func (export \"glia_main_v2\") (result i32)\n");
+        suffix.push_str("  (func (export \"glia_main_v2\") (result i32)\n");
         for (name, storage) in &self.locals {
-            header.push_str(&format!("    (local {name} {storage})\n"));
+            suffix.push_str(&format!("    (local {name} {storage})\n"));
         }
         if self.uses_read {
-            header.push_str(read::RESET);
+            suffix.push_str(read::RESET);
         }
-        let mut output = String::new();
-        let limit = self.limits.output_bytes.min(STAGE_LIMIT);
-        let total = header
+        let closing = "  )\n)\n";
+        let data_bytes = data_start.as_ref().map_or(0, |start| {
+            start.len() + self.data_encoded_len + data_suffix.len()
+        });
+        let total = prefix
             .len()
-            .checked_add(self.body.len())
-            .and_then(|n| n.checked_add("  )\n)\n".len()))
+            .checked_add(data_bytes)
+            .and_then(|n| n.checked_add(suffix.len()))
+            .and_then(|n| n.checked_add(self.body.len()))
+            .and_then(|n| n.checked_add(closing.len()))
             .ok_or(Failure::Emission(EmitFailure::OutputLimit))?;
+        let limit = self.limits.output_bytes.min(STAGE_LIMIT);
         if total > limit {
             return Err(Failure::Emission(EmitFailure::OutputLimit));
         }
-        let closing = "  )\n)\n";
-        // Body text is charged as it is written; header bytes and the
-        // closing frame have not passed through `put`.
-        self.charge(header.len() + closing.len())?;
+        self.charge(prefix.len() + data_bytes + suffix.len() + closing.len())?;
+        let mut output = String::new();
         output
             .try_reserve_exact(total)
             .map_err(|_| Failure::Emission(EmitFailure::Allocation))?;
-        output.push_str(&header);
+        output.push_str(&prefix);
+        if let Some(start) = data_start {
+            output.push_str(&start);
+            push_data(&mut output, &self.data);
+            output.push_str(data_suffix);
+        }
+        output.push_str(&suffix);
         output.push_str(&self.body);
         output.push_str(closing);
+        debug_assert_eq!(output.len(), total);
         Ok(output)
     }
+
     fn compile_expr(&mut self, expr: Expr<'a>, env: &Env, subst: &Subst) -> GcResult<Val> {
         self.step()?;
         let span = expr.span();
@@ -861,8 +969,7 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
                 Ok(Val::owned(TypeKey::Bool, local))
             }
             Expression::String(text) => {
-                let offset = STRING_START + self.data.len();
-                self.data.extend_from_slice(text.as_bytes());
+                let offset = self.append_data(text, &span)?;
                 self.uses_memory = true;
                 let ty = self.ensure_type(&TypeKey::String, &span)?;
                 let local = self
@@ -1400,15 +1507,79 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
         Ok(Val::owned(TypeKey::Bool, result))
     }
 
+    fn validate_operation_signature(
+        &self,
+        signature: &Operation,
+        member: &str,
+        span: &Span,
+    ) -> GcResult<TypeKey> {
+        let matches_type = |ty: &Type, option: bool, name: &str| {
+            ty.option.is_some() == option && ty.name.value == name
+        };
+        let shape = match member {
+            "read_byte" => OperationShape {
+                input: (false, "unit"),
+                output: (true, "Byte"),
+                effects: &[
+                    ("input", None),
+                    ("suspend", None),
+                    ("fail", Some("ReadError")),
+                ],
+            },
+            "write_byte" => OperationShape {
+                input: (false, "Byte"),
+                output: (false, "unit"),
+                effects: &[
+                    ("output", None),
+                    ("suspend", None),
+                    ("fail", Some("WriteError")),
+                ],
+            },
+            "write_string" => OperationShape {
+                input: (false, "string"),
+                output: (false, "unit"),
+                effects: &[
+                    ("output", None),
+                    ("suspend", None),
+                    ("fail", Some("WriteError")),
+                ],
+            },
+            _ => return Err(self.unsupported(span)),
+        };
+        if !matches_type(&signature.input, shape.input.0, shape.input.1)
+            || !matches_type(&signature.output, shape.output.0, shape.output.1)
+            || signature.effects.value.len() != shape.effects.len()
+        {
+            return Err(self.unsupported(span));
+        }
+        for (effect, (expected_name, expected_arg)) in
+            signature.effects.value.iter().zip(shape.effects.iter())
+        {
+            if effect.name.value != *expected_name
+                || effect.argument.as_ref().map(|arg| arg.value.as_str()) != *expected_arg
+            {
+                return Err(self.unsupported(span));
+            }
+        }
+        Ok(match member {
+            "read_byte" => TypeKey::Option(Box::new(TypeKey::Byte)),
+            _ => TypeKey::Unit,
+        })
+    }
+
     fn compile_perform(
         &mut self,
         expr: Expr<'a>,
-        _name: &crate::Name,
+        name: &crate::Name,
         argument: Expr<'a>,
         env: &Env,
         subst: &Subst,
     ) -> GcResult<Val> {
         let span = expr.span();
+        let fact = self
+            .analysis
+            .fact(expr)
+            .ok_or_else(|| self.unsupported(&span))?;
         let occurrence = self
             .analysis
             .performed(expr)
@@ -1419,7 +1590,23 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
             .ok_or_else(|| self.unsupported(&span))?;
         let module = signature.name.module.as_ref().map(|m| m.value.as_str());
         let member = signature.name.member.value.as_str();
-        if module != Some("IO") {
+        let argument_judgment = self
+            .analysis
+            .fact(argument)
+            .map(|fact| fact.judgment)
+            .ok_or_else(|| self.unsupported(&span))?;
+        if module != Some("IO")
+            || name.module.as_ref().map(|m| m.value.as_str()) != Some("IO")
+            || name.member.value != signature.name.member.value
+            || occurrence.span != span
+            || occurrence.result != fact.judgment
+            || occurrence.argument != argument_judgment
+        {
+            return Err(self.unsupported(&span));
+        }
+        let expected_result = self.validate_operation_signature(signature, member, &span)?;
+        let result_key = self.resolve_key(fact.judgment.ty, subst, &span)?;
+        if result_key != expected_result {
             return Err(self.unsupported(&span));
         }
         let value = self.compile_expr(argument, env, subst)?;
@@ -1443,7 +1630,7 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
                 self.line("return")?;
                 self.line("end")?;
                 self.release(value, &argument.span())?;
-                Ok(Val::owned(TypeKey::Option(Box::new(TypeKey::Byte)), local))
+                Ok(Val::owned(expected_result, local))
             }
             "write_byte" => {
                 if value.key != TypeKey::Byte {
@@ -1771,6 +1958,13 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
         if args.len() != callable.params.len() {
             return Err(self.unsupported(span));
         }
+        if self.calls >= self.specialization.calls {
+            return Err(Failure::Specialization(SpecializationFailure::CallLimit));
+        }
+        if self.pending >= self.specialization.pending {
+            return Err(Failure::Specialization(SpecializationFailure::PendingLimit));
+        }
+        self.calls += 1;
         let mut subst = caller_subst.clone();
         for (param, arg) in callable.params.iter().zip(args.iter()) {
             self.unify_declared(param.ty, &arg.key, &mut subst, span)?;
@@ -1785,7 +1979,10 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
         for arg in args {
             self.release(arg, span)?;
         }
-        let value = self.compile_expr(callable.body, &env, &subst)?;
+        self.pending += 1;
+        let result = self.compile_expr(callable.body, &env, &subst);
+        self.pending -= 1;
+        let value = result?;
         if value.key != *result_key {
             return Err(self.unsupported(span));
         }
@@ -2314,6 +2511,20 @@ impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
     }
 }
 
+fn data_char_len(b: u8) -> usize {
+    if (32..=126).contains(&b) && !matches!(b, b'\\' | b'"') {
+        1
+    } else {
+        3
+    }
+}
+
+fn encoded_len(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .iter()
+        .try_fold(0usize, |total, &b| total.checked_add(data_char_len(b)))
+}
+
 fn push_data(dst: &mut String, bytes: &[u8]) {
     const HEX: &[u8] = b"0123456789abcdef";
     for &b in bytes {
@@ -2331,8 +2542,8 @@ fn push_data(dst: &mut String, bytes: &[u8]) {
 mod tests {
     use super::*;
     use crate::analysis::{
-        analyze, analyze_with_ordinary, analyze_with_pinned, Failure as CheckFailure,
-        PinnedDeclaration, PinnedKind, Prelude, Retention,
+        analyze, analyze_with_ordinary, analyze_with_pinned, analyze_with_prelude_and_planning,
+        Failure as CheckFailure, PinnedDeclaration, PinnedKind, Prelude, Retention,
     };
     use crate::ir::sites;
     use crate::types::{Origin, Planning};
@@ -2343,6 +2554,13 @@ mod tests {
         locals: 8192,
         scratch_bytes: 1 << 20,
         output_bytes: STAGE_LIMIT,
+    };
+    const SPEC: SpecializationLimits = SpecializationLimits {
+        bodies: 4096,
+        pending: 16384,
+        operations: 65536,
+        calls: 32768,
+        bytes: 8 << 20,
     };
     const LIST_PRELUDE: &str = concat!(
         include_str!("../../../tests/fixtures/collections/preludes/collections.prelude"),
@@ -2418,7 +2636,7 @@ mod tests {
         let mut check_work = 1 << 21;
         let analysis = check(source, profile, planner, revision, &mut check_work).unwrap();
         let mut work = 1_000_000;
-        core_wat(&analysis, &mut work, limits)
+        core_wat(&analysis, &mut work, SPEC, limits)
     }
 
     fn compile(source: &str, profile: &str) -> std::result::Result<String, Failure> {
@@ -2429,7 +2647,7 @@ mod tests {
         let mut work = 1 << 21;
         let analysis = check(source, profile, Planning::Guarded, 17, &mut work).unwrap();
         let mut emit = 1_000_000;
-        match core_wat(&analysis, &mut emit, LIMITS) {
+        match core_wat(&analysis, &mut emit, SPEC, LIMITS) {
             Err(Failure::Ir(IrFailure::Unsupported(origin))) => origin,
             other => panic!("expected Unsupported, got {other:?}"),
         }
@@ -2509,9 +2727,13 @@ let main () =
 
         let source = "let main () = let k = 3 in let _ = List::map (func x -> x + k) [1] in ()";
         let origin = unsupported(source, "list");
-        assert_eq!(&source[origin.span], "(func x -> x + k)");
+        assert_eq!(&source[origin.span], "List::map (func x -> x + k) [1]");
 
         let source = "let main () = let _ = { \"a\": 1 } in ()";
+        let origin = unsupported(source, "plain");
+        assert_eq!(&source[origin.span], "{ \"a\": 1 }");
+
+        let source = "let main () = let _ = (1, 2) in () let unused x = { \"a\": 1 }";
         let origin = unsupported(source, "plain");
         assert_eq!(&source[origin.span], "{ \"a\": 1 }");
     }
@@ -2525,21 +2747,27 @@ let main () =
         let mut check_work = 1 << 21;
         let analysis = check(source, "list", Planning::Guarded, 1, &mut check_work).unwrap();
         let mut meter = 1_000_000;
-        let expected = core_wat(&analysis, &mut meter, LIMITS).unwrap();
+        let expected = core_wat(&analysis, &mut meter, SPEC, LIMITS).unwrap();
         let cost = 1_000_000 - meter;
         assert!(cost > 0);
 
         let mut exact = cost;
-        assert_eq!(core_wat(&analysis, &mut exact, LIMITS).unwrap(), expected);
+        assert_eq!(
+            core_wat(&analysis, &mut exact, SPEC, LIMITS).unwrap(),
+            expected
+        );
         assert_eq!(exact, 0);
         let mut short = cost - 1;
         assert_eq!(
-            core_wat(&analysis, &mut short, LIMITS),
+            core_wat(&analysis, &mut short, SPEC, LIMITS),
             Err(Failure::Emission(EmitFailure::WorkLimit))
         );
         assert_eq!(short, 0);
         let mut retry = cost;
-        assert_eq!(core_wat(&analysis, &mut retry, LIMITS).unwrap(), expected);
+        assert_eq!(
+            core_wat(&analysis, &mut retry, SPEC, LIMITS).unwrap(),
+            expected
+        );
         assert_eq!(retry, 0);
 
         for (limits, error) in [
@@ -2588,11 +2816,152 @@ let main () =
         ] {
             let mut work = 1_000_000;
             assert_eq!(
-                core_wat(&analysis, &mut work, limits),
+                core_wat(&analysis, &mut work, SPEC, limits),
                 Err(Failure::Emission(error))
             );
             let mut retry = 1_000_000;
-            assert_eq!(core_wat(&analysis, &mut retry, LIMITS).unwrap(), expected);
+            assert_eq!(
+                core_wat(&analysis, &mut retry, SPEC, LIMITS).unwrap(),
+                expected
+            );
         }
+    }
+
+    #[test]
+    fn operation_signatures_and_effects_are_validated() {
+        let valid_prelude = "operation IO::read_byte : unit -> Option Byte !{input,suspend,fail(ReadError)}\noperation IO::write_byte : Byte -> unit !{output,suspend,fail(WriteError)}";
+        let source = "let main () = let _ = (1, 2) in match perform IO::read_byte () { case None -> () case Some b -> perform IO::write_byte b }";
+        let mut work = 1 << 21;
+        let analysis = analyze_with_prelude_and_planning(
+            source,
+            1,
+            Prelude {
+                source: valid_prelude,
+                revision: 9,
+            },
+            &mut work,
+            Planning::Guarded,
+        )
+        .unwrap();
+        assert!(core_wat(&analysis, &mut 1_000_000, SPEC, LIMITS).is_ok());
+
+        for (prelude, source, rejected) in [
+            (
+                "operation IO::write_byte : unit -> unit !{output,suspend,fail(WriteError)}",
+                "let main () = let _ = (1, 2) in perform IO::write_byte ()",
+                "perform IO::write_byte ()",
+            ),
+            (
+                "operation IO::read_byte : unit -> Option Byte !{input,suspend}",
+                "let main () = let _ = (1, 2) in let _ = perform IO::read_byte () in ()",
+                "perform IO::read_byte ()",
+            ),
+            (
+                "operation IO::read_byte : unit -> Byte !{input,suspend,fail(ReadError)}",
+                "let main () = let _ = (1, 2) in let _ = perform IO::read_byte () in ()",
+                "perform IO::read_byte ()",
+            ),
+        ] {
+            let mut work = 1 << 21;
+            let analysis = analyze_with_prelude_and_planning(
+                source,
+                1,
+                Prelude {
+                    source: prelude,
+                    revision: 9,
+                },
+                &mut work,
+                Planning::Guarded,
+            )
+            .unwrap();
+            let mut emit = 1_000_000;
+            let Err(Failure::Ir(IrFailure::Unsupported(origin))) =
+                core_wat(&analysis, &mut emit, SPEC, LIMITS)
+            else {
+                panic!("expected rejected operation for {prelude}");
+            };
+            assert_eq!(origin.source, 1);
+            assert_eq!(&source[origin.span], rejected);
+        }
+    }
+
+    #[test]
+    fn string_data_growth_is_charged_and_bounded() {
+        let mut source = String::from(
+            "let text x = \"0123456789012345678901234567890123456789\"\nlet main () =\n  let _ = (1, 2) in\n",
+        );
+        for _ in 0..20 {
+            source.push_str("  let _ = text 0 in\n");
+        }
+        source.push_str("  ()\n");
+        let mut check_work = 1 << 21;
+        let analysis = check(&source, "plain", Planning::Guarded, 1, &mut check_work).unwrap();
+        let mut work = 10_000_000;
+        let text = core_wat(&analysis, &mut work, SPEC, LIMITS).unwrap();
+        assert!(text.len() > 800);
+        for output_bytes in [200, text.len() - 1] {
+            let mut work = 10_000_000;
+            assert_eq!(
+                core_wat(
+                    &analysis,
+                    &mut work,
+                    SPEC,
+                    Limits {
+                        output_bytes,
+                        ..LIMITS
+                    }
+                ),
+                Err(Failure::Emission(EmitFailure::OutputLimit))
+            );
+        }
+        let mut work = 0;
+        assert_eq!(
+            core_wat(&analysis, &mut work, SPEC, LIMITS),
+            Err(Failure::Emission(EmitFailure::WorkLimit))
+        );
+        assert_eq!(work, 0);
+    }
+
+    #[test]
+    fn specialization_limits_bound_gc_lowering() {
+        let source = r#"let main () =
+  let xs = List::map (func x -> x + 1) [1, 2] in
+  let s = List::fold (func acc x -> acc + x) 0 xs in
+  if s == 5 then perform IO::write_string "Y" else perform IO::write_string "N""#;
+        let mut check_work = 1 << 21;
+        let analysis = check(source, "list", Planning::Guarded, 1, &mut check_work).unwrap();
+        for (spec, error) in [
+            (
+                SpecializationLimits { bodies: 0, ..SPEC },
+                SpecializationFailure::BodyLimit,
+            ),
+            (
+                SpecializationLimits { pending: 0, ..SPEC },
+                SpecializationFailure::PendingLimit,
+            ),
+            (
+                SpecializationLimits {
+                    operations: 0,
+                    ..SPEC
+                },
+                SpecializationFailure::OperationLimit,
+            ),
+            (
+                SpecializationLimits { calls: 0, ..SPEC },
+                SpecializationFailure::CallLimit,
+            ),
+            (
+                SpecializationLimits { bytes: 0, ..SPEC },
+                SpecializationFailure::StorageLimit,
+            ),
+        ] {
+            let mut work = 10_000_000;
+            assert_eq!(
+                core_wat(&analysis, &mut work, spec, LIMITS),
+                Err(Failure::Specialization(error))
+            );
+        }
+        let mut work = 10_000_000;
+        assert!(core_wat(&analysis, &mut work, SPEC, LIMITS).is_ok());
     }
 }
