@@ -251,4 +251,26 @@ mod tests {
             "/ipfs/example/bin/status.wasm"
         );
     }
+
+    #[test]
+    fn combined_supervisors_return_either_failure_or_none() {
+        assert!(combine_supervisors(None, None).is_none());
+        let failure = || -> policy::Supervisor {
+            Box::pin(futures::future::ready(capnp::Error::failed(
+                "child failed".into(),
+            )))
+        };
+        let discovery = combine_supervisors(None, Some(failure())).unwrap();
+        assert!(futures::executor::block_on(discovery)
+            .to_string()
+            .contains("child failed"));
+        let policy = combine_supervisors(Some(failure()), None).unwrap();
+        assert!(futures::executor::block_on(policy)
+            .to_string()
+            .contains("child failed"));
+        let combined = combine_supervisors(Some(failure()), Some(failure())).unwrap();
+        assert!(futures::executor::block_on(combined)
+            .to_string()
+            .contains("child failed"));
+    }
 }

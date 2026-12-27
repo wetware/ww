@@ -2,6 +2,7 @@
 """The public producer emits data receipts, never an assembled release."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -154,6 +155,39 @@ class ProducerArtifacts(unittest.TestCase):
 
     def test_complete_current_producer_set(self):
         self.validate()
+
+    def test_optional_discovery_requires_opt_in_source_manifest(self):
+        root = self.root / 'ww-linux-x86_64'
+        discovery = root / 'fhs/boot/discovery.wasm'
+        discovery.write_bytes(b'discovery')
+        write_inventory(root)
+        producer.checksums(root)
+        repository = Path(__file__).resolve().parents[1]
+        with self.assertRaisesRegex(ValueError, 'FHS does not match source manifest'):
+            producer.validate_fhs(root, repository / 'fhs-sources.json')
+        sources = {
+            'bin/status.wasm': 'std/status/bin/status.wasm',
+            'bin/welcome.wasm': 'examples/welcome/bin/welcome.wasm',
+            'boot/auth.wasm': 'target/owner-policy.wasm',
+            'boot/discovery.wasm': 'std/discovery/bin/discovery.wasm',
+            'boot/kernel.wasm': 'std/kernel/bin/main.wasm',
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            for destination, source in sources.items():
+                path = work / source
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes((root / 'fhs' / destination).read_bytes())
+            manifest = {'version': 1, 'files': [
+                {'path': path, 'source': source} for path, source in sorted(sources.items())
+            ]}
+            (work / 'fhs-sources.json').write_text(json.dumps(manifest))
+            previous = Path.cwd()
+            os.chdir(work)
+            try:
+                producer.validate_fhs(root, Path('fhs-sources.json'))
+            finally:
+                os.chdir(previous)
 
     def test_all_targets_must_include_welcome_even_with_matching_receipts(self):
         for name in producer.TARGETS:

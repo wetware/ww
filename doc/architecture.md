@@ -96,11 +96,14 @@ Inside `initialize`, the Rust PID0 follows this sequence:
 3. If the Host supplies `auth.register`, load `$WW_ROOT/boot/auth.wasm` and
    spawn the policy Cell with a [separate grant](capabilities.md#stock-policy-cell).
    Register its bootstrap export and wait for the Host's readiness handshake.
-4. If `$WW_ROOT/boot/discovery.wasm` exists, read the root
-   `discovery.interfaces` and `discovery.connectivity` extras, load the
-   component, and spawn one discovery Cell with a narrow `Membrane` containing
-   only `peerId` metadata and those directly forwarded extras. Absence of the
-   component disables discovery launch. Stock installations do not include it.
+4. If `$WW_ROOT/boot/discovery.wasm` exists and `WW_DISCOVER` is not `off`,
+   read the root `discovery.interfaces` and `discovery.connectivity` extras,
+   load the component, and spawn one discovery Cell with a narrow `Membrane`
+   containing only `peerId` metadata and those directly forwarded extras.
+   Absent `WW_DISCOVER` resolves to `228.8.8.8:8822`; the effective endpoint is
+   passed as `WW_DISCOVER` in the child environment. Absence of the component
+   or opt-out disables discovery launch before root authority is required.
+   Stock installations do not include the component.
 5. Return `ok` only after all selected services initialize.
 
 During `run`, PID0 retains the policy and discovery `Process` objects and waits

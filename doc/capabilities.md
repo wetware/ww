@@ -327,7 +327,12 @@ run the compiled component with production `InterfaceView`,
 Root/PID0 capability delivery, CLI/default activation and physical LAN
 qualification remain separate slices. Native `CandidateSink` admission and stock QUIC
 discovery dialing are implemented by the Host (`DiscoverySink`); strict
-interface-scoped QUIC dialing is tracked in #1338.
+interface-scoped QUIC dialing is tracked in #1338. PID0 resolves an absent
+`WW_DISCOVER` to `228.8.8.8:8822` and treats `off` as explicit opt-out before
+requesting root discovery extras. `std/discovery/fhs-sources.json` and
+`make fhs-discovery` stage an optional `/boot/discovery.wasm` inventory;
+signed schema-2 packages and image upgrades accept that optional component.
+The stock source manifest remains unchanged.
 
 ### Publication
 
