@@ -1,9 +1,11 @@
 //! End-to-end production discovery capability delivery.
 //!
 //! Runs the compiled production PID0 and production Survey v1 Cell against the
-//! production Host views, actual NetworkState listener/connectivity events,
-//! InterfaceManager generations, multicast Topic and DiscoverySink admission.
-//! The in-memory filesystem image is disposable; no stock activation occurs.
+//! production HostDiscovery runtime, actual NetworkState listener/connectivity
+//! events, InterfaceManager generations, multicast Topic and DiscoverySink
+//! admission. The only qualification seam replaces the OS multicast observer
+//! with deterministic interface assignments; the in-memory filesystem image
+//! is disposable and no stock activation occurs.
 mod support;
 #[path = "support/ticked_executor.rs"]
 mod ticked_executor;
@@ -14,7 +16,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use authority::{
-    discovery_capnp::{packet, Transport},
+    discovery_capnp::{connectivity, interfaces, packet, Transport},
     discovery_types::encode_listen_suffix,
     Epoch, EpochGuard, KernelReadyGate,
 };
@@ -24,19 +26,20 @@ use cid::Cid;
 use ipfs::HttpClient;
 use libp2p::Multiaddr;
 use rpc::{
-    discovery::ConnectivityView,
     local_tasks::LocalTaskScope,
-    topic::datagram::{DatagramPort, DatagramTopic, InterfaceView},
+    topic::datagram::{DatagramPort, DatagramTopic},
     NetworkState,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use ww::{
     host::{
-        discovery::{DiscoverySink, HostDiscoveryConfig, DISCOVERY_DATAGRAM_LIMITS},
-        interfaces::{Assignment, Change, Generation, Interface, InterfaceManager, Reconciled},
+        discovery::{
+            discovery_component_present, DiscoverySink, HostDiscovery, HostDiscoveryConfig,
+        },
+        interfaces::{Assignment, Change, Generation, Interface, Reconciled},
         Net,
     },
     rpc,
@@ -123,13 +126,30 @@ struct Request {
     arg: String,
 }
 
+enum DiscoveryEntry<'a> {
+    File(&'a [u8]),
+    Directory,
+}
+
 impl Image {
-    async fn discovery(discovery: &[u8]) -> Result<Self> {
+    async fn root(discovery: Option<DiscoveryEntry<'_>>) -> Result<Self> {
         let mut blocks = Blocks::default();
-        let component = blocks.file(discovery);
-        let boot = blocks.node(&[("discovery.wasm", component)], &[8, 1]);
-        let (root, _) = blocks.node(&[("boot", boot)], &[8, 1]);
-        let sizes = [(component.0.to_string(), discovery.len())];
+        let mut sizes = Vec::new();
+        let root = match discovery {
+            Some(DiscoveryEntry::File(discovery)) => {
+                let component = blocks.file(discovery);
+                let boot = blocks.node(&[("discovery.wasm", component)], &[8, 1]);
+                sizes.push((component.0.to_string(), discovery.len()));
+                blocks.node(&[("boot", boot)], &[8, 1])
+            }
+            Some(DiscoveryEntry::Directory) => {
+                let directory = blocks.node(&[], &[8, 1]);
+                let boot = blocks.node(&[("discovery.wasm", directory)], &[8, 1]);
+                blocks.node(&[("boot", boot)], &[8, 1])
+            }
+            None => blocks.node(&[], &[8, 1]),
+        };
+        let (root, _) = root;
         let blocks = std::sync::Arc::new(blocks.0);
         let routes = Router::new()
             .route(
@@ -217,20 +237,6 @@ async fn recv_packet(port: &DatagramPort) -> capnp::Result<WirePacket> {
     decode_packet(&bytes)
 }
 
-async fn wait_waiter(
-    view: &Rc<InterfaceView>,
-    connectivity: &Rc<ConnectivityView>,
-) -> capnp::Result<()> {
-    timeout(PACKET_TIMEOUT, async {
-        while !view.has_waiter() || !connectivity.has_waiter() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .map_err(|_| capnp::Error::failed("timed out waiting for discovery watchers".into()))?;
-    Ok(())
-}
-
 fn row(index: u32, local: Ipv4Addr) -> Assignment {
     Assignment {
         interface: Interface {
@@ -242,8 +248,16 @@ fn row(index: u32, local: Ipv4Addr) -> Assignment {
     }
 }
 
+enum DriverCommand {
+    Reconcile(Assignment),
+    Retire {
+        index: NonZeroU32,
+        done: oneshot::Sender<bool>,
+    },
+}
+
 async fn exercise(kernel: &[u8], discovery: &[u8]) -> Result<()> {
-    let image = Image::discovery(discovery).await?;
+    let image = Image::root(Some(DiscoveryEntry::File(discovery))).await?;
     let signing_key = Arc::new(ed25519_dalek::SigningKey::from_bytes(&[9; 32]));
     let keypair = ww::keys::to_libp2p(&signing_key)?;
     let peer_id = keypair.public().to_peer_id();
@@ -288,55 +302,6 @@ async fn exercise(kernel: &[u8], discovery: &[u8]) -> Result<()> {
     };
     let gate = Arc::new(KernelReadyGate::new(epoch_rx.clone()));
     let ticked = ticked_executor::TickedExecutor::new();
-    let view = InterfaceView::new(guard.clone(), 2.try_into().unwrap());
-    let connectivity = ConnectivityView::new(guard.clone());
-    let connection_view = connectivity.clone();
-    let connection_state = network_state.clone();
-    let connection_task = tokio::task::spawn_local(async move {
-        ConnectivityView::drive(Rc::downgrade(&connection_view), connection_state).await;
-    });
-
-    let mut manager =
-        InterfaceManager::new(guard.clone(), 8.try_into().unwrap(), 2.try_into().unwrap());
-    let observer = manager.subscribed();
-    let grants = manager.grants();
-    let (port_tx, mut port_rx) = mpsc::unbounded_channel::<DatagramPort>();
-    let mut start = |generation: Arc<Generation>| {
-        let grants = grants.clone();
-        let view = view.clone();
-        let state = network_state.clone();
-        let dialer = dialer.clone();
-        let port_tx = port_tx.clone();
-        let epoch = guard.clone();
-        async move {
-            let topic = match DatagramTopic::new(
-                "discovery",
-                HostDiscoveryConfig::default().endpoint,
-                epoch,
-                DISCOVERY_DATAGRAM_LIMITS,
-            ) {
-                Ok(topic) => topic,
-                Err(error) => {
-                    eprintln!("test Datagram Topic failed: {error}");
-                    return;
-                }
-            };
-            let _ = port_tx.send(topic.port());
-            let sink = Rc::new(DiscoverySink::new(
-                generation.clone(),
-                local_peer_id,
-                dialer,
-            ));
-            if let Err(error) = grants
-                .serve_host(generation, view, &topic, sink, &state)
-                .await
-            {
-                eprintln!("test serve_host exited: {error}");
-            }
-            let _ = topic.shutdown().await;
-        }
-    };
-
     let host = support::filesystem_resources();
     let ownership = support::filesystem_ownership();
     let tree = Arc::new(cell::vfs::CidTree::new(
@@ -346,6 +311,98 @@ async fn exercise(kernel: &[u8], discovery: &[u8]) -> Result<()> {
         host.clone(),
         ownership.test_scope().clone(),
     ));
+    assert!(discovery_component_present(&tree).await?);
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (port_tx, mut port_rx) = mpsc::unbounded_channel::<DatagramPort>();
+    let driver_epoch = guard.clone();
+    let runtime = HostDiscovery::start_with_driver(
+        guard.clone(),
+        network_state.clone(),
+        dialer.clone(),
+        HostDiscoveryConfig::default(),
+        move |mut manager, stop, view, state, endpoint, limits, dialer, local_peer_id| {
+            let epoch = driver_epoch;
+            async move {
+                let observer = manager.subscribed();
+                let grants = manager.grants();
+                let mut start = |generation: Arc<Generation>| {
+                    let grants = grants.clone();
+                    let view = view.clone();
+                    let state = state.clone();
+                    let dialer = dialer.clone();
+                    let port_tx = port_tx.clone();
+                    let epoch = epoch.clone();
+                    async move {
+                        let topic = match DatagramTopic::new("discovery", endpoint, epoch, limits) {
+                            Ok(topic) => topic,
+                            Err(error) => {
+                                eprintln!("test Datagram Topic failed: {error}");
+                                return;
+                            }
+                        };
+                        let _ = port_tx.send(topic.port());
+                        let sink = Rc::new(DiscoverySink::new(
+                            generation.clone(),
+                            local_peer_id,
+                            dialer,
+                        ));
+                        if let Err(error) = grants
+                            .serve_host(generation, view, &topic, sink, &state)
+                            .await
+                        {
+                            eprintln!("test serve_host exited: {error}");
+                        }
+                        let _ = topic.shutdown().await;
+                    }
+                };
+                loop {
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        command = cmd_rx.recv() => match command {
+                            Some(DriverCommand::Reconcile(row)) => {
+                                let Some(scan) = manager.begin_scan(&observer) else { continue };
+                                assert_eq!(
+                                    manager.reconcile(scan, &[row], &mut start),
+                                    Reconciled::Current
+                                );
+                            }
+                            Some(DriverCommand::Retire { index, done }) => {
+                                manager.observe(&observer, Change::Link(index));
+                                let (_, result) = manager.next_exit().await;
+                                let _ = done.send(result.is_ok());
+                            }
+                            None => break,
+                        }
+                    }
+                }
+                if let Err(error) = manager.shutdown().await {
+                    eprintln!("test interface manager shutdown failed: {error}");
+                }
+            }
+        },
+    )?;
+    let extras = runtime.named_capabilities()?;
+    assert_eq!(extras.len(), 2);
+    let names: Vec<_> = extras.iter().map(|entry| entry.name()).collect();
+    assert_eq!(names, ["discovery.interfaces", "discovery.connectivity"]);
+    let retained_interfaces = interfaces::Client {
+        client: extras
+            .iter()
+            .find(|entry| entry.name() == "discovery.interfaces")
+            .unwrap()
+            .capability()
+            .clone(),
+    };
+    let retained_connectivity = connectivity::Client {
+        client: extras
+            .iter()
+            .find(|entry| entry.name() == "discovery.connectivity")
+            .unwrap()
+            .capability()
+            .clone(),
+    };
+
     let cache = cache::PinsetCache::new(
         Arc::new(ww::deployment::RetainedPinner::new(image.backend.clone())),
         1024,
@@ -368,13 +425,14 @@ async fn exercise(kernel: &[u8], discovery: &[u8]) -> Result<()> {
         .with_env(vec![
             "PATH=/bin".to_string(),
             format!("WW_ROOT=/ipfs/{}", image.root),
+            format!("WW_DISCOVER={}", HostDiscoveryConfig::default().endpoint),
         ])
         .build()
         .await?;
     let (reader, writer) = handles
         .take_host_split()
         .context("missing PID0 transport")?;
-    let runtime = ww::launcher::create_runtime_client(
+    let runtime_client = ww::launcher::create_runtime_client(
         false,
         guard.clone(),
         ticked.runtime_engine(),
@@ -382,10 +440,6 @@ async fn exercise(kernel: &[u8], discovery: &[u8]) -> Result<()> {
         rpc::CachePolicy::Shared,
         host,
     );
-    let extras = rpc::NamedCapabilities::try_from_pairs([
-        ("discovery.interfaces", view.client().client),
-        ("discovery.connectivity", connectivity.client().client),
-    ])?;
     let (_scope, scope_rx) = watch::channel(());
     let mut rpc = rpc::graft::build_kernel_membrane_rpc(
         reader,
@@ -397,23 +451,18 @@ async fn exercise(kernel: &[u8], discovery: &[u8]) -> Result<()> {
         Some(signing_key),
         stream_control,
         None,
-        runtime,
+        runtime_client,
         extras,
         Vec::new(),
         guard.issued_seq,
         scope_rx,
     );
     let mut worker = tokio::task::spawn_local(async move { pid0.run_status_borrowed(|| {}).await });
-    wait_waiter(&view, &connectivity).await?;
 
     // Publish the first observed generation. The production Cell must receive
     // the pair of grants through PID0 and solicit on the Topic.
     let first = row(7, Ipv4Addr::new(192, 0, 2, 1));
-    let scan = manager.begin_scan(&observer).unwrap();
-    assert_eq!(
-        manager.reconcile(scan, &[first], &mut start),
-        Reconciled::Current
-    );
+    cmd_tx.send(DriverCommand::Reconcile(first))?;
     let old_port = timeout(PACKET_TIMEOUT, port_rx.recv())
         .await
         .context("first generation did not open a Topic")?
@@ -438,8 +487,6 @@ async fn exercise(kernel: &[u8], discovery: &[u8]) -> Result<()> {
             .await
     );
     let updated = sorted(vec![tcp(2025), tcp(2027), quic(2026)]);
-    // Wait for an active retry advertising the listener-only update. Earlier
-    // retries may already have been queued before the metadata refresh arrived.
     timeout(PACKET_TIMEOUT, async {
         loop {
             let solicitation = recv_packet(&old_port).await?;
@@ -458,14 +505,6 @@ async fn exercise(kernel: &[u8], discovery: &[u8]) -> Result<()> {
     // The actual Host connectivity event producer drives ConnectivityView and
     // the production Cell. Passive mode stops active retries.
     network_state.set_connected_compatible(true);
-    timeout(PACKET_TIMEOUT, async {
-        while !connectivity.connected()? {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        Ok::<_, capnp::Error>(())
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("connectivity view did not observe Host event"))??;
     tokio::time::sleep(Duration::from_millis(150)).await;
     while old_port.try_recv()?.is_some() {}
     tokio::time::sleep(Duration::from_millis(350)).await;
@@ -493,18 +532,20 @@ async fn exercise(kernel: &[u8], discovery: &[u8]) -> Result<()> {
 
     // Retiring the generation revokes its grants immediately. A fresh
     // generation at the same interface index gets a new key.
-    manager.observe(&observer, Change::Link(first.interface.index));
-    let (_, joined) = timeout(PACKET_TIMEOUT, manager.next_exit())
-        .await
-        .context("retired generation did not join")?;
-    joined.context("retired generation task failed")?;
+    let (done, done_rx) = oneshot::channel();
+    cmd_tx.send(DriverCommand::Retire {
+        index: first.interface.index,
+        done,
+    })?;
+    assert!(
+        timeout(PACKET_TIMEOUT, done_rx)
+            .await
+            .context("retired generation did not join")??,
+        "retired generation task failed"
+    );
     assert!(old_port.check().is_err(), "retired Topic remained usable");
     assert!(old_port.try_recv().is_err());
-    let scan = manager.begin_scan(&observer).unwrap();
-    assert_eq!(
-        manager.reconcile(scan, &[first], &mut start),
-        Reconciled::Current
-    );
+    cmd_tx.send(DriverCommand::Reconcile(first))?;
     let new_port = timeout(PACKET_TIMEOUT, port_rx.recv())
         .await
         .context("replacement generation did not open a Topic")?
@@ -526,14 +567,12 @@ async fn exercise(kernel: &[u8], discovery: &[u8]) -> Result<()> {
     // Epoch retirement revokes the capability clients, stops the production
     // Cell and lets PID0 exit. No retained grant survives retirement.
     epochs.send_modify(|epoch| epoch.seq += 1);
-    assert!(view.client().watch_request().send().promise.await.is_err());
-    assert!(connectivity
-        .client()
-        .watch_request()
-        .send()
-        .promise
-        .await
-        .is_err());
+    let mut view_call = retained_interfaces.watch_request();
+    view_call.get().set_after(0);
+    assert!(view_call.send().promise.await.is_err());
+    let mut conn_call = retained_connectivity.watch_request();
+    conn_call.get().set_after(0);
+    assert!(conn_call.send().promise.await.is_err());
     let outcome = timeout(Duration::from_secs(30), &mut worker)
         .await
         .context("PID0 did not exit after epoch retirement")??;
@@ -543,10 +582,8 @@ async fn exercise(kernel: &[u8], discovery: &[u8]) -> Result<()> {
     );
     assert!(new_port.check().is_err());
 
-    manager.shutdown().await?;
-    drop(view);
-    drop(connectivity);
-    let _ = timeout(PACKET_TIMEOUT, connection_task).await?;
+    runtime.shutdown().await;
+    drop(cmd_tx);
     let _ = rpc.shutdown_and_join().await?;
     filesystem.wait().await?;
     net_task.abort();
@@ -581,4 +618,47 @@ async fn production_pid0_delivers_host_discovery_to_survey_cell() -> Result<()> 
     tasks.shutdown();
     tasks.wait().await;
     result
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn component_presence_tracks_discovery_entry_for_opt_out_ordering() -> Result<()> {
+    let present = Image::root(Some(DiscoveryEntry::File(b"component"))).await?;
+    let backend = present.backend.clone();
+    let staging = present.staging.path().to_owned();
+    let host = support::filesystem_resources();
+    let ownership = support::filesystem_ownership();
+    let tree = Arc::new(cell::vfs::CidTree::new(
+        present.root,
+        backend,
+        staging,
+        host.clone(),
+        ownership.test_scope().clone(),
+    ));
+    assert!(discovery_component_present(&tree).await?);
+    drop(tree);
+    drop(present);
+
+    let absent = Image::root(None).await?;
+    let tree = Arc::new(cell::vfs::CidTree::new(
+        absent.root,
+        absent.backend.clone(),
+        absent.staging.path().to_owned(),
+        host,
+        ownership.test_scope().clone(),
+    ));
+    assert!(!discovery_component_present(&tree).await?);
+    drop(tree);
+    drop(absent);
+
+    let directory = Image::root(Some(DiscoveryEntry::Directory)).await?;
+    let directory_ownership = support::filesystem_ownership();
+    let tree = Arc::new(cell::vfs::CidTree::new(
+        directory.root,
+        directory.backend.clone(),
+        directory.staging.path().to_owned(),
+        support::filesystem_resources(),
+        directory_ownership.test_scope().clone(),
+    ));
+    assert!(discovery_component_present(&tree).await?);
+    Ok(())
 }

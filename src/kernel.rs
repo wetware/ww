@@ -527,10 +527,10 @@ impl Generation {
         // The Host retains its guard across generations. A standalone Kernel
         // invocation retains the first-initialization guard until this run ends.
         let _telemetry_guard = crate::config::init_tracing();
-        let discovery_config = if bootstrap.discovery_dialer.is_some() {
-            Some(crate::host::discovery::HostDiscoveryConfig::from_env()?)
+        let discovery_activation = if bootstrap.discovery_dialer.is_some() {
+            crate::host::discovery::HostDiscoveryActivation::resolve(&root.tree).await?
         } else {
-            None
+            crate::host::discovery::HostDiscoveryActivation::Absent
         };
 
         anyhow::ensure!(
@@ -546,8 +546,8 @@ impl Generation {
             "Loaded selected kernel artifact"
         );
         let mut guest_env = prepare_guest_env(&root.path, &prepared.runtime_cid())?;
-        if let Some(config) = discovery_config {
-            guest_env.push(format!("WW_DISCOVER={}", config.endpoint));
+        if let Some(value) = discovery_activation.discovery_env() {
+            guest_env.push(format!("WW_DISCOVER={value}"));
         }
         let readiness_gate =
             Arc::new(readiness_gate.for_generation(guard.issued_seq, prepared.auth_required()));
@@ -651,7 +651,7 @@ impl Generation {
             rpc::NamedCapabilities::default()
         };
         let mut discovery = None;
-        if let Some(config) = discovery_config {
+        if let Some(config) = discovery_activation.config() {
             let dialer = bootstrap
                 .discovery_dialer
                 .clone()
@@ -915,6 +915,32 @@ mod tests {
         _dropped: tokio::sync::oneshot::Sender<()>,
     }
     impl authority::system_capnp::membrane::Server for KernelBootstrap {}
+
+    #[test]
+    fn discovery_extras_merge_with_auth_and_reject_duplicates() {
+        struct ExtraStub;
+        impl authority::system_capnp::stat::Server for ExtraStub {}
+        let client: authority::system_capnp::stat::Client = capnp_rpc::new_client(ExtraStub);
+        let auth =
+            rpc::NamedCapabilities::try_from_pairs([("auth.register", client.client.clone())])
+                .unwrap();
+        let discovery = rpc::NamedCapabilities::try_from_pairs([
+            ("discovery.interfaces", client.client.clone()),
+            ("discovery.connectivity", client.client.clone()),
+        ])
+        .unwrap();
+        let merged = merge_named_capabilities(auth.clone(), discovery).unwrap();
+        let names: Vec<_> = merged.iter().map(|entry| entry.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "auth.register",
+                "discovery.interfaces",
+                "discovery.connectivity"
+            ]
+        );
+        assert!(merge_named_capabilities(auth.clone(), auth).is_err());
+    }
 
     #[test]
     fn root_rpc_completion_distinguishes_unstarted_from_lost_worker() {

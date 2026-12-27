@@ -25,9 +25,9 @@ use super::{interfaces::Generation, streams, Net};
 
 mod runtime;
 pub use runtime::{
-    parse_endpoint, HostDiscovery, HostDiscoveryConfig, DEFAULT_DISCOVERY_ENDPOINT,
-    DISCOVERY_DATAGRAM_LIMITS, MAX_INTERFACE_ASSIGNMENTS, MAX_INTERFACE_OWNERS,
-    MAX_PUBLISHED_INTERFACES,
+    discovery_component_present, parse_endpoint, HostDiscovery, HostDiscoveryActivation,
+    HostDiscoveryConfig, DEFAULT_DISCOVERY_ENDPOINT, DISCOVERY_DATAGRAM_LIMITS,
+    MAX_INTERFACE_ASSIGNMENTS, MAX_INTERFACE_OWNERS, MAX_PUBLISHED_INTERFACES,
 };
 
 /// One shared pending budget covers scoped TCP and stock QUIC attempts.
