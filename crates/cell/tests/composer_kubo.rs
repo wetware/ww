@@ -2044,7 +2044,7 @@ async fn whiteout_export_import_contains_only_the_effective_unixfs_closure() {
             "masked path {path} reached the receiver"
         );
     }
-    for cid in excluded {
+    for cid in &excluded {
         let output = receiver
             .command_api()
             .args(["block", "get", &cid.to_string()])
@@ -2053,6 +2053,30 @@ async fn whiteout_export_import_contains_only_the_effective_unixfs_closure() {
         assert!(
             !output.status.success(),
             "historical block {cid} reached the receiver"
+        );
+    }
+
+    // dag import recursively pins the root. GC must retain the reachable
+    // closure and keep every excluded block absent.
+    receiver.cli(&["repo", "gc"]);
+    assert_eq!(
+        receiver.cli(&["cat", &format!("/ipfs/{root}/service/new")]),
+        "recreated service"
+    );
+    assert_eq!(
+        receiver.bytes(&["cat", &format!("/ipfs/{root}/keep/shared")]),
+        shared.as_bytes()
+    );
+    assert_eq!(receiver.cid_at(&root, "keep"), sender.cid_at(&base, "keep"));
+    for cid in &excluded {
+        let output = receiver
+            .command_api()
+            .args(["block", "get", &cid.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "excluded block {cid} reappeared after GC"
         );
     }
 }
