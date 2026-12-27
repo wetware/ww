@@ -92,8 +92,9 @@ the pinned fixtures). It covers:
 - callback failure injection at every write attempt and cancellation during a
   blocked write, checking exact prefixes and no callback replay;
 - P3 component read suspension, resume and Store-drop cancellation while
-  managed list roots are live, plus direct core async host suspension with
-  three forced collections before resume and core call-future cancellation;
+  managed list roots and a suspended `List::map` callback are live without
+  callback replay, plus direct core async host suspension with three forced
+  collections before resume and core call-future cancellation;
 - fuel exhaustion (`Trap::OutOfFuel`), Store reuse after replacing fuel, and
   allocation-failure trapping under a test-only `StoreLimits` GC-heap cap;
 - the existing executable emission controls in the same suite, which continue

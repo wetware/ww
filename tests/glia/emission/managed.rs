@@ -874,7 +874,13 @@ async fn wait_for_output(bytes: &Arc<Mutex<Vec<u8>>>, ready: &Notify, len: usize
     }
 }
 
-async fn component_suspension(p: &Pipeline<'_>, component: &[u8]) {
+async fn component_suspension(
+    p: &Pipeline<'_>,
+    component: &[u8],
+    prefix: &[u8],
+    input: &[u8],
+    expected: &[u8],
+) {
     let engine = p.pool.runtime_engine();
     let image = Arc::new(cell::engine::compile_component(&engine.engine(), component).unwrap());
     let make = || {
@@ -907,19 +913,19 @@ async fn component_suspension(p: &Pipeline<'_>, component: &[u8]) {
     let mut proc = builder.build().await.unwrap();
     let mut run = Box::pin(proc.run_status_borrowed(|| {}));
     {
-        let written = wait_for_output(&bytes, &ready, 4);
+        let written = wait_for_output(&bytes, &ready, prefix.len());
         tokio::pin!(written);
         tokio::select! {
             result = &mut run => panic!("guest completed before prefix: {result:?}"),
             () = &mut written => {},
         }
     }
-    assert_eq!(&bytes.lock().unwrap()[..], b"wait");
+    assert_eq!(&bytes.lock().unwrap()[..], prefix);
     assert!(
         timeout(Duration::from_millis(50), &mut run).await.is_err(),
         "guest did not suspend on read"
     );
-    tx.write_all(b"Z").await.unwrap();
+    tx.write_all(input).await.unwrap();
     tx.shutdown().await.unwrap();
     assert_eq!(
         timeout(Duration::from_secs(5), &mut run)
@@ -928,7 +934,7 @@ async fn component_suspension(p: &Pipeline<'_>, component: &[u8]) {
             .unwrap(),
         0
     );
-    assert_eq!(&bytes.lock().unwrap()[..], b"waitZ");
+    assert_eq!(&bytes.lock().unwrap()[..], expected);
     drop(run);
     drop(proc);
     cleanup.wait().await.unwrap();
@@ -938,14 +944,14 @@ async fn component_suspension(p: &Pipeline<'_>, component: &[u8]) {
     let mut proc = builder.build().await.unwrap();
     let mut run = Box::pin(proc.run_status_borrowed(|| {}));
     {
-        let written = wait_for_output(&bytes, &ready, 4);
+        let written = wait_for_output(&bytes, &ready, prefix.len());
         tokio::pin!(written);
         tokio::select! {
             result = &mut run => panic!("guest completed before prefix: {result:?}"),
             () = &mut written => {},
         }
     }
-    assert_eq!(&bytes.lock().unwrap()[..], b"wait");
+    assert_eq!(&bytes.lock().unwrap()[..], prefix);
     assert!(
         timeout(Duration::from_millis(50), &mut run).await.is_err(),
         "guest did not suspend before cancellation"
@@ -953,7 +959,7 @@ async fn component_suspension(p: &Pipeline<'_>, component: &[u8]) {
     drop(run);
     drop(proc);
     cleanup.wait().await.unwrap();
-    assert_eq!(&bytes.lock().unwrap()[..], b"wait");
+    assert_eq!(&bytes.lock().unwrap()[..], prefix);
 }
 
 struct SuspendState {
@@ -1050,15 +1056,15 @@ async fn instantiate_suspend(
 async fn async_suspension_and_cancellation() {
     let engine = wasm_engine().unwrap();
     let source = r#"let main () =
-  let xs = [1, 2, 3] in
-  let _ = perform IO::write_string "P" in
-  match perform IO::read_byte () {
-    case None -> let _ = perform IO::write_string "N" in ()
-    case Some b ->
-      let sum = match xs { case [a, c, d] -> a + c + d case _ -> 0 } in
-      if sum == 6 then perform IO::write_byte b else let _ = perform IO::write_string "X" in ()
-  }"#;
-    let text = compile(source);
+  let xs = List::map (func n ->
+    let _ = perform IO::write_string "P" in
+    match perform IO::read_byte () {
+      case None -> n
+      case Some b -> n + 1
+    }) [1] in
+  let total = List::fold (func acc n -> acc + n) 0 xs in
+  if total == 2 then perform IO::write_string "Z" else perform IO::write_string "N""#;
+    let text = list_wat(source);
     let (mut store, instance) = instantiate_suspend(&engine, &text).await.unwrap();
     let main = instance
         .get_typed_func::<(), i32>(&mut store, "glia_main_v2")
@@ -1224,7 +1230,20 @@ pub(super) async fn test(p: &Pipeline<'_>) {
     )
     .await;
     verify(p, &text, &component).await;
-    component_suspension(p, &component).await;
+    component_suspension(p, &component, b"wait", b"Z", b"waitZ").await;
+
+    let callback_suspend = r#"let main () =
+  let xs = List::map (func n ->
+    let _ = perform IO::write_string "c" in
+    match perform IO::read_byte () {
+      case None -> n
+      case Some b -> n + 1
+    }) [1] in
+  let total = List::fold (func acc n -> acc + n) 0 xs in
+  if total == 2 then perform IO::write_string "Y" else perform IO::write_string "N""#;
+    let (text, component) = build_list(p, callback_suspend).await;
+    verify(p, &text, &component).await;
+    component_suspension(p, &component, b"c", b"Z", b"cY").await;
     async_suspension_and_cancellation().await;
     exhaustion_and_limits().await;
 }
