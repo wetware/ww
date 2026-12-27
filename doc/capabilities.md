@@ -310,8 +310,46 @@ forwards `discovery.connectivity` when it launches an operator-selected
 discovery Cell, but stock installations do not include
 `/boot/discovery.wasm`. The
 [fixture](../tests/fixtures/topic/interfaces.md) exercises transitions
-and watch cancellation through PID0. Root/PID0 capability delivery remains
-separate; stock discovery remains inactive.
+and watch cancellation through PID0.
+
+### Production Host delivery
+
+[`HostDiscovery`](../src/host/discovery/runtime.rs) is the production Host
+owner for one kernel generation. When the Host `Bootstrap` carries the
+`Net` discovery dialer, `Generation::run` starts one runtime on the executor
+LocalSet with the generation's exact epoch channel and `NetworkState`, and
+merges its two clients into the root `Membrane` extras as
+`discovery.interfaces` and `discovery.connectivity`. Only PID0 receives these
+root extras. Stock PID0 forwards them directly to the narrow discovery Cell
+grant; `PolicyGrant` continues to withhold root extras from the policy Cell
+and custom kernels cannot acquire discovery authority from PID0.
+
+The runtime creates an `InterfaceView` and `ConnectivityView`, drives
+connectivity from `NetworkState`, and runs
+`InterfaceManager::watch_multicast` with a generation-scoped
+`DiscoverySink`. Each eligible interface generation owns one multicast
+`DatagramTopic`; `InterfaceGrants::serve_host` supplies listener-derived
+suffixes and refreshes metadata without replacing the generation. The
+provisional production bounds are 64 assignments, 8 owners, 8 published
+interfaces, 512-byte datagrams, 32 ingress queued messages and 16 egress
+queued messages. The endpoint is `WW_DISCOVER` when set or the ratified
+`228.8.8.8:8822` default. The Host validates that endpoint, uses it for the
+Topic and passes the effective value to PID0 as `WW_DISCOVER`; explicit
+`--discover` precedence remains in the activation slice. Shutdown cancels
+the observer and connectivity drivers, joins local tasks and releases both
+views, revoking grants and closing retained clients. Epoch retirement has
+the same effect before cleanup.
+
+Stock installations still do not include `/boot/discovery.wasm`, so stock
+PID0 launches no discovery Cell and stock discovery remains inactive. CLI
+and packaging activation, custom-kernel composition beyond filtering, and
+physical LAN acceptance remain separate slices. The
+[production delivery test](../tests/discovery_delivery.rs) runs compiled
+production PID0 and the production Survey Cell in a disposable in-memory
+image, with actual `NetworkState` listener and connectivity events,
+`InterfaceManager` generations, a per-interface `DatagramTopic` and
+`DiscoverySink` admission, exercising listener updates, passive/active
+transitions, generation replacement and epoch retirement.
 
 ### Production discovery Cell
 
@@ -323,11 +361,15 @@ randomness and monotonic timing from WASI at runtime. Native library tests
 pin the published wire vectors and deterministic state transitions. The
 [controlled P3 tests](../tests/fixtures/topic/host/datagram/tests/discovery_cell.rs)
 run the compiled component with production `InterfaceView`,
-`ConnectivityView`, `DatagramTopic` and native `CandidateSink` servers.
-Root/PID0 capability delivery, CLI/default activation and physical LAN
-qualification remain separate slices. Native `CandidateSink` admission and stock QUIC
-discovery dialing are implemented by the Host (`DiscoverySink`); strict
-interface-scoped QUIC dialing is tracked in #1338.
+`ConnectivityView`, `DatagramTopic` and native `CandidateSink` servers, and
+[`discovery_delivery.rs`](../tests/discovery_delivery.rs) qualifies production
+root extras through compiled PID0 to this Cell in a disposable environment.
+CLI/default activation and physical LAN qualification remain separate slices.
+Native `CandidateSink` admission and stock QUIC discovery dialing are
+implemented by the Host (`DiscoverySink`); strict interface-scoped QUIC
+dialing is tracked in #1338. Discovery grants and nominations confer no
+identity, membership or execution authority; the production Cell receives
+only peer metadata and the two discovery extras.
 
 ### Publication
 

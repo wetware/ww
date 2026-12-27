@@ -23,6 +23,13 @@ use tokio_util::sync::CancellationToken;
 
 use super::{interfaces::Generation, streams, Net};
 
+mod runtime;
+pub use runtime::{
+    parse_endpoint, HostDiscovery, HostDiscoveryConfig, DEFAULT_DISCOVERY_ENDPOINT,
+    DISCOVERY_DATAGRAM_LIMITS, MAX_INTERFACE_ASSIGNMENTS, MAX_INTERFACE_OWNERS,
+    MAX_PUBLISHED_INTERFACES,
+};
+
 /// One shared pending budget covers scoped TCP and stock QUIC attempts.
 pub(super) const DISCOVERY_DIAL_QUEUE: usize = super::scoped_tcp::MAX_PENDING;
 

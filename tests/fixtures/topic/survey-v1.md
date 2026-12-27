@@ -3,9 +3,10 @@
 This fixture implements the ratified Survey v1 wire contract and ordinary P3
 Cell behavior. It supersedes the wiring comparison in [survey-wire-review.md](survey-wire-review.md)
 for the protocol contract; the compact framing experiment remains as
-comparative research evidence. No stock discovery activation, root/PID0
-discovery-extra delivery, interface-scoped QUIC dialing or PeerStore changes
-are included.
+comparative research evidence. No stock discovery activation, packaging
+changes, strict interface-scoped QUIC dialing or PeerStore changes are
+included; production root/PID0 discovery-extra delivery is implemented in
+the Host delivery slice.
 
 ## Wire contract
 
@@ -251,8 +252,8 @@ peer metadata, `WW_ROOT` and forwarded `WW_DISCOVER`.
   Cell, PID0 launch/composition of an operator-selected `/boot/discovery.wasm`,
   native `CandidateSink` admission, and stock QUIC discovery dialing are
   implemented as inactive production code. Host listener-suffix and
-  connectivity event production is implemented; root/PID0 capability delivery
-  remains a separate slice.
+  connectivity event production and root/PID0 capability delivery are
+  implemented in the production Host runtime.
 - Interface-scoped TCP and stock QUIC v1 discovery dialing are implemented;
   strict interface-scoped QUIC dialing is deferred to #1338. QUIC
   preference/fallback timing, overlapping physical networks and transport

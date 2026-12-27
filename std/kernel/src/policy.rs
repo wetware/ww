@@ -11,9 +11,10 @@ use crate::registration_capnp::{policy_service, registrar};
 // Any completion, including exit status zero, is a policy failure.
 pub(super) type Supervisor = LocalBoxFuture<'static, capnp::Error>;
 
-// Copy distributable references explicitly. PID0 keeps the root Membrane,
-// its extras (including auth.register), and the unattributed Runtime.
-// peerId identifies the node. Identity would let the policy sign as it.
+// Copy distributable references explicitly. PID0 keeps the root Membrane and
+// all root extras (including auth.register and discovery.*) and withholds
+// them from the policy Cell. peerId identifies the node. Identity would let
+// the policy sign as it.
 struct PolicyGrant {
     peer_id: Vec<u8>,
     command_path: Vec<Vec<u8>>,
@@ -167,5 +168,85 @@ async fn supervise(child: process::Client) -> capnp::Error {
     match response.and_then(|response| Ok(response.get()?.get_exit_code())) {
         Ok(code) => capnp::Error::failed(format!("policy exited unexpectedly with status {code}")),
         Err(_) => capnp::Error::failed("lost policy Process.wait".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capnp::traits::{Imbue, ImbueMut};
+    use system::discovery_capnp::{connectivity, interfaces};
+
+    struct Stub;
+
+    impl sys::stat::Server for Stub {}
+    impl sys::stream_listener::Server for Stub {}
+    impl sys::stream_dialer::Server for Stub {}
+    impl sys::vat_listener::Server for Stub {}
+    impl sys::vat_client::Server for Stub {}
+    impl routing_capnp::finder::Server for Stub {}
+    impl routing_capnp::announcer::Server for Stub {}
+    impl auth_capnp::authority::Server for Stub {}
+    impl interfaces::Server for Stub {}
+    impl connectivity::Server for Stub {}
+
+    #[test]
+    fn policy_grant_withholds_root_discovery_extras() -> capnp::Result<()> {
+        let mut message = capnp::message::Builder::new_default();
+        let mut cap_table = Vec::new();
+        {
+            let mut root = message.init_root::<membrane::graft_results::Builder<'_>>();
+            root.imbue_mut(&mut cap_table);
+            root.set_peer_id(b"peer-id");
+            root.set_stat(capnp_rpc::new_client(Stub));
+            let mut network = root.reborrow().init_network();
+            {
+                let mut stream = network.reborrow().init_stream();
+                stream.set_listener(capnp_rpc::new_client(Stub));
+                stream.set_dialer(capnp_rpc::new_client(Stub));
+            }
+            {
+                let mut vat = network.reborrow().init_vat();
+                vat.set_listener(capnp_rpc::new_client(Stub));
+                vat.set_dialer(capnp_rpc::new_client(Stub));
+            }
+            let mut routing = root.reborrow().init_routing();
+            routing.set_finder(capnp_rpc::new_client(Stub));
+            routing.set_announcer(capnp_rpc::new_client(Stub));
+            root.set_authority(capnp_rpc::new_client(Stub));
+            let mut extras = root.reborrow().init_extras(2);
+            {
+                let mut item = extras.reborrow().get(0);
+                item.set_name("discovery.interfaces");
+                let client: interfaces::Client = capnp_rpc::new_client(Stub);
+                item.init_cap().set_as_capability(client.client.hook);
+            }
+            {
+                let mut item = extras.reborrow().get(1);
+                item.set_name("discovery.connectivity");
+                let client: connectivity::Client = capnp_rpc::new_client(Stub);
+                item.init_cap().set_as_capability(client.client.hook);
+            }
+        }
+        let mut message = message.get_root_as_reader::<membrane::graft_results::Reader<'_>>()?;
+        message.imbue(&cap_table);
+        assert_eq!(message.get_extras()?.len(), 2);
+        let policy: membrane::Client = capnp_rpc::new_client(PolicyGrant::from_root(message)?);
+        let reply = futures::executor::block_on(policy.graft_request().send().promise)?;
+        let grant = reply.get()?;
+        assert_eq!(grant.get_peer_id()?, b"peer-id");
+        assert_eq!(grant.get_extras()?.len(), 0);
+        assert!(system::get_extra::<interfaces::Client>(
+            &grant.get_extras()?,
+            "discovery.interfaces"
+        )
+        .is_err());
+        assert!(system::get_extra::<connectivity::Client>(
+            &grant.get_extras()?,
+            "discovery.connectivity"
+        )
+        .is_err());
+        assert!(!grant.has_identity());
+        Ok(())
     }
 }

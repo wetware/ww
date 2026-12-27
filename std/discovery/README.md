@@ -33,18 +33,23 @@ make -f Makefile -f tests/fixtures/topic/probe.mk topic-fanout
 ```
 
 Native library tests pin the published wire vectors, bounds, eligibility and
-scheduling defaults. `std/kernel` tests cover discovery absence and PID0
-composition against controlled runtime, Executor and Process capabilities.
-The topic fanout P3 suite launches the compiled production component against
-the controlled production `InterfaceView`, `ConnectivityView`, `DatagramTopic`
-and native `CandidateSink` servers.
+scheduling defaults. `std/kernel` tests cover discovery absence, PID0
+composition against controlled runtime/Executor/Process capabilities, and
+policy-grant withholding of root discovery extras. The topic fanout P3 suite
+launches the compiled production component against the controlled production
+`InterfaceView`, `ConnectivityView`, `DatagramTopic` and native
+`CandidateSink` servers. With `std/kernel/bin/main.wasm` and
+`std/discovery/bin/discovery.wasm` built, `cargo test --locked --test
+discovery_delivery` qualifies production root extras through compiled PID0 to
+this Cell using actual Host event producers and a disposable in-memory image.
 
 ## Inactive production scope
 
 PID0 composes one operator-selected `/boot/discovery.wasm` when that file exists
 in `WW_ROOT`, forwards `discovery.interfaces` and
 `discovery.connectivity` directly through the child bootstrap extras, forwards
-`WW_DISCOVER` when set, and supervises the child Process. Stock installations
-do not include `/boot/discovery.wasm`. Host event production is implemented;
-root/PID0 capability delivery, CLI/default activation and physical LAN
-acceptance remain separate slices.
+the Host-supplied effective `WW_DISCOVER`, and supervises the child Process.
+Stock installations
+do not include `/boot/discovery.wasm`. Host event production and root/PID0
+capability delivery are implemented; CLI/default activation, packaging and
+physical LAN acceptance remain separate slices.

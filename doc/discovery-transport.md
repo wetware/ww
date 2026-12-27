@@ -11,11 +11,10 @@ this document makes no physical or NAT acceptance claim.
 The [schema and bindings](../capnp/discovery.capnp) define a single-transport
 `CandidateSink.submit(peerId, destination, transport)` and
 `Interface.listenSuffixes`. This slice wires the native Host sink and stock
-QUIC dial path. Host listener-suffix and `Connectivity.watch` event production
-is implemented in the Host event-producer slice; production `CandidateSink`
-capability delivery through root/PID0 and stock discovery activation remain
-separate checkpoints. The production Survey v1 Cell and PID0 composition belong
-to the discovery Cell slice.
+QUIC dial path. Host listener-suffix and `Connectivity.watch` event production,
+the production Survey v1 Cell/PID0 composition, and root/PID0 capability
+delivery through `HostDiscovery` are implemented. Stock discovery activation
+and CLI/packaging changes remain separate checkpoints.
 
 ## CandidateSink admission
 
@@ -98,8 +97,11 @@ Consequences of using stock behavior:
   The Linux veth qualification records continuing handshake retransmissions
   after generation retirement.
 
-No stock discovery activation, CandidateSink PID0 wiring or physical acceptance
-claim is made here.
+No stock discovery activation, CLI/packaging change or physical acceptance
+claim is made here. Production `HostDiscovery` supplies the discovery extras
+through root/PID0 and uses `DiscoverySink` per interface generation; the
+production delivery test is
+[`tests/discovery_delivery.rs`](../tests/discovery_delivery.rs).
 
 ## Loopback regressions
 

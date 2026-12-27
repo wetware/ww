@@ -211,6 +211,7 @@ pub struct Bootstrap {
     stream_control: libp2p_stream::Control,
     route_registry: Option<crate::dispatcher::server::RouteRegistry>,
     http_dial: rpc::http_client::HttpDialGrants,
+    discovery_dialer: Option<crate::host::discovery::DiscoveryDialer>,
 }
 
 impl Bootstrap {
@@ -228,7 +229,17 @@ impl Bootstrap {
             stream_control,
             route_registry: None,
             http_dial: http_dial.into(),
+            discovery_dialer: None,
         }
+    }
+
+    /// Supply the Host admission handle used by production discovery.
+    pub fn with_discovery_dialer(
+        mut self,
+        dialer: crate::host::discovery::DiscoveryDialer,
+    ) -> Self {
+        self.discovery_dialer = Some(dialer);
+        self
     }
 
     pub fn with_route_registry(
@@ -516,6 +527,11 @@ impl Generation {
         // The Host retains its guard across generations. A standalone Kernel
         // invocation retains the first-initialization guard until this run ends.
         let _telemetry_guard = crate::config::init_tracing();
+        let discovery_config = if bootstrap.discovery_dialer.is_some() {
+            Some(crate::host::discovery::HostDiscoveryConfig::from_env()?)
+        } else {
+            None
+        };
 
         anyhow::ensure!(
             prepared.effective_root() == root.cid,
@@ -529,7 +545,10 @@ impl Generation {
             bytes = identity.size,
             "Loaded selected kernel artifact"
         );
-        let guest_env = prepare_guest_env(&root.path, &prepared.runtime_cid())?;
+        let mut guest_env = prepare_guest_env(&root.path, &prepared.runtime_cid())?;
+        if let Some(config) = discovery_config {
+            guest_env.push(format!("WW_DISCOVER={}", config.endpoint));
+        }
         let readiness_gate =
             Arc::new(readiness_gate.for_generation(guard.issued_seq, prepared.auth_required()));
         let stdin = kernel_stdin(stdio);
@@ -616,27 +635,65 @@ impl Generation {
         };
 
         let registration_scope = RegistrationScope::new();
-        // Reserve the Host protocol before PID0 can initialize. The listener
-        // admits no streams until the same generation commits readiness.
-        let (extras, user_terminal) = if prepared.auth_required() {
-            let policy = std::rc::Rc::new(std::cell::OnceCell::new());
-            let extras = registration::root_export(
+        let policy = prepared
+            .auth_required()
+            .then(|| std::rc::Rc::new(std::cell::OnceCell::new()));
+        let mut extras = if let Some(policy) = &policy {
+            registration::root_export(
                 readiness_gate.clone(),
                 policy.clone(),
                 effects.origin(),
                 guard.clone(),
                 runtime_inputs.clone(),
                 outbound_registry.clone(),
+            )?
+        } else {
+            rpc::NamedCapabilities::default()
+        };
+        let mut discovery = None;
+        if let Some(config) = discovery_config {
+            let dialer = bootstrap
+                .discovery_dialer
+                .clone()
+                .expect("discovery config requires a Host dialer");
+            let runtime = crate::host::discovery::HostDiscovery::start(
+                guard.clone(),
+                bootstrap.network_state.clone(),
+                dialer,
+                config,
             )?;
-            let listener = bootstrap.network_state.bind_user_terminal(
+            let previous = extras;
+            let combined = runtime
+                .named_capabilities()
+                .and_then(|caps| merge_named_capabilities(previous, caps));
+            extras = match combined {
+                Ok(combined) => combined,
+                Err(error) => {
+                    runtime.shutdown().await;
+                    return Err(error.into());
+                }
+            };
+            discovery = Some(runtime);
+        }
+        // Reserve the Host protocol before PID0 can initialize. The listener
+        // admits no streams until the same generation commits readiness.
+        let user_terminal = if let Some(policy) = policy {
+            match bootstrap.network_state.bind_user_terminal(
                 bootstrap.stream_control.clone(),
                 guard.clone(),
                 readiness_gate.clone(),
                 policy,
-            )?;
-            (extras, Some(listener))
+            ) {
+                Ok(listener) => Some(listener),
+                Err(error) => {
+                    if let Some(discovery) = discovery.take() {
+                        discovery.shutdown().await;
+                    }
+                    return Err(error.into());
+                }
+            }
         } else {
-            (rpc::NamedCapabilities::default(), None)
+            None
         };
         let runtime_client = crate::launcher::create_runtime_client_with_outbound_registry(
             runtime_inputs.wasm_debug,
@@ -697,6 +754,9 @@ impl Generation {
         readiness_gate.clear();
         drop(registration_scope);
         cleanup.rpc.shutdown();
+        if let Some(discovery) = discovery.take() {
+            discovery.shutdown().await;
+        }
         let (filesystem_result, rpc_result, effects_result) = tokio::join!(
             filesystem_completion.wait(),
             rpc_completion.wait(),
@@ -718,6 +778,18 @@ impl Generation {
         tracing::debug!(?outcome, "Kernel generation exited");
         Ok(outcome)
     }
+}
+
+fn merge_named_capabilities(
+    first: rpc::NamedCapabilities,
+    second: rpc::NamedCapabilities,
+) -> capnp::Result<rpc::NamedCapabilities> {
+    let entries = first
+        .iter()
+        .chain(second.iter())
+        .map(|entry| (entry.name().to_owned(), entry.capability().clone()))
+        .collect::<Vec<_>>();
+    rpc::NamedCapabilities::try_from_pairs(entries)
 }
 
 fn generation_is_current(

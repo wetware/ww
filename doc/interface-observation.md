@@ -3,7 +3,9 @@
 The opt-in [Host driver](../src/host/interfaces/watch.rs) feeds
 [`InterfaceManager`](capabilities.md#interface-generations) on its LocalSet.
 It owns observation for one epoch. The caller supplies the per-generation
-owner future. No stock component starts the driver.
+owner future. The production Host starts one driver for each kernel
+generation through `HostDiscovery`; stock FHS installations still contain no
+`/boot/discovery.wasm`, so stock PID0 launches no discovery Cell.
 
 Subscribe before enumeration. Read notifications during enumeration and
 drain the socket before accepting the result. A conflicting notification
@@ -31,12 +33,13 @@ remain independent of discovery.
 On Linux and macOS, the Host can run
 [`InterfaceManager::watch_multicast`](../src/host/interfaces/grants.rs)
 with an `InterfaceView`, `NetworkState`, a fixed group, Datagram limits
-and a native sink factory. No stock caller enables this path. Use the same
-epoch channel for the manager and view. Supply a view with space for all
-admitted owners. Keep the view across observer restarts in that epoch.
-Delegate its client through PID0 to one discovery Cell per Host. Stock PID0
-launches `/boot/discovery.wasm` only when that operator-selected component
-exists; stock installations do not include it.
+and a native sink factory. The production Host uses this path per kernel
+generation through `HostDiscovery`, which exports the view through root
+`Membrane` extras; PID0 forwards it to one discovery Cell when the
+operator-selected `/boot/discovery.wasm` exists. Stock installations do not
+include that component. Use the same epoch channel for the manager and view.
+Supply a view with space for all admitted owners. Keep the view across
+observer restarts in that epoch.
 
 The Host supplies a sink scoped to the selected generation. The factory
 must return promptly. The sink owns candidate admission policy and budgets.
