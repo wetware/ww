@@ -35,8 +35,10 @@ The driver supplies the private topology. A hub container owns a bridge
 `lan0` (multicast snooping disabled); every Host container has a veth pair
 into the bridge and its own network namespace. Setup runs as root with
 `NET_ADMIN` only in disposable `--network=none` containers; the Rust Host
-runs as UID 65534. No Host interface or route is modified. The driver never
-uses Docker networks or privileged mode.
+runs as UID 65534. No physical Host interface or route is modified; the
+driver only changes links and addresses inside disposable container
+namespaces, including the TCP scenario's partition and address replacement.
+The driver never uses Docker networks or privileged mode.
 
 No `ipfs` executable or `IPFS_API` exists in the Host containers. `Net::new`
 is called with `kubo_bootstrap = None` and no Kubo peers. This isolates the
@@ -98,23 +100,23 @@ authenticated connection.
 
 | Scenario | spawn → READY | READY → authenticated contact | spawn → contact | contact transport | nominated transports |
 | --- | ---: | ---: | ---: | --- | --- |
-| tcp | 628.6 | 24 | 651.8 | tcp | tcp |
-| quic | 659.2 | 74 | 733.3 | quic | quic |
-| dual | 623.5 | 5 | 628.6 | tcp | quic, tcp |
+| tcp | 672.6 | 12 | 685.4 | tcp | tcp |
+| quic | 692.3 | 68 | 760.1 | quic | quic |
+| dual | 661.5 | 11 | 672.8 | tcp | quic, tcp |
 
 Other milestone and operation timings from the same run:
 
 | Measurement | tcp | quic | dual |
 | --- | ---: | ---: | ---: |
-| provider `PROVIDE` before contact (driver) | 1.0 | 0.9 | 1.0 |
-| provider `FIND` before-contact key (driver) | 1.3 | 1.4 | 1.5 |
-| provider `PROVIDE` after contact (driver) | 0.5 | 0.5 | 0.8 |
-| provider `FIND` after-contact key (driver) | 1.4 | 1.4 | 1.9 |
-| authorized call A→B / B→A (driver) | 2.4 / 1.8 | 2.4 / 1.3 | 2.8 / 1.7 |
-| unauthorized call denied (driver) | 1.3 | 1.9 | 1.5 |
-| partition restore → connected (driver) | 126.0 | — | — |
-| provider `FIND` after restore (driver) | 3.7 | — | — |
-| calls after restore A→B / B→A (driver) | 3.4 / 2.9 | — | — |
+| provider `PROVIDE` before contact (driver) | 0.6 | 1.1 | 0.5 |
+| provider `FIND` before-contact key (driver) | 1.3 | 1.8 | 1.2 |
+| provider `PROVIDE` after contact (driver) | 0.5 | 0.5 | 0.5 |
+| provider `FIND` after-contact key (driver) | 1.4 | 1.5 | 1.4 |
+| authorized call A→B / B→A (driver) | 2.0 / 1.4 | 2.4 / 1.3 | 2.3 / 1.4 |
+| unauthorized call denied (driver) | 1.3 | 1.1 | 1.3 |
+| partition restore → connected (driver) | 121.4 | — | — |
+| provider `FIND` after restore (driver) | 3.4 | — | — |
+| calls after restore A→B / B→A (driver) | 3.5 / 3.1 | — | — |
 
 Traffic and resource observations at contact/finish (Host ingress `tc`
 counters, unless noted; candidate counts are `DiscoverySink` boundary
@@ -122,9 +124,9 @@ submissions observed by the fixture wrapper around production admission):
 
 | Scenario | multicast rx/tx packets A/B at contact | TCP SYN packets A/B at contact | QUIC packets A/B at contact | candidates attempted/failed A/B | final RSS (MiB) A/B | threads / fds |
 | --- | --- | --- | --- | --- | --- | --- |
-| tcp | 5/1, 1/5 | 1/1 | 0/0 | 2/0, 2/1 | 131.4 / 129.3 | 25 / 28 |
-| quic | 5/1, 1/5 | 0/0 | 28/29 | 1/0, 1/0 | 132.5 / 130.6 | 25 / 27 |
-| dual | 4/1, 1/5 | 1/0 | 0/0 | 2/2, 2/1 | 130.1 / 131.0 | 25 / 30 |
+| tcp | 4/1, 1/5 | 1/0 | 0/0 | 2/1, 2/1 | 134.4 / 130.7 | 25 / 28 |
+| quic | 5/1, 1/5 | 0/0 | 30/33 | 1/0, 1/0 | 134.4 / 132.7 | 25 / 27 |
+| dual | 5/1, 1/5 | 1/0 | 0/0 | 2/2, 2/1 | 133.4 / 130.2 | 25 / 30 |
 
 The TCP partition run produced a new interface generation on B, a B
 established socket with local address `10.42.0.3:43144`, a provider lookup
@@ -139,8 +141,9 @@ after restoration.
 In the dual scenario both TCP and QUIC suffixes were advertised and nominated
 (`transports_seen = [quic, tcp]`), but only TCP carried packets and reached
 authenticated contact (`contact_transports = [tcp]`; QUIC packets `0`). The
-QUIC nomination was rejected synchronously by the Host while the TCP attempt
-was pending/established. This records current production behavior: the
+QUIC nomination returned `Failed` in the same submission interval as the
+successful TCP nomination; no QUIC packets were observed. This records
+current production behavior: the
 ratified R3 preference to use QUIC v1 first with TCP as fallback is not
 implemented or demonstrated by this fixture. It remains a qualification gap
 for the discovery/transport slice; this harness does not change production

@@ -192,9 +192,8 @@ measurements are in
 [disconnected-lan-evidence.txt](../tests/fixtures/topic/disconnected-lan-evidence.txt).
 
 Observed dual-transport behavior in that fixture: both suffixes are
-advertised and nominated, but the TCP nomination reaches authenticated
-contact and the QUIC nomination is rejected synchronously while TCP is
-pending/established; no QUIC packets are observed. QUIC preference/fallback
-timing therefore remains a qualification gap. The fixture is container
+advertised and nominated, but TCP reaches authenticated contact while the
+QUIC nomination fails synchronously and no QUIC packets are observed. QUIC
+preference/fallback timing therefore remains a qualification gap. The fixture is container
 evidence only, does not require Kubo, and does not establish physical #1050
 acceptance or stock activation.

@@ -540,6 +540,33 @@ async fn host(executor: crate::executor::Client) -> capnp::Result<()> {
     let manager =
         InterfaceManager::new(epoch.clone(), 8.try_into().unwrap(), 2.try_into().unwrap());
     let stop = local_tasks::shutdown_token();
+    // Subscribe before the watcher or Cell can connect, and publish the
+    // current snapshot immediately. Otherwise a connection during startup
+    // could leave the driver waiting for a duplicate transition.
+    let mut connectivity_changes = state.subscribe_connectivity();
+    let initial_connected = *connectivity_changes.borrow_and_update();
+    emit(format!(
+        "EVENT CONNECTED host={} value={} elapsed_ms={}",
+        host,
+        initial_connected,
+        started.elapsed().as_millis()
+    ));
+    let connected_host = host.clone();
+    tokio::task::spawn_local(async move {
+        loop {
+            if connectivity_changes.changed().await.is_err() {
+                break;
+            }
+            let connected = *connectivity_changes.borrow_and_update();
+            emit(format!(
+                "EVENT CONNECTED host={} value={} elapsed_ms={}",
+                connected_host,
+                connected,
+                started.elapsed().as_millis()
+            ));
+        }
+    });
+
     let stats = Rc::new(RefCell::new(SinkStats::default()));
     let sink_stats = stats.clone();
     let generation_host = host.clone();
@@ -593,23 +620,6 @@ async fn host(executor: crate::executor::Client) -> capnp::Result<()> {
         host,
         started.elapsed().as_millis()
     ));
-
-    let mut connectivity_changes = state.subscribe_connectivity();
-    let connected_host = host.clone();
-    tokio::task::spawn_local(async move {
-        loop {
-            if connectivity_changes.changed().await.is_err() {
-                break;
-            }
-            let connected = *connectivity_changes.borrow_and_update();
-            emit(format!(
-                "EVENT CONNECTED host={} value={} elapsed_ms={}",
-                connected_host,
-                connected,
-                started.elapsed().as_millis()
-            ));
-        }
-    });
 
     emit(format!(
         "READY host={} elapsed_ms={}",

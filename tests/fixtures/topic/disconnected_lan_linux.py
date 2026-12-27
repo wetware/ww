@@ -1,6 +1,6 @@
 """Drive a multi-Host disconnected-LAN qualification in isolated Linux namespaces.
 
-See doc/disconnected-lan.md (and tests/fixtures/topic/survey-v1.md). Each Host
+See tests/fixtures/topic/disconnected-lan.md (and survey-v1.md). Each Host
 process runs production networking components and the compiled production
 discovery Cell in a private network namespace attached to a private bridge.
 The driver owns veth topology, partitions, address changes and tc counters.
@@ -369,13 +369,16 @@ def run_scenario(args, transport):
         lab = Lab(stack, args.binary, args.wasm, args.image, transport)
         node_a = lab.add_host("a", "10.42.0.1")
         node_b = lab.add_host("b", "10.42.0.2")
-        kubo = run(
-            node_a.id, "sh", "-c",
-            "command -v ipfs >/dev/null 2>&1 && echo present || echo absent",
-        )
-        assert kubo == "absent", kubo
+        for node in (node_a, node_b):
+            kubo = run(
+                node.id, "sh", "-c",
+                'if command -v ipfs >/dev/null 2>&1 || '
+                '[ -n "${IPFS_API:-}" ]; then echo present; '
+                "else echo absent; fi",
+            )
+            assert kubo == "absent", (node.name, kubo)
         record["kubo_dependency"] = (
-            "absent: no ipfs executable or IPFS_API in Host namespaces; "
+            "absent: no ipfs executable or IPFS_API in either Host namespace; "
             "Net::new(kubo_bootstrap=None, kubo_peers=[])"
         )
         host_b = HostProcess(node_b, 0xB2, transport).start()
@@ -463,8 +466,9 @@ def run_scenario(args, transport):
                     or connection_counts["b"]["quic_pkts"] > 0)
             assert carried == ["quic"], carried
         else:
-            assert transports_seen, submits_a + submits_b
-            assert set(transports_seen) <= {"tcp", "quic"}
+            assert set(transports_seen) == {"tcp", "quic"}, (
+                submits_a + submits_b
+            )
             assert carried, connection_counts
 
         peer_a = host_a.identity["peer_id"]
@@ -637,6 +641,19 @@ def run_scenario(args, transport):
         }
         for process in [host_a, host_b]:
             process.send("EXIT")
+        exit_codes = {}
+        for process in [host_a, host_b]:
+            code = process.popen.wait(timeout=20)
+            if process.reader is not None:
+                process.reader.join(timeout=5)
+            errors = [
+                line for _, line in process._snapshot()
+                if line.startswith("ERROR ")
+            ]
+            assert code == 0, (process.name, code)
+            assert not errors, (process.name, errors)
+            exit_codes[process.name] = code
+        record["exit_codes"] = exit_codes
         say(f"MEASUREMENT {json.dumps(record, sort_keys=True)}")
         return record
 
