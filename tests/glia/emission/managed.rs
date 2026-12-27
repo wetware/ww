@@ -2,7 +2,10 @@
 use super::{check, compile, timeout, Duration, Inject, Outcome, Pipeline};
 use cell::{engine::wasm_engine, Builder, Program};
 use glia_frontend::{
-    analysis::{analyze_with_pinned, PinnedDeclaration, PinnedKind, Prelude, Retention},
+    analysis::{
+        analyze_with_ordinary, analyze_with_pinned, OrdinaryDeclaration, OrdinaryKind,
+        PinnedDeclaration, PinnedKind, Prelude, ProjectionField, Retention,
+    },
     command::{core_wat, STAGE_LIMIT},
     types::{Origin, Planning},
 };
@@ -93,6 +96,67 @@ fn list_wat(source: &str) -> String {
         }
     }
     first.unwrap()
+}
+
+const IO_PRELUDE: &str = "operation IO::read_byte : unit -> Option Byte !{input,suspend,fail(ReadError)}\noperation IO::write_byte : Byte -> unit !{output,suspend,fail(WriteError)}\noperation IO::write_string : string -> unit !{output,suspend,fail(WriteError)}";
+
+fn ordinary_wat(source: &str) -> String {
+    let declarations = [
+        (
+            OrdinaryKind::Projection(ProjectionField::First),
+            "Pair::first",
+        ),
+        (
+            OrdinaryKind::Projection(ProjectionField::Second),
+            "Pair::second",
+        ),
+        (OrdinaryKind::ByteOfI32, "Byte::of_i32"),
+        (OrdinaryKind::ByteToI32, "Byte::to_i32"),
+        (OrdinaryKind::OptionFold, "Option::fold"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (kind, _))| OrdinaryDeclaration {
+        kind,
+        origin: Origin {
+            source: 3,
+            span: index..index + 1,
+        },
+    })
+    .collect::<Vec<_>>();
+    let mut work = 10_000_000;
+    let analysis = analyze_with_ordinary(
+        source,
+        1,
+        Some(Prelude {
+            source: IO_PRELUDE,
+            revision: 4,
+        }),
+        &declarations,
+        &mut work,
+        Planning::Guarded,
+        Retention::Conservative,
+    )
+    .unwrap();
+    core_wat(
+        &analysis,
+        &mut work,
+        glia_frontend::command::SpecializationLimits {
+            bodies: 4096,
+            pending: 16384,
+            operations: 65536,
+            calls: 32768,
+            bytes: 8 << 20,
+        },
+        glia_frontend::command::Limits {
+            functions: 4097,
+            locals: 8192,
+            operations: 65536,
+            scratch_bytes: 1 << 20,
+            output_bytes: STAGE_LIMIT,
+        },
+    )
+    .unwrap()
 }
 
 async fn build_source(p: &Pipeline<'_>, source: &str) -> (String, Vec<u8>) {
@@ -189,6 +253,63 @@ let main () =
   let c = (func n -> n + k) 5 in
   if a == 5 && b == 17 && c == 15 then perform IO::write_string "Y" else perform IO::write_string "N""#,
             b"Y".as_slice(),
+        ),
+        (
+            "option-fold-construction",
+            r#"let main () =
+  let _ = (1, 2) in
+  let r = Option::fold
+    (let _ = perform IO::write_string "d" in 0)
+    (let _ = perform IO::write_string "c" in
+     func n -> let _ = perform IO::write_string "s" in n + 1)
+    (let _ = perform IO::write_string "o" in Some 1) in
+  if r == 2 then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"dcosY".as_slice(),
+        ),
+        (
+            "poly-option",
+            r#"let identity value =
+  match value {
+    case None -> None
+    case Some inner -> Some inner
+  }
+let main () =
+  let number = identity (Some 1) in
+  let text = identity (Some "s") in
+  let n = match number { case Some n -> n case None -> 0 } in
+  let _ = n in
+  match text { case Some s -> perform IO::write_string s case None -> () }"#,
+            b"s".as_slice(),
+        ),
+        (
+            "poly-pair",
+            r#"let swap pair = let (a, b) = pair in (b, a)
+let main () =
+  let (word, amount) = swap (10, "ok") in
+  let (n, flag) = swap (true, 5) in
+  if flag && n == 5 && amount == 10 then perform IO::write_string word else ()"#,
+            b"ok".as_slice(),
+        ),
+        (
+            "option-fold-none-construction",
+            r#"let main () =
+  let _ = (1, 2) in
+  let r = Option::fold
+    (let _ = perform IO::write_string "d" in 5)
+    (let _ = perform IO::write_string "c" in
+     func n -> let _ = perform IO::write_string "s" in n + 1)
+    (let _ = perform IO::write_string "o" in
+     if false then Some 1 else None) in
+  if r == 5 then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"dcoY".as_slice(),
+        ),
+        (
+            "option-byte-gc",
+            r#"let main () =
+  let _ = (1, 2) in
+  Option::fold () (func b -> perform IO::write_byte b)
+    (if true then Byte::of_i32 65 else Byte::of_i32 256)"#,
+            b"A".as_slice(),
         ),
         (
             "escaped-unicode",
@@ -296,6 +417,76 @@ let main () =
   if s == 234 then perform IO::write_string "Y" else perform IO::write_string "N""#,
             b"Y".as_slice(),
         ),
+        (
+            "callback-construction",
+            r#"let visit n = let _ = perform IO::write_string "c" in n + 1
+let main () =
+  let xs = List::map (let _ = perform IO::write_string "b" in visit) [] in
+  let empty = List::fold (func acc n -> acc + n) 0 xs in
+  let total = List::fold
+    (let _ = perform IO::write_string "d" in
+     func acc n -> let _ = perform IO::write_string "f" in acc + n)
+    (let _ = perform IO::write_string "s" in 0)
+    (let _ = perform IO::write_string "l" in [1, 2]) in
+  if empty == 0 && total == 3 then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"bdslffY".as_slice(),
+        ),
+        (
+            "nested-callback-effects",
+            r#"let inner n = let _ = perform IO::write_string "i" in n + 1
+let outer xs =
+  let ys = List::map inner xs in
+  let _ = perform IO::write_string "s" in
+  ys
+let main () =
+  let _ = List::map outer [[1, 2], [3]] in
+  perform IO::write_string "Y""#,
+            b"iisisY".as_slice(),
+        ),
+        (
+            "map-types-strings",
+            r#"let main () =
+  let paths = ["/about", "/docs"] in
+  let mapped = List::map (func path -> path) paths in
+  let _ = List::fold (func acc path ->
+    let _ = perform IO::write_string path in acc) () mapped in
+  perform IO::write_string "Y""#,
+            b"/about/docsY".as_slice(),
+        ),
+        (
+            "fold-types-mixed",
+            r#"let keep acc s = acc
+let main () =
+  let total = List::fold (func acc n -> acc + n) 0 [1, 2, 3] in
+  let joined = List::fold keep "seed" ["a", "b"] in
+  if total == 6 then perform IO::write_string joined else perform IO::write_string "N""#,
+            b"seed".as_slice(),
+        ),
+        (
+            "poly-helper",
+            r#"let same xs = List::map (func x -> x) xs
+let main () =
+  let ints = same [1, 2] in
+  let words = same ["a", "b"] in
+  let total = List::fold (func acc n -> acc + n) 0 ints in
+  let _ = List::fold (func acc s ->
+    let _ = perform IO::write_string s in acc) () words in
+  if total == 3 then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"abY".as_slice(),
+        ),
+        (
+            "conditional-step",
+            r#"let step acc n =
+  let _ = perform IO::write_string "p" in
+  if n == 2 then
+    let _ = perform IO::write_string "x" in acc + n
+  else
+    let _ = perform IO::write_string "n" in acc + n
+let main () =
+  let total = List::fold step 0 [1, 2] in
+  if total == 3 then perform IO::write_string "Y" else perform IO::write_string "N""#,
+            b"pnpxY".as_slice(),
+        ),
     ];
     for (name, source, expected) in list_cases {
         let (text, component) = build_list(p, source).await;
@@ -304,6 +495,21 @@ let main () =
             let (_, _, out) = p.capture_command(&component, Some(name)).await;
             assert_eq!(out, expected, "{name} run {run}");
         }
+    }
+    let projections = r#"let both value = (Pair::first value, Pair::second value)
+let main () =
+  let _ = (1, 2) in
+  let pair = (7, "z") in
+  let a = Pair::first pair in
+  let b = Pair::second pair in
+  let (x, y) = both (a, b) in
+  if x == 7 then perform IO::write_string y else ()"#;
+    let text = ordinary_wat(projections);
+    let component = p.production.build("wat", text.as_bytes()).await;
+    verify(p, &text, &component).await;
+    for run in 0..2 {
+        let (_, _, out) = p.capture_command(&component, Some("projections")).await;
+        assert_eq!(out, b"z", "projections run {run}");
     }
 }
 
@@ -344,6 +550,61 @@ async fn callback_failures(p: &Pipeline<'_>) {
     .await;
     assert_eq!(blocked.bytes, b"m");
     assert_eq!(blocked.attempts, 1);
+
+    let constructed = r#"let main () =
+  let _ = List::map
+    (let _ = perform IO::write_string "b" in
+     func x -> perform IO::write_string "c")
+    (let _ = perform IO::write_string "l" in [1]) in ()"#;
+    let (text, component) = build_list(p, constructed).await;
+    verify(p, &text, &component).await;
+    let full = check(
+        p.pool.runtime_engine(),
+        &component,
+        Outcome::Unit,
+        Inject::Accept,
+    )
+    .await;
+    assert_eq!(full.bytes, b"blc");
+    assert_eq!(full.attempts, 3);
+    for (n, prefix) in [(1, &b""[..]), (2, b"b"), (3, b"bl")] {
+        let observed = check(
+            p.pool.runtime_engine(),
+            &component,
+            Outcome::Failure,
+            Inject::FailTransfer(n),
+        )
+        .await;
+        assert_eq!(observed.attempts, n);
+        assert_eq!(observed.bytes, prefix);
+    }
+}
+
+async fn callback_failure_prefix() {
+    let engine = wasm_engine().unwrap();
+    let source = r#"let visit n =
+  let _ = perform IO::write_string "v" in
+  if n == 2 then
+    let _ = perform IO::read_byte () in n
+  else n
+let main () =
+  let _ = List::map visit [1, 2, 3] in ()"#;
+    let text = list_wat(source);
+    let (mut store, instance) = instantiate_core(
+        &engine,
+        &text,
+        CoreState {
+            fail_read: true,
+            ..CoreState::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 1);
+    assert_eq!(store.data().output, b"vv");
+    store.data_mut().fail_read = false;
+    store.data_mut().output.clear();
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+    assert_eq!(store.data().output, b"vvv");
 }
 
 #[derive(Default)]
@@ -613,7 +874,13 @@ async fn wait_for_output(bytes: &Arc<Mutex<Vec<u8>>>, ready: &Notify, len: usize
     }
 }
 
-async fn component_suspension(p: &Pipeline<'_>, component: &[u8]) {
+async fn component_suspension(
+    p: &Pipeline<'_>,
+    component: &[u8],
+    prefix: &[u8],
+    input: &[u8],
+    expected: &[u8],
+) {
     let engine = p.pool.runtime_engine();
     let image = Arc::new(cell::engine::compile_component(&engine.engine(), component).unwrap());
     let make = || {
@@ -646,19 +913,19 @@ async fn component_suspension(p: &Pipeline<'_>, component: &[u8]) {
     let mut proc = builder.build().await.unwrap();
     let mut run = Box::pin(proc.run_status_borrowed(|| {}));
     {
-        let written = wait_for_output(&bytes, &ready, 4);
+        let written = wait_for_output(&bytes, &ready, prefix.len());
         tokio::pin!(written);
         tokio::select! {
             result = &mut run => panic!("guest completed before prefix: {result:?}"),
             () = &mut written => {},
         }
     }
-    assert_eq!(&bytes.lock().unwrap()[..], b"wait");
+    assert_eq!(&bytes.lock().unwrap()[..], prefix);
     assert!(
         timeout(Duration::from_millis(50), &mut run).await.is_err(),
         "guest did not suspend on read"
     );
-    tx.write_all(b"Z").await.unwrap();
+    tx.write_all(input).await.unwrap();
     tx.shutdown().await.unwrap();
     assert_eq!(
         timeout(Duration::from_secs(5), &mut run)
@@ -667,7 +934,7 @@ async fn component_suspension(p: &Pipeline<'_>, component: &[u8]) {
             .unwrap(),
         0
     );
-    assert_eq!(&bytes.lock().unwrap()[..], b"waitZ");
+    assert_eq!(&bytes.lock().unwrap()[..], expected);
     drop(run);
     drop(proc);
     cleanup.wait().await.unwrap();
@@ -677,14 +944,14 @@ async fn component_suspension(p: &Pipeline<'_>, component: &[u8]) {
     let mut proc = builder.build().await.unwrap();
     let mut run = Box::pin(proc.run_status_borrowed(|| {}));
     {
-        let written = wait_for_output(&bytes, &ready, 4);
+        let written = wait_for_output(&bytes, &ready, prefix.len());
         tokio::pin!(written);
         tokio::select! {
             result = &mut run => panic!("guest completed before prefix: {result:?}"),
             () = &mut written => {},
         }
     }
-    assert_eq!(&bytes.lock().unwrap()[..], b"wait");
+    assert_eq!(&bytes.lock().unwrap()[..], prefix);
     assert!(
         timeout(Duration::from_millis(50), &mut run).await.is_err(),
         "guest did not suspend before cancellation"
@@ -692,7 +959,7 @@ async fn component_suspension(p: &Pipeline<'_>, component: &[u8]) {
     drop(run);
     drop(proc);
     cleanup.wait().await.unwrap();
-    assert_eq!(&bytes.lock().unwrap()[..], b"wait");
+    assert_eq!(&bytes.lock().unwrap()[..], prefix);
 }
 
 struct SuspendState {
@@ -789,15 +1056,15 @@ async fn instantiate_suspend(
 async fn async_suspension_and_cancellation() {
     let engine = wasm_engine().unwrap();
     let source = r#"let main () =
-  let xs = [1, 2, 3] in
-  let _ = perform IO::write_string "P" in
-  match perform IO::read_byte () {
-    case None -> let _ = perform IO::write_string "N" in ()
-    case Some b ->
-      let sum = match xs { case [a, c, d] -> a + c + d case _ -> 0 } in
-      if sum == 6 then perform IO::write_byte b else let _ = perform IO::write_string "X" in ()
-  }"#;
-    let text = compile(source);
+  let xs = List::map (func n ->
+    let _ = perform IO::write_string "P" in
+    match perform IO::read_byte () {
+      case None -> n
+      case Some b -> n + 1
+    }) [1] in
+  let total = List::fold (func acc n -> acc + n) 0 xs in
+  if total == 2 then perform IO::write_string "Z" else perform IO::write_string "N""#;
+    let text = list_wat(source);
     let (mut store, instance) = instantiate_suspend(&engine, &text).await.unwrap();
     let main = instance
         .get_typed_func::<(), i32>(&mut store, "glia_main_v2")
@@ -947,6 +1214,7 @@ pub(super) async fn test(p: &Pipeline<'_>) {
     run_concurrent_cancellation_reproducer().await;
     component_matrix(p).await;
     callback_failures(p).await;
+    callback_failure_prefix().await;
     forced_gc_and_replacement().await;
     let (text, component) = build_source(
         p,
@@ -962,7 +1230,33 @@ pub(super) async fn test(p: &Pipeline<'_>) {
     )
     .await;
     verify(p, &text, &component).await;
-    component_suspension(p, &component).await;
+    component_suspension(p, &component, b"wait", b"Z", b"waitZ").await;
+
+    let callback_suspend = r#"let main () =
+  let xs = List::map (func n ->
+    let _ = perform IO::write_string "c" in
+    match perform IO::read_byte () {
+      case None -> n
+      case Some b -> n + 1
+    }) [1] in
+  let total = List::fold (func acc n -> acc + n) 0 xs in
+  if total == 2 then perform IO::write_string "Y" else perform IO::write_string "N""#;
+    let (text, component) = build_list(p, callback_suspend).await;
+    verify(p, &text, &component).await;
+    component_suspension(p, &component, b"c", b"Z", b"cY").await;
+
+    let fold_suspend = r#"let main () =
+  let total = List::fold (func acc n ->
+    let _ = perform IO::write_string "f" in
+    let inc = match perform IO::read_byte () {
+      case None -> 0
+      case Some b -> 1
+    } in
+    acc + n + inc) 0 [1] in
+  if total == 2 then perform IO::write_string "Y" else perform IO::write_string "N""#;
+    let (text, component) = build_list(p, fold_suspend).await;
+    verify(p, &text, &component).await;
+    component_suspension(p, &component, b"f", b"Z", b"fY").await;
     async_suspension_and_cancellation().await;
     exhaustion_and_limits().await;
 }
