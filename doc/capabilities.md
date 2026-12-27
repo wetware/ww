@@ -310,8 +310,64 @@ forwards `discovery.connectivity` when it launches an operator-selected
 discovery Cell, but stock installations do not include
 `/boot/discovery.wasm`. The
 [fixture](../tests/fixtures/topic/interfaces.md) exercises transitions
-and watch cancellation through PID0. Root/PID0 capability delivery remains
-separate; stock discovery remains inactive.
+and watch cancellation through PID0.
+
+### Production Host delivery
+
+[`HostDiscovery`](../src/host/discovery/runtime.rs) is the production Host
+owner for one kernel generation. When the Host `Bootstrap` carries the `Net`
+discovery dialer and the effective kernel root contains
+`/boot/discovery.wasm`, `Generation::run` resolves the shared
+`DiscoveryEndpoint` rule and starts one runtime on the executor LocalSet with
+the generation's exact epoch channel and `NetworkState`. It merges two clients
+into the root `Membrane` extras as `discovery.interfaces` and
+`discovery.connectivity`. Only PID0 receives these root extras. Stock PID0
+forwards them directly to the narrow discovery Cell grant; `PolicyGrant`
+continues to withhold root extras from the policy Cell and custom kernels
+cannot acquire discovery authority from PID0.
+
+Absence of `/boot/discovery.wasm` keeps stock discovery inactive: the Host
+starts no observer, joins no multicast group, exports no discovery extras and
+does not parse or inject `WW_DISCOVER`. When the component exists, the Host
+uses the same `DiscoveryEndpoint` parsing as PID0: absent `WW_DISCOVER`
+resolves to the ratified `228.8.8.8:8822` default, overrides are canonicalized,
+`WW_DISCOVER=off` disables Host multicast/observation and forwards `off` so
+PID0 disables launch before requiring root extras, and invalid endpoints fail
+the generation closed. The Host uses the resolved multicast endpoint for its
+Topic and passes the canonical effective value to PID0 as `WW_DISCOVER`.
+Explicit `--discover` CLI precedence remains in the activation slice.
+
+The runtime creates an `InterfaceView` and `ConnectivityView`, drives
+connectivity from `NetworkState`, and runs
+`InterfaceManager::watch_multicast` with a generation-scoped `DiscoverySink`.
+Each eligible interface generation owns one multicast `DatagramTopic`;
+`InterfaceGrants::serve_host` supplies listener-derived suffixes and refreshes
+metadata without replacing the generation. The provisional production bounds
+are 64 assignments, 8 owners, 8 published interfaces, 512-byte datagrams, 32
+ingress queued messages and 16 egress queued messages. Normal shutdown cancels
+the observer and connectivity drivers, joins local tasks and releases both
+views, revoking grants and closing retained clients. Abrupt drop cancels the
+drivers, clears published entries synchronously and lets tracked task cleanup
+finish on the LocalSet. Epoch retirement invalidates the capability clients
+before cleanup.
+
+Stock installations still do not include `/boot/discovery.wasm`.
+`std/discovery/fhs-sources.json` and `make fhs-discovery` provide opt-in
+staging, and signed schema-2 packages and image upgrades accept the optional
+component, while the stock source manifest remains unchanged. Stock PID0
+therefore launches no discovery Cell and stock discovery remains inactive.
+CLI/default activation, custom-kernel composition beyond filtering and
+physical LAN acceptance remain separate slices. The
+[production delivery test](../tests/discovery_delivery.rs) starts the
+production `HostDiscovery` runtime with a deterministic interface-driver seam
+that replaces the OS observer and multicast socket/Topic driver, feeds its
+named extras into compiled production PID0 and the production Survey Cell in a
+disposable in-memory image, and exercises actual `NetworkState`
+listener/connectivity events, `InterfaceManager` generations, a per-interface
+`DatagramTopic`, production `DiscoverySink` wiring through `serve_host`,
+listener updates, passive/active transitions, generation replacement, shutdown
+and epoch retirement. Native `CandidateSink` admission and stock QUIC dialing
+are covered separately by the Host discovery tests.
 
 ### Production discovery Cell
 
@@ -323,16 +379,18 @@ randomness and monotonic timing from WASI at runtime. Native library tests
 pin the published wire vectors and deterministic state transitions. The
 [controlled P3 tests](../tests/fixtures/topic/host/datagram/tests/discovery_cell.rs)
 run the compiled component with production `InterfaceView`,
-`ConnectivityView`, `DatagramTopic` and native `CandidateSink` servers.
-Root/PID0 capability delivery, CLI/default activation and physical LAN
-qualification remain separate slices. Native `CandidateSink` admission and stock QUIC
-discovery dialing are implemented by the Host (`DiscoverySink`); strict
-interface-scoped QUIC dialing is tracked in #1338. PID0 resolves an absent
+`ConnectivityView`, `DatagramTopic` and native `CandidateSink` servers,
+including broad-membrane and missing-extra confinement rejections, and
+[`discovery_delivery.rs`](../tests/discovery_delivery.rs) qualifies production
+root extras through compiled PID0 to this Cell in a disposable environment.
+CLI/default stock activation and physical LAN qualification remain separate
+slices. Native `CandidateSink` admission and stock QUIC discovery dialing are
+implemented by the Host (`DiscoverySink`); strict interface-scoped QUIC
+dialing is tracked in #1338. Discovery grants and nominations confer no
+identity, membership or execution authority; the production Cell receives
+only peer metadata and the two discovery extras. PID0 resolves an absent
 `WW_DISCOVER` to `228.8.8.8:8822` and treats `off` as explicit opt-out before
-requesting root discovery extras. `std/discovery/fhs-sources.json` and
-`make fhs-discovery` stage an optional `/boot/discovery.wasm` inventory;
-signed schema-2 packages and image upgrades accept that optional component.
-The stock source manifest remains unchanged.
+requesting root discovery extras.
 
 ### Publication
 

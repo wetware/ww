@@ -1870,6 +1870,7 @@ system::export!({iface_name}Guest);
         tracing::debug!("swarm ready");
         let network_state = swarm_ready.network_state;
         let stream_control = swarm_ready.stream_control;
+        let discovery_dialer = swarm_ready.discovery_dialer;
         // Executor pool: M:N cell scheduling across N worker threads.
         executor_pool_slot = Some(
             ww::services::ExecutorPool::try_new_with_collectors(
@@ -2013,7 +2014,8 @@ system::export!({iface_name}Guest);
             signing_key,
             stream_control,
             http_dial,
-        );
+        )
+        .with_discovery_dialer(discovery_dialer);
         if let Some(ref registry) = route_registry {
             kernel_bootstrap = kernel_bootstrap.with_route_registry(registry.clone());
         }

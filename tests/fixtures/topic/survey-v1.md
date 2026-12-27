@@ -3,9 +3,10 @@
 This fixture implements the ratified Survey v1 wire contract and ordinary P3
 Cell behavior. It supersedes the wiring comparison in [survey-wire-review.md](survey-wire-review.md)
 for the protocol contract; the compact framing experiment remains as
-comparative research evidence. No stock discovery activation, root/PID0
-discovery-extra delivery, interface-scoped QUIC dialing or PeerStore changes
-are included.
+comparative research evidence. No stock discovery activation, packaging
+changes, strict interface-scoped QUIC dialing or PeerStore changes are
+included; production root/PID0 discovery-extra delivery is implemented in
+the Host delivery slice.
 
 ## Wire contract
 
@@ -251,18 +252,18 @@ peer metadata, `WW_ROOT` and forwarded `WW_DISCOVER`.
   Cell, PID0 launch/composition of an operator-selected `/boot/discovery.wasm`,
   native `CandidateSink` admission, and stock QUIC discovery dialing are
   implemented as inactive production code. Host listener-suffix and
-  connectivity event production is implemented; root/PID0 capability delivery
-  remains a separate slice.
+  connectivity event production and root/PID0 capability delivery are
+  implemented in the production Host runtime.
 - Interface-scoped TCP and stock QUIC v1 discovery dialing are implemented;
   strict interface-scoped QUIC dialing is deferred to #1338. QUIC
   preference/fallback timing, overlapping physical networks and transport
   isolation remain qualification gaps. This fixture verifies both suffixes are
   advertised and nominated; it does not dial either transport.
-- Optional staging/signed-inventory support for `/boot/discovery.wasm` and
-  PID0 default/opt-out environment handling are implemented without changing
-  the stock FHS. Stock installation, `--discover` CLI resolution, default
-  activation and the Host opt-out path remain deferred to the activation
-  slice.
+- Optional staging/signed-inventory support for `/boot/discovery.wasm`, PID0
+  default/opt-out environment handling, and Host component-presence/endpoint/
+  opt-out gating and capability delivery are implemented without changing the
+  stock FHS. Stock installation, `--discover` CLI precedence and default stock
+  activation remain deferred to the activation slice.
 - Multi-Host Linux namespace/veth container evidence for the inactive
   production Cell, Host sink, LAN provider discovery and authenticated Vat
   calls is recorded in [disconnected-lan.md](disconnected-lan.md) and
