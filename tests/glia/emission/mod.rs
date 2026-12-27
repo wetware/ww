@@ -43,6 +43,7 @@ fn compile(source: &str) -> String {
 mod arithmetic;
 mod branching;
 mod echo;
+mod managed;
 mod pipe;
 mod qualification;
 mod short_circuit;
@@ -363,6 +364,7 @@ pub async fn test(
     qualification::test(&p).await;
     p.frontend.faults().await;
     arithmetic::test(&p).await;
+    managed::test(&p).await;
     initialization(&p).await;
     let start = Enter(0, None);
     let end = Leave(0, None);

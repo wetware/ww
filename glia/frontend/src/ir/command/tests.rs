@@ -617,53 +617,44 @@ fn arithmetic_rejects_malformed_suspensions_and_unit_operands() {
 }
 
 #[test]
-fn arithmetic_operators_do_not_admit_products() {
+fn pairs_admit_arithmetic_and_reject_function_values() {
     for planner in [Full, Guarded] {
+        for src in [
+            "let p = (1 + 2 + 3, ()) let main () = ()",
+            "let p = ((), 2147483647 + 1) let main () = ()",
+            "let mark x = x let p = (- -mark 7, ()) let main () = ()",
+            "let mark x = x let p = (mark 1 - mark 2 * mark 3 - mark 4, ()) let main () = ()",
+            "let p = ((1 + 2, ()), 3 * 4) let main () = ()",
+            "let main () = let _ = ((), 4 - 1) in ()",
+            "let unused x = ((), x * 2) let main () = ()",
+        ] {
+            let a = analyze_with_planning(src, 19, &mut 4096, planner).unwrap();
+            let wat = core_wat(&a, &mut 4096, SpecializationLimits::default(), LIMITS).unwrap();
+            assert!(wat.contains("(export \"glia_main_v2\")"), "{src}");
+        }
         for (src, rejected) in [
             (
-                "let p = (1 + 2 + 3, ()) let main () = ()",
-                "(1 + 2 + 3, ())",
-            ),
-            (
-                "let p = ((), 2147483647 + 1) let main () = ()",
-                "((), 2147483647 + 1)",
-            ),
-            (
-                "let mark x = x let p = (- -mark 7, ()) let main () = ()",
-                "(- -mark 7, ())",
-            ),
-            (
-                "let mark x = x let p = (mark 1 - mark 2 * mark 3 - mark 4, ()) let main () = ()",
-                "(mark 1 - mark 2 * mark 3 - mark 4, ())",
-            ),
-            (
-                "let p = ((1 + 2, ()), 3 * 4) let main () = ()",
-                "(1 + 2, ())",
-            ),
-            (
                 "let inc x = x + 1 let p = (inc, ()) let main () = ()",
-                "(inc, ())",
+                "inc",
             ),
             (
                 "let neg x = -x let alias = neg let p = (3 - 1, alias) let main () = ()",
-                "(3 - 1, alias)",
+                "alias",
             ),
             (
                 "let inc x = x + 1 let n () = 1 - 4 let p = (inc, n) let main () = ()",
-                "(inc, n)",
+                "inc",
             ),
             (
                 "let p = ((func x -> x + 1), ()) let main () = ()",
                 "func x -> x + 1",
             ),
-            ("let main () = let _ = ((), 4 - 1) in ()", "((), 4 - 1)"),
-            ("let unused x = ((), x * 2) let main () = ()", "((), x * 2)"),
         ] {
             let a = analyze_with_planning(src, 19, &mut 4096, planner).unwrap();
             let Err(Failure::Ir(IrFailure::Unsupported(site))) =
                 core_wat(&a, &mut 4096, SpecializationLimits::default(), LIMITS)
             else {
-                panic!("expected unsupported product in {src}")
+                panic!("expected unsupported function value in {src}")
             };
             assert_eq!(site.source, 19);
             assert_eq!(&src[site.span], rejected);
@@ -771,10 +762,8 @@ fn logical_pair_plans_cannot_reach_scalar_output() {
                 .position(|op| matches!(op, Action::SaveLeft(_)))
                 .unwrap();
             assert_eq!(emit(&p, &mut 4096, LIMITS), Err(InvalidPlan { action }));
-            assert!(matches!(
-                core_wat(&a, &mut 4096, SpecializationLimits::default(), LIMITS),
-                Err(Failure::Ir(IrFailure::Unsupported(_)))
-            ));
+            let wat = core_wat(&a, &mut 4096, SpecializationLimits::default(), LIMITS).unwrap();
+            assert!(wat.contains("struct.new"));
         }
     }
 }

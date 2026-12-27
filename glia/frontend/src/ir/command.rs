@@ -12,6 +12,7 @@ pub use super::specialize::{Failure as SpecializationFailure, Limits as Speciali
 pub use super::Failure as IrFailure;
 
 mod equal;
+mod gc;
 mod read;
 mod strings;
 mod write;
@@ -68,6 +69,9 @@ pub fn core_wat(
     specialization: SpecializationLimits,
     limits: Limits,
 ) -> std::result::Result<String, Failure> {
+    if gc::requires_gc(analysis) {
+        return gc::core_wat(analysis, work, specialization, limits);
+    }
     let ir = Program::build(analysis, work).map_err(Failure::Ir)?;
     if let Some(site) = ir.first_pair {
         return Err(Failure::Ir(IrFailure::Unsupported(site.clone())));

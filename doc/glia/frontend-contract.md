@@ -158,12 +158,23 @@ expressions retain explicit operator identity, original operands and ordered
 joins through checked IR, evaluate the left operand once and the right only
 when selected, preserve both static effects and short-circuit typed failure
 without replay. Unsupported stage constructions, captures and dynamic
-targets remain `Unsupported`. Map, list, option constructor, match,
-destructuring and pinned collection lowering remain `Unsupported` in command
-IR at their source spans. The scalar shell adapter still rejects checked
-comparison, conditional, pipeline, short-circuit, list, map, match and
-destructuring forms as `Unsupported`. This slice makes no installed,
-collection-lowering, representation or authority claim.
+targets remain `Unsupported`.
+
+Command emission also routes checked sources containing managed-value forms
+through the private WasmGC backend described in [managed values](managed-values.md).
+It lowers ground Option constructors and exhaustive matches, Boolean and
+local pair patterns, immutable pairs/projections/destructuring, ground
+immutable lists with spreads and structural sharing, and saturated
+`List::map`/`List::fold` over closed literal or referenced callbacks, along
+with scalar arithmetic, strings, byte I/O and existing `OptionByte` paths.
+List collection declarations remain caller-selected pinned declarations;
+map literals, `Map::get`/`Map::update`, managed pipes, captures, function
+values and non-ground runtime values remain `Unsupported` at their source
+spans. Programs without managed forms keep the unchanged scalar/byte emitter.
+The scalar shell adapter and checked IR builder retain their earlier
+rejection boundaries. This slice makes no installed profile, map
+representation/profile, engine configuration, authority or public ABI
+claim.
 
 Group parameters by juxtaposition. `let f x y = body` invokes `body` when
 the second argument arrives. Allow `!pure` after the last parameter to pin
@@ -208,9 +219,13 @@ schemas targeting `Literal`, `Reference` and `Unsupported`, and compact
 indexed static effect sites with exact checker join prefixes validated for
 source, span, result and owner identity. Callback target, definition and
 capture metadata are precomputed once and charged; collection observation
-uses a bounded lookup over ordered entries. Recognized collection
-applications are rejected by checked IR at their outer call span before
-callee or children after one charged call-span lookup.
+uses a bounded lookup over ordered entries. The checked IR builder still
+rejects recognized collection applications at their outer call span before
+callee or children after one charged call-span lookup. Command emission
+lowers only saturated `List::map`/`List::fold` with supported closed
+callbacks through the private WasmGC backend ([managed values](managed-values.md));
+`Map::get`/`Map::update` and unsupported callback targets remain
+`Unsupported`.
 
 ## Operand order (#866)
 
@@ -264,7 +279,9 @@ still issues one valid empty range. Preserve each `WriteError` at its
 originating operation. Evaluate the argument once before writing. A
 local immutable string can be bound, aliased and reused in its scope.
 Keep all initializer effects, including those of discarded bindings.
-String-valued calls and captures remain unsupported.
+String-valued calls and captures remain unsupported in the scalar string
+path; managed closed calls use the private WasmGC backend
+([managed values](managed-values.md)).
 
 Evaluate each `IO::write_byte` argument once. Store its octet in application
 memory and issue one length-one write. Prove the `Byte` invariant or check
