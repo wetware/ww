@@ -1320,6 +1320,59 @@ async fn wait_for_pin_release(client: &reqwest::Client, kubo_addr: SocketAddr, c
     }
 }
 
+/// Store one canonical whiteout descriptor block with the dag-cbor codec and
+/// require the exact descriptor CID back. Host admission pins the descriptor
+/// during overlay resolution; this helper only makes the block retrievable.
+async fn store_descriptor_block(
+    client: &reqwest::Client,
+    kubo_addr: SocketAddr,
+    cid: &cid::Cid,
+    bytes: &[u8],
+) {
+    let response = client
+        .post(format!(
+            "http://{kubo_addr}/api/v0/block/put?cid-codec=dag-cbor"
+        ))
+        .multipart(reqwest::multipart::Form::new().part(
+            "file",
+            reqwest::multipart::Part::bytes(bytes.to_vec()).file_name("descriptor"),
+        ))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .expect("store whiteout descriptor block")
+        .error_for_status()
+        .expect("Kubo accepted the whiteout descriptor block");
+    let body: Value = response.json().await.expect("block/put JSON response");
+    let key = body["Key"].as_str().expect("block/put Key field");
+    assert_eq!(
+        key,
+        cid.to_string(),
+        "stored descriptor CID mismatch: {body}"
+    );
+}
+
+/// Resolve one immutable path under a root, returning `None` when the path is
+/// absent. Unlike [`immutable_path_cid`] this asserts no positive result.
+async fn resolve_path_option(
+    client: &reqwest::Client,
+    kubo_addr: SocketAddr,
+    root: &cid::Cid,
+    path: &str,
+) -> Option<cid::Cid> {
+    let response = client
+        .post(format!("http://{kubo_addr}/api/v0/resolve"))
+        .query(&[("arg", format!("/ipfs/{root}/{path}"))])
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let value: Value = response.json().await.ok()?;
+    value["Path"].as_str()?.strip_prefix("/ipfs/")?.parse().ok()
+}
+
 async fn kubo_call(
     client: &reqwest::Client,
     kubo_addr: SocketAddr,
@@ -2899,6 +2952,38 @@ async fn invalid_selected_kernel_fails_without_installed_or_embedded_fallback() 
             "{case} reached PID0 generation construction\n{logs}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whiteout_masked_kernel_never_falls_back_to_installed_kernel() {
+    let _guard = e2e_lock().await;
+    let (kubo_addr, client) = require_kubo().await;
+    // The installed baseline holds a valid kernel. A whole-root whiteout that
+    // removes /boot/kernel.wasm from the composed tree must fail preparation;
+    // a successful boot here would prove a hidden fallback to the baseline.
+    let (descriptor, bytes) =
+        cell::image::encode_whiteout_layer(None, &["/boot/kernel.wasm"]).unwrap();
+    store_descriptor_block(&client, kubo_addr, &descriptor, &bytes).await;
+    let admin_addr = unused_addr().await;
+    let home = tempfile::tempdir().unwrap();
+    let mut options = NodeOptions::installed(None);
+    options.mounts.push(format!("/ipfs/{descriptor}"));
+    let mut node = RunningNode::spawn(home.path(), admin_addr, kubo_addr, &options);
+    let (exit, _) = wait_for_exit_without_readiness(&client, admin_addr, &mut node).await;
+    let logs = node.logs();
+    assert!(!exit.success(), "masked kernel booted\n{logs}");
+    assert!(
+        logs.contains("selecting /boot/kernel.wasm"),
+        "kernel selection diagnostic missing: {logs}"
+    );
+    assert!(
+        !logs.contains("[kernel][INFO] ready"),
+        "fell back to installed kernel\n{logs}"
+    );
+    assert!(
+        !logs.contains("Loaded selected kernel artifact"),
+        "reached PID0 generation construction\n{logs}"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
