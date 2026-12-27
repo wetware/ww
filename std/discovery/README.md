@@ -36,14 +36,19 @@ make -f Makefile -f tests/fixtures/topic/probe.mk topic-fanout
 
 Native library tests pin the published wire vectors, bounds, eligibility and
 scheduling defaults. `std/kernel` tests cover discovery absence, endpoint
-default/override/opt-out, narrow PID0 composition and child supervision against
-controlled runtime, Executor and Process capabilities. The topic fanout P3
-suite launches the compiled production component against the controlled
-production `InterfaceView`, `ConnectivityView`, `DatagramTopic` and native
+default/override/opt-out, narrow PID0 composition, policy-grant withholding of
+root discovery extras and child supervision against controlled runtime,
+Executor and Process capabilities. The topic fanout P3 suite launches the
+compiled production component against the controlled production
+`InterfaceView`, `ConnectivityView`, `DatagramTopic` and native
 `CandidateSink` servers, including broad-membrane and missing-extra
 confinement rejections. `make discovery-cell-reproducible` builds the component
 twice into independent clean target directories with the pinned toolchain and
-requires byte-identical output.
+requires byte-identical output. With `std/kernel/bin/main.wasm` and
+`std/discovery/bin/discovery.wasm` built, `cargo test --locked --test
+discovery_delivery` qualifies production Host discovery extras through
+compiled PID0 to this Cell using actual Host event producers and a disposable
+in-memory image.
 
 ## Optional staging and signed inventory
 
@@ -59,6 +64,8 @@ in `WW_ROOT`, forwards `discovery.interfaces` and
 `WW_DISCOVER` to the default `228.8.8.8:8822` when absent, treats `off` as an
 explicit opt-out, forwards the effective endpoint to the child, and supervises
 the child Process. Absence or opt-out disables launch before root authority is
-required. Stock installations do not include `/boot/discovery.wasm`. Host
-event production is implemented; root/PID0 capability delivery, CLI/default
-stock activation and physical LAN acceptance remain separate slices.
+required. Host event production and root/PID0 capability delivery, including
+component-presence gating and shared endpoint/off semantics, are implemented.
+Stock installations do not include `/boot/discovery.wasm`; stock FHS
+inclusion/default activation, CLI `--discover` precedence and physical LAN
+acceptance remain separate slices.

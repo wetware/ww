@@ -62,11 +62,28 @@ fn discovery_component_path(root: &str) -> Result<PathBuf, capnp::Error> {
     Ok(Path::new(root).join(DISCOVERY_COMPONENT_PATH))
 }
 
+fn component_absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
 fn component_exists(fhs: &str) -> capnp::Result<bool> {
     let path = discovery_component_path(fhs)?;
     match path.symlink_metadata() {
         Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) if component_absent(&error) => {
+            // CidTree virtual paths resolve through open_at, while path
+            // metadata is delegated to the staging directory and may report
+            // NotFound before the virtual entry is materialized. Fall back to
+            // open_at without reading.
+            match File::open(&path) {
+                Ok(_) => Ok(true),
+                Err(error) if component_absent(&error) => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -113,6 +130,9 @@ pub(super) async fn activate(
         Ok(value) => Some(value),
         Err(std::env::VarError::NotPresent) => None,
         Err(std::env::VarError::NotUnicode(_)) => {
+            if !component_exists(&fhs)? {
+                return Ok(None);
+            }
             return Err(capnp::Error::failed(
                 "WW_DISCOVER is not valid UTF-8".into(),
             ));
@@ -126,13 +146,22 @@ async fn activate_with(
     fhs: &str,
     discover: Option<&str>,
 ) -> capnp::Result<Option<Supervisor>> {
+    // Explicit opt-out disables launch before the component or its metadata
+    // is opened or validated, so unreadable, directory or oversized files
+    // cannot defeat it.
+    if discover.is_some_and(|value| {
+        matches!(
+            system::discovery_types::parse_discovery_endpoint(value),
+            Some(system::discovery_types::DiscoveryEndpoint::Disabled)
+        )
+    }) {
+        return Ok(None);
+    }
     // Absence of the operator-selected component disables discovery before
     // endpoint configuration or root authority is required.
     if !component_exists(fhs)? {
         return Ok(None);
     }
-    // Explicit opt-out disables launch before the component is opened or
-    // validated, so an unreadable, directory or oversized file cannot defeat it.
     let Some(endpoint) = resolve_discovery_endpoint(discover)? else {
         return Ok(None);
     };
