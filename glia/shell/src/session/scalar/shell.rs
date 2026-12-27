@@ -73,6 +73,14 @@ impl Shell {
             self.release();
         }
         let Some(input) = submission? else {
+            // Gated: default guests never drain or answer completion queries.
+            #[cfg(completion_experimental)]
+            if let Some((at, query)) = self.endpoint.take_completion() {
+                let editor = self.endpoint.editor().ok_or(Fault::Disconnected)?;
+                let state = self.state.get_or_insert_with(|| Scalars::new(editor));
+                let reply = state.completion(editor, at);
+                self.endpoint.respond_completion(query, reply)?;
+            }
             return Ok(None);
         };
         let ticket = input.ticket();

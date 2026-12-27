@@ -1,5 +1,7 @@
 use super::wire::{Frame, Kind, Wire, MAX};
-use super::{bounded, bounds, number, Display, Fault, DISPLAY_BYTES, SOURCE_BYTES};
+use super::{
+    bounded, bounds, number, CompletionReply, Display, Fault, DISPLAY_BYTES, SOURCE_BYTES,
+};
 use crate::{Error, Mode, Outcome, PasteFraming, Session, State, Submission, Ticket};
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
@@ -30,6 +32,7 @@ pub struct Endpoint {
     snapshot: Option<usize>,
     replies: VecDeque<Vec<u8>>,
     cancellation: Option<Ticket>,
+    completion: Option<(usize, u32)>,
     finished: Option<u32>,
     closed: bool,
 }
@@ -52,6 +55,7 @@ impl Endpoint {
             snapshot: None,
             replies: VecDeque::new(),
             cancellation: None,
+            completion: None,
             finished: None,
             closed: false,
         }
@@ -78,6 +82,35 @@ impl Endpoint {
             return None;
         };
         Some(self.wire.interrupt_key(self.revision, ticket.revision()))
+    }
+
+    /// Disposable #1256 experiment: take one pending read-only completion query.
+    pub fn take_completion(&mut self) -> Option<(usize, u32)> {
+        self.completion.take()
+    }
+
+    /// Disposable #1256 experiment: answer one pending completion query with
+    /// the query sequence taken by [`Self::take_completion`].
+    pub fn respond_completion(&mut self, query: u32, reply: CompletionReply) -> Result<(), Fault> {
+        if reply.candidates.len() > u16::MAX as usize {
+            return Err(Fault::Oversize);
+        }
+        let mut payload = bounded(15)?;
+        payload.extend_from_slice(&query.to_be_bytes());
+        payload.extend_from_slice(&(reply.range.start as u32).to_be_bytes());
+        payload.extend_from_slice(&(reply.range.end as u32).to_be_bytes());
+        payload.push(u8::from(reply.truncated));
+        payload.extend_from_slice(&(reply.candidates.len() as u16).to_be_bytes());
+        for candidate in &reply.candidates {
+            if candidate.name.len() > u16::MAX as usize {
+                return Err(Fault::Oversize);
+            }
+            payload.extend_from_slice(&(candidate.name.len() as u16).to_be_bytes());
+            payload.extend_from_slice(candidate.name.as_bytes());
+            payload.push(u8::from(candidate.function));
+            payload.extend_from_slice(&candidate.arity.to_be_bytes());
+        }
+        self.reply(Kind::Candidates, 0, &payload)
     }
 
     /// Deliver only a bootstrap write matching the current launch, action
@@ -171,6 +204,28 @@ impl Endpoint {
             return Ok(None);
         }
         let session = self.session.as_mut().unwrap();
+        // Gated: the wire never decodes Kind::Complete in default builds, so
+        // this block is the only place a completion slot can be filled.
+        #[cfg(completion_experimental)]
+        if kind == Kind::Complete {
+            if bytes.len() != 8
+                || ticket != 0
+                || session.state() != State::Editing
+                || !self.replies.is_empty()
+                || self.paste.is_some()
+                || self.snapshot.is_some()
+                || revision != self.revision
+            {
+                return Err(Fault::Protocol);
+            }
+            let at = number(&bytes[..4])?;
+            let query = number(&bytes[4..])?;
+            if at > SOURCE_BYTES {
+                return Err(Fault::Oversize);
+            }
+            self.completion = Some((at, query as u32));
+            return Ok(None);
+        }
         if ticket != 0
             || !self.replies.is_empty()
             || self.snapshot.is_some()
@@ -390,6 +445,7 @@ impl Endpoint {
         self.closed = true;
         self.paste = None;
         self.snapshot = None;
+        self.completion = None;
         self.replies.clear();
         if let Some(mut session) = self.session.take() {
             if let Some(ticket) = session.close() {

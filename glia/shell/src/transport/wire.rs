@@ -1,7 +1,7 @@
 //! One ordered stream per direction. Each frame uses a big-endian v1 header.
 //! The transport owns delivery. A partial write must never be replayed.
 
-use super::Fault;
+use super::{Fault, COMPLETION_EXPERIMENTAL};
 use std::num::NonZeroU64;
 
 const PREFIX: [u8; 3] = *b"GS\x01";
@@ -9,26 +9,11 @@ const HEADER: usize = 32;
 pub(super) const MAX: usize = 16 * 1024;
 
 // Keep the encoder and the decoder on the same explicit wire discriminants.
-macro_rules! kinds {
-    ($($kind:ident = $tag:literal),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        #[repr(u8)]
-        pub(super) enum Kind {
-            $($kind = $tag),+
-        }
-
-        impl Kind {
-            fn decode(tag: u8) -> Result<Self, Fault> {
-                match tag {
-                    $($tag => Ok(Self::$kind),)+
-                    _ => Err(Fault::Protocol),
-                }
-            }
-        }
-    };
-}
-
-kinds! {
+// Tags 25 and 26 exist only for the disposable #1256 completion experiment;
+// a default GS v1 peer still rejects them as unknown kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Kind {
     Hello = 1,
     Edit = 2,
     PasteStart = 3,
@@ -54,6 +39,42 @@ kinds! {
     Error = 23,
     // Finished plus a truncation flag and bounded display text.
     Reported = 24,
+    Complete = 25,
+    Candidates = 26,
+}
+
+impl Kind {
+    fn decode(tag: u8) -> Result<Self, Fault> {
+        match tag {
+            1 => Ok(Self::Hello),
+            2 => Ok(Self::Edit),
+            3 => Ok(Self::PasteStart),
+            4 => Ok(Self::PasteChunk),
+            5 => Ok(Self::PasteEnd),
+            6 => Ok(Self::Enter),
+            7 => Ok(Self::Newline),
+            8 => Ok(Self::Submit),
+            9 => Ok(Self::Recall),
+            10 => Ok(Self::Eof),
+            11 => Ok(Self::Interrupt),
+            12 => Ok(Self::Close),
+            13 => Ok(Self::Explicit),
+            14 => Ok(Self::Ready),
+            15 => Ok(Self::Draft),
+            16 => Ok(Self::Snapshot),
+            17 => Ok(Self::SnapshotEnd),
+            18 => Ok(Self::Pending),
+            19 => Ok(Self::Cancelling),
+            20 => Ok(Self::Finished),
+            21 => Ok(Self::Discarded),
+            22 => Ok(Self::Closed),
+            23 => Ok(Self::Error),
+            24 => Ok(Self::Reported),
+            25 if COMPLETION_EXPERIMENTAL => Ok(Self::Complete),
+            26 if COMPLETION_EXPERIMENTAL => Ok(Self::Candidates),
+            _ => Err(Fault::Protocol),
+        }
+    }
 }
 
 #[derive(Debug)]
