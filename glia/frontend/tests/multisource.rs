@@ -464,6 +464,28 @@ fn source_budgets_separate_command_and_modules_and_bound_reads() {
         .unwrap()
         .is_none());
 
+    let entry_dir = tempfile::tempdir().unwrap();
+    std::fs::write(entry_dir.path().join("Leaf.glia"), "let value = 1\n").unwrap();
+    std::fs::write(entry_dir.path().join("Other.glia"), "let value = 2\n").unwrap();
+    let entry_library = FhsLibrary::new(entry_dir.path().to_str().unwrap()).unwrap();
+    let mut entries = SourceTable::new(SourceLimits::new(1, 1000, 1000));
+    resolve_module(&mut entries, "Leaf", |name, limit| {
+        entry_library.load_within(name, limit)
+    })
+    .unwrap();
+    let error = resolve_module(&mut entries, "Other", |name, limit| {
+        entry_library.load_within(name, limit)
+    })
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        ResolveError::Source(SourceError::LimitExceeded {
+            field: "entries",
+            limit: 1,
+            observed: 2,
+        })
+    ));
+
     let module = Module::new("Leaf", "lib/glia/stdlib/Leaf.glia", text).unwrap();
     let entry_bytes = module.text().len() + module.name().len() + module.path().len();
     let mut exact = SourceTable::new(SourceLimits::new(1, entry_bytes, entry_bytes));

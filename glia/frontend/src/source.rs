@@ -375,10 +375,7 @@ impl SourceTable {
         Ok(())
     }
 
-    fn module_read_allowance(&self, pending_entries: usize, pending_bytes: usize) -> usize {
-        if self.limited_entries.saturating_add(pending_entries) >= self.limits.max_entries {
-            return 0;
-        }
+    fn module_read_allowance(&self, pending_bytes: usize) -> usize {
         let used = self.limited_bytes.saturating_add(pending_bytes);
         let remaining = self.limits.max_total_source_bytes.saturating_sub(used);
         self.limits.max_source_bytes.min(remaining)
@@ -648,8 +645,7 @@ impl<'a> ResolveState<'a> {
     }
 
     fn module_read_allowance(&self) -> usize {
-        self.table
-            .module_read_allowance(self.pending_entries, self.pending_bytes)
+        self.table.module_read_allowance(self.pending_bytes)
     }
 
     fn admit_module_budget(&mut self, module: &Module) -> Result<(), SourceError> {
