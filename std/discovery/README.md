@@ -79,3 +79,9 @@ qualifies the stock FHS through the real CLI/Host/PID0 path for default
 activation, CLI/environment precedence, opt-out, component ordering and
 whiteout withdrawal/replacement; `tests/discovery_delivery.rs` qualifies
 production root extras and Cell delivery with deterministic interface events.
+`tests/discovery_activation_linux.py` runs the real Linux Host in a disposable
+veth container and records tc UDP/8822 packet counters for default activation,
+explicit CLI/environment opt-out, whiteout masking and withdrawal; observed
+evidence is in
+[`discovery-activation-evidence.txt`](../../tests/fixtures/topic/discovery-activation-evidence.txt)
+(container evidence only, not physical #1050 acceptance).

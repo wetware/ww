@@ -240,7 +240,12 @@ after restoration (and after dual's retirement calls).
   inclusion, `--discover`/`WW_DISCOVER`/default resolution, Host/PID0 delivery
   and explicit opt-out are qualified separately through the production
   activation and `tests/discovery_delivery.rs` tests; this fixture remains
-  transport/scenario container evidence.
+  transport/scenario container evidence. Separate stock activation
+  packet-counter evidence (real Linux Host, staged stock FHS, tc UDP/8822
+  egress/ingress counters for default activation, CLI/environment opt-out,
+  whiteout masking and withdrawal) is recorded in
+  [discovery-activation-evidence.txt](discovery-activation-evidence.txt) from
+  [`tests/discovery_activation_linux.py`](../../discovery_activation_linux.py).
 - **Fixture seams in new scenarios.** `closed` injects an advertised suffix
   into `NetworkState` without binding a listener to exercise immediate
   failure. `identity` and `lifecycle` use direct production `DiscoverySink`
