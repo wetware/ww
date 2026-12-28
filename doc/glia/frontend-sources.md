@@ -45,10 +45,15 @@ directory CID as `WW_GLIA_STDLIB=/ipfs/<dir-cid>`. The compiler and shell
 spawn wrappers reject caller-supplied environment; the Host sets this value
 from the verified generation. Passing the effective root CID instead would
 expose the whole FHS rather than the library subtree. The Host verifies
-directory selection. The cache delegates subpath reads to Kubo without
-independently verifying each returned file against the directory CID. A
-verified missing UnixFS edge maps to ordinary `NoEntry`; unavailable blocks,
-malformed data and cancellation remain distinct errors. `FhsLibrary` accepts only
+directory selection. The shared cache materializes subpaths through its
+configured pinner. The Host's `RetainedPinner` reads them with
+`cell::image::read_verified_path`, which verifies UnixFS directory and file
+blocks and reports an absent edge as `CompositionError::MissingPath`. The
+generic `HttpClient` pinner adapter delegates to Kubo `cat` without that
+per-file verification. A verified missing UnixFS edge maps to ordinary
+`NoEntry`; unavailable blocks, malformed data and cancellation remain distinct
+errors. No post-materialization path probe reclassifies unexpected absence as
+`NoEntry`. `FhsLibrary` accepts only
 an `/ipfs/<alphanumeric-cid>` root, validates module names with the lexer's
 identifier rules and opens only `<root>/<Name>.glia`. No listing, mutation,
 network, Glia authentication or snapshot lifecycle is added.

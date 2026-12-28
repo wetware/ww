@@ -482,6 +482,9 @@ fn resolution_error(error: anyhow::Error) -> MaterializeError {
     }
 }
 
+/// Classify only the typed causes produced by the shared materialization
+/// route: busy admission, verified missing UnixFS edges and RetainedPinner
+/// interruption. Everything else remains an I/O failure.
 fn materialization_error(error: anyhow::Error) -> MaterializeError {
     if let Some(error) = error
         .chain()
@@ -980,15 +983,7 @@ async fn materialize_ipfs_descriptor_in(
                 tracing::warn!(cid = %ipfs_path.cid, subpath = %ipfs_path.subpath, ?error, "IPFS cache materialization failed");
                 error
             })?;
-    open_materialized_file(
-        transaction,
-        filesystem_scope,
-        resources,
-        target_path,
-        lease,
-        MaterializeError::NoEntry,
-    )
-    .await
+    open_materialized_file(transaction, filesystem_scope, resources, target_path, lease).await
 }
 
 async fn open_materialized_file(
@@ -997,7 +992,6 @@ async fn open_materialized_file(
     resources: &Arc<cache::CellResources>,
     path: std::path::PathBuf,
     lease: Option<cache::StagedContentLease>,
-    missing: MaterializeError,
 ) -> Result<cache::FsResultEnvelope<Result<PreparedDescriptor, MaterializeError>>, MaterializeError>
 {
     let cancellation = filesystem_scope.cancellation();
@@ -1013,9 +1007,6 @@ async fn open_materialized_file(
                 cache::FsTestStage::Started,
                 None,
             );
-            if !path.exists() {
-                return Err(missing);
-            }
             open_read_only_path(&path, lease, resources, filesystem_scope)
         })
         .await
@@ -2442,7 +2433,6 @@ mod tests {
                     &fs.resources,
                     file.path().to_owned(),
                     None,
-                    MaterializeError::NoEntry,
                 );
                 tokio::pin!(call);
                 assert!(futures::poll!(&mut call).is_pending());
@@ -2467,6 +2457,23 @@ mod tests {
                     .unwrap();
             }
         });
+    }
+
+    #[tokio::test]
+    async fn open_materialized_file_unexpected_missing_path_is_io() {
+        let fs = TestFilesystem::new();
+        let transaction = fs
+            .resources
+            .host()
+            .try_cleanup_transaction(fs.resources.try_logical_io().unwrap(), &[&fs.scope])
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("not-materialized");
+        let envelope = open_materialized_file(transaction, &fs.scope, &fs.resources, missing, None)
+            .await
+            .unwrap();
+        let result = envelope.install(|result| result.map(|_| ()));
+        assert_eq!(result, Err(MaterializeError::Io));
     }
 
     #[test]
