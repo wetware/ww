@@ -144,34 +144,40 @@ The limits cover application queues and registrations. A dequeued
 publication belongs to the Host. RPC, allocator and Wasm memory are
 outside these limits.
 
-A separate `CandidateSink` grant accepts a binary PeerID and proposed TCP
-or QUIC v1 destination without requiring a previous datagram. `Transport`
-defines `tcp @0` and `quicV1 @1`. `submit` carries `transport :Transport`
-after `peerId` and `destination`. An omitted transport field reads as
-`tcp`. Unknown transport ordinals fail with `Failed` and never select
-`tcp`. `CandidateSink` uses the fresh interface ID
-`0xb95ccb7e0f6ca6f5`; the pre-transport interface ID
-`0x903644046d2ae01c` is retired. The sink fixes the interface generation.
+A separate `CandidateSink` grant accepts a binary PeerID and a bounded
+nonempty list of proposed TCP or QUIC v1 destinations without requiring a
+previous datagram. `Transport` defines `tcp @0` and `quicV1 @1`;
+`Candidate` carries `transport :Transport` and `destination :SocketAddress`;
+`submit` carries `peerId :Data, candidates :List(Candidate)` with at most
+eight entries. An unset transport enum field reads as `tcp`; unknown
+transport ordinals fail with `Failed` and never select `tcp`.
+`CandidateSink` uses the fresh interface ID
+`0xfefa1b3e2056ea3b` and `Candidate` type ID `0xf1a4f4ed2b45afb4`; the
+pre-transport ID `0x903644046d2ae01c` and single-transport ID
+`0xb95ccb7e0f6ca6f5` are retired. The sink fixes the interface generation.
 Acknowledgement means local admission only. A nomination establishes no
 authenticated identity, membership or execution authority. The
 [fixture](../tests/fixtures/topic/datagram.md) supplies a recording sink.
-The production Host `DiscoverySink` admits candidates and dials scoped TCP or
-stock libp2p QUIC; scoped TCP remains interface-bound, while stock QUIC uses OS
-routing and does not pin the outbound interface in R3
-(see [discovery transport](discovery-transport.md) and #1338).
+The production Host `DiscoverySink` validates every candidate and passes the
+deduplicated address list to one stock libp2p SmartDial dial; SmartDial ranks
+QUIC first with native staggered TCP fallback. Both discovery and ordinary
+dials use OS routing and do not pin the outbound interface; that ordinary
+routing behavior is accepted for R3, and strict outbound interface
+confinement is withdrawn as an R3 requirement (see
+[discovery transport](discovery-transport.md)). The custom scoped TCP
+transport has been removed.
 
-Alpha has no deployed `CandidateSink` consumers. Reusing the
-pre-transport interface ID would have shared one dispatch method between
-both layouts. A pre-transport sink has no transport field and ignores the
-added data word, so it would read a QUIC v1 candidate as TCP without an
-error. The interface ID changed instead of adding compatibility methods,
-legacy adapters, version negotiation or V2 naming. Calls using the retired
-ID fail at dispatch with `Unimplemented`, or with `PermissionDenied` when
-a current method-profile membrane permits only the new method key. Calls
-using the current ID fail the same way against a pre-transport sink.
-Neither direction reaches candidate admission or reinterprets transport.
-The authority tests pin both RPC dispatch rejections and retain the old
-reader layout as explanatory evidence.
+Alpha has no deployed `CandidateSink` consumers. The list contract is not
+wire-compatible with either earlier layout: a pre-transport sink has no
+transport field, and a single-transport sink expects `destination` where the
+candidate list pointer appears. Fresh interface and type IDs keep
+cross-version calls from reaching admission or reinterpreting fields; no
+compatibility methods, legacy adapters, version negotiation or V2 naming are
+provided. Calls using a retired ID fail at dispatch with `Unimplemented`, or
+with `PermissionDenied` when a current method-profile membrane permits only
+the new method key. Calls using the current ID fail the same way against
+either earlier sink. The authority tests pin both client-call and
+server-side rejections and the Candidate/CandidateSink IDs.
 
 On Linux and macOS, the Host can explicitly open a
 [`MulticastTopic`](../src/host/multicast.rs) for one IPv4 interface generation.
@@ -205,9 +211,11 @@ The platform observer must distinguish a request to rescan from actual loss.
 
 Each owner future must check liveness before exposing resources, respond to
 cancellation and join its work before returning. Use a generation child
-token for a pending [scoped TCP attempt](scoped-tcp.md). Cancellation never
-targets admitted connections. Poll `next_exit` alongside observations and
-rescan after a worker exits. The manager charges starting and retiring
+token for a pending discovery attempt and check liveness before admission.
+Cancellation blocks new and stale discovery submissions and denies a late
+authenticated result, but stock Swarm cannot abort an already-dispatched
+handshake. Cancellation never targets admitted connections. Poll `next_exit`
+alongside observations and rescan after a worker exits. The manager charges starting and retiring
 workers against the same limit until joined. Dropping the manager requests
 cancellation. Await `shutdown` for deterministic cleanup.
 
@@ -366,7 +374,7 @@ disposable in-memory image, and exercises actual `NetworkState`
 listener/connectivity events, `InterfaceManager` generations, a per-interface
 `DatagramTopic`, production `DiscoverySink` wiring through `serve_host`,
 listener updates, passive/active transitions, generation replacement, shutdown
-and epoch retirement. Native `CandidateSink` admission and stock QUIC dialing
+and epoch retirement. Native `CandidateSink` admission and stock SmartDial discovery dialing
 are covered separately by the Host discovery tests.
 
 ### Production discovery Cell
@@ -384,9 +392,10 @@ including broad-membrane and missing-extra confinement rejections, and
 [`discovery_delivery.rs`](../tests/discovery_delivery.rs) qualifies production
 root extras through compiled PID0 to this Cell in a disposable environment.
 CLI/default stock activation and physical LAN qualification remain separate
-slices. Native `CandidateSink` admission and stock QUIC discovery dialing are
-implemented by the Host (`DiscoverySink`); strict interface-scoped QUIC
-dialing is tracked in #1338. Discovery grants and nominations confer no
+slices. Native `CandidateSink` admission and stock SmartDial discovery dialing
+(QUIC preference with native TCP fallback) are implemented by the Host
+(`DiscoverySink`); ordinary OS routing is accepted for R3 and strict
+outbound interface confinement is withdrawn as an R3 requirement. Discovery grants and nominations confer no
 identity, membership or execution authority; the production Cell receives
 only peer metadata and the two discovery extras. PID0 resolves an absent
 `WW_DISCOVER` to `228.8.8.8:8822` and treats `off` as explicit opt-out before

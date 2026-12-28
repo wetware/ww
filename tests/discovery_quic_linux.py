@@ -1,9 +1,10 @@
 """Drive the Linux stock-QUIC discovery routing test in private veth namespaces.
 
 See doc/discovery-transport.md. Records that R3 stock libp2p QUIC uses OS
-routing rather than the interface hint's link; expected PeerID verification
-rejects the wrong peer, and pending handshakes cannot be aborted by generation
-retirement.
+routing (accepted R3 behavior) rather than pinning to the interface hint's
+link; expected PeerID verification rejects the wrong peer, and pending
+handshakes cannot be aborted by generation retirement (accepted stock
+limitation).
 """
 
 import argparse

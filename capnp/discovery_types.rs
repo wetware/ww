@@ -1,10 +1,11 @@
 //! Shared validation for discovery bindings in Host and guest crates.
 //! These helpers never confer authority. They only decode bounded data.
-use crate::discovery_capnp::{candidate_sink, interface, Transport};
+use crate::discovery_capnp::{candidate, interface, Transport};
 use std::net::SocketAddrV4;
 
 pub const MAX_LISTEN_SUFFIXES: usize = 8;
 pub const MAX_LISTEN_SUFFIX_BYTES: usize = 16;
+pub const MAX_CANDIDATES: usize = 8;
 pub const DEFAULT_DISCOVERY_ENDPOINT: &str = "228.8.8.8:8822";
 
 /// Resolved IPv4 multicast endpoint or explicit operator opt-out.
@@ -72,9 +73,8 @@ pub fn validate_listen_suffixes(suffixes: &[Vec<u8>]) -> capnp::Result<()> {
     Ok(())
 }
 
-impl candidate_sink::submit_params::Reader<'_> {
+impl candidate::Reader<'_> {
     /// Reject unknown transport ordinals instead of treating them as TCP.
-    /// An absent field from an older TCP caller reads as `Tcp`.
     pub fn require_transport(self) -> capnp::Result<Transport> {
         self.get_transport()
             .map_err(|_| capnp::Error::failed("unknown candidate transport".into()))

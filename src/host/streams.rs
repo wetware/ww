@@ -3,7 +3,6 @@
 
 use std::{
     collections::HashMap,
-    num::NonZeroU8,
     task::{Context, Poll},
 };
 
@@ -20,7 +19,7 @@ use libp2p::{
 
 use tokio_util::sync::CancellationToken;
 
-use super::{peer_store::AddressStore, scoped_tcp};
+use super::peer_store::AddressStore;
 
 /// One registration can absorb the qualified recovery burst without
 /// monopolizing the Host. These limits apply before live RPC admission.
@@ -38,13 +37,16 @@ pub fn application_streams() -> libp2p_stream::Behaviour {
     )
 }
 
+/// Pending discovery attempts per Host. Leave capacity under the Host's 16
+/// pending outbound connections. Rejects synchronously; never waits.
+pub(super) const MAX_PENDING: usize = 4;
+
 /// Host stream behaviour with one bounded source of application dial routes.
 pub struct Streams {
-    pub(super) dispatch: scoped_tcp::Dispatch,
     // Both maps contain pending attempts only. Keep cancelled IDs until
     // the terminal event so late results cannot affect another attempt.
-    // One shared budget and admission map cover scoped TCP and stock QUIC.
-    scoped: HashMap<ConnectionId, (PeerId, CancellationToken)>,
+    // Discovery attempts use one shared bounded admission map.
+    discovery: HashMap<ConnectionId, (PeerId, CancellationToken)>,
     ordinary: HashMap<ConnectionId, PeerId>,
     inner: libp2p_stream::Behaviour,
     addresses: peer_store::Behaviour<AddressStore>,
@@ -53,8 +55,7 @@ pub struct Streams {
 impl Default for Streams {
     fn default() -> Self {
         Self {
-            dispatch: Default::default(),
-            scoped: HashMap::new(),
+            discovery: HashMap::new(),
             ordinary: HashMap::new(),
             inner: application_streams(),
             addresses: peer_store::Behaviour::new(AddressStore::default()),
@@ -62,18 +63,17 @@ impl Default for Streams {
     }
 }
 
-/// Shared pending budget for interface-scoped discovery attempts (TCP and
-/// stock QUIC). Reject synchronously; never wait for capacity.
+/// Bounded discovery attempt limit. Reject synchronously; never wait.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct ScopedDialLimit;
+pub(super) struct DiscoveryDialLimit;
 
-impl std::fmt::Display for ScopedDialLimit {
+impl std::fmt::Display for DiscoveryDialLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("scoped dial limit reached")
+        f.write_str("discovery dial limit reached")
     }
 }
 
-impl std::error::Error for ScopedDialLimit {}
+impl std::error::Error for DiscoveryDialLimit {}
 
 impl Streams {
     /// Open or accept streams through the existing libp2p control API.
@@ -83,26 +83,26 @@ impl Streams {
 
     #[cfg(test)]
     pub(super) fn pending_dials(&self) -> (usize, usize) {
-        (self.scoped.len(), self.ordinary.len())
+        (self.discovery.len(), self.ordinary.len())
     }
 
-    pub(super) fn begin_scoped(
+    pub(super) fn begin_discovery(
         &mut self,
         id: ConnectionId,
         peer: PeerId,
         stop: CancellationToken,
-    ) -> Result<(), ScopedDialLimit> {
-        if self.scoped.len() >= scoped_tcp::MAX_PENDING {
-            return Err(ScopedDialLimit);
+    ) -> Result<(), DiscoveryDialLimit> {
+        if self.discovery.len() >= MAX_PENDING {
+            return Err(DiscoveryDialLimit);
         }
-        self.scoped.insert(id, (peer, stop));
+        self.discovery.insert(id, (peer, stop));
         Ok(())
     }
 
     // A speculative dial must not suppress the first ordinary request.
     // Keep the stock condition for all subsequent ordinary requests.
     pub(super) fn ordinary_condition(&self, peer: PeerId) -> PeerCondition {
-        if self.scoped.values().any(|(p, _)| *p == peer)
+        if self.discovery.values().any(|(p, _)| *p == peer)
             && !self.ordinary.values().any(|p| *p == peer)
         {
             PeerCondition::Disconnected
@@ -140,8 +140,8 @@ impl NetworkBehaviour for Streams {
         };
         if let Some(id) = id {
             self.ordinary.remove(&id);
-            if self.scoped.remove(&id).is_some() {
-                // A scoped address cannot seed or back off ordinary routes.
+            if self.discovery.remove(&id).is_some() {
+                // A discovery address cannot seed or back off ordinary routes.
                 // The stream handler needs successful connections, but its
                 // failure path drains all queued requests for this PeerId.
                 if matches!(event, FromSwarm::ConnectionEstablished(_)) {
@@ -162,7 +162,7 @@ impl NetworkBehaviour for Streams {
         _: Endpoint,
     ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
         if let Some(peer) = peer {
-            if !self.scoped.contains_key(&id) {
+            if !self.discovery.contains_key(&id) {
                 self.ordinary.insert(id, peer);
             }
         }
@@ -190,10 +190,10 @@ impl NetworkBehaviour for Streams {
     ) -> Result<THandler<Self>, ConnectionDenied> {
         // The upgrade may have succeeded before retirement and waited in
         // the pool. Check before the stream handler takes pending requests.
-        if let Some((expected, stop)) = self.scoped.get(&id) {
+        if let Some((expected, stop)) = self.discovery.get(&id) {
             if *expected != peer || stop.is_cancelled() {
                 return Err(ConnectionDenied::new(std::io::Error::other(
-                    "stale scoped dial",
+                    "stale discovery dial",
                 )));
             }
         }
@@ -219,12 +219,10 @@ impl NetworkBehaviour for Streams {
                 // Even an empty list must stay explicit so Identify and Kad
                 // cannot restore withdrawn routes.
                 let peer = opts.get_peer_id().expect("stream requests name a peer");
+                // SmartDial ranks the candidate addresses (QUIC first with
+                // staggered TCP fallback). Keep ordinary dial admission as-is.
                 let opts = DialOpts::peer_id(peer)
                     .condition(self.ordinary_condition(peer))
-                    // Swarm starts every transport timeout before polling the
-                    // first route. Give one alternative time to negotiate even
-                    // if the first stalls. Keep the global dial limit unchanged.
-                    .override_dial_concurrency_factor(NonZeroU8::new(2).unwrap())
                     .addresses(self.candidates(&peer))
                     .build();
                 Poll::Ready(ToSwarm::Dial { opts })

@@ -1,18 +1,17 @@
-//! Production `CandidateSink` admission and stock-QUIC discovery dialing.
+//! Production `CandidateSink` admission and stock libp2p discovery dialing.
 //!
-//! Interface-scoped discovery remains authoritative for candidate eligibility
-//! and generation retirement. Scoped TCP retains interface binding; QUIC v1
-//! uses the stock libp2p transport and OS routing (see #1043/#1338).
+//! Discovery remains interface-scoped for candidate provenance and generation
+//! retirement. The selected peer's transport addresses are handed to one
+//! stock libp2p dial, where SmartDial ranks QUIC first with staggered TCP
+//! fallback and OS routing selects the outbound interface.
 
-use std::{
-    net::{Ipv4Addr, SocketAddrV4},
-    num::NonZeroU32,
-    rc::Rc,
-    sync::Arc,
-};
+use std::{net::SocketAddrV4, rc::Rc, sync::Arc};
 
 use anyhow::{ensure, Result};
-use authority::discovery_capnp::{candidate_sink, Transport};
+use authority::{
+    discovery_capnp::{candidate_sink, Transport},
+    discovery_types::MAX_CANDIDATES,
+};
 use libp2p::{
     multiaddr::Protocol,
     swarm::{dial_opts::DialOpts, ConnectionId, DialError},
@@ -30,13 +29,19 @@ pub use runtime::{
     MAX_INTERFACE_ASSIGNMENTS, MAX_INTERFACE_OWNERS, MAX_PUBLISHED_INTERFACES,
 };
 
-/// One shared pending budget covers scoped TCP and stock QUIC attempts.
-pub(super) const DISCOVERY_DIAL_QUEUE: usize = super::scoped_tcp::MAX_PENDING;
+/// One bounded queue and pending budget cover discovery attempt submissions.
+pub(super) const DISCOVERY_DIAL_QUEUE: usize = streams::MAX_PENDING;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DiscoveryTransport {
     Tcp,
     QuicV1,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DiscoveryTarget {
+    pub(super) target: SocketAddrV4,
+    pub(super) transport: DiscoveryTransport,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -61,10 +66,7 @@ impl DiscoveryDialError {
 pub(super) enum DiscoveryDial {
     Dial {
         peer: PeerId,
-        target: SocketAddrV4,
-        index: NonZeroU32,
-        source: Ipv4Addr,
-        transport: DiscoveryTransport,
+        targets: Vec<DiscoveryTarget>,
         generation: CancellationToken,
         reply: oneshot::Sender<std::result::Result<(), DiscoveryDialError>>,
     },
@@ -84,10 +86,7 @@ impl DiscoveryDialer {
     pub(super) async fn submit(
         &self,
         peer: PeerId,
-        target: SocketAddrV4,
-        index: NonZeroU32,
-        source: Ipv4Addr,
-        transport: DiscoveryTransport,
+        targets: Vec<DiscoveryTarget>,
         generation: CancellationToken,
     ) -> std::result::Result<(), DiscoveryDialError> {
         if generation.is_cancelled() {
@@ -97,10 +96,7 @@ impl DiscoveryDialer {
         let (reply, result) = oneshot::channel();
         let request = DiscoveryDial::Dial {
             peer,
-            target,
-            index,
-            source,
-            transport,
+            targets,
             generation,
             reply,
         };
@@ -137,10 +133,7 @@ pub struct DiscoverySink {
 #[derive(Debug)]
 struct Admission {
     peer: PeerId,
-    target: SocketAddrV4,
-    index: NonZeroU32,
-    source: Ipv4Addr,
-    transport: DiscoveryTransport,
+    targets: Vec<DiscoveryTarget>,
     generation: CancellationToken,
 }
 
@@ -164,33 +157,41 @@ impl DiscoverySink {
         if !self.generation.is_live() {
             return Err(revoked());
         }
-        let transport = proposal.require_transport()?;
         let peer =
             PeerId::from_bytes(proposal.get_peer_id()?).map_err(|_| invalid("invalid peer id"))?;
         if peer == self.local_peer_id {
             return Err(invalid("self candidate"));
         }
-        let destination = proposal.get_destination()?;
-        let ip = destination.require_ipv4()?;
-        let port = destination.get_port();
-        let interface = self.generation.interface();
-        if port == 0 || !interface.on_link(ip) {
-            return Err(invalid("ineligible destination"));
+        let candidates = proposal.get_candidates()?;
+        let count = candidates.len() as usize;
+        if count == 0 || count > MAX_CANDIDATES {
+            return Err(invalid("invalid candidate count"));
         }
-        let transport = match transport {
-            Transport::Tcp => DiscoveryTransport::Tcp,
-            Transport::QuicV1 => DiscoveryTransport::QuicV1,
-        };
+        let interface = self.generation.interface();
+        let mut targets = Vec::with_capacity(count);
+        for candidate in candidates.iter() {
+            let transport = match candidate.require_transport()? {
+                Transport::Tcp => DiscoveryTransport::Tcp,
+                Transport::QuicV1 => DiscoveryTransport::QuicV1,
+            };
+            let destination = candidate.get_destination()?;
+            let ip = destination.require_ipv4()?;
+            let port = destination.get_port();
+            if port == 0 || !interface.on_link(ip) {
+                return Err(invalid("ineligible destination"));
+            }
+            targets.push(DiscoveryTarget {
+                target: SocketAddrV4::new(ip, port),
+                transport,
+            });
+        }
         let generation = self.generation.child_token();
         if !self.generation.is_live() || generation.is_cancelled() {
             return Err(revoked());
         }
         Ok(Admission {
             peer,
-            target: SocketAddrV4::new(ip, port),
-            index: interface.index,
-            source: interface.local,
-            transport,
+            targets,
             generation,
         })
     }
@@ -218,17 +219,37 @@ impl candidate_sink::Server for DiscoverySink {
             self.admission(proposal)?
         };
         self.dialer
-            .submit(
-                admission.peer,
-                admission.target,
-                admission.index,
-                admission.source,
-                admission.transport,
-                admission.generation,
-            )
+            .submit(admission.peer, admission.targets, admission.generation)
             .await
             .map_err(DiscoveryDialError::into_capnp)
     }
+}
+
+fn discovery_addresses(targets: &[DiscoveryTarget]) -> Result<Vec<Multiaddr>> {
+    ensure!(
+        !targets.is_empty() && targets.len() <= MAX_CANDIDATES,
+        "invalid discovery target count"
+    );
+    let mut addresses = Vec::with_capacity(targets.len());
+    for target in targets {
+        let ip = *target.target.ip();
+        let port = target.target.port();
+        ensure!(
+            port != 0 && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast(),
+            "invalid discovery destination"
+        );
+        let address = match target.transport {
+            DiscoveryTransport::Tcp => Multiaddr::from(ip).with(Protocol::Tcp(port)),
+            DiscoveryTransport::QuicV1 => Multiaddr::from(ip)
+                .with(Protocol::Udp(port))
+                .with(Protocol::QuicV1),
+        };
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    ensure!(!addresses.is_empty(), "no eligible destination");
+    Ok(addresses)
 }
 
 impl Net {
@@ -236,33 +257,22 @@ impl Net {
         DiscoveryDialer::new(self.discovery_tx.clone())
     }
 
-    /// Start one stock libp2p QUIC v1 discovery attempt. The stock transport
-    /// owns endpoint selection (including listener/cached endpoint reuse) and
-    /// OS routing selects the outbound interface. Interface/generation
-    /// isolation is not pinned here; see #1043 and #1338.
-    pub(super) fn dial_discovered_quic(
+    /// Start one stock libp2p dial containing every eligible transport
+    /// address for one peer. SmartDial ranks QUIC first and staggers native
+    /// TCP fallback; OS routing selects the outbound interface.
+    pub(super) fn dial_discovered(
         &mut self,
         peer: PeerId,
-        target: SocketAddrV4,
+        targets: &[DiscoveryTarget],
         generation: &CancellationToken,
     ) -> Result<ConnectionId> {
         ensure!(!generation.is_cancelled(), "interface generation retired");
-        ensure!(
-            target.port() != 0
-                && !target.ip().is_unspecified()
-                && !target.ip().is_multicast()
-                && !target.ip().is_broadcast(),
-            "invalid QUIC destination"
-        );
-        let address = Multiaddr::from(*target.ip())
-            .with(Protocol::Udp(target.port()))
-            .with(Protocol::QuicV1);
-        // Default PortUse::Reuse preserves stock endpoint behavior. Do not
-        // force a new port or add a custom QUIC transport adapter in R3.
-        let opts = DialOpts::peer_id(peer).addresses(vec![address]).build();
+        let addresses = discovery_addresses(targets)?;
+        // Stock DialOpts defaults: DisconnectedAndNotDialing and PortUse::Reuse.
+        let opts = DialOpts::peer_id(peer).addresses(addresses).build();
         let id = opts.connection_id();
         let stream = &mut self.swarm.behaviour_mut().stream;
-        stream.begin_scoped(id, peer, generation.clone())?;
+        stream.begin_discovery(id, peer, generation.clone())?;
         self.swarm.dial(opts)?;
         Ok(id)
     }
@@ -272,8 +282,11 @@ fn classify(error: anyhow::Error, generation: &CancellationToken) -> DiscoveryDi
     if generation.is_cancelled() {
         return DiscoveryDialError::Retired;
     }
-    if error.downcast_ref::<streams::ScopedDialLimit>().is_some() {
-        return DiscoveryDialError::Overloaded("scoped dial limit reached".into());
+    if error
+        .downcast_ref::<streams::DiscoveryDialLimit>()
+        .is_some()
+    {
+        return DiscoveryDialError::Overloaded("discovery dial limit reached".into());
     }
     if let Some(error) = error.downcast_ref::<DialError>() {
         return match error {
@@ -303,10 +316,7 @@ fn classify(error: anyhow::Error, generation: &CancellationToken) -> DiscoveryDi
 pub(super) fn handle_dial(net: &mut Net, request: DiscoveryDial) {
     let DiscoveryDial::Dial {
         peer,
-        target,
-        index,
-        source,
-        transport,
+        targets,
         generation,
         reply,
     } = request;
@@ -318,16 +328,9 @@ pub(super) fn handle_dial(net: &mut Net, request: DiscoveryDial) {
     } else if peer == net.local_peer_id() {
         Err(DiscoveryDialError::Invalid("self candidate".into()))
     } else {
-        match transport {
-            DiscoveryTransport::Tcp => net
-                .dial_scoped_tcp(peer, target, index, source, &generation)
-                .map(|_| ())
-                .map_err(|error| classify(error, &generation)),
-            DiscoveryTransport::QuicV1 => net
-                .dial_discovered_quic(peer, target, &generation)
-                .map(|_| ())
-                .map_err(|error| classify(error, &generation)),
-        }
+        net.dial_discovered(peer, &targets, &generation)
+            .map(|_| ())
+            .map_err(|error| classify(error, &generation))
     };
     let _ = reply.send(result);
 }

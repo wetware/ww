@@ -379,11 +379,11 @@ P3_REQUIRED_MARKERS = {
         '--exact "$case_name"',
         '--format pretty --color never',
     ],
-    'Test interface generations, scoped TCP and ordinary dialing': [
+    'Test interface generations, discovery and ordinary dialing': [
         'host::interfaces::tests::loss_and_overflow_discard_continuity_even_for_equal_snapshots',
-        'host::scoped_tcp::tests::scoped_failure_does_not_drain_an_ordinary_stream_to_the_same_peer',
+        'host::discovery::tests::ordinary_stream_survives_pending_discovery_to_same_peer',
         'host::interfaces::',
-        'host::scoped_tcp::',
+        'host::discovery::tests::',
         '--test-threads=2',
     ],
     'Test production and experimental Topic bindings and ordinary Cells': [
@@ -503,7 +503,7 @@ def validate_p3_matrix(text):
         ('Run guest RPC session cancellation', {'fixtures', 'serial'}, f"{P3_EVENT_COND} && {p3_matrix_any('fixtures', 'serial')}", 'p3_guest_rpc'),
         ('Test Runtime wire contract and pipelined execution', {'host', 'serial'}, f"{P3_EVENT_COND} && {p3_matrix_any('host', 'serial')}", 'p3_runtime'),
         ('Test recursive attenuation through real Wasm', {'topic-confinement', 'serial'}, f"({P3_FULL_COND}) && {p3_matrix_any('topic-confinement', 'serial')}", 'p3_recursive'),
-        ('Test interface generations, scoped TCP and ordinary dialing', {'host', 'serial'}, f"{P3_EVENT_COND} && {p3_matrix_any('host', 'serial')}", 'p3_interface'),
+        ('Test interface generations, discovery and ordinary dialing', {'host', 'serial'}, f"{P3_EVENT_COND} && {p3_matrix_any('host', 'serial')}", 'p3_interface'),
         ('Test production and experimental Topic bindings and ordinary Cells', {'topic-confinement', 'serial'}, f"{P3_EVENT_COND} && {p3_matrix_any('topic-confinement', 'serial')}", 'p3_topic'),
         ('setup-kubo', {'host', 'topic-confinement', 'serial'}, f"({P3_FULL_COND}) && {p3_matrix_any('host', 'topic-confinement', 'serial')}", 'p3_kubo_setup'),
         ('Test Runtime against isolated Kubo peers', {'host', 'serial'}, f"({P3_FULL_COND}) && {p3_matrix_any('host', 'serial')}", 'p3_runtime_kubo'),
@@ -591,7 +591,7 @@ def validate_p3_matrix(text):
     require(step_env(by_kind[confinement[1]], 'WW_TEST_REQUIRE_KUBO') == '"1"',
             'guest CID shard must require isolated Kubo')
     runtime_kind = 'Test Runtime wire contract and pipelined execution'
-    interface_kind = 'Test interface generations, scoped TCP and ordinary dialing'
+    interface_kind = 'Test interface generations, discovery and ordinary dialing'
     owner_kind = 'Test owner admission and native CLI grants through stock PID0'
     composer_kind = 'Test Composer whiteout admission and retention'
     kubo_runtime_kind = 'Test Runtime against isolated Kubo peers'

@@ -2,11 +2,13 @@
 //!
 //! Records actual stock libp2p QUIC routing behavior: stock transport and OS
 //! routing select the outbound interface; expected PeerID verification rejects
-//! a route reaching another peer on an overlapping network. Strict
-//! interface-scoped QUIC dialing is deferred to #1338.
+//! a route reaching another peer on an overlapping network. Ordinary OS
+//! routing is accepted for R3; strict outbound interface confinement is
+//! withdrawn as an R3 requirement and may be revisited upon demonstrated
+//! need, preferably upstream.
 use super::*;
 use crate::host::{
-    discovery::{DiscoveryDialer, DiscoverySink},
+    discovery::{DiscoveryDialer, DiscoverySink, DiscoveryTarget, DiscoveryTransport},
     interfaces::{Assignment, Change, Interface, InterfaceManager, Observer, Reconciled},
     SwarmCommand,
 };
@@ -159,8 +161,10 @@ async fn submit_quic(
     {
         let mut proposal = call.get();
         proposal.set_peer_id(peer.to_bytes().as_slice());
-        proposal.set_transport(authority::discovery_capnp::Transport::QuicV1);
-        let mut destination = proposal.init_destination();
+        let mut candidates = proposal.init_candidates(1);
+        let mut candidate = candidates.reborrow().get(0);
+        candidate.set_transport(authority::discovery_capnp::Transport::QuicV1);
+        let mut destination = candidate.init_destination();
         destination.set_ipv4((*target.ip()).into());
         destination.set_port(target.port());
     }
@@ -210,7 +214,14 @@ async fn hub() {
     let mut wrong = host();
     let wrong_generation = CancellationToken::new();
     let wrong_id = wrong
-        .dial_discovered_quic(pa, SERVICE, &wrong_generation)
+        .dial_discovered(
+            pa,
+            &[DiscoveryTarget {
+                target: SERVICE,
+                transport: DiscoveryTransport::QuicV1,
+            }],
+            &wrong_generation,
+        )
         .unwrap();
     match outcome(&mut wrong, wrong_id).await {
         Err(libp2p::swarm::DialError::WrongPeerId { obtained, .. }) => assert_eq!(obtained, pb),

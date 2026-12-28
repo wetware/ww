@@ -21,7 +21,7 @@ DEFERRED_TARGETS = {
     "chess": {"cdylib,rlib:chess", "test:authority_proof"},
     # The dictionary integration test loads the P3 example built by `make examples`.
     "dictionary": {"cdylib,rlib:dictionary", "test:untrusted_dictionary"},
-    # All of these link the Host. Fast P3 also runs the scoped TCP loopback
+    # All of these link the Host. Fast P3 also runs the interface/discovery loopback
     # tests from lib:ww. Full supplies fixtures, Kubo and the FHS. Measurement
     # probes and the Linux veth qualification require explicit invocation.
     "ww": {

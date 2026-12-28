@@ -87,6 +87,12 @@ impl Config {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NominationTarget {
+    pub transport: Transport,
+    pub destination: SocketAddr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Publish {
         generation: u64,
@@ -95,8 +101,7 @@ pub enum Action {
     Nominate {
         generation: u64,
         peer_id: Vec<u8>,
-        transport: Transport,
-        destination: SocketAddr,
+        targets: Vec<NominationTarget>,
     },
     Warn {
         kind: WarningKind,
@@ -334,19 +339,17 @@ impl Engine {
         &mut self,
         state: &InterfaceState,
         peer_id: &[u8],
-        transport: Transport,
-        destination: SocketAddr,
+        targets: Vec<NominationTarget>,
         actions: &mut Vec<Action>,
     ) {
-        if state.sink_revoked {
+        if state.sink_revoked || targets.is_empty() {
             return;
         }
         self.counters.sink_attempted += 1;
         actions.push(Action::Nominate {
             generation: state.generation,
             peer_id: peer_id.to_vec(),
-            transport,
-            destination,
+            targets,
         });
     }
 
@@ -574,19 +577,17 @@ impl Engine {
                     }
                 }
             }
+            let mut targets = Vec::with_capacity(advertisement.transports.len());
             for suffix in &advertisement.transports {
                 let Some((transport, port)) = parse_transport(suffix) else {
                     continue;
                 };
-                let destination = SocketAddr::new(source.ip(), port);
-                self.emit_nominate(
-                    state,
-                    &advertisement.peer_id,
+                targets.push(NominationTarget {
                     transport,
-                    destination,
-                    actions,
-                );
+                    destination: SocketAddr::new(source.ip(), port),
+                });
             }
+            self.emit_nominate(state, &advertisement.peer_id, targets, actions);
         }
         if packet.request && state.started {
             if !eligible(self.config.local_origin, packet.origin, packet.distance) {

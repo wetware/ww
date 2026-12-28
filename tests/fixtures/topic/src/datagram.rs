@@ -40,10 +40,10 @@ async fn nominate_with(
     {
         let mut proposal = request.get();
         proposal.set_peer_id(peer);
-        if let Some(transport) = transport {
-            proposal.set_transport(transport);
-        }
-        let mut destination = proposal.init_destination();
+        let mut candidates = proposal.init_candidates(1);
+        let mut candidate = candidates.reborrow().get(0);
+        candidate.set_transport(transport.unwrap_or(system::discovery_capnp::Transport::Tcp));
+        let mut destination = candidate.init_destination();
         destination.set_ipv4(ip);
         destination.set_port(port);
     }

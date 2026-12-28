@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
-use std::num::{NonZeroU8, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -473,7 +473,6 @@ mod listener_tests;
 pub mod multicast;
 mod peer_store;
 mod relays;
-mod scoped_tcp;
 mod streams;
 
 async fn reconcile_listener_event<B: libp2p::swarm::NetworkBehaviour>(
@@ -728,14 +727,14 @@ impl Net {
             libp2p::identify::Config::new(WETWARE_PROTOCOL_VERSION.to_string(), keypair.public());
         let local_peer_id = peer_id;
 
-        let tcp = scoped_tcp::transport(
-            stream_behaviour.dispatch.clone(),
-            libp2p::noise::Config::new(&keypair)?,
-        );
         let mut swarm = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
+            .with_tcp(
+                libp2p::tcp::Config::default(),
+                libp2p::noise::Config::new,
+                libp2p::yamux::Config::default,
+            )?
             .with_quic()
-            .with_other_transport(|_| tcp)?
             .with_relay_client(libp2p::noise::Config::new, libp2p::yamux::Config::default)?
             .with_behaviour(|_keypair, relay_client| {
                 let conn_limits = libp2p::connection_limits::ConnectionLimits::default()
@@ -756,7 +755,7 @@ impl Net {
             })?
             .with_swarm_config(|c: libp2p::swarm::Config| {
                 c.with_idle_connection_timeout(Duration::from_secs(60))
-                    .with_dial_concurrency_factor(NonZeroU8::new(1).unwrap())
+                    .with_smart_dial()
             })
             .build();
 
@@ -955,7 +954,7 @@ impl Net {
                                 .await;
 
                             // A peer can still connect back while our dial is pending.
-                            // Outbound attempts, including scoped ones, have their own IDs.
+                            // Outbound attempts, including discovery ones, have their own IDs.
                             for (_, request) in pending_connects.extract_if(|id, request| {
                                 *id == connection_id || (endpoint.is_listener() && request.peer == peer_id)
                             }) {
