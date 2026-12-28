@@ -10,7 +10,29 @@ use glia_frontend::{
 
 #[path = "../../byte_prelude.rs"]
 mod sites;
-use sites::{OPERATIONS, ORDINARY_REVISION};
+use sites::ORDINARY_REVISION;
+
+#[allow(dead_code)]
+pub(super) const ORDINARY_SOURCE: &str = "Byte::of_i32\nByte::to_i32\nOption::fold";
+pub(super) const OPERATIONS: Prelude<'static> = sites::OPERATIONS;
+
+#[allow(dead_code)]
+pub(super) fn ordinary_declarations(source: u32) -> [OrdinaryDeclaration; 3] {
+    let mut start = 0;
+    [
+        ("Byte::of_i32", OrdinaryKind::ByteOfI32),
+        ("Byte::to_i32", OrdinaryKind::ByteToI32),
+        ("Option::fold", OrdinaryKind::OptionFold),
+    ]
+    .map(|(name, kind)| {
+        let span = start..start + name.len();
+        start = span.end + 1;
+        OrdinaryDeclaration {
+            kind,
+            origin: Origin { source, span },
+        }
+    })
+}
 
 #[allow(
     clippy::result_large_err,

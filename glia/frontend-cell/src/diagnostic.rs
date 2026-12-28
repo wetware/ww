@@ -93,6 +93,10 @@ pub(super) fn check(error: Failure) -> Vec<u8> {
     }
 }
 
+pub(super) fn source(error: impl std::fmt::Display) -> Vec<u8> {
+    message(format_args!("source {error}"))
+}
+
 pub(super) fn lower(error: command::Failure) -> Vec<u8> {
     use command::Failure::*;
     match error {

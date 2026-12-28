@@ -3,6 +3,7 @@
 use glia_frontend::{command, types::Planning, SOURCE_BYTES};
 use glia_stdio::{read_bounded, write};
 mod diagnostic;
+mod library;
 #[cfg(all(feature = "measure", target_arch = "wasm32"))]
 mod meter;
 mod prelude;
@@ -28,6 +29,12 @@ fn compile(
     let source = std::str::from_utf8(input).map_err(|e| diagnostic::encoding(e, input.len()))?;
     #[cfg(all(feature = "measure", target_arch = "wasm32"))]
     meter::input();
+    if let Some(view) = glia_frontend::source::FhsLibrary::from_env().map_err(diagnostic::source)? {
+        let compiled = library::compile(&view, source, REVISION, work, plan, emit)?;
+        #[cfg(all(feature = "measure", target_arch = "wasm32"))]
+        meter::checked(*work);
+        return Ok(compiled);
+    }
     let analysis =
         prelude::analyze(source, REVISION, work, Planning::Guarded).map_err(diagnostic::check)?;
     #[cfg(all(feature = "measure", target_arch = "wasm32"))]

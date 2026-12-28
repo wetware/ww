@@ -65,6 +65,7 @@ const WAT_PATHS: [&str; 2] = [
     admission::ToolRole::Assembler.path(),
 ];
 const FUEL: u64 = 10_000_000_000;
+pub(super) const STDLIB_ENV: &str = "WW_GLIA_STDLIB";
 
 // Selection is sequential. Avoid multiplying the Composer inspection
 // allowance with overlapping logins, including during replacement.
@@ -93,6 +94,7 @@ struct Tools {
     driver: Tool,
     frontend: Option<Tool>,
     assembler: Tool,
+    library: Option<Cid>,
 }
 
 // Stage under the login's existing aggregate grant, byte and fuel ceilings.
@@ -172,6 +174,10 @@ impl SourcePolicy {
                     )
                     .await?;
                 let generation = selected.generation;
+                let library = self
+                    .installed
+                    .standard_library_directory(&generation)
+                    .await?;
                 let stage = async |bytes| stage_image(&generation, &offer, bytes).await;
                 let [driver, frontend, assembler] = selected.images;
                 let driver = stage(driver).await?;
@@ -184,6 +190,7 @@ impl SourcePolicy {
                     driver,
                     frontend: Some(frontend),
                     assembler,
+                    library,
                 })
             }
             Mode::Wat => {
@@ -212,6 +219,7 @@ impl SourcePolicy {
                     driver,
                     frontend: None,
                     assembler,
+                    library: None,
                 })
             }
         }
