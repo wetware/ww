@@ -153,14 +153,9 @@ once to an immutable target before loading. Directory operands select immediate
 Kubo resolution when needed.
 
 `ww run` never falls back to legacy command authorization after denial or
-failure. The retired settings `WW_EXECUTOR_FD`, `WW_COMMAND_RECIPIENT`,
-`WW_COMMAND_IMAGE`, `WW_COMMAND_HOST` and `WW_COMMAND_IDENTITY`, together with
-`~/.ww/command-recipient`, `~/.ww/command-identity`, `~/.ww/command-host` and
-`~/.ww/welcome-grant.json`, are rejected with actionable diagnostics without
-deleting preserved private state. `ww boot` likewise rejects retired Host
-provisioning variables and legacy welcome grants. Existing installations that
-predate the bundled policy require an explicit policy migration; never copy a
-legacy welcome grant or promote its recipient.
+failure. Existing installations that predate the bundled policy require an
+explicit policy migration; never copy a legacy welcome grant or promote its
+recipient.
 
 **Select the executable.** A bare command name such as `welcome` searches the
 authenticated session's `commandPath` through `WW_PATH` as described above.
@@ -189,10 +184,9 @@ child `Membrane` as an explicit file.
 
 **Capability delegation.** Child Cells receive only explicit parent grants.
 Native capability delegation is independent of CLI admission and never uses
-environment descriptors or legacy command files. Retired `WW_EXECUTOR_FD` is
-rejected with a diagnostic instead of falling back to ordinary user authority.
-Application-specific authenticated vats may still delegate their own scoped
-capabilities explicitly.
+environment descriptors or legacy command files. Application-specific
+authenticated vats may still delegate their own scoped capabilities
+explicitly.
 
 **Terminal output.** When the CLI's stdout is a terminal, `ww run` sets
 `WW_STDOUT_TTY=1` for that Cell invocation. If the caller also sets a nonempty
@@ -212,7 +206,7 @@ disconnect. A missing grant, incompatible Host or failed RPC produces a native
 diagnostic on stderr.
 
 With Kubo and the pinned WASI toolchain installed, run
-`python3 tests/test_cli_run.py` to exercise packaged owner-policy commands, streams, lifecycle and obsolete-configuration rejection.
+`python3 tests/test_cli_run.py` to exercise packaged owner-policy commands, streams and lifecycle.
 
 ## ww boot
 

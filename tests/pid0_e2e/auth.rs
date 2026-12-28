@@ -13,7 +13,6 @@ use rpc::vat_dial::{connect, VatDial};
 mod owner;
 
 // Exercise the native client in a fresh process for every invocation.
-// Invalid command settings must not influence ordinary user admission.
 async fn cli(home: &Path, port: u16, args: &[&str], error: Option<&str>) -> Result<String> {
     let output = tokio::time::timeout(
         EXIT_TIMEOUT,
@@ -22,11 +21,6 @@ async fn cli(home: &Path, port: u16, args: &[&str], error: Option<&str>) -> Resu
             .arg("--port")
             .arg(port.to_string())
             .env("HOME", home.canonicalize()?)
-            .env_remove("WW_COMMAND_HOST")
-            .env_remove("WW_COMMAND_IDENTITY")
-            .env_remove("WW_EXECUTOR_FD")
-            .env_remove("WW_COMMAND_RECIPIENT")
-            .env_remove("WW_COMMAND_IMAGE")
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .kill_on_drop(true)
@@ -62,11 +56,6 @@ async fn run_cli_env(
         .arg(port.to_string())
         .args(args)
         .env("HOME", home.canonicalize()?)
-        .env_remove("WW_COMMAND_HOST")
-        .env_remove("WW_COMMAND_IDENTITY")
-        .env_remove("WW_EXECUTOR_FD")
-        .env_remove("WW_COMMAND_RECIPIENT")
-        .env_remove("WW_COMMAND_IMAGE")
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .kill_on_drop(true);

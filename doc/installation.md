@@ -497,9 +497,9 @@ in place.
    and trusted Host settings in the private backup. Review their migration
    explicitly. Do not copy legacy `command-identity`, `command-host`,
    `command-recipient` or `welcome-grant.json` into a new R3 installation;
-   retired settings are rejected with actionable diagnostics. Do not promote
-   a legacy welcome grant's recipient to owner. If the intended owner or policy
-   is unclear, stop before activation.
+   those files are retired and carry no authority. Do not promote a legacy
+   welcome grant's recipient to owner. If the intended owner or policy is
+   unclear, stop before activation.
 
 5. Run the public installer. Verify the release CID, version, readiness and
    intended Peer ID. Review private configuration and keys individually.

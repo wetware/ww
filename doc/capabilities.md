@@ -786,7 +786,7 @@ Existing installations require explicit migration. Before activating this
 policy, review any selected `/boot/auth.wasm` for how it handles execution
 offers. Preserve operator policies and existing keys. Legacy command grants
 and obsolete command-specific settings were retired; they do not enroll users
-or authorize migration and are rejected with actionable diagnostics.
+or authorize migration.
 
 #### Stock delegation
 

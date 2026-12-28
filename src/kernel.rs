@@ -864,13 +864,6 @@ fn kernel_stdin(policy: Stdio) -> Box<dyn tokio::io::AsyncRead + Send + Sync + U
 }
 
 fn prepare_guest_env(root: &str, artifact_cid: &Cid) -> Result<Vec<String>> {
-    for name in ["WW_COMMAND_RECIPIENT", "WW_COMMAND_IMAGE"] {
-        if std::env::var_os(name).is_some() {
-            anyhow::bail!(
-                "{name} is obsolete and was removed; unset it. Host command admission uses /boot/auth.wasm and the authenticated user Terminal."
-            );
-        }
-    }
     let mut env = vec!["PATH=/bin".to_string(), format!("WW_ROOT={root}")];
     if is_interactive() {
         env.push("WW_TTY=1".to_string());
