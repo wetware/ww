@@ -131,7 +131,7 @@ mod wire_type_id_tests {
             let mut params = omitted.init_root::<candidate_sink::submit_params::Builder>();
             params.set_peer_id(b"peer");
             let mut candidates = params.init_candidates(1);
-            let mut candidate = candidates.reborrow().get(0);
+            let candidate = candidates.reborrow().get(0);
             let mut destination = candidate.init_destination();
             destination.set_ipv4(u32::from_be_bytes([192, 0, 2, 22]));
             destination.set_port(2025);
