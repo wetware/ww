@@ -806,7 +806,7 @@ async fn whiteout_masking_discovery_component_restores_on_withdrawal() {
     let base = kubo.add(&baseline).await;
 
     // Selected alone, the effective root preserves the base identity and
-    // contains the opt-in discovery component.
+    // contains the bundled discovery component.
     let plain =
         report(&run(command(&home, &kubo.url, None).args(["--root-cid", &base.to_string()])).await);
     assert_eq!(plain["effective_root"], base.to_string());

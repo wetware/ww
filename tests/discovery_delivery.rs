@@ -40,7 +40,8 @@ use tokio::time::timeout;
 use ww::{
     host::{
         discovery::{
-            discovery_component_present, DiscoverySink, HostDiscovery, HostDiscoveryConfig,
+            discovery_component_present, DiscoverySink, HostDiscovery, HostDiscoveryActivation,
+            HostDiscoveryConfig,
         },
         interfaces::{Assignment, Change, Generation, Interface, Reconciled},
         Net,
@@ -643,6 +644,19 @@ async fn component_presence_tracks_discovery_entry_for_opt_out_ordering() -> Res
         ownership.test_scope().clone(),
     ));
     assert!(discovery_component_present(&tree).await?);
+    let selected = HostDiscoveryActivation::resolve(&tree, Some("239.1.2.3:1234")).await?;
+    assert!(matches!(
+        selected,
+        HostDiscoveryActivation::Multicast(config)
+            if config.endpoint == "239.1.2.3:1234".parse().unwrap()
+    ));
+    assert_eq!(selected.discovery_env().as_deref(), Some("239.1.2.3:1234"));
+    let disabled = HostDiscoveryActivation::resolve(&tree, Some("off")).await?;
+    assert!(matches!(disabled, HostDiscoveryActivation::Disabled));
+    assert_eq!(disabled.discovery_env().as_deref(), Some("off"));
+    assert!(HostDiscoveryActivation::resolve(&tree, Some("invalid"))
+        .await
+        .is_err());
     drop(tree);
     drop(present);
 
@@ -655,6 +669,8 @@ async fn component_presence_tracks_discovery_entry_for_opt_out_ordering() -> Res
         ownership.test_scope().clone(),
     ));
     assert!(!discovery_component_present(&tree).await?);
+    let absent_activation = HostDiscoveryActivation::resolve(&tree, Some("invalid")).await?;
+    assert!(matches!(absent_activation, HostDiscoveryActivation::Absent));
     drop(tree);
     drop(absent);
 

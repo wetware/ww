@@ -255,6 +255,23 @@ before mounting a policy. Stock PID0 shares the public `peerId` and keeps node
 signing private. An absent policy leaves the user Terminal disabled.
 A failed policy blocks startup or retires the running generation.
 
+Stock discovery is enabled by default when the effective FHS provides
+`/boot/discovery.wasm` and the Host supplies its discovery capabilities.
+`--discover <ADDR>` overrides `WW_DISCOVER`; the default endpoint is
+`228.8.8.8:8822`. An effective FHS that omits the component, discovery whiteout
+masking, or an explicit `--discover off` / `WW_DISCOVER=off` disables Host
+multicast and observer work and PID0 Cell launch. The effective endpoint is
+passed to the discovery Cell as `WW_DISCOVER`. Multicast traffic stays on the
+selected interface generation with outgoing UDP TTL 1; discovery-initiated
+connections use stock libp2p SmartDial with QUIC preference and native TCP
+fallback, and the OS selects the outbound unicast route. Advertisements
+disclose the stable Host PeerID and eligible listener transport suffixes, not
+application, tenant, account or grant data. The default endpoint uses a
+reserved RFC 5771 section 13 multicast address per Go Circuit precedent; TTL 1
+limits forwarding but does not prevent local conflicts. Choose a site-selected
+multicast endpoint to avoid local conflicts. See
+[discovery transport](discovery-transport.md).
+
 Targets must be absolute and canonical: no trailing slash, repeated slash, `.`,
 `..`, or control characters. Root mounts require directories. Files require an
 explicit target. Source paths reject symlink traversal. A colon separates the
@@ -275,6 +292,7 @@ See [local snapshots](local-snapshots.md) for exclusions, limits, and failure be
 | `--http-listen <ADDR>` | none | Enable WAGI HTTP server (e.g. `127.0.0.1:2080`) |
 | `--http-dial <GRANT>` | none | Grant outbound HTTP to a DNS name, IP address, CIDR, `*.example.com`, or `*`. Repeat for additional grants. Each grant accepts an optional port. |
 | `--with-http-admin <ADDR>` | `127.0.0.1:2026` | Local HTTP admin endpoint (`/healthz`, `/readyz`, `/version`, `/metrics`, `/host/id`, `/host/addrs`); set `off` to disable (case-insensitive). Also reads `WW_HTTP_ADMIN`. A non-loopback address exposes unauthenticated host diagnostics. |
+| `--discover <ADDR>` | `228.8.8.8:8822` | IPv4 multicast discovery endpoint, or `off` to disable stock discovery. Overrides `WW_DISCOVER`; an explicit value accepts only a multicast IP address and a nonzero port. Also reads `WW_DISCOVER` when the component is present. |
 | `--fhs-root <PATH>` | `~/.ww/fhs` | Installed root directory, captured once when selected. Requires an absolute path or `~/path`. Also reads `WW_FHS_ROOT`. |
 | `--root-cid <CID>` | none | Select a complete immutable UnixFS image. |
 | `--wasm-debug` | off | Enable WASM debug info for guest processes |
@@ -395,6 +413,7 @@ RPC listener and does not serve this path. Wetware does not fall back to Kubo's
 | `IPFS_API` | user | Default IPFS HTTP API endpoint |
 | `IPFS_ROUTING_API` | user | Kubo Gateway listener for HTTP Routing V1. Default: `http://localhost:8080`. |
 | `WW_HTTP_ADMIN` | user | Admin listener address, or `off` to disable it |
+| `WW_DISCOVER` | user | IPv4 multicast discovery endpoint, or `off` to disable stock discovery. `--discover` overrides this value. The effective endpoint is forwarded to the discovery Cell. |
 | `WW_COMPILE_WORKERS` | operator | Positive compiler worker count. Missing or invalid values use half the available CPUs, clamped to 1–4 workers. |
 | `WW_CWASM_DIR` | operator | Optional directory for Wasmtime's native compilation cache. Wasmtime owns artifact compatibility; an unavailable directory falls back to uncached compilation. |
 | `WW_CWASM_CACHE_MAX_BYTES` | operator | Wasmtime cache cleanup threshold in bytes (default: `335544320`). This is a soft limit, so leave filesystem headroom. |

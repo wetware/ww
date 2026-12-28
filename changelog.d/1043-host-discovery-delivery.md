@@ -4,5 +4,6 @@
   per-generation interface observation, multicast Topics and production
   `DiscoverySink` wiring with narrow discovery grants, shared endpoint and
   opt-out semantics, CidTree-compatible PID0 component detection, and
-  end-to-end production PID0/Survey Cell qualification; stock discovery remains
-  inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+  end-to-end production PID0/Survey Cell qualification; stock activation is
+  delivered in the subsequent stock discovery activation change
+  ([#1043](https://github.com/wetware/ww/issues/1043)).

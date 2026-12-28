@@ -212,6 +212,7 @@ pub struct Bootstrap {
     route_registry: Option<crate::dispatcher::server::RouteRegistry>,
     http_dial: rpc::http_client::HttpDialGrants,
     discovery_dialer: Option<crate::host::discovery::DiscoveryDialer>,
+    discovery: Option<String>,
 }
 
 impl Bootstrap {
@@ -230,6 +231,7 @@ impl Bootstrap {
             route_registry: None,
             http_dial: http_dial.into(),
             discovery_dialer: None,
+            discovery: None,
         }
     }
 
@@ -240,6 +242,17 @@ impl Bootstrap {
     ) -> Self {
         self.discovery_dialer = Some(dialer);
         self
+    }
+
+    /// Supply the explicit CLI discovery selection, which overrides
+    /// `WW_DISCOVER` only when an effective discovery component exists.
+    pub fn with_discovery(mut self, discovery: impl Into<String>) -> Self {
+        self.discovery = Some(discovery.into());
+        self
+    }
+
+    pub fn discovery(&self) -> Option<&str> {
+        self.discovery.as_deref()
     }
 
     pub fn with_route_registry(
@@ -558,7 +571,11 @@ impl Generation {
         // invocation retains the first-initialization guard until this run ends.
         let _telemetry_guard = crate::config::init_tracing();
         let discovery_activation = if bootstrap.discovery_dialer.is_some() {
-            crate::host::discovery::HostDiscoveryActivation::resolve(&root.tree).await?
+            crate::host::discovery::HostDiscoveryActivation::resolve(
+                &root.tree,
+                bootstrap.discovery(),
+            )
+            .await?
         } else {
             crate::host::discovery::HostDiscoveryActivation::Absent
         };

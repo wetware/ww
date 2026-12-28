@@ -24,7 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   actual Host swarm events. Listener-only changes refresh metadata without
   replacing generations; only authenticated protocol-compatible Wetware
   connections set connectivity. Reconcile with production `DiscoverySink`
-  and stock SmartDial discovery dialing; stock discovery remains inactive
+  and stock SmartDial discovery dialing
   ([#1043](https://github.com/wetware/ww/issues/1043)).
 
 - Accept newly added `changelog.d/` fragments as an alternative to direct
@@ -40,8 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   suppression and stale-generation rejection). The custom interface-scoped
   TCP transport was removed; ordinary OS routing is accepted for R3 and
   strict outbound interface confinement is withdrawn as an R3 requirement
-  (revisited only upon demonstrated need, preferably upstream). Stock
-  discovery remains inactive
+  (revisited only upon demonstrated need, preferably upstream)
   ([#1043](https://github.com/wetware/ww/issues/1043)).
 
 - Promote the qualified Survey v1 fixture into the production discovery Cell
@@ -51,12 +50,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   randomness and monotonic clock timing. It preserves the ratified 0–20 ms
   startup jitter, active/passive scheduling, suppression, bounded retries,
   overload rejection, binary listen suffixes and lifecycle invariants. PID0
-  composes one operator-selected `/boot/discovery.wasm` when present,
+  composes one selected `/boot/discovery.wasm` when present,
   forwards `discovery.interfaces`, `discovery.connectivity` and `WW_DISCOVER`
-  through a narrow bootstrap membrane, and supervises the child. Production
-  code remains inactive: stock FHS installations do not include the
-  component, while Host event producers, CandidateSink Host/PID0 wiring,
-  CLI/default activation and physical acceptance remain separate slices
+  through a narrow bootstrap membrane, and supervises the child. Physical
+  acceptance remains separate
   ([#1043](https://github.com/wetware/ww/issues/1043)).
 
 - Add `scripts/render_changelog.py`, a deterministic renderer for `changelog.d/`
@@ -72,28 +69,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   multi-interface snapshots, active/passive connectivity, overload counters and
   warnings, cancellation, epoch retirement, and partition recovery. Its
   provisional startup jitter default is the ratified 0–20 ms; the 0–14 ms and
-  5–20 ms variants remain comparison evidence. Stock discovery remains inactive
+  5–20 ms variants remain comparison evidence
   ([#1043](https://github.com/wetware/ww/issues/1043)).
 - Add opt-in Linux and macOS interface observation for discovery generations,
   with Host interface-generation management for injected observations.
   Discontinuities retire affected owners even when addresses and indices repeat;
-  healthy owners have no time limit. Stock discovery remains inactive
+  healthy owners have no time limit
   ([#1043](https://github.com/wetware/ww/issues/1043)).
 - Add `Interfaces.watch` and a bounded Host capability server for discovery
   snapshots, and connect Linux and macOS interface observation to opt-in
   multicast grants. Retiring a generation revokes its grants independently of
-  snapshot reads; the Host withdraws retired grants before joining workers.
-  Stock discovery remains inactive
+  snapshot reads; the Host withdraws retired grants before joining workers
   ([#1043](https://github.com/wetware/ww/issues/1043)).
 - Add explicit Host ownership of interface-bound IPv4 multicast Topics on Linux
   and macOS, with separate receive and transmit sockets per generation.
-  Ordinary dials to the same peer can use independent routes; stock discovery
-  remains inactive
+  Ordinary dials to the same peer can use independent routes
   ([#1043](https://github.com/wetware/ww/issues/1043)).
 - Add a bounded in-memory `Topic(Datagram)` adapter with independent ingress and
   egress limits; only the Host supplies receive metadata. Share native and guest
   bindings for IPv4 `SocketAddress`, `Datagram` and `CandidateSink`, with the P3
-  fixture using the shared schema. Stock discovery remains inactive
+  fixture using the shared schema
   ([#1043](https://github.com/wetware/ww/issues/1043)).
 - Add shared native and guest `Topic(T)` bindings and a bounded in-memory
   `Topic(Payload)` server in `rpc`, plus `Subscription.wait()` to observe
@@ -247,7 +242,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   suffixes, TCP/QUIC v1 candidate transports, and a watchable Host-wide
   connectivity Boolean. CandidateSink uses a fresh interface ID instead of
   reusing the pre-transport interface; listener-only updates preserve
-  generations and grants. Stock discovery remains inactive
+  generations and grants
   ([#1043](https://github.com/wetware/ww/issues/1043)).
 - **Breaking:** `Runtime.load` now accepts `Executable` and returns a
   pipelineable `Executor` and typed `LoadOutcome`. General Runtime grants cover

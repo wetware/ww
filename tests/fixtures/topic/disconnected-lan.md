@@ -234,14 +234,18 @@ after restoration (and after dual's retirement calls).
   disconnected-LAN requirements of #1050 (physical LAN, hardware, real
   network stacks, cold FHS/CLI conditions). It provides container-level
   milestone, traffic and resource evidence only.
-- **No stock activation.** The fixture launches the compiled production
-  discovery Cell directly through the P3 fixture executor and supplies the
-  production `Interfaces`/`Connectivity` servers. Optional staging and PID0
-  `WW_DISCOVER` default/`off` resolution are implemented outside this fixture
-  but not exercised here; stock FHS inclusion of `/boot/discovery.wasm`,
-  `--discover` CLI resolution, root/PID0 capability delivery and default
-  activation remain separate work (production root/PID0 delivery has its own
-  `tests/discovery_delivery.rs` qualification).
+- **No stock activation in this fixture.** The fixture launches the compiled
+  production discovery Cell directly through the P3 fixture executor and
+  supplies the production `Interfaces`/`Connectivity` servers. Stock FHS
+  inclusion, `--discover`/`WW_DISCOVER`/default resolution, Host/PID0 delivery
+  and explicit opt-out are qualified separately through the production
+  activation and `tests/discovery_delivery.rs` tests; this fixture remains
+  transport/scenario container evidence. Separate stock activation
+  packet-counter evidence (real Linux Host, staged stock FHS, tc UDP/8822
+  egress/ingress counters for default activation, CLI/environment opt-out,
+  whiteout masking and withdrawal) is recorded in
+  [discovery-activation-evidence.txt](discovery-activation-evidence.txt) from
+  [`tests/discovery_activation_linux.py`](../../discovery_activation_linux.py).
 - **Fixture seams in new scenarios.** `closed` injects an advertised suffix
   into `NetworkState` without binding a listener to exercise immediate
   failure. `identity` and `lifecycle` use direct production `DiscoverySink`

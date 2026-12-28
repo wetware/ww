@@ -52,10 +52,11 @@ during `ww boot` after PID0 initialization. The installer finishes by running
 
 The shell hands the authenticated package to `ww install`. Installation writes
 `~/.ww/bin/ww`, `~/.ww/bin/glia`, `~/.ww/fhs/boot/kernel.wasm`,
-`~/.ww/fhs/boot/auth.wasm`, `~/.ww/fhs/bin/status.wasm`, any signed welcome
-file, and a private ownership receipt. It creates `~/.ww/identity` only for a
-fresh installation. Existing valid identity remains unchanged; malformed
-identity or missing identity in a recorded installation causes refusal.
+`~/.ww/fhs/boot/auth.wasm`, `~/.ww/fhs/boot/discovery.wasm`,
+`~/.ww/fhs/bin/status.wasm`, any signed welcome file, and a private ownership
+receipt. It creates `~/.ww/identity` only for a fresh installation. Existing
+valid identity remains unchanged; malformed identity or missing identity in a
+recorded installation causes refusal.
 
 `~/.ww/bin/glia` is an installer-generated regular executable forwarder to the
 absolute installed `~/.ww/bin/ww glia ...` path. It performs no PATH lookup or
@@ -105,13 +106,17 @@ identity or a missing identity in a recorded installation causes refusal rather
 than replacement.
 
 The signed FHS installs the bundled owner authorization policy at
-`~/.ww/fhs/boot/auth.wasm`. On a fresh personal installation, `ww boot` activates
-that policy and the local user Terminal admits `~/.ww/identity` without manual
-enrollment, authorization grants, environment configuration or Host pin
-settings. `ww auth` and `ww run` authenticate to the local Host on loopback TCP
-port 2025 by default. Existing identities, private keys, operator policies and
-application data are preserved. A custom or incompatible installed policy is
-never silently replaced.
+`~/.ww/fhs/boot/auth.wasm` and the discovery Cell at
+`~/.ww/fhs/boot/discovery.wasm`. On a fresh personal installation, `ww boot`
+activates that policy and the local user Terminal admits `~/.ww/identity`
+without manual enrollment, authorization grants, environment configuration or
+Host pin settings. Discovery is enabled by default when the effective FHS
+includes its component and the Host supplies discovery capabilities; an
+effective whiteout or `--discover off` / `WW_DISCOVER=off` disables it without
+changing the installed image. `ww auth` and `ww run` authenticate to the local
+Host on loopback TCP port 2025 by default. Existing identities, private keys,
+operator policies and application data are preserved. A custom or incompatible
+installed policy is never silently replaced.
 
 New packages also install `~/.ww/fhs/bin/welcome.wasm` when the signed descriptor
 declares it. The published v0.2.0 baseline omits the bundled policy and welcome
@@ -448,13 +453,13 @@ signed release, including the release you started from.
 
 ## Build and container contract
 
-`make fhs-discovery` stages the same stock inputs plus `boot/discovery.wasm` from
-`std/discovery/fhs-sources.json` under `target/fhs-discovery/` with a separate
-inventory; stock activation remains separate.
-
-`make fhs` builds the components listed in `fhs-sources.json` and stages `target/fhs` through one
-validator. The producer remaps checkout, Cargo cache and pinned Rust sysroot
-paths so release WASM does not embed builder-specific absolute paths.
+`make fhs` builds the components listed in `fhs-sources.json`, including
+`boot/discovery.wasm` from `std/discovery/bin/discovery.wasm`, and stages
+`target/fhs` through one validator. `make fhs-discovery` stages the same inputs
+from the equivalent `std/discovery/fhs-sources.json` manifest under
+`target/fhs-discovery/` with a separate inventory. The producer remaps
+checkout, Cargo cache and pinned Rust sysroot paths so release WASM does not
+embed builder-specific absolute paths.
 `make package-check` verifies exact producer bytes and rejects invalid payloads.
 A Host-only build (`cargo build --release --locked --bin ww`) requires no
 staged kernel or status component. Release artifacts include the same

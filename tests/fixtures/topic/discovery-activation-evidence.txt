@@ -1,0 +1,41 @@
+Stock discovery activation container packet-counter evidence
+===========================================================
+
+Scope: container/veth qualification only; not physical disconnected-LAN
+acceptance (#1050), NAT, or performance qualification.
+
+Environment:
+- Docker image: ww-linux-builder:local (Linux aarch64, Python 3, ip/tc/ss;
+  image sha256:206e3a8da2c9ee67557ff89e346478ff5a620135c08dcd70cc9371f06040a726)
+- Linux ww executable built from the reviewed activation source in that image
+  (sha256:669b8ac3700a8b8a412711debeb7daed8b930a1ff0af58c8e48dc578441f958a)
+- Staged stock FHS: target/fhs (base root
+  bafybeibrkjk57g2tbyo5x5o7vu3riss2gbcchnybo625aue6nse7mhcmfy)
+- Whiteout descriptor for /boot/discovery.wasm:
+  bafyreic4jidelk2izpidnk7vovzf2p6xqzfcx7o4poqyx27suxa4s6mjey
+- Disposable veth pair eth0 (10.42.0.1/24) <-> peer0 inside a --network=none
+  container; tc flower filters count IPv4 UDP dst_port 8822 on eth0 egress and
+  peer0 ingress.
+- Each scenario boots the real Host from an immutable block fixture, records
+  the tc counters at /readyz, and reports the post-ready delta over the
+  following 5.0 seconds. Packet silence below is an observed zero delta, not
+  inferred from socket state (socket lines are recorded only as corroboration).
+
+Command:
+  python3 tests/discovery_activation_linux.py <linux-ww> target/fhs
+
+Observed output:
+  FIXTURE root=bafybeibrkjk57g2tbyo5x5o7vu3riss2gbcchnybo625aue6nse7mhcmfy whiteout=bafyreic4jidelk2izpidnk7vovzf2p6xqzfcx7o4poqyx27suxa4s6mjey blocks=27 observation_seconds=5.0
+  SCENARIO scenario=default ready_ms=2991.8 observation_seconds=5.0 multicast_tx_bytes=330 multicast_tx_pkts=6 peer_multicast_rx_bytes=246 peer_multicast_rx_pkts=6 effective_root=bafybeibrkjk57g2tbyo5x5o7vu3riss2gbcchnybo625aue6nse7mhcmfy
+  SCENARIO scenario=cli_off ready_ms=2114.4 observation_seconds=5.0 multicast_tx_bytes=0 multicast_tx_pkts=0 peer_multicast_rx_bytes=0 peer_multicast_rx_pkts=0 effective_root=bafybeibrkjk57g2tbyo5x5o7vu3riss2gbcchnybo625aue6nse7mhcmfy
+  SCENARIO scenario=env_off ready_ms=2215.2 observation_seconds=5.0 multicast_tx_bytes=0 multicast_tx_pkts=0 peer_multicast_rx_bytes=0 peer_multicast_rx_pkts=0 effective_root=bafybeibrkjk57g2tbyo5x5o7vu3riss2gbcchnybo625aue6nse7mhcmfy
+  SCENARIO scenario=whiteout_masked ready_ms=2105.6 observation_seconds=5.0 multicast_tx_bytes=0 multicast_tx_pkts=0 peer_multicast_rx_bytes=0 peer_multicast_rx_pkts=0 effective_root=bafybeia5vksrgoe7gtwi4uiqz7dl4tixsxsusu466p22ufzxj75iv7ix5u
+  SCENARIO scenario=whiteout_withdrawn ready_ms=2873.9 observation_seconds=5.0 multicast_tx_bytes=330 multicast_tx_pkts=6 peer_multicast_rx_bytes=246 peer_multicast_rx_pkts=6 effective_root=bafybeibrkjk57g2tbyo5x5o7vu3riss2gbcchnybo625aue6nse7mhcmfy
+  PASS: observed multicast packet counters for default activation, explicit CLI/environment opt-out, whiteout masking and withdrawal
+
+Corroborating UDP socket observations (from the same run):
+- default: UNCONN 0 0 228.8.8.8%eth0:8822 0.0.0.0:*
+- cli_off: none
+- env_off: none
+- whiteout_masked: none
+- whiteout_withdrawn: UNCONN 0 0 228.8.8.8%eth0:8822 0.0.0.0:*
