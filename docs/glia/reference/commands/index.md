@@ -139,6 +139,6 @@ Cancelling a build before the destination is committed preserves the previous ar
 
 ## Availability
 
-R3 uses an authenticated toolchain and a matching library inventory. Command launch is mediated by the selected Host’s policy. A component carries its compiled library code. The receiving Host still needs a compatible runtime and the caller needs an execution grant.
+R3 uses an authenticated toolchain and reads its standard library from the same effective FHS. Command launch is mediated by the selected Host’s policy. A component carries its compiled library code. The receiving Host still needs a compatible runtime and the caller needs an execution grant.
 
 The browser notebook supplies finite input, captures output and evaluates a subset. It never invokes the installed compiler or consults the Host’s policy. `ww install` creates the regular executable `~/.ww/bin/glia` forwarder; direct `ww glia ...` invocations remain supported.

@@ -2,11 +2,8 @@
 
 If a name works in one session and fails in another, compare the inputs to the two checks.
 
-1. Record the command path or shell session, selected profile and toolchain generation for each check.
-2. Compare the library inventory identities. The same compiler executable can accompany different source inventories.
-3. In the installed generation’s read-only source view, locate the module listed by the inventory and inspect the matching `.glia` declaration. Check whether the member is public and whether your profile supplies it in the prelude.
-4. Repeat the check in a fresh session with the same profile and generation as the command. Keep the original session open until you have compared the results.
+1. Record the effective FHS root and the CID of its `lib/glia/stdlib` directory for each check.
+2. Inspect `lib/glia/stdlib/<Module>.glia` in that directory. Check the declaration, its visibility and the exported member.
+3. Repeat the check in a fresh session with the same effective FHS. The compiler and shell use the same library when they use the same effective FHS.
 
-A file with the same name in your project does not replace an authenticated standard module. If the inventory is incomplete, repair the installation as a unit. See [module resolution](/docs/reference/api/#which-source-does-an-import-use).
-
-The exact source-view command and inventory display depend on the packaging interface. This procedure names the information to compare.
+An ordinary overlay at `lib/glia/stdlib` is intended to change the selected library. Remove the overlay and restart with the unmodified effective FHS to recover the original library. A compiled component carries the library code it uses and does not need the source library at runtime. Importing a module confers no authority. See [module resolution](/docs/reference/api/#which-source-does-an-import-use).

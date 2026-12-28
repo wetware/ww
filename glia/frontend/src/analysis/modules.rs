@@ -1,18 +1,14 @@
-//! Per-module checking over shared retained source evidence and explicit
+//! Per-module checking over shared compiler source storage and explicit
 //! validated interface linking. No global cross-module inference graph exists:
 //! each module analysis owns its graph and imports only copied interface schemes.
 use super::{
-    check, validate_registered_observation, validate_registered_selection, Analysis, AnalysisMeta,
-    BindingKind, Failure, Problem, RegisteredSelection, Retention,
+    analyze_sources_with_modules, check, validate_source_observation, validate_source_selection,
+    Analysis, AnalysisMeta, BindingKind, Failure, Problem, Retention, SourceAnalysis,
+    SourceSelection,
 };
-use crate::source::{
-    copy_evidence_origin, non_module, snapshot_record_at, span_in_bounds, EvidenceOrigin,
-    Module as LibraryModule, ModuleIdentity, NonModuleKind, RegisteredSource, SnapshotIdentity,
-    SourceRegistry,
-};
+use crate::source::{span_in_bounds, ModuleGraph, ModuleIdentity, SourceTable};
 use crate::types::{self, BindingId, Error, Graph, Initializer, Judgment, Origin, Planning};
 use crate::{Definition, Expr, Expression, Span};
-use glia_library::ResolvedGraph;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Visibility {
@@ -29,7 +25,6 @@ pub enum ExportKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModuleFile {
     pub slot: u32,
-    pub evidence: EvidenceOrigin,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +37,6 @@ pub struct ModuleExport {
     pub visibility: Visibility,
     pub initializer: Initializer,
     pub judgment: Judgment,
-    pub evidence: EvidenceOrigin,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,19 +46,12 @@ pub struct ModuleInitializer {
     pub origin: Origin,
     pub declaration: Span,
     pub judgment: Judgment,
-    pub evidence: EvidenceOrigin,
-}
-
-pub(crate) struct AnalysisModule {
-    pub(crate) identity: ModuleIdentity,
-    pub(crate) files: Vec<ModuleFile>,
 }
 
 /// Ordered, bounded indexed export observation for one checked module.
 pub struct ModuleExports<'a> {
     module: ModuleIdentity,
     source: &'a Graph,
-    registry: &'a SourceRegistry,
     files: Vec<ModuleFile>,
     exports: Vec<ModuleExport>,
     initializers: Vec<ModuleInitializer>,
@@ -106,7 +93,7 @@ pub struct ModuleInterface<'a> {
     source: &'a Graph,
     files: Vec<ModuleFile>,
     exports: Vec<ModuleExport>,
-    impure: Option<(Origin, EvidenceOrigin)>,
+    impure: Option<Origin>,
 }
 
 impl<'a> ModuleInterface<'a> {
@@ -132,7 +119,7 @@ impl<'a> ModuleInterface<'a> {
 
     /// First top-level initializer whose evaluation row is not proved empty.
     pub fn purity_violation(&self) -> Option<&Origin> {
-        self.impure.as_ref().map(|(origin, _)| origin)
+        self.impure.as_ref()
     }
 }
 
@@ -169,10 +156,6 @@ fn copy_string(value: &str) -> Result<String, Failure> {
         .map_err(|_| Failure::Resource(Error::Allocation))?;
     out.push_str(value);
     Ok(out)
-}
-
-fn copy_evidence(origin: &EvidenceOrigin) -> Result<EvidenceOrigin, Failure> {
-    copy_evidence_origin(origin).map_err(Failure::Resource)
 }
 
 fn validate_unique_exports(exports: &[ModuleExport], work: &mut u32) -> Result<(), Failure> {
@@ -241,27 +224,15 @@ fn binding_initializer(kind: BindingKind) -> Initializer {
 
 impl<'s> Analysis<'s> {
     /// Build a bounded, validated, source-ordered export observation for one
-    /// module analysis over its shared SourceTable.
+    /// module analysis.
     pub fn module_exports(&self, work: &mut u32) -> Result<ModuleExports<'_>, Failure> {
         let meta = self.meta.as_ref().ok_or(Failure::InvalidHandle)?;
         let module = meta.module.as_ref().ok_or(Failure::InvalidHandle)?;
-        let registry = meta.registry.ok_or(Failure::InvalidHandle)?;
-        let file = module.files.first().ok_or(Failure::InvalidHandle)?;
-        if module.files.len() != 1 {
+        if meta.sources.is_none() || self.origin_source() != module.slot() {
             return Err(Failure::InvalidHandle);
         }
-        let record = snapshot_record_at(registry, file.slot, &file.evidence).ok_or(
-            Failure::InconsistentAnalysis(Origin {
-                source: file.slot,
-                span: 0..0,
-            }),
-        )?;
-        let source = std::str::from_utf8(record.source()).map_err(|_| {
-            Failure::InconsistentAnalysis(Origin {
-                source: file.slot,
-                span: 0..0,
-            })
-        })?;
+        let source = self.source();
+        let slot = module.slot();
         let defs = self.file.definitions();
         let count = defs.len();
         let mut name_bytes = 0usize;
@@ -275,7 +246,7 @@ impl<'s> Analysis<'s> {
             count
                 .saturating_mul(4)
                 .saturating_add(name_bytes.saturating_mul(2))
-                .saturating_add(module.files.len()),
+                .saturating_add(1),
         )?;
         let mut exports = reserve(count)?;
         let mut initializers = reserve(count)?;
@@ -285,11 +256,11 @@ impl<'s> Analysis<'s> {
             let binding = bindings
                 .next()
                 .ok_or(Failure::InconsistentAnalysis(Origin {
-                    source: file.slot,
+                    source: slot,
                     span: def.binder.span.clone(),
                 }))?;
             let expected_origin = Origin {
-                source: file.slot,
+                source: slot,
                 span: def.binder.span.clone(),
             };
             let inconsistent = || Failure::InconsistentAnalysis(expected_origin.clone());
@@ -334,7 +305,6 @@ impl<'s> Analysis<'s> {
                 origin: expected_origin.clone(),
                 declaration: def.span.clone(),
                 judgment,
-                evidence: copy_evidence(&file.evidence)?,
             });
             if let Some(name) = root_name {
                 exports.push(ModuleExport {
@@ -346,28 +316,21 @@ impl<'s> Analysis<'s> {
                     visibility: Visibility::Public,
                     initializer,
                     judgment,
-                    evidence: copy_evidence(&file.evidence)?,
                 });
             }
         }
         if bindings.next().is_some() {
             return Err(Failure::InconsistentAnalysis(Origin {
-                source: file.slot,
+                source: slot,
                 span: 0..0,
             }));
         }
         validate_unique_exports(&exports, work)?;
-        let mut files = reserve(module.files.len())?;
-        for file in &module.files {
-            files.push(ModuleFile {
-                slot: file.slot,
-                evidence: copy_evidence(&file.evidence)?,
-            });
-        }
+        let mut files = reserve(1)?;
+        files.push(ModuleFile { slot });
         Ok(ModuleExports {
-            module: module.identity.clone(),
+            module: module.clone(),
             source: graph,
-            registry,
             files,
             exports,
             initializers,
@@ -375,116 +338,17 @@ impl<'s> Analysis<'s> {
     }
 
     pub fn module_identity(&self) -> Option<&ModuleIdentity> {
-        self.meta
-            .as_ref()
-            .and_then(|meta| meta.module.as_ref())
-            .map(|module| &module.identity)
+        self.meta.as_ref().and_then(|meta| meta.module.as_ref())
     }
 }
 
 impl<'a> ModuleInterface<'a> {
-    /// Revalidate every export against producer source bytes, canonical
-    /// evidence and exact graph binding judgment/origin/effects.
+    /// Copy one validated export observation into an explicit import
+    /// interface. Source origins remain checked when the interface is linked.
     #[allow(clippy::result_large_err)]
     pub fn new(exports: &ModuleExports<'a>, work: &mut u32) -> Result<Self, Failure> {
-        let fallback_origin = exports
-            .initializers
-            .first()
-            .map(|root| root.origin.clone())
-            .or_else(|| exports.exports.first().map(|export| export.origin.clone()))
-            .unwrap_or(Origin {
-                source: exports.files.first().map_or(0, |file| file.slot),
-                span: 0..0,
-            });
-        let inconsistent = |origin: Origin| Failure::InconsistentAnalysis(origin);
-        if exports.files.len() != 1 {
-            return Err(inconsistent(fallback_origin));
-        }
-        let file = &exports.files[0];
-        let registry = exports.registry;
-        let record = snapshot_record_at(registry, file.slot, &file.evidence)
-            .ok_or_else(|| inconsistent(fallback_origin.clone()))?;
-        if file.evidence.identity != *exports.module.snapshot()
-            || file.evidence.module != exports.module.name()
-        {
-            return Err(inconsistent(fallback_origin));
-        }
-        let text = std::str::from_utf8(record.source())
-            .map_err(|_| inconsistent(fallback_origin.clone()))?;
-        charge(
-            work,
-            text.len()
-                .saturating_add(exports.initializers.len().saturating_mul(4))
-                .saturating_add(exports.exports.len().saturating_mul(2)),
-        )?;
-        let parsed = crate::parse_file(text).map_err(|diagnostic| match diagnostic.kind {
-            crate::DiagnosticKind::AllocationFailure => Failure::Resource(Error::Allocation),
-            crate::DiagnosticKind::SourceLimit | crate::DiagnosticKind::TokenLimit => {
-                Failure::Resource(Error::SchemeLimit)
-            }
-            _ => Failure::InconsistentAnalysis(Origin {
-                source: file.slot,
-                span: diagnostic.span,
-            }),
-        })?;
-        let parsed_defs = parsed.definitions();
-        if parsed_defs.len() != exports.initializers.len() {
-            return Err(inconsistent(fallback_origin));
-        }
-        let mut next_export = 0usize;
-        for (root, def) in exports.initializers.iter().zip(parsed.definitions()) {
-            let inconsistent_root = || Failure::InconsistentAnalysis(root.origin.clone());
-            if root.origin.source != file.slot
-                || root.origin.span != def.binder.span
-                || root.declaration != def.span
-                || !span_in_bounds(text, &def.binder.span)
-                || !span_in_bounds(text, &def.span)
-                || root.evidence != file.evidence
-            {
-                return Err(inconsistent_root());
-            }
-            let binder_text = &text[def.binder.span.clone()];
-            if def.binder.value.as_deref() != Some(binder_text) && binder_text != "_" {
-                return Err(inconsistent_root());
-            }
-            if let Some(name) = &root.name {
-                if def.binder.value.as_deref() != Some(name.as_str()) || binder_text != name {
-                    return Err(inconsistent_root());
-                }
-                let Some(export) = exports.exports.get(next_export) else {
-                    return Err(inconsistent_root());
-                };
-                if export.name != *name
-                    || export.binding != root.binding
-                    || export.origin != root.origin
-                    || export.declaration != root.declaration
-                    || export.evidence != root.evidence
-                    || export.judgment != root.judgment
-                    || export.visibility != Visibility::Public
-                    || export.kind != classified_kind(&def, true)
-                {
-                    return Err(inconsistent_root());
-                }
-                next_export += 1;
-            } else if def.binder.value.is_some() || binder_text != "_" {
-                return Err(inconsistent_root());
-            }
-            let Ok((judgment, origin, _)) = exports.source.initializer(root.binding) else {
-                return Err(inconsistent_root());
-            };
-            if judgment != root.judgment || origin != &root.origin {
-                return Err(inconsistent_root());
-            }
-        }
-        if next_export != exports.exports.len() {
-            return Err(inconsistent(fallback_origin));
-        }
-        validate_unique_exports(&exports.exports, work)?;
-        let mut impure = None;
-        for root in &exports.initializers {
-            if !exports.source.row_is_empty(root.judgment.evaluation) && impure.is_none() {
-                impure = Some((root.origin.clone(), copy_evidence(&root.evidence)?));
-            }
+        if exports.files.len() != 1 || exports.files[0].slot != exports.module.slot() {
+            return Err(Failure::InvalidHandle);
         }
         charge(
             work,
@@ -494,6 +358,7 @@ impl<'a> ModuleInterface<'a> {
                 .map(|export| export.name.len())
                 .fold(0usize, usize::saturating_add),
         )?;
+        validate_unique_exports(&exports.exports, work)?;
         let mut validated = reserve(exports.exports.len())?;
         for export in &exports.exports {
             validated.push(ModuleExport {
@@ -505,20 +370,17 @@ impl<'a> ModuleInterface<'a> {
                 visibility: export.visibility,
                 initializer: export.initializer,
                 judgment: export.judgment,
-                evidence: copy_evidence(&export.evidence)?,
             });
         }
-        let mut files = reserve(exports.files.len())?;
-        for file in &exports.files {
-            files.push(ModuleFile {
-                slot: file.slot,
-                evidence: copy_evidence(&file.evidence)?,
-            });
-        }
-        let impure = match impure {
-            Some((origin, evidence)) => Some((origin, copy_evidence(&evidence)?)),
-            None => None,
-        };
+        let mut files = reserve(1)?;
+        files.push(ModuleFile {
+            slot: exports.module.slot(),
+        });
+        let impure = exports
+            .initializers
+            .iter()
+            .find(|root| !exports.source.row_is_empty(root.judgment.evaluation))
+            .map(|root| root.origin.clone());
         Ok(Self {
             module: exports.module.clone(),
             source: exports.source,
@@ -529,11 +391,8 @@ impl<'a> ModuleInterface<'a> {
     }
 }
 
-const BUILTIN_NAMESPACES: [&str; 5] = ["Pair", "Byte", "Option", "List", "Map"];
-
 pub(super) fn build_link_specs<'g>(
-    registry: &SourceRegistry,
-    expected: Option<&SnapshotIdentity>,
+    sources: &SourceTable,
     interfaces: &[ModuleInterface<'g>],
     enforce_purity: bool,
     work: &mut u32,
@@ -556,51 +415,27 @@ pub(super) fn build_link_specs<'g>(
     let mut names: Vec<&str> = reserve(interfaces.len())?;
     for interface in interfaces {
         let module_name = interface.module.name();
-        if module_name.is_empty()
-            || BUILTIN_NAMESPACES.contains(&module_name)
-            || names.contains(&module_name)
-        {
+        if module_name.is_empty() || names.contains(&module_name) {
             return Err(Failure::InvalidHandle);
         }
         names.push(module_name);
-        if expected.is_none_or(|expected| interface.module.snapshot() != expected) {
-            let origin = Origin {
-                source: interface.files.first().map_or(0, |file| file.slot),
-                span: 0..0,
-            };
-            return Err(Failure::InconsistentAnalysis(origin));
-        }
-        if interface.files.is_empty() {
+        if interface.files.len() != 1 || interface.files[0].slot != interface.module.slot() {
             return Err(Failure::InvalidHandle);
         }
-        for file in &interface.files {
-            let inconsistent = || {
-                Failure::InconsistentAnalysis(Origin {
-                    source: file.slot,
-                    span: 0..0,
-                })
-            };
-            let record =
-                snapshot_record_at(registry, file.slot, &file.evidence).ok_or_else(inconsistent)?;
-            if file.evidence.identity != *interface.module.snapshot()
-                || file.evidence.module != interface.module.name()
-            {
-                return Err(inconsistent());
-            }
-            let text = std::str::from_utf8(record.source()).map_err(|_| inconsistent())?;
-            if !span_in_bounds(text, &(0..0)) {
-                return Err(inconsistent());
-            }
+        let module_source = sources
+            .get(interface.module.slot())
+            .ok_or(Failure::InvalidHandle)?;
+        if module_source.module != Some(module_name)
+            || module_source.path != Some(interface.module.path())
+        {
+            return Err(Failure::InvalidHandle);
         }
         let mut exports = reserve(interface.exports.len())?;
         for export in &interface.exports {
             let inconsistent = || Failure::InconsistentAnalysis(export.origin.clone());
-            let record = snapshot_record_at(registry, export.origin.source, &export.evidence)
-                .ok_or_else(inconsistent)?;
-            let text = std::str::from_utf8(record.source()).map_err(|_| inconsistent())?;
-            if !span_in_bounds(text, &export.origin.span)
-                || text[export.origin.span.clone()] != export.name
-                || !span_in_bounds(text, &export.declaration)
+            if export.origin.source != interface.module.slot()
+                || sources.resolve(&export.origin) != Some(export.name.as_str())
+                || !span_in_bounds(module_source.text, &export.declaration)
             {
                 return Err(inconsistent());
             }
@@ -624,12 +459,9 @@ pub(super) fn build_link_specs<'g>(
     }
     if enforce_purity {
         for interface in interfaces {
-            if let Some((origin, expected)) = &interface.impure {
+            if let Some(origin) = &interface.impure {
                 let inconsistent = || Failure::InconsistentAnalysis(origin.clone());
-                let record = snapshot_record_at(registry, origin.source, expected)
-                    .ok_or_else(inconsistent)?;
-                let text = std::str::from_utf8(record.source()).map_err(|_| inconsistent())?;
-                if !span_in_bounds(text, &origin.span) {
+                if sources.resolve(origin).is_none() {
                     return Err(inconsistent());
                 }
                 return Err(Failure::Unsupported(origin.clone()));
@@ -644,63 +476,41 @@ pub struct ModuleAnalysisConfig<'a> {
     pub planning: Planning,
     pub retention: Retention,
     pub prelude: Option<u32>,
-    pub selection: RegisteredSelection<'a>,
+    pub selection: SourceSelection<'a>,
 }
 
-/// Analyze one module independently over the shared SourceRegistry. Explicit
+/// Analyze one module independently over shared source storage. Explicit
 /// interfaces are validated and linked; imported top-level initializers must
 /// have proved-empty evaluation rows, while latent effects remain permitted.
 #[allow(clippy::result_large_err)]
 pub fn analyze_module<'s>(
-    registry: &'s SourceRegistry,
-    module: &LibraryModule,
+    sources: &'s SourceTable,
+    module: &ModuleIdentity,
     imports: &[ModuleInterface<'_>],
     config: ModuleAnalysisConfig<'_>,
     work: &mut u32,
 ) -> Result<Analysis<'s>, Failure> {
-    analyze_module_with_purity(registry, module, imports, config, true, work)
+    analyze_module_with_purity(sources, module, imports, config, true, work)
 }
 
 #[allow(clippy::too_many_arguments, clippy::result_large_err)]
 fn analyze_module_with_purity<'s>(
-    registry: &'s SourceRegistry,
-    module: &LibraryModule,
+    sources: &'s SourceTable,
+    module: &ModuleIdentity,
     imports: &[ModuleInterface<'_>],
     config: ModuleAnalysisConfig<'_>,
     enforce_purity: bool,
     work: &mut u32,
 ) -> Result<Analysis<'s>, Failure> {
-    let files = module.files();
-    if files.len() != 1 {
+    let source = sources.get(module.slot()).ok_or(Failure::InvalidHandle)?;
+    if source.module != Some(module.name()) || source.path != Some(module.path()) {
         return Err(Failure::InvalidHandle);
     }
-    let file = &files[0];
-    charge(work, registry.len().max(1))?;
-    let mut found = None;
-    let identity = module.identity().snapshot();
-    for (id, source) in registry.iter() {
-        if let RegisteredSource::Snapshot(record) = source {
-            if record.identity() == identity
-                && record.module() == module.name()
-                && record.path() == file.path()
-                && record.digest() == file.digest()
-                && record.source() == file.bytes()
-            {
-                found = Some((id.get(), record.origin()));
-                break;
-            }
-        }
-    }
-    let (slot, module_evidence) = found.ok_or(Failure::InvalidHandle)?;
-    let module_record =
-        snapshot_record_at(registry, slot, &module_evidence).ok_or(Failure::InvalidHandle)?;
-    let source = std::str::from_utf8(module_record.source()).map_err(|_| Failure::InvalidHandle)?;
+    let slot = module.slot();
+    let source = source.text;
     let prelude = match config.prelude {
         Some(prelude_slot) => {
-            let prelude_evidence = non_module(registry, prelude_slot, NonModuleKind::Prelude)
-                .ok_or(Failure::InvalidHandle)?;
-            let prelude_source = std::str::from_utf8(prelude_evidence.bytes())
-                .map_err(|_| Failure::InvalidHandle)?;
+            let prelude_source = sources.text(prelude_slot).ok_or(Failure::InvalidHandle)?;
             Some(super::Prelude {
                 source: prelude_source,
                 revision: prelude_slot,
@@ -708,14 +518,8 @@ fn analyze_module_with_purity<'s>(
         }
         None => None,
     };
-    validate_registered_selection(registry, config.selection)?;
-    let links = build_link_specs(
-        registry,
-        Some(module.identity().snapshot()),
-        imports,
-        enforce_purity,
-        work,
-    )?;
+    validate_source_selection(sources, config.selection)?;
+    let links = build_link_specs(sources, imports, enforce_purity, work)?;
     let parsed = crate::parse_file(source).map_err(|diagnostic| Failure::Parse {
         revision: slot,
         diagnostic,
@@ -759,14 +563,8 @@ fn analyze_module_with_purity<'s>(
         revision: config.revision,
         meta: Some(Box::new(AnalysisMeta {
             origin_source: slot,
-            registry: Some(registry),
-            module: Some(AnalysisModule {
-                identity: module.identity().clone(),
-                files: vec![ModuleFile {
-                    slot,
-                    evidence: module_evidence,
-                }],
-            }),
+            sources: Some(sources),
+            module: Some(module.clone()),
             linked,
         })),
         prelude,
@@ -776,7 +574,7 @@ fn analyze_module_with_purity<'s>(
         tables,
         stats,
     };
-    validate_registered_observation(&analysis, config.selection)?;
+    validate_source_observation(&analysis, config.selection)?;
     Ok(analysis)
 }
 
@@ -786,11 +584,10 @@ pub struct ModuleSelection<'a> {
     pub config: ModuleAnalysisConfig<'a>,
 }
 
-/// Result of checking every module in dependency-first order over one registry.
+/// Result of checking the transitive module closure in dependency-first order.
 pub struct ModuleSet<'s> {
     analyses: Vec<Analysis<'s>>,
     entry: usize,
-    closure: Vec<usize>,
 }
 
 impl<'s> ModuleSet<'s> {
@@ -809,131 +606,84 @@ impl<'s> ModuleSet<'s> {
                 .is_some_and(|id| id.name() == name)
         })
     }
-
-    pub fn selected_closure(&self) -> impl Iterator<Item = &Analysis<'s>> {
-        self.closure.iter().map(|&index| &self.analyses[index])
-    }
-
-    pub fn unused(&self) -> impl Iterator<Item = &Analysis<'s>> {
-        self.analyses
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !self.closure.contains(index))
-            .map(|(_, analysis)| analysis)
-    }
 }
 
-/// Check all modules in a resolved snapshot graph in dependency-first order,
-/// linking each direct dependency through a validated ModuleInterface.
+fn analyze_graph_modules<'s>(
+    sources: &'s SourceTable,
+    graph: &ModuleGraph,
+    config: ModuleAnalysisConfig<'_>,
+    work: &mut u32,
+) -> Result<Vec<Analysis<'s>>, Failure> {
+    let ModuleAnalysisConfig {
+        revision,
+        planning,
+        retention,
+        prelude,
+        selection,
+    } = config;
+    let module_count = graph.modules().len();
+    charge(
+        work,
+        module_count
+            .saturating_mul(module_count.max(1))
+            .saturating_add(module_count),
+    )?;
+    let mut analyses = Vec::new();
+    analyses
+        .try_reserve_exact(module_count)
+        .map_err(|_| Failure::Resource(Error::Allocation))?;
+    for module in graph.modules() {
+        let mut interfaces = Vec::new();
+        let dependencies = graph.dependencies(module.name());
+        interfaces
+            .try_reserve_exact(dependencies.len())
+            .map_err(|_| Failure::Resource(Error::Allocation))?;
+        for dependency in dependencies {
+            let index = analyses
+                .iter()
+                .position(|analysis: &Analysis<'s>| {
+                    analysis
+                        .module_identity()
+                        .is_some_and(|identity| identity.name() == dependency)
+                })
+                .ok_or(Failure::InvalidHandle)?;
+            charge(work, analyses.len().max(1))?;
+            let exports = analyses[index].module_exports(work)?;
+            let interface = ModuleInterface::new(&exports, work)?;
+            interfaces.push(interface);
+        }
+        let analysis = analyze_module_with_purity(
+            sources,
+            module,
+            &interfaces,
+            ModuleAnalysisConfig {
+                revision,
+                planning,
+                retention,
+                prelude,
+                selection,
+            },
+            true,
+            work,
+        )?;
+        analyses.push(analysis);
+    }
+    Ok(analyses)
+}
+
+/// Check every module in a resolved transitive graph in dependency-first
+/// order, linking each direct dependency through a validated interface.
 #[allow(clippy::result_large_err)]
 pub fn analyze_with_modules<'s>(
-    registry: &'s SourceRegistry,
-    graph: &ResolvedGraph<'_>,
+    sources: &'s SourceTable,
+    graph: &ModuleGraph,
     selection: ModuleSelection<'_>,
     work: &mut u32,
 ) -> Result<ModuleSet<'s>, Failure> {
     let entry_module = graph
         .module(selection.entry)
         .ok_or(Failure::InvalidHandle)?;
-    let module_count = graph.modules().len();
-    let dependency_count = graph.dependencies().len();
-    charge(
-        work,
-        module_count
-            .saturating_mul(dependency_count.max(1))
-            .saturating_add(dependency_count)
-            .saturating_add(module_count),
-    )?;
-    let mut dependencies = Vec::new();
-    dependencies
-        .try_reserve_exact(dependency_count)
-        .map_err(|_| Failure::Resource(Error::Allocation))?;
-    dependencies.extend(graph.dependencies());
-    let mut closure: Vec<&str> = Vec::new();
-    closure
-        .try_reserve_exact(module_count)
-        .map_err(|_| Failure::Resource(Error::Allocation))?;
-    let mut stack: Vec<&str> = Vec::new();
-    stack
-        .try_reserve_exact(
-            module_count
-                .saturating_add(dependency_count)
-                .saturating_add(1),
-        )
-        .map_err(|_| Failure::Resource(Error::Allocation))?;
-    stack.push(entry_module.name());
-    while let Some(name) = stack.pop() {
-        if closure.contains(&name) {
-            continue;
-        }
-        closure.push(name);
-        for dependency in &dependencies {
-            if dependency.from == name && !closure.contains(&dependency.to.as_str()) {
-                stack.push(dependency.to.as_str());
-            }
-        }
-    }
-    let mut analyses = Vec::new();
-    analyses
-        .try_reserve_exact(module_count)
-        .map_err(|_| Failure::Resource(Error::Allocation))?;
-    let mut closure_indices = Vec::new();
-    closure_indices
-        .try_reserve_exact(closure.len())
-        .map_err(|_| Failure::Resource(Error::Allocation))?;
-    for module in graph.modules() {
-        let mut dep_names: Vec<&str> = Vec::new();
-        dep_names
-            .try_reserve_exact(dependency_count)
-            .map_err(|_| Failure::Resource(Error::Allocation))?;
-        for dependency in &dependencies {
-            if dependency.from == module.name() {
-                dep_names.push(dependency.to.as_str());
-            }
-        }
-        dep_names.sort_unstable();
-        dep_names.dedup();
-        let enforce_purity = closure.contains(&module.name());
-        let analysis = {
-            let mut interfaces = Vec::new();
-            interfaces
-                .try_reserve_exact(dep_names.len())
-                .map_err(|_| Failure::Resource(Error::Allocation))?;
-            for dep in dep_names {
-                let index = analyses
-                    .iter()
-                    .position(|analysis: &Analysis<'s>| {
-                        analysis
-                            .module_identity()
-                            .is_some_and(|identity| identity.name() == dep)
-                    })
-                    .ok_or(Failure::InvalidHandle)?;
-                charge(work, analyses.len().max(1))?;
-                let exports = analyses[index].module_exports(work)?;
-                let interface = ModuleInterface::new(&exports, work)?;
-                interfaces.push(interface);
-            }
-            analyze_module_with_purity(
-                registry,
-                module,
-                &interfaces,
-                ModuleAnalysisConfig {
-                    revision: selection.config.revision,
-                    planning: selection.config.planning,
-                    retention: selection.config.retention,
-                    prelude: selection.config.prelude,
-                    selection: selection.config.selection,
-                },
-                enforce_purity,
-                work,
-            )?
-        };
-        let index = analyses.len();
-        analyses.push(analysis);
-        if closure.contains(&module.name()) {
-            closure_indices.push(index);
-        }
-    }
+    let analyses = analyze_graph_modules(sources, graph, selection.config, work)?;
     let entry = analyses
         .iter()
         .position(|analysis| {
@@ -942,9 +692,47 @@ pub fn analyze_with_modules<'s>(
                 .is_some_and(|identity| identity.name() == entry_module.name())
         })
         .ok_or(Failure::InvalidHandle)?;
-    Ok(ModuleSet {
-        analyses,
-        entry,
-        closure: closure_indices,
-    })
+    Ok(ModuleSet { analyses, entry })
+}
+
+/// Check source modules referenced transitively by a command root, then check
+/// the command with those direct module interfaces linked.
+#[allow(clippy::result_large_err)]
+pub fn analyze_sources_with_graph<'s>(
+    sources: &'s SourceTable,
+    graph: &ModuleGraph,
+    config: SourceAnalysis<'_>,
+    work: &mut u32,
+) -> Result<Analysis<'s>, Failure> {
+    let analyses = analyze_graph_modules(
+        sources,
+        graph,
+        ModuleAnalysisConfig {
+            revision: config.revision,
+            planning: config.planning,
+            retention: config.retention,
+            prelude: config.prelude,
+            selection: config.selection,
+        },
+        work,
+    )?;
+    let dependencies = graph.root_dependencies(config.command);
+    let mut interfaces = Vec::new();
+    interfaces
+        .try_reserve_exact(dependencies.len())
+        .map_err(|_| Failure::Resource(Error::Allocation))?;
+    for dependency in dependencies {
+        let index = analyses
+            .iter()
+            .position(|analysis| {
+                analysis
+                    .module_identity()
+                    .is_some_and(|identity| identity.name() == dependency)
+            })
+            .ok_or(Failure::InvalidHandle)?;
+        let exports = analyses[index].module_exports(work)?;
+        let interface = ModuleInterface::new(&exports, work)?;
+        interfaces.push(interface);
+    }
+    analyze_sources_with_modules(sources, config, &interfaces, work)
 }

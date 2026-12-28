@@ -107,7 +107,7 @@ impl Shell {
         self.state = None;
     }
 
-    /// Source for a started revision, including an abandoned initializer.
+    /// Source for a live published revision.
     pub fn source(&self, revision: u32) -> Option<&str> {
         self.state.as_ref()?.source(revision)
     }

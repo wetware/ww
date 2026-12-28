@@ -59,7 +59,7 @@ from the pinned segment and event table:
   `268f27b1`; Boolean short-circuit lowering/harness is landed via PR #1296
   merge `b015480f`.
 - [installed.tsv](installed.tsv): all six fixtures remain formally blocked by
-  `installed-library`/authenticated `collections-v1` profile selection;
+  `installed-library`/effective FHS `collections-v1` library selection;
   `forward-application` and `pipe-lowering` prerequisites are merged (see
   [../blockers.tsv](../blockers.tsv) and
   [../landed-reconciliation.md](../landed-reconciliation.md)). A disposable

@@ -14,16 +14,14 @@ no consumers and is outside the required checks and release graph.
 | Runtime, owner admission, Composer and guest CID/cache retention | `fast-p3` with isolated Kubo and stock PID0 where required. | Runtime, owner admission and guest retention, including the Glia push job's runtime check. | `full-runtime-kubo`. Preserve cold/warm, failed-read, restart and ownership assertions. Build or consume a verified authority probe before guest retention. |
 | Topic/Datagram, live sockets and real Cells | `fast-p3`, including exact ignored multicast loopback. | `fast-p3` with its branch-specific cases. | `full-network`. Preserve fanout, lifecycle, limits, loopback and exact test markers. The privileged veth driver remains manual. |
 | Recursive attenuation, recipient revocation and outbound HTTP streaming | `fast-p3` with real Wasm. | `fast-p3` with real Wasm. | `full-authority-http`. Preserve fresh Hosts, fixture dependencies and named tests. |
-| Glia stages, signed installation, signed stdlib installation | Dedicated Glia lane absent. | `fast-glia` runs stage and signed installation serially with isolated Kubo on non-dispatch runs. The signed stdlib installation Make target exists without an explicit CI call. Manual release dispatch skips the substantive Glia steps. | `full-glia` for affected PR and broad branch qualification. Retain the stages and signed installation. Qualify the signed stdlib case explicitly. |
+| Glia stages and signed installation | Dedicated Glia lane absent. | `fast-glia` runs stage and signed installation serially with isolated Kubo on non-dispatch runs. Manual release dispatch skips the substantive Glia steps. | `full-glia` for affected PR and broad branch qualification. Retain the stages and signed installation. |
 | Host/FHS, packages, containers, native matrix and provenance | Manual exact-revision release graph. Includes the explicit ignored Atom retrieval test. | Manual exact-revision release graph. No explicit invocation of that Atom case. | Release. Preserve Host/FHS, source and artifact container boots, all five native targets, admission, receipts and publisher custody. |
 
 ## R3 Glia release requirements
 
 For revisions that ship Glia, release qualification must record the Glia stages
-(`real_cell_stage`), signed installation
-(`glia_installation::signed_tools_follow_the_running_host_root`) and signed
-stdlib installation
-(`glia_installation::stdlib_installation::signed_sources_follow_the_running_generation`).
+(`real_cell_stage`) and signed installation
+(`glia_installation::signed_tools_follow_the_running_host_root`).
 Require isolated Kubo, exact named execution evidence, and the admitted SHA
 and attempt. Missing applicability or an unexplained skip blocks release
 qualification. A green called `fast-glia` job on today's dispatch does not

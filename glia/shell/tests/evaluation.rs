@@ -144,7 +144,12 @@ fn retained_session_evaluates_42_before_and_after_rejection() {
             assert_eq!(d.shell.source(revision), None);
         } else {
             assert_eq!(report.outcome, Outcome::Consumed);
-            assert_eq!(d.shell.source(revision), Some(source));
+            let live = source.starts_with("let ");
+            assert_eq!(
+                d.shell.source(revision),
+                live.then_some(source),
+                "only live named definitions retain source"
+            );
         }
     }
 
@@ -341,7 +346,7 @@ fn exact_fuel_proves_delayed_bodies_and_single_initialization() {
         }))
     );
     assert_eq!(report.outcome, Outcome::Consumed);
-    assert_eq!(d.shell.source(3), Some("let x = double x"));
+    assert_eq!(d.shell.source(3), None);
     d.succeeds("x", Scalar::I32(21));
     let ticket = d.begin("let y = double x");
     assert_eq!(d.finish(ticket, WORK, 11).result, Ok(Scalar::I32(42)));
@@ -441,10 +446,7 @@ fn cooperative_interrupt_before_start_during_work_and_at_publication() {
         assert_eq!(d.receive(), Event::Cancelling(ticket.revision()));
         assert!(!d.client.editing());
         assert_eq!(d.receive(), Event::Finished(ticket.revision(), outcome));
-        assert_eq!(
-            d.shell.source(ticket.revision()),
-            (outcome == Outcome::Consumed).then_some(source)
-        );
+        assert_eq!(d.shell.source(ticket.revision()), None);
         d.succeeds("double x", Scalar::I32(42));
     }
 }

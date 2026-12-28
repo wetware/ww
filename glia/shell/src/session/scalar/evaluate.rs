@@ -95,7 +95,7 @@ impl<'a> Stack<'a> {
                 // Publication will fill this exact revision slot. A discarded
                 // function is never reachable from a later lookup.
                 return Ok(Value::Function(Handle {
-                    index: running.store.revisions.len() - 1,
+                    index: running.store().revisions.len() - 1,
                     id: def.id,
                 }));
             }
@@ -143,7 +143,7 @@ impl<'a> Stack<'a> {
                     match prior {
                         Some(handle) if handle.id == instance.binding => {
                             *running
-                                .store
+                                .store()
                                 .lookup(*handle)
                                 .ok_or(EvalError::InvalidBody)?
                                 .1
@@ -181,7 +181,10 @@ impl<'a> Stack<'a> {
                     let Value::Function(handle) = self.pop(frame.base)? else {
                         return Err(EvalError::InvalidBody);
                     };
-                    let (body, _) = running.store.lookup(handle).ok_or(EvalError::InvalidBody)?;
+                    let (body, _) = running
+                        .store()
+                        .lookup(handle)
+                        .ok_or(EvalError::InvalidBody)?;
                     let def = body.definition.as_ref().ok_or(EvalError::InvalidBody)?;
                     let Initializer::Function { formal, .. } = def.initializer else {
                         return Err(EvalError::InvalidBody);
