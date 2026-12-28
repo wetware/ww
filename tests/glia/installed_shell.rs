@@ -360,12 +360,27 @@ fn mismatch(
     )
 }
 
+/// Clear the persisted shell history in the fixture's disposable
+/// installation. The installation receipt must exist, so this can never
+/// delete a developer's real history file.
+fn reset_history(running: &Running) {
+    let root = running.installation.join(".ww");
+    assert!(
+        root.join("installation.json").is_file(),
+        "history reset requires a disposable installed home"
+    );
+    let _ = fs::remove_file(root.join("shell-history"));
+}
+
 fn enter_after_correction(running: &Running) -> Result<()> {
     for (name, prefix, suffix) in [
         ("typed", "", ""),
         ("pasted", "\x1b[200~", "\x1b[201~"),
         ("recalled", "\x1b[A\x15", ""), // Up, then clear the recalled text.
     ] {
+        // The persisted history is per Unix user: start each variant from an
+        // empty history so the recalled case sees no prior entries.
+        reset_history(running);
         let mut s = Session::open(name, running, true)?;
         s.phrase(
             "let square = x * x",
@@ -455,6 +470,7 @@ fn transcript(running: &Running) -> Result<()> {
 }
 
 fn integrated_experience(running: &Running) -> Result<()> {
+    reset_history(running);
     let mut s = Session::open_color("integrated", running, true, 80)?;
 
     s.send(b"let double x = x * 2")?;
@@ -533,9 +549,11 @@ fn highlighting(running: &Running) -> Result<()> {
     );
     s.discard()?;
 
-    s.send(b"let total\t= 2 * 21")?;
+    // Tab is the completion key; paste carries a literal tab to exercise
+    // the shared tab-stop expansion.
+    s.send(b"\x1b[200~let total\t= 2 * 21\x1b[201~")?;
     s.expect(
-        "# \x1b[1;34mlet\x1b[0m total   \x1b[36m=\x1b[0m \x1b[35m2\x1b[0m \x1b[36m*\x1b[0m \x1b[35m21\x1b[0m",
+        "  \x1b[1;34mlet\x1b[0m total   \x1b[36m=\x1b[0m \x1b[35m2\x1b[0m \x1b[36m*\x1b[0m \x1b[35m21\x1b[0m",
     )?;
     s.discard()?;
 
@@ -577,10 +595,14 @@ fn delayed_paste_opener(running: &Running) -> Result<()> {
 }
 
 fn send_and_capture_diagnostic(session: &mut Session, source: &str) -> Result<Vec<u8>> {
-    session.send(source.as_bytes())?;
-    session.send(b"\r")?;
+    // Paste carries the literal tabs in the source (Tab is the completion
+    // key); paste framing requires the explicit submit key.
+    session.send(format!("\x1b[200~{source}\x1b[201~").as_bytes())?;
+    session.send(b"\x07")?;
     session.expect("\r\n")?;
-    session.read_until(PROMPT)
+    // A rejected pasted draft stays in multiline mode: its trailing redraw
+    // uses the continuation prompt rather than the single-line prompt.
+    session.read_until("\r\x1b[2K  ")
 }
 
 fn strip_ansi(input: &str) -> String {
@@ -766,6 +788,9 @@ fn unicode_edit(running: &Running) -> Result<()> {
 }
 
 fn history_search(running: &Running) -> Result<()> {
+    // Start from an empty persisted history so navigation and search see
+    // exactly the entries this session submits.
+    reset_history(running);
     let mut s = Session::open("history", running, true)?;
     s.phrase("let x = 21", "- : i32 = 21")?;
     s.phrase("let y = 7", "- : i32 = 7")?;
@@ -821,16 +846,18 @@ fn history_search(running: &Running) -> Result<()> {
     s.phrase("x", "- : i32 = 22")?;
     s.close()?;
 
+    // History is per Unix user: another session of the same user searches
+    // the persisted entries.
     let mut other = Session::open("history-other", running, true)?;
     other.send(b"\x12")?;
     other.expect("^R ")?;
     other.send(b"let y")?;
-    other.expect("^R let y (no match)")?;
+    other.expect("^R let y -> let y = 7")?;
     other.send(b"\x1b")?;
     other.expect(PROMPT)?;
     other.close()?;
     eprintln!(
-        "history navigation, cursor restoration, search cancellation, paste safety, no submission and isolation passed"
+        "history navigation, cursor restoration, search cancellation, paste safety, no submission and per-user persistence passed"
     );
     Ok(())
 }
@@ -848,10 +875,15 @@ async fn interactive() -> Result<()> {
     let eight = &shell.descriptor;
     ensure!(
         six.hosts == eight.hosts
-            && six.deployment.files.len() == 6
+            && six.deployment.files.len() == 7
             && eight.deployment.files.len() == 8
     );
     for file in six.deployment.artifacts() {
+        // The shell image pins the source policy at boot/auth.wasm; the
+        // control image keeps the stock manifest's owner policy.
+        if file.path == "fhs/boot/auth.wasm" {
+            continue;
+        }
         ensure!(eight.deployment.files.contains(file));
     }
     measure_tools(eight)?;

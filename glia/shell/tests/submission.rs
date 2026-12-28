@@ -158,14 +158,10 @@ fn paste_is_data_and_the_parser_consumes_exactly_one_whole_root() {
     let phrase = s.submit().unwrap().unwrap();
     assert!(matches!(phrase.parsed().root(), Phrase::Definition(_)));
     s.finish(phrase, Outcome::Consumed).unwrap();
-    s.recall(0).unwrap();
-    assert_eq!(s.draft(), "let main () = ()\n");
+    // Rewriting the draft with a line break restores multiline editing.
+    s.edit(0..0, "let main () = ()\n").unwrap();
     s.edit(0..s.draft().len(), "x").unwrap();
     assert!(enter(&mut s).is_none());
-    s.recall(0).unwrap();
-    assert_eq!(s.draft(), "let main () = ()\n");
-    s.recall(1).unwrap();
-    assert_eq!(s.draft(), "1\n2");
     assert_eq!(s.cancel(), None);
 }
 
@@ -205,20 +201,15 @@ fn cancel_is_a_single_request_and_blocks_edits_until_settled() {
         assert_eq!(s.state(), State::Cancelling(ticket));
         assert_eq!(s.cancel(), None);
         assert_eq!(s.paste(0..0, "x"), Err(Error::Busy));
-        assert_eq!(s.recall(0), Err(Error::Busy));
         assert_eq!(s.eof(0), Err(Error::Busy));
         assert_eq!(s.submit().unwrap_err(), Error::Busy);
         assert_eq!(phrase.source(), "perform tick 1");
         s.finish(phrase, outcome).unwrap();
         assert_eq!(s.state(), State::Editing);
         assert!(enter(&mut s).is_none());
-        if outcome == Outcome::CancelledBeforeStart {
-            assert_eq!(s.recall(0), Err(Error::NoHistory));
-        }
     }
-    // A reply after the operation started cannot restore an automatic retry.
-    s.recall(0).unwrap();
-    assert_eq!(s.draft(), "perform tick 1");
+    // A settled cancellation leaves the draft cleared and no retry.
+    assert!(s.draft().is_empty());
     assert!(enter(&mut s).is_none());
 }
 
@@ -241,10 +232,9 @@ fn equal_revisions_in_two_sessions_do_not_authorize_foreign_or_late_replies() {
     assert!(a.draft().is_empty());
     assert_eq!(a.edit(0..0, "1"), Err(Error::Closed));
     b.finish(second, Outcome::Consumed).unwrap();
-    b.recall(0).unwrap();
-    assert_eq!(b.draft(), "2");
-    assert_eq!(b.recall(1), Err(Error::NoHistory));
+    assert!(b.draft().is_empty());
 
+    b.edit(0..0, "2").unwrap();
     let lost = b.submit().unwrap().unwrap();
     let ticket = lost.ticket();
     drop(lost);
@@ -307,25 +297,4 @@ fn failed_edits_cannot_submit_a_surviving_prefix() {
     assert_eq!(d.kind, DiagnosticKind::TokenLimit);
     assert_eq!(s.draft(), too_many);
     assert_eq!(s.mode(), Mode::SingleLine);
-}
-
-#[test]
-fn history_evicts_oldest_entries_by_count_and_total_source_bytes() {
-    let mut s = session();
-    for i in 0..33 {
-        append(&mut s, &i.to_string());
-        let phrase = enter(&mut s).unwrap();
-        s.finish(phrase, Outcome::Consumed).unwrap();
-    }
-    s.recall(31).unwrap();
-    assert_eq!(s.draft(), "1");
-    assert_eq!(s.mode(), Mode::Multiline);
-    assert_eq!(s.recall(32), Err(Error::NoHistory));
-    let full = format!("1{}", " ".repeat(SOURCE_BYTES - 1));
-    s.paste(0..1, &full).unwrap();
-    let phrase = s.submit().unwrap().unwrap();
-    s.finish(phrase, Outcome::Consumed).unwrap();
-    assert_eq!(s.recall(1), Err(Error::NoHistory));
-    s.recall(0).unwrap();
-    assert_eq!(s.draft(), full);
 }

@@ -1,13 +1,13 @@
 //! Keep one in-flight frame per direction. No stalled writer may own
 //! terminal input, bootstrap cancellation, or the interruption deadline.
-use super::{editor::Editor, keys::Keys, protocol, tty::Terminal, CLEANUP};
+use super::{editor::Editor, history::History, keys::Keys, protocol, tty::Terminal, CLEANUP};
 use anyhow::{bail, ensure, Context, Result};
 use futures::{
     future::{Fuse, FusedFuture, LocalBoxFuture},
     FutureExt,
 };
 use glia_shell::{
-    transport::{Client, Control, Event},
+    transport::{Client, Control, Event, PROTOCOL_VERSION},
     PasteFraming,
 };
 use std::num::NonZeroU64;
@@ -65,7 +65,7 @@ pub(super) async fn run(
         NonZeroU64::new(rand::random()).unwrap_or(NonZeroU64::MIN),
         framing,
     );
-    let mut editor = Editor::default();
+    let mut editor = Editor::with_history(History::open_default());
     let mut input = [0; 4096];
     let mut redraw = false;
     let mut output = String::new();
@@ -159,6 +159,14 @@ pub(super) async fn run(
             result = &mut diagnostics => result.context("drain shell stderr")?,
             result = &mut reader => {
                 let data = result?;
+                if data.is_empty() && setup.is_some() {
+                    // The peer closed during the handshake. A peer speaking
+                    // another shell protocol version rejects this client's
+                    // Hello frame and closes; report that at connection time.
+                    bail!(
+                        "incompatible shell protocol: the peer closed during the handshake; this client requires version {PROTOCOL_VERSION}"
+                    );
+                }
                 ensure!(!data.is_empty(), "shell disconnected before Close");
                 reader = Box::pin(read(&stdout));
                 let mut bytes = &data[..];
