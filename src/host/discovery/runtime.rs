@@ -129,10 +129,14 @@ impl HostDiscoveryActivation {
     }
 
     /// Resolve the effective production activation for one kernel root. Only
-    /// an existing component consults `WW_DISCOVER`, matching PID0's ordering.
-    pub async fn resolve(root: &cell::vfs::CidTree) -> Result<Self> {
+    /// an existing component consults the explicit CLI override or
+    /// `WW_DISCOVER`, matching PID0's absence-first ordering.
+    pub async fn resolve(root: &cell::vfs::CidTree, selected: Option<&str>) -> Result<Self> {
         if !discovery_component_present(root).await? {
             return Ok(Self::Absent);
+        }
+        if let Some(value) = selected {
+            return Self::for_value(true, Some(value));
         }
         let value = match std::env::var("WW_DISCOVER") {
             Ok(value) => Some(value),

@@ -180,7 +180,8 @@ class HostInstall(unittest.TestCase):
         self.assertFalse(self.destination.is_symlink())
         self.assertEqual(hashlib.sha256(self.destination.read_bytes()).digest(),
                          hashlib.sha256(self.binary.read_bytes()).digest())
-        for name in ("boot/kernel.wasm", "boot/auth.wasm", "bin/status.wasm", "bin/welcome.wasm"):
+        for name in ("boot/kernel.wasm", "boot/auth.wasm", "boot/discovery.wasm",
+                     "bin/status.wasm", "bin/welcome.wasm"):
             self.assertEqual((self.home / ".ww/fhs" / name).read_bytes(),
                              (self.payload / name).read_bytes())
         result = subprocess.run([str(self.destination), "--version"], env=self.env,

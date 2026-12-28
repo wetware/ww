@@ -66,8 +66,9 @@ std: kernel status owner-policy discovery-cell
 fhs: $(shell python3 -c 'import json,sys; print(" ".join(f["build"] for f in json.load(open(sys.argv[1]))["files"] if "build" in f))' "$(FHS_SOURCES)")
 	cargo run --locked --example stage_fhs -- stage "$(FHS_SOURCES)" "$(FHS_INVENTORY)" "$(FHS_DIR)"
 
-# Opt-in staging for an operator-selected discovery inventory. The stock
-# fhs-sources.json intentionally omits /boot/discovery.wasm.
+# Operator-selected staging alias for the same discovery inventory. The stock
+# fhs-sources.json includes /boot/discovery.wasm; this target keeps a separate
+# output directory and inventory for explicit staging checks.
 .PHONY: fhs-discovery
 fhs-discovery:
 	$(MAKE) fhs FHS_SOURCES=$(FHS_DISCOVERY_SOURCES) FHS_DIR=target/fhs-discovery FHS_INVENTORY=target/fhs-discovery-inventory.json
