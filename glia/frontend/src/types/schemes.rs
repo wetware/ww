@@ -23,7 +23,7 @@ pub use joins::{Identity, Join, JoinOperand, JoinSource};
 pub use projection::Derivation;
 use projection::Summary;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Hash, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingId {
     pub(crate) index: u32,
     birth: u32,

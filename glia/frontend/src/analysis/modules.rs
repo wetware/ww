@@ -704,6 +704,7 @@ fn analyze_module_with_purity<'s>(
             Some(super::Prelude {
                 source: prelude_source,
                 revision: prelude_slot,
+                            contracts: &[],
             })
         }
         None => None,
@@ -743,6 +744,7 @@ fn analyze_module_with_purity<'s>(
             &mut span,
             check::Declarations {
                 operations: declarations,
+                contracts: prelude.as_ref().map_or(&[][..], |p| p.contracts),
                 selection: config.selection.selection(),
             },
             config.retention,

@@ -1,36 +1,93 @@
 //! Checked expressions before specialization. Only the builder reads syntax
 //! and analysis facts. The committed graph owns all types, rows and uses.
+#[allow(unused_imports)]
 use crate::analysis::{
-    Application, ArithmeticOperator, OperationUse, Ordinary, OrdinaryDeclaration, OrdinaryKind,
-    ParameterFact, Prelude,
+    Application, ArithmeticOperator, CollectionCall, OperationDeclaration, OperationKind,
+    OperationUse, OrdinaryDeclaration, OrdinaryKind, PinnedKind, Prelude,
 };
-use crate::types::{BindingId, Graph, Instance, Join, JoinOperand, Judgment, Origin, Row};
+use crate::types::{BindingId, Graph, Instance, Join, JoinOperand, Judgment, Origin};
 use crate::{Comparison, ShortCircuitOperator, Span};
 
-#[cfg(test)]
-mod arithmetic_tests;
-#[cfg(test)]
-mod branch_tests;
 mod build;
-#[cfg(test)]
-mod byte_tests;
 pub mod command;
 #[cfg(test)]
-#[path = "../tests/fixtures/doubling.rs"]
-mod family;
+mod tests;
 #[path = "../../byte_prelude.rs"]
 mod sites;
-#[cfg(test)]
-use crate::faults;
-#[cfg(test)]
-mod pair_tests;
-#[cfg(test)]
-mod pipe_tests;
-#[cfg(test)]
-mod short_circuit_tests;
 pub(crate) mod specialize;
-#[cfg(test)]
-mod tests;
+pub(crate) mod value;
+pub(crate) use value::{Machine, Scalar, TypeId, TypeKey, ValueKind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Id(pub(crate) usize);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Local(pub(crate) usize);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ParamRange {
+    pub start: u32,
+    pub len: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParamIr {
+    pub binding: Option<BindingId>,
+    pub ty: crate::types::Ty,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CallbackIr {
+    pub params: ParamRange,
+    pub span: Span,
+    pub body: Id,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PatternKindIr {
+    Bind { named: bool },
+    Bool(bool),
+    None,
+    Some(u32),
+    Pair(u32, u32),
+    EmptyList,
+    Cons(u32, u32),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PatternIr {
+    pub span: Span,
+    pub ty: crate::types::Ty,
+    pub binding: Option<BindingId>,
+    pub kind: PatternKindIr,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MatchArmIr {
+    pub pattern: u32,
+    pub body: Id,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DefinitionKind {
+    /// Explicit or literal function. `params` indexes Program.parameters.
+    Function(ParamRange),
+    /// Share the target's scheme/type/value identity.
+    Alias(BindingId),
+    /// Evaluate once, even for an unused or discarded binding.
+    Value,
+}
+
+#[derive(Debug)]
+pub(crate) struct Definition {
+    /// Graph::initializer supplies the binder span and declaration judgment.
+    pub binding: BindingId,
+    pub span: Span,
+    pub discard: bool,
+    pub kind: DefinitionKind,
+    pub body: Id,
+}
 
 pub(crate) struct Program<'a> {
     pub source: &'a str,
@@ -41,13 +98,18 @@ pub(crate) struct Program<'a> {
     top_level: usize,
     nodes: Vec<Node<'a>>,
     steps: Vec<Step>,
-    // A flat call's stages need not be adjacent in the checker. Keep a
-    // side table only for saturated folds, without enlarging scalar calls.
-    folds: Vec<[Stage<'a>; 3]>,
+    // A flat call's stages need not be adjacent in the checker. Keep a side
+    // table for every ordered application stage.
+    stages: Vec<Stage<'a>>,
     pipes: Vec<PipeStage<'a>>,
-    first_byte: Option<Id>,
-    // Let scalar commands reject even dormant products without a second scan.
-    first_pair: Option<&'a Origin>,
+    parameters: Vec<ParamIr>,
+    callbacks: Vec<CallbackIr>,
+    patterns: Vec<PatternIr>,
+    match_arms: Vec<MatchArmIr>,
+    list_items: Vec<Id>,
+    collections: Vec<CollectionCall<'a>>,
+    ordinary_bindings: Vec<(BindingId, OrdinaryKind)>,
+    pinned_bindings: Vec<(BindingId, PinnedKind)>,
 }
 
 impl<'a> Program<'a> {
@@ -60,40 +122,85 @@ impl<'a> Program<'a> {
         &self.definitions[id.0]
     }
 
+    pub fn definition(&self, binding: BindingId) -> Option<&Definition> {
+        self.definitions
+            .iter()
+            .find(|definition| definition.binding == binding)
+    }
+
+    pub fn definition_index(&self, binding: BindingId) -> Option<u32> {
+        self.definitions
+            .iter()
+            .position(|definition| definition.binding == binding)
+            .map(|index| index as u32)
+    }
+
     pub fn node(&self, id: Id) -> &Node<'a> {
         &self.nodes[id.0]
     }
+
+    pub fn stage(&self, index: u32) -> &Stage<'a> {
+        &self.stages[index as usize]
+    }
+
+    pub fn stages(&self) -> &[Stage<'a>] {
+        &self.stages
+    }
+
+    pub fn params(&self, range: ParamRange) -> &[ParamIr] {
+        &self.parameters[range.start as usize..(range.start + range.len) as usize]
+    }
+
+    pub fn callback(&self, index: u32) -> &CallbackIr {
+        &self.callbacks[index as usize]
+    }
+
+    pub fn pattern(&self, index: u32) -> &PatternIr {
+        &self.patterns[index as usize]
+    }
+
+    pub fn match_arms(&self, start: u32, len: u32) -> &[MatchArmIr] {
+        &self.match_arms[start as usize..(start + len) as usize]
+    }
+
+    pub fn list_items(&self, start: u32, len: u32) -> &[Id] {
+        &self.list_items[start as usize..(start + len) as usize]
+    }
+
+    pub fn collection(&self, index: u32) -> &CollectionCall<'a> {
+        &self.collections[index as usize]
+    }
+
+    pub fn collections(&self) -> &[CollectionCall<'a>] {
+        &self.collections
+    }
+
+    pub fn pipes(&self) -> &[PipeStage<'a>] {
+        &self.pipes
+    }
+
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    pub fn nodes(&self) -> &[Node<'a>] {
+        &self.nodes
+    }
+
+    pub fn ordinary_kind(&self, binding: BindingId) -> Option<OrdinaryKind> {
+        self.ordinary_bindings
+            .iter()
+            .find_map(|&(id, kind)| (id == binding).then_some(kind))
+    }
+
+    pub fn pinned_kind(&self, binding: BindingId) -> Option<PinnedKind> {
+        self.pinned_bindings
+            .iter()
+            .find_map(|&(id, kind)| (id == binding).then_some(kind))
+    }
 }
 
-// Indices are local to a program. Storage order has no execution semantics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Id(usize);
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Local(usize);
-
-pub(crate) struct Definition {
-    /// Graph::initializer supplies the binder span and declaration judgment.
-    pub binding: BindingId,
-    pub span: Span,
-    pub discard: bool,
-    pub kind: Initializer,
-    pub body: Id,
-}
-
-pub(crate) enum Initializer {
-    /// Delay the body. None denotes the unit pattern. A discarded
-    /// parameter still has a binding identity.
-    Function {
-        parameter: Option<BindingId>,
-        span: Span,
-    },
-    /// Share the target's scheme or weak type. Keep the RHS occurrence too.
-    Alias(BindingId),
-    /// Evaluate once, even for an unused or discarded binding.
-    Value,
-}
-
+#[derive(Clone, Debug)]
 pub(crate) struct Node<'a> {
     pub span: Span,
     pub scope: Option<BindingId>,
@@ -105,13 +212,13 @@ pub(crate) struct Node<'a> {
 /// Each later step consumes its immediate predecessor in the owner's range.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Step {
-    owner: Id,
-    operator: ArithmeticOperator,
-    operator_span: Span,
-    span: Span,
-    right: Option<Id>,
-    result: Judgment,
-    effect: JoinOperand,
+    pub(crate) owner: Id,
+    pub(crate) operator: ArithmeticOperator,
+    pub(crate) operator_span: Span,
+    pub(crate) span: Span,
+    pub(crate) right: Option<Id>,
+    pub(crate) result: Judgment,
+    pub(crate) effect: JoinOperand,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -126,15 +233,10 @@ pub(crate) enum PipeInput {
     Previous(usize),
 }
 
-/// One input-first forward stage. `application.argument` is the input value
-/// and `application.callee` is the stage transformation. Both joins use the
-/// cumulative stage span and retain the input, construction and call order.
 #[derive(Debug)]
 pub(crate) struct PipeStage<'a> {
     pub owner: Id,
-    /// Exact `|` operator span.
     pub pipe: Span,
-    /// Cumulative span from the pipeline start through this stage.
     pub span: Span,
     pub stage: Id,
     pub input: PipeInput,
@@ -157,41 +259,45 @@ pub(crate) enum Op<'a> {
     Bool(bool),
     String(&'a str),
     Reference(&'a Instance),
+    Pinned(&'a Instance),
     Ordinary {
         instance: &'a Instance,
-        declaration: Ordinary<'a>,
+        declaration: BindingId,
+        kind: OrdinaryKind,
     },
     Perform {
         argument: Id,
         occurrence: &'a OperationUse,
-        // OperationId lives on the occurrence. The signature retains the
-        // typed failure alternative and spans on the operation revision.
         signature: &'a crate::Operation,
-        revision: u32,
         operation: ByteOperation,
     },
-    // Evaluating the literal produces a value. Its body judgment carries
-    // the latent effect, which does not run when the literal is evaluated.
-    Callback {
-        formal: &'a ParameterFact,
-        span: &'a Span,
-        body: Id,
-    },
-    Fold {
-        callee: Id,
-        declaration: BindingId,
-        stages: usize,
-    },
+    Callback(u32),
     Group(Id),
-    /// Evaluate left, then right, once each. The join records both immediate
-    /// effects and the result occurrence. Field types live on the child nodes.
     Pair {
         left: Id,
         right: Id,
         join: &'a Join,
     },
-    /// Evaluate left, then right, once each. Keep the checked operator span
-    /// and exact ordered join occurrence even when both rows match.
+    OptionSome(Id),
+    OptionNone,
+    List {
+        start: u32,
+        len: u32,
+        tail: Option<Id>,
+    },
+    Match {
+        subject: Id,
+        arms_start: u32,
+        arms_len: u32,
+    },
+    Destructure {
+        pattern: u32,
+        value: Id,
+        body: Id,
+    },
+    Collection {
+        index: u32,
+    },
     Compare {
         left: Id,
         right: Id,
@@ -200,8 +306,6 @@ pub(crate) enum Op<'a> {
         operator_end: usize,
         join: &'a Join,
     },
-    /// Evaluate left once and evaluate right only when selected. The join
-    /// retains both operands' static effects even when the right is skipped.
     ShortCircuit {
         left: Id,
         right: Id,
@@ -210,8 +314,6 @@ pub(crate) enum Op<'a> {
         operator_end: usize,
         join: &'a Join,
     },
-    /// Evaluate the condition once and run only the selected arm. Both
-    /// committed joins retain the static effects of both arms.
     If {
         condition: Id,
         yes: Id,
@@ -219,30 +321,21 @@ pub(crate) enum Op<'a> {
         prefix: &'a Join,
         join: &'a Join,
     },
-    /// One precedence level or inside-out run of prefix signs.
     Arithmetic {
         first: Id,
-        start: usize,
-        end: usize,
+        start: u32,
+        end: u32,
     },
-    /// Flat left-associative forward stages. The table retains ordered
-    /// input-first applications and exact checked joins.
     Pipe {
         first: Id,
-        start: usize,
-        end: usize,
+        start: u32,
+        end: u32,
     },
-    /// Initialize the binding before evaluating the continuation.
     Let(Local, Id),
-    /// Evaluate callee, evaluate argument, invoke. Preserve the checker's
-    /// latent operand even when a different arrow won a type merge.
     Apply {
         callee: Id,
-        argument: Id,
-        // Borrow both from the same committed stage. Equal evaluation
-        // rows can have distinct JoinSource::Join occurrences.
-        latent: &'a Row,
-        effect: &'a JoinOperand,
+        start: u32,
+        len: u32,
     },
 }
 

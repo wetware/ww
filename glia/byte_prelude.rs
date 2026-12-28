@@ -1,5 +1,7 @@
 //! Image-local sites shared by command checking and checked IR admission.
-use super::{OrdinaryDeclaration, OrdinaryKind, Origin, Prelude};
+use super::{
+    OperationDeclaration, OperationKind, OrdinaryDeclaration, OrdinaryKind, Origin, Prelude,
+};
 
 // Keep the first-command inventory independently identifiable. Revision 4
 // adds one operation, without changing either byte signature or its span.
@@ -10,9 +12,51 @@ operation IO::write_byte : Byte -> unit !{output,suspend,fail(WriteError)}"
     };
 }
 
+const BYTE_CONTRACTS: [OperationDeclaration; 2] = [
+    OperationDeclaration {
+        kind: OperationKind::ReadByte,
+        origin: Origin {
+            source: 2,
+            span: 10..23,
+        },
+    },
+    OperationDeclaration {
+        kind: OperationKind::WriteByte,
+        origin: Origin {
+            source: 2,
+            span: 89..103,
+        },
+    },
+];
+
+const OPERATION_CONTRACTS: [OperationDeclaration; 3] = [
+    OperationDeclaration {
+        kind: OperationKind::ReadByte,
+        origin: Origin {
+            source: 4,
+            span: 10..23,
+        },
+    },
+    OperationDeclaration {
+        kind: OperationKind::WriteByte,
+        origin: Origin {
+            source: 4,
+            span: 89..103,
+        },
+    },
+    OperationDeclaration {
+        kind: OperationKind::WriteString,
+        origin: Origin {
+            source: 4,
+            span: 164..180,
+        },
+    },
+];
+
 pub(super) const BYTE_OPERATIONS: Prelude<'static> = Prelude {
     revision: 2,
     source: byte_operations!(),
+    contracts: &BYTE_CONTRACTS,
 };
 
 pub(super) const OPERATIONS: Prelude<'static> = Prelude {
@@ -21,6 +65,7 @@ pub(super) const OPERATIONS: Prelude<'static> = Prelude {
         byte_operations!(),
         "\noperation IO::write_string : string -> unit !{output,suspend,fail(WriteError)}"
     ),
+    contracts: &OPERATION_CONTRACTS,
 };
 
 // Revision 3 contains one ordinary declaration name per line. The checker

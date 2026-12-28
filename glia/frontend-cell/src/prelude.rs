@@ -2,8 +2,8 @@
 //! facts only. Neither command input nor runtime grants select declarations.
 use glia_frontend::{
     analysis::{
-        analyze_with_ordinary, Analysis, Failure, OrdinaryDeclaration, OrdinaryKind, Prelude,
-        Retention,
+        analyze_with_ordinary, Analysis, Failure, OperationDeclaration, OperationKind,
+        OrdinaryDeclaration, OrdinaryKind, Prelude, Retention,
     },
     types::{Origin, Planning},
 };

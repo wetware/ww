@@ -58,6 +58,14 @@ impl<'w> Budget<'w> {
         Ok(())
     }
 
+    pub fn storage(&mut self, bytes: usize) -> Result<()> {
+        if bytes > self.limits.bytes.saturating_sub(self.usage.requested) {
+            return Err(Failure::StorageLimit);
+        }
+        self.usage.requested += bytes;
+        Ok(())
+    }
+
     // Charge the full new buffer, even for an in-place growth. This bounds
     // cumulative requests as well as overlap with buffers being replaced.
     fn reserve<T>(&mut self, v: &mut Vec<T>, count: usize) -> Result<()> {
@@ -70,14 +78,6 @@ impl<'w> Budget<'w> {
         self.usage.requested += bytes;
         v.try_reserve_exact(count - v.len())
             .map_err(|_| Failure::Allocation)
-    }
-
-    pub fn table<T: Copy>(&mut self, count: usize, item: T) -> Result<Vec<T>> {
-        self.charge(count)?;
-        let mut v = Vec::new();
-        self.reserve(&mut v, count)?;
-        v.resize(count, item);
-        Ok(v)
     }
 
     pub fn push<T>(&mut self, v: &mut Vec<T>, item: T) -> Result<()> {

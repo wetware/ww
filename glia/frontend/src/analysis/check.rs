@@ -2,7 +2,7 @@ use super::modules::{LinkedExport, LinkedModule, LinkedModuleSpec};
 
 type LinkedModules = Option<Vec<LinkedModule>>;
 use super::{
-    operations::{signature_type, Operations},
+    operations::{signature_type, OperationDeclaration, Operations},
     Allocation, Application, Binding, BindingKind, Detail, Fact, OperationId, OperationUse,
     ParameterFact, Parameters, Problem, Retention, Tables,
 };
@@ -149,6 +149,7 @@ struct Checker<'a, 'f, 'g> {
 #[derive(Default)]
 pub(super) struct Declarations<'a> {
     pub operations: Option<(u32, Vec<crate::Operation>)>,
+    pub contracts: &'a [OperationDeclaration],
     pub selection: super::Selection<'a>,
 }
 
@@ -162,7 +163,7 @@ pub(super) fn command(
     retention: Retention,
 ) -> Result<(BindingId, Tables)> {
     let operations = match declarations.operations {
-        Some((source, ops)) => Some(Operations::select(tx, source, ops)?),
+        Some((source, ops)) => Some(Operations::select(tx, source, ops, declarations.contracts)?),
         None => None,
     };
     let before = tx.remaining();
@@ -216,7 +217,7 @@ pub(super) fn command_with_links(
     links: &[LinkedModuleSpec<'_>],
 ) -> Result<(BindingId, Tables, LinkedModules)> {
     let operations = match declarations.operations {
-        Some((source, ops)) => Some(Operations::select(tx, source, ops)?),
+        Some((source, ops)) => Some(Operations::select(tx, source, ops, declarations.contracts)?),
         None => None,
     };
     let before = tx.remaining();
@@ -279,7 +280,7 @@ pub(super) fn module_at(
     links: &[LinkedModuleSpec<'_>],
 ) -> Result<(BindingId, Tables, LinkedModules)> {
     let operations = match declarations.operations {
-        Some((source, ops)) => Some(Operations::select(tx, source, ops)?),
+        Some((source, ops)) => Some(Operations::select(tx, source, ops, declarations.contracts)?),
         None => None,
     };
     let before = tx.remaining();

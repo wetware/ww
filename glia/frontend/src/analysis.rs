@@ -51,7 +51,7 @@ pub use modules::{
     ModuleExports, ModuleFile, ModuleInitializer, ModuleInterface, ModuleSelection, ModuleSet,
     Visibility,
 };
-pub use operations::{OperationId, OperationUse, Prelude};
+pub use operations::{OperationDeclaration, OperationId, OperationKind, OperationUse, Prelude};
 pub use ordinary::{
     Ordinary, OrdinaryDeclaration, OrdinaryKind, Projection, ProjectionDeclaration, ProjectionField,
 };
@@ -703,13 +703,6 @@ impl<'s> Analysis<'s> {
     }
 
     /// Logarithmic search bound for the ordered collection entry table.
-    pub(crate) fn collection_lookup_bits(&self) -> usize {
-        if self.tables.collection_entries.is_empty() {
-            0
-        } else {
-            usize::BITS as usize - self.tables.collection_entries.len().leading_zeros() as usize
-        }
-    }
 
     /// Checked pinned collection call observation with exact argument and
     /// invocation join identities, callback schema and static body sites.
@@ -986,6 +979,7 @@ fn run<'s>(
                 })
         })
         .transpose()?;
+    let contracts = prelude.map_or(&[][..], |p| p.contracts);
     let mut graph = Graph::default();
     let mut span = 0..source.len();
     let checked = (|| {
@@ -1001,6 +995,7 @@ fn run<'s>(
             &mut span,
             check::Declarations {
                 operations: declarations,
+                contracts,
                 selection,
             },
             retention,
@@ -1055,6 +1050,7 @@ fn run_with_links<'s>(
                 })
         })
         .transpose()?;
+    let contracts = prelude.map_or(&[][..], |p| p.contracts);
     let mut graph = Graph::default();
     let mut span = 0..source.len();
     let checked = (|| {
@@ -1071,6 +1067,7 @@ fn run_with_links<'s>(
             &mut span,
             check::Declarations {
                 operations: declarations,
+                contracts,
                 selection,
             },
             retention,
@@ -1324,6 +1321,7 @@ pub fn analyze_registered<'s>(
             Some(Prelude {
                 source,
                 revision: slot,
+                            contracts: &[],
             })
         }
         None => None,
@@ -1367,6 +1365,7 @@ pub fn analyze_registered_with_modules<'s>(
             Some(Prelude {
                 source,
                 revision: slot,
+                            contracts: &[],
             })
         }
         None => None,
@@ -1395,9 +1394,6 @@ pub fn analyze_registered_with_modules<'s>(
 
 #[cfg(test)]
 mod arithmetic_tests;
-#[cfg(test)]
-#[path = "ir/external_tests.rs"]
-mod external_tests;
 #[cfg(test)]
 mod ordinary_tests;
 #[cfg(test)]
