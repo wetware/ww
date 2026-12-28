@@ -51,6 +51,7 @@ pub struct ModuleInitializer {
 /// Ordered, bounded indexed export observation for one checked module.
 pub struct ModuleExports<'a> {
     module: ModuleIdentity,
+    sources: &'a SourceTable,
     source: &'a Graph,
     files: Vec<ModuleFile>,
     exports: Vec<ModuleExport>,
@@ -90,6 +91,7 @@ impl<'a> ModuleExports<'a> {
 /// Validated explicit module interface used for linking imports.
 pub struct ModuleInterface<'a> {
     module: ModuleIdentity,
+    sources: &'a SourceTable,
     source: &'a Graph,
     files: Vec<ModuleFile>,
     exports: Vec<ModuleExport>,
@@ -176,9 +178,7 @@ fn validate_unique_exports(exports: &[ModuleExport], work: &mut u32) -> Result<(
     });
     for pair in order.windows(2) {
         if exports[pair[0]].name == exports[pair[1]].name {
-            return Err(Failure::InconsistentAnalysis(
-                exports[pair[1]].origin.clone(),
-            ));
+            return Err(Failure::DuplicateBinder(exports[pair[1]].origin.clone()));
         }
     }
     Ok(())
@@ -228,7 +228,8 @@ impl<'s> Analysis<'s> {
     pub fn module_exports(&self, work: &mut u32) -> Result<ModuleExports<'_>, Failure> {
         let meta = self.meta.as_ref().ok_or(Failure::InvalidHandle)?;
         let module = meta.module.as_ref().ok_or(Failure::InvalidHandle)?;
-        if meta.sources.is_none() || self.origin_source() != module.slot() {
+        let sources = meta.sources.ok_or(Failure::InvalidHandle)?;
+        if self.origin_source() != module.slot() {
             return Err(Failure::InvalidHandle);
         }
         let source = self.source();
@@ -330,6 +331,7 @@ impl<'s> Analysis<'s> {
         files.push(ModuleFile { slot });
         Ok(ModuleExports {
             module: module.clone(),
+            sources,
             source: graph,
             files,
             exports,
@@ -361,6 +363,14 @@ impl<'a> ModuleInterface<'a> {
         validate_unique_exports(&exports.exports, work)?;
         let mut validated = reserve(exports.exports.len())?;
         for export in &exports.exports {
+            charge(work, 1)?;
+            if exports
+                .source
+                .has_unresolved_shared_type(export.binding, work)
+                .map_err(Failure::Resource)?
+            {
+                return Err(Failure::Unsupported(export.origin.clone()));
+            }
             validated.push(ModuleExport {
                 name: copy_string(&export.name)?,
                 binding: export.binding,
@@ -383,6 +393,7 @@ impl<'a> ModuleInterface<'a> {
             .map(|root| root.origin.clone());
         Ok(Self {
             module: exports.module.clone(),
+            sources: exports.sources,
             source: exports.source,
             files,
             exports: validated,
@@ -414,6 +425,9 @@ pub(super) fn build_link_specs<'g>(
     let mut specs = reserve(interfaces.len())?;
     let mut names: Vec<&str> = reserve(interfaces.len())?;
     for interface in interfaces {
+        if !std::ptr::eq(interface.sources, sources) {
+            return Err(Failure::InvalidHandle);
+        }
         let module_name = interface.module.name();
         if module_name.is_empty() || names.contains(&module_name) {
             return Err(Failure::InvalidHandle);
@@ -692,6 +706,7 @@ pub fn analyze_with_modules<'s>(
                 .is_some_and(|identity| identity.name() == entry_module.name())
         })
         .ok_or(Failure::InvalidHandle)?;
+    analyses[entry].module_exports(work)?;
     Ok(ModuleSet { analyses, entry })
 }
 

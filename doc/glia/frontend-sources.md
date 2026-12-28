@@ -11,8 +11,13 @@ release descriptors or signed inventory identities through checking.
 optional module metadata (`ModuleIdentity`: name, library-relative path and
 slot). Slots are local identities; they are not derived from content and have
 no authority meaning. Construction enforces explicit `SourceLimits` on entry
-count, per-entry bytes and aggregate bytes. A missing slot, reversed or
-out-of-bounds span, or non-UTF-8 boundary resolves to `None`.
+count, per-entry bytes and aggregate bytes for ordinary and module entries;
+module metadata counts toward those limits. The command entry keeps an
+independent `SOURCE_BYTES` allowance and embedded bootstrap entries are exempt,
+so valid command input is not reduced by modules or bootstrap overhead. A
+missing slot, reversed or out-of-bounds span, or non-UTF-8 boundary resolves to
+`None`. Filesystem-backed module loaders receive the remaining text allowance
+and read at most one byte beyond it before allocating or copying source text.
 
 `Module::new` validates module names with ASCII identifier rules and
 library-relative paths with ordinary filesystem confinement (no leading `/`,
@@ -39,7 +44,11 @@ is attached only by `Builder::kernel`. The Host therefore passes the effective
 directory CID as `WW_GLIA_STDLIB=/ipfs/<dir-cid>`. The compiler and shell
 spawn wrappers reject caller-supplied environment; the Host sets this value
 from the verified generation. Passing the effective root CID instead would
-expose the whole FHS rather than the library subtree. `FhsLibrary` accepts only
+expose the whole FHS rather than the library subtree. The Host verifies
+directory selection. The cache delegates subpath reads to Kubo without
+independently verifying each returned file against the directory CID. A
+verified missing UnixFS edge maps to ordinary `NoEntry`; unavailable blocks,
+malformed data and cancellation remain distinct errors. `FhsLibrary` accepts only
 an `/ipfs/<alphanumeric-cid>` root, validates module names with the lexer's
 identifier rules and opens only `<root>/<Name>.glia`. No listing, mutation,
 network, Glia authentication or snapshot lifecycle is added.
@@ -101,9 +110,13 @@ observation into an explicit interface. `analyze_with_modules` and
 `analyze_sources_with_graph` check the resolved transitive closure in
 dependency-first order and link every direct dependency through a validated
 interface. Imported top-level initializers must have proved-empty evaluation
-rows; function values may retain latent effects. Duplicate export names,
-foreign or absent source slots and provenance mismatches reject
-deterministically.
+rows; function values may retain latent effects. Duplicate export names
+report `DuplicateBinder` at the second binder and are checked for entry modules
+as well as requested exports. Foreign or absent source slots, interfaces from a
+different source table and provenance mismatches reject deterministically.
+Unresolved monomorphic exports (shared weak types not generalized by the
+declaring module) are rejected at interface construction because independent
+consumer graphs cannot preserve their shared constraints.
 
 Analysis source access is limited to ordinary lookup: `source_text(&Origin)`
 returns the exact span and `source_ref(&Origin)` returns text with optional

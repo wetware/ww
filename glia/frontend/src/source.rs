@@ -179,12 +179,28 @@ struct Entry {
     module: Option<(Arc<str>, Arc<str>)>,
 }
 
+#[derive(Clone, Copy)]
+enum Metering {
+    Limited,
+    Exempt { limit: usize },
+}
+
+fn module_entry_bytes(module: &Module) -> usize {
+    module
+        .text
+        .len()
+        .saturating_add(module.name.len())
+        .saturating_add(module.path.len())
+}
+
 /// Bounded compiler-local source storage. Slots never move and are not reused.
 #[derive(Clone, Debug)]
 pub struct SourceTable {
     limits: SourceLimits,
     entries: Vec<Entry>,
     total_bytes: usize,
+    limited_entries: usize,
+    limited_bytes: usize,
 }
 
 impl SourceTable {
@@ -193,18 +209,49 @@ impl SourceTable {
             limits,
             entries: Vec::new(),
             total_bytes: 0,
+            limited_entries: 0,
+            limited_bytes: 0,
         }
     }
 
+    /// Insert an ordinary bounded source entry. Metadata counts toward entry and
+    /// aggregate limits.
     pub fn push(&mut self, text: impl Into<String>) -> Result<u32, SourceError> {
         let text: Arc<str> = Arc::from(text.into());
-        self.insert(text, None)
+        self.insert(text, None, Metering::Limited)
+    }
+
+    /// Insert the command source. Its `SOURCE_BYTES` allowance is independent of
+    /// module and embedded bootstrap limits.
+    pub fn push_command(&mut self, text: impl Into<String>) -> Result<u32, SourceError> {
+        let text: Arc<str> = Arc::from(text.into());
+        self.insert(
+            text,
+            None,
+            Metering::Exempt {
+                limit: crate::SOURCE_BYTES,
+            },
+        )
+    }
+
+    /// Insert compiler-owned bootstrap source outside module limits and entry
+    /// counts.
+    pub fn push_auxiliary(&mut self, text: impl Into<String>) -> Result<u32, SourceError> {
+        let text: Arc<str> = Arc::from(text.into());
+        self.insert(
+            text,
+            None,
+            Metering::Exempt {
+                limit: crate::SOURCE_BYTES,
+            },
+        )
     }
 
     pub fn push_module(&mut self, module: &Module) -> Result<u32, SourceError> {
         self.insert(
             Arc::clone(&module.text),
             Some((Arc::clone(&module.name), Arc::clone(&module.path))),
+            Metering::Limited,
         )
     }
 
@@ -212,11 +259,89 @@ impl SourceTable {
         &mut self,
         text: Arc<str>,
         module: Option<(Arc<str>, Arc<str>)>,
+        metering: Metering,
     ) -> Result<u32, SourceError> {
-        let count = self
-            .entries
+        self.entries
             .len()
             .checked_add(1)
+            .ok_or(SourceError::LengthOverflow { field: "entries" })?;
+        let metadata = module
+            .as_ref()
+            .map_or(0usize, |(name, path)| name.len().saturating_add(path.len()));
+        let entry_bytes = text.len().saturating_add(metadata);
+        let limited = match metering {
+            Metering::Limited => {
+                let limited_count = self
+                    .limited_entries
+                    .checked_add(1)
+                    .ok_or(SourceError::LengthOverflow { field: "entries" })?;
+                if limited_count > self.limits.max_entries {
+                    return Err(SourceError::LimitExceeded {
+                        field: "entries",
+                        limit: self.limits.max_entries,
+                        observed: limited_count,
+                    });
+                }
+                if entry_bytes > self.limits.max_source_bytes {
+                    return Err(SourceError::LimitExceeded {
+                        field: "source bytes",
+                        limit: self.limits.max_source_bytes,
+                        observed: entry_bytes,
+                    });
+                }
+                let total = self.limited_bytes.checked_add(entry_bytes).ok_or(
+                    SourceError::LengthOverflow {
+                        field: "total source bytes",
+                    },
+                )?;
+                if total > self.limits.max_total_source_bytes {
+                    return Err(SourceError::LimitExceeded {
+                        field: "total source bytes",
+                        limit: self.limits.max_total_source_bytes,
+                        observed: total,
+                    });
+                }
+                Some((limited_count, total))
+            }
+            Metering::Exempt { limit } => {
+                if entry_bytes > limit {
+                    return Err(SourceError::LimitExceeded {
+                        field: "source bytes",
+                        limit,
+                        observed: entry_bytes,
+                    });
+                }
+                None
+            }
+        };
+        let total_bytes =
+            self.total_bytes
+                .checked_add(entry_bytes)
+                .ok_or(SourceError::LengthOverflow {
+                    field: "total source bytes",
+                })?;
+        self.entries
+            .try_reserve(1)
+            .map_err(|_| SourceError::AllocationFailed { field: "entries" })?;
+        self.entries.push(Entry { text, module });
+        self.total_bytes = total_bytes;
+        if let Some((limited_count, total)) = limited {
+            self.limited_entries = limited_count;
+            self.limited_bytes = total;
+        }
+        Ok((self.entries.len() - 1) as u32)
+    }
+
+    fn check_module_budget(
+        &self,
+        module: &Module,
+        pending_entries: usize,
+        pending_bytes: usize,
+    ) -> Result<(), SourceError> {
+        let count = self
+            .limited_entries
+            .checked_add(pending_entries)
+            .and_then(|count| count.checked_add(1))
             .ok_or(SourceError::LengthOverflow { field: "entries" })?;
         if count > self.limits.max_entries {
             return Err(SourceError::LimitExceeded {
@@ -225,10 +350,7 @@ impl SourceTable {
                 observed: count,
             });
         }
-        let metadata = module
-            .as_ref()
-            .map_or(0usize, |(name, path)| name.len().saturating_add(path.len()));
-        let entry_bytes = text.len().saturating_add(metadata);
+        let entry_bytes = module_entry_bytes(module);
         if entry_bytes > self.limits.max_source_bytes {
             return Err(SourceError::LimitExceeded {
                 field: "source bytes",
@@ -236,12 +358,13 @@ impl SourceTable {
                 observed: entry_bytes,
             });
         }
-        let total =
-            self.total_bytes
-                .checked_add(entry_bytes)
-                .ok_or(SourceError::LengthOverflow {
-                    field: "total source bytes",
-                })?;
+        let total = self
+            .limited_bytes
+            .checked_add(pending_bytes)
+            .and_then(|total| total.checked_add(entry_bytes))
+            .ok_or(SourceError::LengthOverflow {
+                field: "total source bytes",
+            })?;
         if total > self.limits.max_total_source_bytes {
             return Err(SourceError::LimitExceeded {
                 field: "total source bytes",
@@ -249,14 +372,33 @@ impl SourceTable {
                 observed: total,
             });
         }
-        self.entries
-            .try_reserve(1)
-            .map_err(|_| SourceError::AllocationFailed { field: "entries" })?;
-        self.entries.push(Entry { text, module });
-        self.total_bytes = total;
-        Ok((self.entries.len() - 1) as u32)
+        Ok(())
     }
 
+    fn module_read_allowance(&self, pending_entries: usize, pending_bytes: usize) -> usize {
+        if self.limited_entries.saturating_add(pending_entries) >= self.limits.max_entries {
+            return 0;
+        }
+        let used = self.limited_bytes.saturating_add(pending_bytes);
+        let remaining = self.limits.max_total_source_bytes.saturating_sub(used);
+        self.limits.max_source_bytes.min(remaining)
+    }
+
+    fn checkpoint(&self) -> (usize, usize, usize, usize) {
+        (
+            self.entries.len(),
+            self.total_bytes,
+            self.limited_entries,
+            self.limited_bytes,
+        )
+    }
+
+    fn rollback(&mut self, checkpoint: (usize, usize, usize, usize)) {
+        self.entries.truncate(checkpoint.0);
+        self.total_bytes = checkpoint.1;
+        self.limited_entries = checkpoint.2;
+        self.limited_bytes = checkpoint.3;
+    }
     pub fn get(&self, slot: u32) -> Option<SourceRef<'_>> {
         let entry = self.entries.get(slot as usize)?;
         let (module, path) = match &entry.module {
@@ -378,11 +520,17 @@ impl ModuleGraph {
 }
 
 #[derive(Debug)]
+pub enum ParseOrigin {
+    Source(u32),
+    Module { name: Arc<str>, path: Arc<str> },
+}
+
+#[derive(Debug)]
 pub enum ResolveError<E> {
     Source(SourceError),
     Module(ModuleError),
     Parse {
-        slot: u32,
+        origin: ParseOrigin,
         diagnostic: crate::Diagnostic,
     },
     Provider(E),
@@ -400,9 +548,14 @@ impl<E: fmt::Display> fmt::Display for ResolveError<E> {
         match self {
             Self::Source(error) => error.fmt(f),
             Self::Module(error) => error.fmt(f),
-            Self::Parse { slot, diagnostic } => {
-                write!(f, "source slot {slot}: {diagnostic:?}")
-            }
+            Self::Parse { origin, diagnostic } => match origin {
+                ParseOrigin::Source(slot) => {
+                    write!(f, "source slot {slot}: {diagnostic:?}")
+                }
+                ParseOrigin::Module { name, path } => {
+                    write!(f, "module {name} ({path}): {diagnostic:?}")
+                }
+            },
             Self::Provider(error) => error.fmt(f),
             Self::MissingRoot(slot) => write!(f, "source slot {slot} not found"),
             Self::MissingModule(name) => write!(f, "source module {name:?} not found"),
@@ -422,11 +575,14 @@ impl<E: fmt::Debug + fmt::Display> std::error::Error for ResolveError<E> {}
 /// Load source modules referenced by the root source slots and their
 /// transitive dependencies. A loader returning `None` means no source module
 /// has that name; the checker decides whether a primitive or an unresolved
-/// name applies. Each loaded module is inserted into `table`.
+/// name applies. The loader receives the remaining per-module text allowance so
+/// filesystem-backed loaders can bound reads before allocating. Modules are
+/// inserted into `table` only after the complete graph parses and validates
+/// without cycles.
 pub fn resolve_modules<E>(
     table: &mut SourceTable,
     roots: &[u32],
-    mut load: impl FnMut(&str) -> Result<Option<Module>, E>,
+    mut load: impl FnMut(&str, usize) -> Result<Option<Module>, E>,
 ) -> Result<ModuleGraph, ResolveError<E>> {
     let mut state = ResolveState::new(table);
     for &slot in roots {
@@ -434,45 +590,47 @@ pub fn resolve_modules<E>(
             .table
             .text_arc(slot)
             .ok_or(ResolveError::MissingRoot(slot))?;
-        let references = collect_qualified_names(&text)
-            .map_err(|diagnostic| ResolveError::Parse { slot, diagnostic })?;
+        let references =
+            collect_qualified_names(&text).map_err(|diagnostic| ResolveError::Parse {
+                origin: ParseOrigin::Source(slot),
+                diagnostic,
+            })?;
         let mut root_dependencies = Vec::new();
         for name in references {
-            if let Some(loaded) = visit_module(&name, &mut load, &mut state)? {
-                root_dependencies.push(loaded.name().to_owned());
+            if visit_module(&name, &mut load, &mut state)? {
+                root_dependencies.push(name);
             }
         }
         state.roots.insert(slot, root_dependencies);
     }
-    Ok(ModuleGraph {
-        modules: state.order,
-        dependencies: state.dependencies,
-        roots: state.roots,
-    })
+    commit_state(state)
 }
 
 /// Load one named source module and its transitive dependencies.
 pub fn resolve_module<E>(
     table: &mut SourceTable,
     entry: &str,
-    mut load: impl FnMut(&str) -> Result<Option<Module>, E>,
+    mut load: impl FnMut(&str, usize) -> Result<Option<Module>, E>,
 ) -> Result<ModuleGraph, ResolveError<E>> {
     let mut state = ResolveState::new(table);
-    visit_module(entry, &mut load, &mut state)?
-        .ok_or_else(|| ResolveError::MissingModule(entry.to_owned()))?;
-    Ok(ModuleGraph {
-        modules: state.order,
-        dependencies: state.dependencies,
-        roots: state.roots,
-    })
+    if !visit_module(entry, &mut load, &mut state)? {
+        return Err(ResolveError::MissingModule(entry.to_owned()));
+    }
+    commit_state(state)
+}
+
+struct ResolvedModule {
+    module: Module,
+    dependencies: Vec<String>,
 }
 
 struct ResolveState<'a> {
     table: &'a mut SourceTable,
-    loaded: BTreeMap<String, ModuleIdentity>,
+    loaded: BTreeSet<String>,
     stack: Vec<String>,
-    order: Vec<ModuleIdentity>,
-    dependencies: BTreeMap<String, Vec<String>>,
+    pending: Vec<ResolvedModule>,
+    pending_entries: usize,
+    pending_bytes: usize,
     roots: BTreeMap<u32, Vec<String>>,
 }
 
@@ -480,30 +638,53 @@ impl<'a> ResolveState<'a> {
     fn new(table: &'a mut SourceTable) -> Self {
         Self {
             table,
-            loaded: BTreeMap::new(),
+            loaded: BTreeSet::new(),
             stack: Vec::new(),
-            order: Vec::new(),
-            dependencies: BTreeMap::new(),
+            pending: Vec::new(),
+            pending_entries: 0,
+            pending_bytes: 0,
             roots: BTreeMap::new(),
         }
+    }
+
+    fn module_read_allowance(&self) -> usize {
+        self.table
+            .module_read_allowance(self.pending_entries, self.pending_bytes)
+    }
+
+    fn admit_module_budget(&mut self, module: &Module) -> Result<(), SourceError> {
+        self.table
+            .check_module_budget(module, self.pending_entries, self.pending_bytes)?;
+        self.pending_entries = self
+            .pending_entries
+            .checked_add(1)
+            .ok_or(SourceError::LengthOverflow { field: "entries" })?;
+        self.pending_bytes = self
+            .pending_bytes
+            .checked_add(module_entry_bytes(module))
+            .ok_or(SourceError::LengthOverflow {
+                field: "total source bytes",
+            })?;
+        Ok(())
     }
 }
 
 fn visit_module<E>(
     name: &str,
-    load: &mut impl FnMut(&str) -> Result<Option<Module>, E>,
+    load: &mut impl FnMut(&str, usize) -> Result<Option<Module>, E>,
     state: &mut ResolveState<'_>,
-) -> Result<Option<ModuleIdentity>, ResolveError<E>> {
-    if let Some(loaded) = state.loaded.get(name) {
-        return Ok(Some(loaded.clone()));
+) -> Result<bool, ResolveError<E>> {
+    if state.loaded.contains(name) {
+        return Ok(true);
     }
     if let Some(position) = state.stack.iter().position(|entry| entry == name) {
         let mut cycle = state.stack[position..].to_vec();
         cycle.push(name.to_owned());
         return Err(ResolveError::Cycle(cycle));
     }
-    let Some(module) = load(name).map_err(ResolveError::Provider)? else {
-        return Ok(None);
+    let allowance = state.module_read_allowance();
+    let Some(module) = load(name, allowance).map_err(ResolveError::Provider)? else {
+        return Ok(false);
     };
     if module.name() != name {
         return Err(ResolveError::IdentityMismatch {
@@ -511,29 +692,64 @@ fn visit_module<E>(
             loaded: module.name().to_owned(),
         });
     }
-    let slot = state
-        .table
-        .push_module(&module)
+    state
+        .admit_module_budget(&module)
         .map_err(ResolveError::Source)?;
-    let identity = ModuleIdentity {
-        name: Arc::clone(&module.name),
-        path: Arc::clone(&module.path),
-        slot,
-    };
+    let references =
+        collect_qualified_names(module.text()).map_err(|diagnostic| ResolveError::Parse {
+            origin: ParseOrigin::Module {
+                name: Arc::clone(&module.name),
+                path: Arc::clone(&module.path),
+            },
+            diagnostic,
+        })?;
     state.stack.push(name.to_owned());
-    let references = collect_qualified_names(module.text())
-        .map_err(|diagnostic| ResolveError::Parse { slot, diagnostic })?;
     let mut dependencies = Vec::new();
     for dependency in references {
-        if let Some(loaded) = visit_module(&dependency, load, state)? {
-            dependencies.push(loaded.name().to_owned());
+        if visit_module(&dependency, load, state)? {
+            dependencies.push(dependency);
         }
     }
     state.stack.pop();
-    state.loaded.insert(name.to_owned(), identity.clone());
-    state.order.push(identity.clone());
-    state.dependencies.insert(name.to_owned(), dependencies);
-    Ok(Some(identity))
+    state.loaded.insert(name.to_owned());
+    state.pending.push(ResolvedModule {
+        module,
+        dependencies,
+    });
+    Ok(true)
+}
+
+fn commit_state<E>(state: ResolveState<'_>) -> Result<ModuleGraph, ResolveError<E>> {
+    let ResolveState {
+        table,
+        pending,
+        roots,
+        ..
+    } = state;
+    let checkpoint = table.checkpoint();
+    let mut modules = Vec::with_capacity(pending.len());
+    let mut dependencies = BTreeMap::new();
+    let result = (|| {
+        for resolved in pending {
+            let name = Arc::clone(&resolved.module.name);
+            let path = Arc::clone(&resolved.module.path);
+            let slot = table
+                .push_module(&resolved.module)
+                .map_err(ResolveError::Source)?;
+            dependencies.insert(name.as_ref().to_owned(), resolved.dependencies);
+            modules.push(ModuleIdentity { name, path, slot });
+        }
+        Ok::<_, ResolveError<E>>(())
+    })();
+    if let Err(error) = result {
+        table.rollback(checkpoint);
+        return Err(error);
+    }
+    Ok(ModuleGraph {
+        modules,
+        dependencies,
+        roots,
+    })
 }
 
 fn collect_qualified_names(text: &str) -> Result<BTreeSet<String>, crate::Diagnostic> {
@@ -556,8 +772,9 @@ fn collect_expr(expr: crate::Expr<'_>, names: &mut BTreeSet<String>) {
     while let Some(expr) = stack.pop() {
         match expr.kind() {
             crate::Expression::Name(name) => collect_name(name, names),
-            crate::Expression::Perform(name, argument) => {
-                collect_name(name, names);
+            crate::Expression::Perform(_, argument) => {
+                // Operation names resolve only through the operation prelude;
+                // they never introduce a source-module dependency.
                 stack.push(argument);
             }
             crate::Expression::Group(child) | crate::Expression::Negate(_, child) => {
@@ -626,8 +843,10 @@ fn collect_expr(expr: crate::Expr<'_>, names: &mut BTreeSet<String>) {
 ///
 /// The directory is read lazily by validated module file name. No directory
 /// enumeration, network, mutation or independent authentication policy exists.
-/// The Cell's existing filesystem treats the known-CID path as read-only and
-/// verifies block content identity.
+/// The Host verifies directory selection. The ordinary Cell treats the
+/// known-CID path as read-only; its shared cache delegates subpath reads to
+/// Kubo without independently verifying each returned file against the
+/// directory CID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FhsLibrary {
     root: String,
@@ -669,14 +888,38 @@ impl FhsLibrary {
     }
 
     pub fn load(&self, name: &str) -> Result<Option<Module>, String> {
+        self.load_within(name, crate::SOURCE_BYTES)
+    }
+
+    /// Read one module file while allocating at most `max_bytes + 1` bytes of
+    /// source text. A file larger than `max_bytes` is rejected before parsing or
+    /// inserting into a source table.
+    pub fn load_within(&self, name: &str, max_bytes: usize) -> Result<Option<Module>, String> {
+        use std::io::Read as _;
+
         let filename = module_filename(name).map_err(|error| error.to_string())?;
         let path = format!("{}/{filename}", self.root);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Module::new(name, format!("{LIBRARY_PATH}/{filename}"), text)
-                .map(Some)
-                .map_err(|error| error.to_string()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(format!("{path}: {error}")),
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("{path}: {error}")),
+        };
+        let read_limit = max_bytes.saturating_add(1);
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(read_limit)
+            .map_err(|_| format!("{path}: allocation failed"))?;
+        file.take(u64::try_from(read_limit).unwrap_or(u64::MAX))
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("{path}: {error}"))?;
+        if bytes.len() > max_bytes {
+            return Err(format!(
+                "{path}: module source exceeds remaining allowance of {max_bytes} bytes"
+            ));
         }
+        let text = String::from_utf8(bytes).map_err(|error| format!("{path}: {error}"))?;
+        Module::new(name, format!("{LIBRARY_PATH}/{filename}"), text)
+            .map(Some)
+            .map_err(|error| error.to_string())
     }
 }

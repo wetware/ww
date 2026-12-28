@@ -1,11 +1,11 @@
 use glia_frontend::analysis::{
-    analyze_module, analyze_sources_with_modules, analyze_with_modules, ExportKind, Failure,
-    ModuleAnalysisConfig, ModuleInterface, ModuleSelection, OrdinaryDeclaration, OrdinaryKind,
-    Retention, SourceAnalysis, SourceSelection,
+    analyze_module, analyze_sources_with_graph, analyze_sources_with_modules, analyze_with_modules,
+    ExportKind, Failure, ModuleAnalysisConfig, ModuleInterface, ModuleSelection,
+    OrdinaryDeclaration, OrdinaryKind, Retention, SourceAnalysis, SourceSelection,
 };
 use glia_frontend::source::{
-    resolve_module, resolve_modules, Module, ModuleIdentity, ResolveError, SourceLimits,
-    SourceTable,
+    resolve_module, resolve_modules, Module, ModuleIdentity, ParseOrigin, ResolveError,
+    SourceLimits, SourceTable,
 };
 use glia_frontend::types::{Origin, Planning};
 
@@ -29,8 +29,8 @@ fn config(selection: SourceSelection<'_>) -> ModuleAnalysisConfig<'_> {
 
 fn load<'a>(
     modules: &'a [(&'a str, &'a str, &'a str)],
-) -> impl FnMut(&str) -> Result<Option<Module>, ()> + 'a {
-    move |name| {
+) -> impl FnMut(&str, usize) -> Result<Option<Module>, ()> + 'a {
+    move |name, _| {
         Ok(modules
             .iter()
             .find(|(candidate, _, _)| *candidate == name)
@@ -56,9 +56,9 @@ fn resolves_only_transitive_modules_in_dependency_order() {
     let mut loaded = Vec::new();
     let graph = {
         let mut loader = load(CONSUMER_LIBRARY);
-        resolve_modules(&mut table, &[command], |name| {
+        resolve_modules(&mut table, &[command], |name, limit| {
             loaded.push(name.to_owned());
-            loader(name)
+            loader(name, limit)
         })
         .unwrap()
     };
@@ -75,9 +75,9 @@ fn resolves_only_transitive_modules_in_dependency_order() {
     let mut loaded = Vec::new();
     let module_graph = {
         let mut loader = load(CONSUMER_LIBRARY);
-        resolve_module(&mut module_table, "Consumer", |name| {
+        resolve_module(&mut module_table, "Consumer", |name, limit| {
             loaded.push(name.to_owned());
-            loader(name)
+            loader(name, limit)
         })
         .unwrap()
     };
@@ -137,11 +137,11 @@ fn module_resolution_rejects_cycles_missing_and_mismatched_modules() {
     assert!(matches!(error, ResolveError::MissingModule(name) if name == "Missing"));
 
     let mut table = SourceTable::new(limits());
-    let error = resolve_modules(&mut table, &[99], |_| Ok::<_, ()>(None)).unwrap_err();
+    let error = resolve_modules(&mut table, &[99], |_, _| Ok::<_, ()>(None)).unwrap_err();
     assert!(matches!(error, ResolveError::MissingRoot(99)));
 
     let mut table = SourceTable::new(limits());
-    let error = resolve_module(&mut table, "Expected", |_| {
+    let error = resolve_module(&mut table, "Expected", |_, _| {
         Ok::<_, ()>(Some(module("Other", "lib/other.glia", "let x = 1\n")))
     })
     .unwrap_err();
@@ -235,6 +235,57 @@ fn imported_effectful_initializer_fails_with_exact_source_origin() {
 }
 
 #[test]
+fn failed_module_resolution_rolls_back_slots_and_can_retry() {
+    let mut table = SourceTable::new(limits());
+    let command = table.push("let main () = A::x\n").unwrap();
+    let before = table.len();
+    let malformed = [
+        ("A", "lib/a.glia", "let x = B::y\n"),
+        ("B", "lib/b.glia", "let y = "),
+    ];
+    let cycle = [
+        ("A", "lib/a.glia", "let x = B::y\n"),
+        ("B", "lib/b.glia", "let y = A::x\n"),
+    ];
+    for (library, parse) in [(&malformed[..], true), (&cycle[..], false)] {
+        let error = resolve_modules(&mut table, &[command], |name, limit| {
+            load(library)(name, limit)
+        })
+        .unwrap_err();
+        if parse {
+            assert!(matches!(
+                error,
+                ResolveError::Parse {
+                    origin: ParseOrigin::Module { name, .. },
+                    ..
+                } if name.as_ref() == "B"
+            ));
+        } else {
+            assert!(matches!(error, ResolveError::Cycle(_)));
+        }
+        assert_eq!(table.len(), before);
+        assert!(table.get(before as u32).is_none());
+    }
+
+    let valid = [
+        ("A", "lib/a.glia", "let x = B::y\n"),
+        ("B", "lib/b.glia", "let y = 1\n"),
+    ];
+    let graph = resolve_modules(&mut table, &[command], |name, limit| {
+        load(&valid)(name, limit)
+    })
+    .unwrap();
+    assert_eq!(
+        graph
+            .modules()
+            .map(|module| module.name())
+            .collect::<Vec<_>>(),
+        ["B", "A"]
+    );
+    assert_eq!(table.len(), before + 2);
+}
+
+#[test]
 fn latent_effect_functions_are_pure_initializers_and_entry_effects_remain() {
     let library = [
         ("Latent", "lib/latent.glia", "let emit x = perform emit x\n"),
@@ -287,7 +338,7 @@ fn duplicate_exports_and_foreign_interfaces_reject_deterministically() {
     let mut table = SourceTable::new(limits());
     let graph = resolve_module(&mut table, "Duplicate", load(&library)).unwrap();
     let mut work = 1 << 20;
-    let set = analyze_with_modules(
+    let failure = analyze_with_modules(
         &table,
         &graph,
         ModuleSelection {
@@ -296,19 +347,13 @@ fn duplicate_exports_and_foreign_interfaces_reject_deterministically() {
         },
         &mut work,
     )
+    .err()
     .unwrap();
-    let analysis = set.module("Duplicate").unwrap();
-    let mut work = 1 << 16;
-    let failure = analysis.module_exports(&mut work).err().unwrap();
-    let view = failure.observation();
-    assert_eq!(
-        view.class,
-        glia_frontend::diagnostic::Class::InconsistentAnalysis
-    );
-    let Failure::InconsistentAnalysis(origin) = &failure else {
-        panic!("expected InconsistentAnalysis, got {failure:?}");
+    let Failure::DuplicateBinder(origin) = &failure else {
+        panic!("expected DuplicateBinder, got {failure:?}");
     };
     assert_eq!(&duplicate[origin.span.clone()], "x");
+    assert_eq!(origin.span.start, duplicate.rfind('x').unwrap());
 
     let mut source_table = SourceTable::new(limits());
     let empty_graph = resolve_module(
@@ -415,7 +460,7 @@ fn command_entry_links_modules_without_extending_ordinary_prefix() {
     let mut table = SourceTable::new(limits());
     let command = table.push(command_text).unwrap();
     let schemes = table.push("Option::fold\n").unwrap();
-    let graph = resolve_modules(&mut table, &[command], |name| {
+    let graph = resolve_modules(&mut table, &[command], |name, _| {
         if name == "Prelude" {
             Ok::<_, ()>(Some(module("Prelude", "lib/prelude.glia", prelude_source)))
         } else {
@@ -531,7 +576,7 @@ fn reserved_names_are_ordinary_source_modules() {
             &format!("lib/{namespace}.glia"),
             "let value = 1\n",
         );
-        let graph = resolve_modules(&mut table, &[command], |name| {
+        let graph = resolve_modules(&mut table, &[command], |name, _| {
             if name == namespace {
                 Ok::<_, ()>(Some(source.clone()))
             } else {
@@ -578,7 +623,7 @@ fn source_module_owns_namespace_and_never_falls_back_to_a_primitive() {
     let command = table.push(command_text).unwrap();
     let schemes = table.push("Option::fold\n").unwrap();
     let option = module("Option", "lib/Option.glia", "let fold x = x\n");
-    let graph = resolve_modules(&mut table, &[command], |name| {
+    let graph = resolve_modules(&mut table, &[command], |name, _| {
         if name == "Option" {
             Ok::<_, ()>(Some(option.clone()))
         } else {
@@ -632,7 +677,7 @@ fn source_module_owns_namespace_and_never_falls_back_to_a_primitive() {
     let missing_command = missing_table.push(command_text).unwrap();
     let missing_schemes = missing_table.push("Option::fold\n").unwrap();
     let other = module("Option", "lib/Option.glia", "let other x = x\n");
-    let missing_graph = resolve_modules(&mut missing_table, &[missing_command], |name| {
+    let missing_graph = resolve_modules(&mut missing_table, &[missing_command], |name, _| {
         if name == "Option" {
             Ok::<_, ()>(Some(other.clone()))
         } else {
@@ -766,33 +811,319 @@ fn module_exports_and_interface_work_cutoffs_retry_exactly() {
     assert_eq!(interface.len(), exports.len());
 }
 
+fn minimal_work(mut succeeds: impl FnMut(u32) -> bool) -> u32 {
+    let mut probe = 1u32;
+    let minimal = loop {
+        if succeeds(probe) {
+            break probe;
+        }
+        probe *= 2;
+        assert!(probe < 1 << 22, "work search did not converge");
+    };
+    let mut low = minimal / 2;
+    let mut high = minimal;
+    while low + 1 < high {
+        let mid = low + (high - low) / 2;
+        if succeeds(mid) {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    low
+}
+
 #[test]
-fn imported_weak_exports_share_one_type_handle_across_exports() {
+fn graph_level_module_analysis_work_cutoff_retries_exactly() {
     let library = [
-        (
-            "Helpers",
-            "lib/helpers.glia",
-            "let keep a x = x\nlet weak = keep 0\nlet read = weak\n",
-        ),
+        ("Prelude", "lib/prelude.glia", "let identity x = x\n"),
         (
             "Entry",
             "lib/entry.glia",
-            "let main () = let _ = Helpers::weak 1 in let _ = Helpers::read () in ()\n",
+            "let main () = let _ = Prelude::identity 1 in ()\n",
         ),
     ];
     let mut table = SourceTable::new(limits());
     let graph = resolve_module(&mut table, "Entry", load(&library)).unwrap();
-    let mut work = 1 << 20;
-    let failure = analyze_with_modules(
+    let low = minimal_work(|work| {
+        let mut work = work;
+        analyze_with_modules(
+            &table,
+            &graph,
+            ModuleSelection {
+                entry: "Entry",
+                config: config(SourceSelection::Empty),
+            },
+            &mut work,
+        )
+        .is_ok()
+    });
+    let mut work = low;
+    assert_eq!(
+        analyze_with_modules(
+            &table,
+            &graph,
+            ModuleSelection {
+                entry: "Entry",
+                config: config(SourceSelection::Empty),
+            },
+            &mut work,
+        )
+        .err(),
+        Some(Failure::Resource(glia_frontend::types::Error::WorkLimit))
+    );
+    let exact = low + 1;
+    let mut first_work = exact;
+    let first = analyze_with_modules(
         &table,
         &graph,
         ModuleSelection {
             entry: "Entry",
             config: config(SourceSelection::Empty),
         },
+        &mut first_work,
+    )
+    .unwrap();
+    let mut second_work = exact;
+    let second = analyze_with_modules(
+        &table,
+        &graph,
+        ModuleSelection {
+            entry: "Entry",
+            config: config(SourceSelection::Empty),
+        },
+        &mut second_work,
+    )
+    .unwrap();
+    assert_eq!(first_work, second_work);
+    assert_eq!(first.modules().len(), second.modules().len());
+    let mut export_work = 1 << 16;
+    let first_exports = first.entry().module_exports(&mut export_work).unwrap();
+    let mut export_work = 1 << 16;
+    let second_exports = second.entry().module_exports(&mut export_work).unwrap();
+    assert_eq!(first_exports.len(), second_exports.len());
+    for (left, right) in first_exports.exports().iter().zip(second_exports.exports()) {
+        assert_eq!(left.name, right.name);
+        assert_eq!(left.origin, right.origin);
+        assert_eq!(left.declaration, right.declaration);
+        assert_eq!(left.kind, right.kind);
+        assert_eq!(left.initializer, right.initializer);
+    }
+
+    let command_text = "let main () = let _ = Prelude::identity 1 in ()\n";
+    let mut command_table = SourceTable::new(limits());
+    let command = command_table.push(command_text).unwrap();
+    let command_graph = resolve_modules(&mut command_table, &[command], |name, _| {
+        if name == "Prelude" {
+            Ok::<_, ()>(Some(module(
+                "Prelude",
+                "lib/prelude.glia",
+                "let identity x = x\n",
+            )))
+        } else {
+            Ok(None)
+        }
+    })
+    .unwrap();
+    let config = || SourceAnalysis {
+        command,
+        prelude: None,
+        revision: 1,
+        planning: Planning::Guarded,
+        retention: Retention::Conservative,
+        selection: SourceSelection::Empty,
+    };
+    let low = minimal_work(|work| {
+        let mut work = work;
+        analyze_sources_with_graph(&command_table, &command_graph, config(), &mut work).is_ok()
+    });
+    let mut work = low;
+    assert_eq!(
+        analyze_sources_with_graph(&command_table, &command_graph, config(), &mut work).err(),
+        Some(Failure::Resource(glia_frontend::types::Error::WorkLimit))
+    );
+    let mut first_work = low + 1;
+    let first =
+        analyze_sources_with_graph(&command_table, &command_graph, config(), &mut first_work)
+            .unwrap();
+    let mut second_work = low + 1;
+    let second =
+        analyze_sources_with_graph(&command_table, &command_graph, config(), &mut second_work)
+            .unwrap();
+    assert_eq!(first_work, second_work);
+    assert_eq!(
+        first.imported("Prelude", "identity").unwrap().origin,
+        second.imported("Prelude", "identity").unwrap().origin
+    );
+    assert_eq!(first.definitions().count(), second.definitions().count());
+}
+
+#[test]
+fn weak_or_shared_monomorphic_exports_are_rejected_at_interface_boundary() {
+    let helpers = "let keep a x = x\nlet weak = keep 0\nlet read = weak\n";
+    for (name, library, expected_span) in [
+        (
+            "single consumer",
+            vec![
+                ("Helpers", "lib/helpers.glia", helpers),
+                (
+                    "Entry",
+                    "lib/entry.glia",
+                    "let main () = let _ = Helpers::weak 1 in let _ = Helpers::read () in ()\n",
+                ),
+            ],
+            "weak",
+        ),
+        (
+            "diamond dependencies",
+            vec![
+                ("Helpers", "lib/helpers.glia", helpers),
+                ("Left", "lib/left.glia", "let n = Helpers::weak 1\n"),
+                ("Right", "lib/right.glia", "let u = Helpers::read ()\n"),
+                (
+                    "Entry",
+                    "lib/entry.glia",
+                    "let main () = let _ = Left::n in let _ = Right::u in ()\n",
+                ),
+            ],
+            "weak",
+        ),
+        (
+            "captured by generalized function",
+            vec![
+                (
+                    "Helpers",
+                    "lib/helpers.glia",
+                    "let keep a x = x\nlet weak = keep 0\nlet capture x = weak\n",
+                ),
+                (
+                    "Entry",
+                    "lib/entry.glia",
+                    "let main () = let _ = Helpers::capture 1 in ()\n",
+                ),
+            ],
+            "weak",
+        ),
+    ] {
+        let mut table = SourceTable::new(limits());
+        let graph = resolve_module(&mut table, "Entry", load(&library)).unwrap();
+        let mut work = 1 << 20;
+        let failure = analyze_with_modules(
+            &table,
+            &graph,
+            ModuleSelection {
+                entry: "Entry",
+                config: config(SourceSelection::Empty),
+            },
+            &mut work,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{name}: weak export was accepted"));
+        let Failure::Unsupported(origin) = &failure else {
+            panic!("{name}: expected Unsupported, got {failure:?}");
+        };
+        assert_eq!(
+            table.get(origin.source).and_then(|source| source.module),
+            Some("Helpers"),
+            "{name}"
+        );
+        assert_eq!(
+            table.resolve(origin),
+            Some(expected_span),
+            "{name}: wrong export origin"
+        );
+    }
+}
+
+#[test]
+fn foreign_interface_with_same_metadata_rejects_changed_body_or_zero_exports() {
+    let mut source_table = SourceTable::new(limits());
+    let source_library = [("Leaf", "Leaf.glia", "let value = 1\n")];
+    let source_graph = resolve_module(&mut source_table, "Leaf", load(&source_library)).unwrap();
+    let mut work = 1 << 20;
+    let source_analysis = analyze_module(
+        &source_table,
+        source_graph.module("Leaf").unwrap(),
+        &[],
+        config(SourceSelection::Empty),
+        &mut work,
+    )
+    .unwrap();
+    let mut work = 1 << 16;
+    let source_exports = source_analysis.module_exports(&mut work).unwrap();
+    let source_interface = ModuleInterface::new(&source_exports, &mut work).unwrap();
+
+    let mut changed_table = SourceTable::new(limits());
+    changed_table
+        .push_module(&module("Leaf", "Leaf.glia", "let value = ()\n"))
+        .unwrap();
+    let command = changed_table
+        .push("let main () = let _ = Leaf::value + 1 in ()\n")
+        .unwrap();
+    let mut work = 1 << 20;
+    let failure = analyze_sources_with_modules(
+        &changed_table,
+        SourceAnalysis {
+            command,
+            prelude: None,
+            revision: 1,
+            planning: Planning::Guarded,
+            retention: Retention::Conservative,
+            selection: SourceSelection::Empty,
+        },
+        &[source_interface],
         &mut work,
     )
     .err()
     .unwrap();
-    assert!(matches!(failure, Failure::Mismatch { .. }), "{failure:?}");
+    assert!(matches!(
+        failure,
+        Failure::InvalidHandle | Failure::InconsistentAnalysis(_)
+    ));
+
+    let mut empty_table = SourceTable::new(limits());
+    let empty_graph = resolve_module(
+        &mut empty_table,
+        "Empty",
+        load(&[("Empty", "Empty.glia", "let _ = 1\n")]),
+    )
+    .unwrap();
+    let mut work = 1 << 20;
+    let empty_analysis = analyze_module(
+        &empty_table,
+        empty_graph.module("Empty").unwrap(),
+        &[],
+        config(SourceSelection::Empty),
+        &mut work,
+    )
+    .unwrap();
+    let mut work = 1 << 16;
+    let empty_exports = empty_analysis.module_exports(&mut work).unwrap();
+    assert!(empty_exports.is_empty());
+    let empty_interface = ModuleInterface::new(&empty_exports, &mut work).unwrap();
+    let mut changed_empty = SourceTable::new(limits());
+    changed_empty
+        .push_module(&module("Empty", "Empty.glia", "let _ = ()\n"))
+        .unwrap();
+    let command = changed_empty.push("let main () = ()\n").unwrap();
+    let mut work = 1 << 20;
+    let failure = analyze_sources_with_modules(
+        &changed_empty,
+        SourceAnalysis {
+            command,
+            prelude: None,
+            revision: 1,
+            planning: Planning::Guarded,
+            retention: Retention::Conservative,
+            selection: SourceSelection::Empty,
+        },
+        &[empty_interface],
+        &mut work,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(
+        failure,
+        Failure::InvalidHandle | Failure::InconsistentAnalysis(_)
+    ));
 }

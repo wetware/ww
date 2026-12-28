@@ -3,7 +3,8 @@ use glia_frontend::analysis::{
     PinnedDeclaration, PinnedKind, Retention, SourceAnalysis, SourceSelection,
 };
 use glia_frontend::source::{
-    resolve_modules, FhsLibrary, Module, SourceError, SourceLimits, SourceTable,
+    resolve_module, resolve_modules, FhsLibrary, Module, ResolveError, SourceError, SourceLimits,
+    SourceTable,
 };
 use glia_frontend::types::{Origin, Planning};
 
@@ -404,7 +405,10 @@ fn fhs_library_loads_validated_modules_lazily_from_directory() {
 
     let mut table = SourceTable::new(limits());
     let command = table.push("let main () = Leaf::value\n").unwrap();
-    let graph = resolve_modules(&mut table, &[command], |name| library.load(name)).unwrap();
+    let graph = resolve_modules(&mut table, &[command], |name, limit| {
+        library.load_within(name, limit)
+    })
+    .unwrap();
     assert_eq!(graph.root_dependencies(command), ["Leaf"]);
     let modules: Vec<_> = graph.modules().map(|module| module.name()).collect();
     assert_eq!(modules, ["Leaf"]);
@@ -412,4 +416,129 @@ fn fhs_library_loads_validated_modules_lazily_from_directory() {
         table.text(graph.module("Leaf").unwrap().slot()),
         Some("let value = 1\n")
     );
+}
+
+#[test]
+fn source_budgets_separate_command_and_modules_and_bound_reads() {
+    let mut table = SourceTable::new(SourceLimits::new(1, 4, 4));
+    assert_eq!(table.push_command("123456").unwrap(), 0);
+    assert_eq!(table.push_auxiliary("abcdef").unwrap(), 1);
+    assert_eq!(table.push("1234").unwrap(), 2);
+    assert_eq!(
+        table.push("1").unwrap_err(),
+        SourceError::LimitExceeded {
+            field: "entries",
+            limit: 1,
+            observed: 2,
+        }
+    );
+
+    let mut command = SourceTable::new(SourceLimits::new(0, 0, 0));
+    let limit = glia_frontend::SOURCE_BYTES;
+    assert_eq!(command.push_command("x".repeat(limit)).unwrap(), 0);
+    assert_eq!(
+        command.push_command("x".repeat(limit + 1)).unwrap_err(),
+        SourceError::LimitExceeded {
+            field: "source bytes",
+            limit,
+            observed: limit + 1,
+        }
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let text = "let value = 1\n";
+    std::fs::write(directory.path().join("Leaf.glia"), text).unwrap();
+    let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
+    assert_eq!(
+        library
+            .load_within("Leaf", text.len())
+            .unwrap()
+            .unwrap()
+            .text(),
+        text
+    );
+    let error = library.load_within("Leaf", text.len() - 1).unwrap_err();
+    assert!(error.contains("exceeds remaining allowance"), "{error}");
+    assert!(library
+        .load_within("Missing", text.len() - 1)
+        .unwrap()
+        .is_none());
+
+    let module = Module::new("Leaf", "lib/glia/stdlib/Leaf.glia", text).unwrap();
+    let entry_bytes = module.text().len() + module.name().len() + module.path().len();
+    let mut exact = SourceTable::new(SourceLimits::new(1, entry_bytes, entry_bytes));
+    let graph = resolve_module(&mut exact, "Leaf", |name, limit| {
+        library.load_within(name, limit)
+    })
+    .unwrap();
+    assert_eq!(graph.modules().len(), 1);
+
+    let mut over = SourceTable::new(SourceLimits::new(1, entry_bytes - 1, entry_bytes));
+    let error = resolve_module(&mut over, "Leaf", |name, limit| {
+        library.load_within(name, limit)
+    })
+    .unwrap_err();
+    match error {
+        ResolveError::Source(SourceError::LimitExceeded {
+            field: "source bytes",
+            limit,
+            observed,
+        }) => {
+            assert_eq!(limit, entry_bytes - 1);
+            assert_eq!(observed, entry_bytes);
+        }
+        other => panic!("expected bounded module limit, got {other:?}"),
+    }
+}
+
+#[test]
+fn perform_operation_names_do_not_trigger_imports_or_false_cycles() {
+    let module = |name: &str, text: &str| Module::new(name, format!("lib/{name}.glia"), text);
+    let io = module("IO", "let print x = perform IO::write_string x\n").unwrap();
+
+    let mut table = SourceTable::new(limits());
+    let command = table
+        .push("let main () = perform IO::write_string \"hi\"")
+        .unwrap();
+    let mut loaded = Vec::new();
+    let graph = resolve_modules(&mut table, &[command], |name, limit| {
+        loaded.push((name.to_owned(), limit));
+        Ok::<_, ()>(if name == "IO" { Some(io.clone()) } else { None })
+    })
+    .unwrap();
+    assert!(
+        loaded.is_empty(),
+        "operation name loaded a module: {loaded:?}"
+    );
+    assert_eq!(graph.modules().len(), 0);
+
+    let wrapper = table.push("let main () = IO::print \"hi\"").unwrap();
+    loaded.clear();
+    let graph = resolve_modules(&mut table, &[wrapper], |name, limit| {
+        loaded.push((name.to_owned(), limit));
+        Ok::<_, ()>(if name == "IO" { Some(io.clone()) } else { None })
+    })
+    .unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].0, "IO");
+    assert_eq!(graph.root_dependencies(wrapper), ["IO"]);
+    assert!(graph.dependencies("IO").is_empty());
+
+    let leaf = module("Leaf", "let value = 1\n").unwrap();
+    let argument = table
+        .push("let main () = let _ = perform emit Leaf::value in ()")
+        .unwrap();
+    loaded.clear();
+    let graph = resolve_modules(&mut table, &[argument], |name, limit| {
+        loaded.push((name.to_owned(), limit));
+        Ok::<_, ()>(if name == "Leaf" {
+            Some(leaf.clone())
+        } else {
+            None
+        })
+    })
+    .unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].0, "Leaf");
+    assert_eq!(graph.root_dependencies(argument), ["Leaf"]);
 }

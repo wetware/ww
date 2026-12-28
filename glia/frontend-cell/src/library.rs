@@ -1,23 +1,13 @@
 //! Ordinary FHS standard-library source loading for one command compilation.
 use crate::prelude::{ordinary_declarations, OPERATIONS, ORDINARY_SOURCE};
 use glia_frontend::analysis::{
-    analyze_sources_with_graph, Failure, Retention, SourceAnalysis, SourceSelection,
+    analyze_sources_with_graph, Retention, SourceAnalysis, SourceSelection,
 };
 use glia_frontend::command;
 use glia_frontend::source::{resolve_modules, FhsLibrary, ResolveError, SourceLimits, SourceTable};
 use glia_frontend::types::Planning;
 
 const LIMITS: SourceLimits = SourceLimits::new(64, 64 * 1024, 256 * 1024);
-
-fn resolve_error(error: ResolveError<String>, command: u32, revision: u32) -> Vec<u8> {
-    match error {
-        ResolveError::Parse { slot, diagnostic } => super::diagnostic::check(Failure::Parse {
-            revision: if slot == command { revision } else { slot },
-            diagnostic,
-        }),
-        other => super::diagnostic::source(other),
-    }
-}
 
 pub(super) fn compile(
     library: &FhsLibrary,
@@ -28,16 +18,30 @@ pub(super) fn compile(
     emit: command::Limits,
 ) -> Result<String, Vec<u8>> {
     let mut sources = SourceTable::new(LIMITS);
-    let command = sources.push(source).map_err(super::diagnostic::source)?;
+    let command = sources
+        .push_command(source)
+        .map_err(super::diagnostic::source)?;
     let prelude = sources
-        .push(OPERATIONS.source)
+        .push_auxiliary(OPERATIONS.source)
         .map_err(super::diagnostic::source)?;
     let ordinary = sources
-        .push(ORDINARY_SOURCE)
+        .push_auxiliary(ORDINARY_SOURCE)
         .map_err(super::diagnostic::source)?;
     let declarations = ordinary_declarations(ordinary);
-    let graph = resolve_modules(&mut sources, &[command], |name| library.load(name))
-        .map_err(|error| resolve_error(error, command, revision))?;
+    let resolved = resolve_modules(&mut sources, &[command], |name, limit| {
+        library.load_within(name, limit)
+    });
+    let graph = match resolved {
+        Ok(graph) => graph,
+        Err(error) => {
+            let context = super::diagnostic::Context::new(&sources, command, revision);
+            return Err(match error {
+                ResolveError::Parse { origin, diagnostic } => context.parse(&origin, &diagnostic),
+                other => context.source(other),
+            });
+        }
+    };
+    let context = super::diagnostic::Context::new(&sources, command, revision);
     let analysis = analyze_sources_with_graph(
         &sources,
         &graph,
@@ -51,8 +55,10 @@ pub(super) fn compile(
         },
         work,
     )
-    .map_err(super::diagnostic::check)?;
-    command::core_wat(&analysis, work, plan, emit).map_err(super::diagnostic::lower)
+    .map_err(|error| context.check(error))?;
+    #[cfg(all(feature = "measure", target_arch = "wasm32"))]
+    super::meter::checked(*work);
+    command::core_wat(&analysis, work, plan, emit).map_err(|error| context.lower(error))
 }
 
 #[cfg(test)]
@@ -163,5 +169,137 @@ mod tests {
         .unwrap_err();
         let shadowed = String::from_utf8(shadowed).unwrap();
         assert!(shadowed.contains("Unsupported"), "{shadowed}");
+    }
+
+    fn legacy_compile(source: &str) -> Result<String, Vec<u8>> {
+        let mut work = WORK;
+        let analysis = crate::prelude::analyze(source, 1, &mut work, Planning::Guarded)
+            .map_err(crate::diagnostic::check)?;
+        command::core_wat(&analysis, &mut work, PLAN, EMIT).map_err(crate::diagnostic::lower)
+    }
+
+    #[test]
+    fn command_diagnostics_match_legacy_and_command_allowance_is_independent() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
+        for source in [
+            "let main () =",
+            "let main () = let _ = missing in ()",
+            "let main () = perform IO::write_i32 7",
+        ] {
+            let legacy = legacy_compile(source).unwrap_err();
+            let mut work = WORK;
+            let current = compile(&library, source, 1, &mut work, PLAN, EMIT).unwrap_err();
+            assert_eq!(current, legacy, "{source}");
+        }
+
+        let base = "let main () = ()";
+        let source = format!("{base}{}", " ".repeat(65_537 - base.len()));
+        assert_eq!(source.len(), 65_537);
+        let mut work = WORK;
+        let compiled = compile(&library, &source, 1, &mut work, PLAN, EMIT).unwrap();
+        assert!(compiled.contains("(module"), "{compiled}");
+    }
+
+    #[test]
+    fn fhs_module_diagnostics_identify_paths_and_spans() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
+        std::fs::write(directory.path().join("Broken.glia"), "let value = ").unwrap();
+        let mut work = WORK;
+        let malformed = compile(
+            &library,
+            "let main () = let _ = Broken::value in ()",
+            1,
+            &mut work,
+            PLAN,
+            EMIT,
+        )
+        .unwrap_err();
+        let malformed = String::from_utf8(malformed).unwrap();
+        assert!(
+            malformed.contains("frontend module lib/glia/stdlib/Broken.glia parse Syntax 12..12"),
+            "{malformed}"
+        );
+        assert!(!malformed.contains("revision 3"), "{malformed}");
+
+        std::fs::write(directory.path().join("Bad.glia"), "let value = missing\n").unwrap();
+        let mut work = WORK;
+        let unresolved = compile(
+            &library,
+            "let main () = let _ = Bad::value in ()",
+            1,
+            &mut work,
+            PLAN,
+            EMIT,
+        )
+        .unwrap_err();
+        let unresolved = String::from_utf8(unresolved).unwrap();
+        assert!(
+            unresolved.contains("frontend module lib/glia/stdlib/Bad.glia check Unresolved 12..19"),
+            "{unresolved}"
+        );
+    }
+
+    #[test]
+    fn malformed_or_wrapper_operation_module_does_not_break_perform() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
+        let source = "let main () = perform IO::write_string \"hi\"";
+        std::fs::write(directory.path().join("IO.glia"), "let bad = ").unwrap();
+        let mut work = WORK;
+        let compiled = compile(&library, source, 1, &mut work, PLAN, EMIT).unwrap();
+        assert!(compiled.contains("(module"), "{compiled}");
+
+        std::fs::write(
+            directory.path().join("IO.glia"),
+            "let print x = perform IO::write_string x\n",
+        )
+        .unwrap();
+        let mut work = WORK;
+        let wrapper = compile(
+            &library,
+            "let main () = IO::print \"hi\"",
+            1,
+            &mut work,
+            PLAN,
+            EMIT,
+        )
+        .unwrap_err();
+        let wrapper = String::from_utf8(wrapper).unwrap();
+        assert!(
+            !wrapper.contains("cycle") && !wrapper.contains("parse"),
+            "{wrapper}"
+        );
+    }
+
+    #[test]
+    fn fhs_module_source_budget_bounds_exact_and_over_limit_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
+        let metadata = "Leaf".len() + "lib/glia/stdlib/Leaf.glia".len();
+        let exact = 64 * 1024 - metadata;
+        let mut text = "let value = 1\n".to_string();
+        text.push_str(&" ".repeat(exact - text.len()));
+        assert_eq!(text.len(), exact);
+        std::fs::write(directory.path().join("Leaf.glia"), &text).unwrap();
+        let source = "let main () = let _ = Leaf::value in ()";
+        let mut work = WORK;
+        let accepted = compile(&library, source, 1, &mut work, PLAN, EMIT).unwrap_err();
+        let accepted = String::from_utf8(accepted).unwrap();
+        assert!(
+            accepted.contains("InconsistentAnalysis") && !accepted.contains("source table"),
+            "{accepted}"
+        );
+
+        text.push(' ');
+        std::fs::write(directory.path().join("Leaf.glia"), &text).unwrap();
+        let mut work = WORK;
+        let over = compile(&library, source, 1, &mut work, PLAN, EMIT).unwrap_err();
+        let over = String::from_utf8(over).unwrap();
+        assert!(
+            over.contains("source bytes exceeds limit 65536: observed 65537"),
+            "{over}"
+        );
     }
 }

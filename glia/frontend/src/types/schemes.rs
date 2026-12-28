@@ -225,6 +225,49 @@ impl Graph {
         Ok((binding.judgment, &binding.origin, binding.alias_of))
     }
 
+    /// Whether this binding's type contains a shared unresolved variable that
+    /// is not generalized by its own declaration plan. Such an export cannot
+    /// be copied into independent consumer graphs without changing its meaning.
+    pub(crate) fn has_unresolved_shared_type(
+        &self,
+        id: BindingId,
+        work: &mut u32,
+    ) -> Result<bool, Error> {
+        let binding = self.schemes.binding(id)?;
+        let original = self.schemes.binding(binding.original)?;
+        let local_types = original.plan.as_ref().map(|plan| plan.local_types.clone());
+        let mut pending = Vec::new();
+        push(&mut pending, binding.judgment.ty)?;
+        while let Some(ty) = pending.pop() {
+            let (root, shape) = self.resolve(ty, work)?;
+            match shape {
+                Shape::Variable => {
+                    if !local_types
+                        .as_ref()
+                        .is_some_and(|range| range.contains(&(root.index as usize)))
+                    {
+                        return Ok(true);
+                    }
+                }
+                Shape::Option(inner) | Shape::Map(inner) | Shape::List(inner) => {
+                    push(&mut pending, inner)?
+                }
+                Shape::Pair(left, right) => {
+                    push(&mut pending, left)?;
+                    push(&mut pending, right)?;
+                }
+                Shape::Arrow {
+                    argument, result, ..
+                } => {
+                    push(&mut pending, argument)?;
+                    push(&mut pending, result)?;
+                }
+                Shape::Unit | Shape::I32 | Shape::Bool | Shape::Byte | Shape::String => {}
+            }
+        }
+        Ok(false)
+    }
+
     /// Terminal declaration for a source binding or alias chain. The binding
     /// table stores the root identity directly when an alias is created.
     pub(crate) fn original(&self, id: BindingId) -> Result<BindingId, Error> {
