@@ -165,3 +165,19 @@ async fn terminate<T>(
         response = &mut wait => response,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incompatible_protocol_is_reported_clearly() {
+        let error = protocol::<()>(Err(Fault::Incompatible(1))).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "incompatible shell protocol: the peer speaks version 1; this client requires version 2"
+        );
+        let error = protocol::<()>(Err(Fault::Protocol)).unwrap_err();
+        assert_eq!(error.to_string(), "shell transport: Protocol");
+    }
+}

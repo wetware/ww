@@ -20,8 +20,8 @@ pub use endpoint::{Endpoint, FinishError};
 use crate::Outcome;
 use std::ops::Range;
 
-/// The frame limit excludes the 32-byte header. Paste and history may span
-/// multiple frames. Ordinary edits must fit in one frame including the range.
+/// The frame limit excludes the 32-byte header. Paste may span multiple
+/// frames. Ordinary edits must fit in one frame including the range.
 pub const FRAME_BYTES: usize = wire::MAX;
 /// Maximum UTF-8 bytes in the display attached to a completed submission.
 pub const DISPLAY_BYTES: usize = 4096;
@@ -95,7 +95,8 @@ pub enum Action<'a> {
     /// this session, including after resetting the current draft.
     Explicit,
     /// Ask the Cell for bounded candidates at one exact cursor. It never
-    /// submits, evaluates or advances a revision.
+    /// submits or evaluates and never advances an evaluation revision; the
+    /// wire action revision advances like every other action.
     Complete {
         at: usize,
         query: u32,

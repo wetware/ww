@@ -122,9 +122,8 @@ impl<V> Scalars<V> {
     }
 
     /// Answer one read-only completion query from the authoritative frontend
-    /// directory. It never prepares, evaluates, publishes or advances a
-    /// revision. Gated so default guests link no
-    /// completion discovery at all.
+    /// directory. It never prepares, evaluates, publishes or advances an
+    /// evaluation revision.
     pub(crate) fn completion(&self, editor: &Session, at: usize) -> CompletionReply {
         let result = self
             .checker

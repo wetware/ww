@@ -5,15 +5,19 @@
 //! is a convenience: read and write failures are ignored so persistence can
 //! never break a shell session. The interactive client owns this store; the
 //! shell Cell keeps no command history.
+use serde::de::{Deserialize, Deserializer, SeqAccess, Visitor};
 use std::collections::VecDeque;
+use std::fmt;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Bound on retained entries and on total retained source bytes.
 pub(super) const HISTORY_ENTRIES: usize = 32;
 const HISTORY_BYTES: usize = 1 << 20;
 /// Cap on how much of a history file is read, independent of file size.
 const FILE_READ_LIMIT: u64 = 8 << 20;
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 pub(super) struct History {
@@ -86,24 +90,14 @@ impl History {
         if file.take(FILE_READ_LIMIT).read_to_end(&mut data).is_err() {
             return;
         }
-        let Ok(entries) = serde_json::from_slice::<Vec<String>>(&data) else {
+        let Ok(Loaded(entries)) = serde_json::from_slice::<Loaded>(&data) else {
             return;
         };
-        let mut bytes = 0;
-        for entry in entries {
-            if self.entries.len() == HISTORY_ENTRIES {
-                break;
-            }
-            bytes += entry.len();
-            if bytes > HISTORY_BYTES {
-                break;
-            }
-            self.entries.push_back(entry);
-        }
+        self.entries = entries;
     }
 
-    /// Write the bounded history atomically through a user-private temporary
-    /// file. Failures are ignored.
+    /// Write the bounded history atomically through a private temporary file.
+    /// Failures are ignored.
     fn save(&self) {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let Some(path) = &self.path else {
@@ -112,28 +106,68 @@ impl History {
         let Some(dir) = path.parent() else {
             return;
         };
-        if !dir.exists() {
-            if std::fs::create_dir_all(dir).is_err() {
-                return;
-            }
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
         }
+        // The state directory is user-private, including a pre-existing one.
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         let Ok(bytes) = serde_json::to_vec(&self.entries.iter().collect::<Vec<_>>()) else {
             return;
         };
-        let tmp = dir.join(format!("shell-history.tmp.{}", std::process::id()));
+        let tmp = dir.join(format!(
+            "shell-history.tmp.{}.{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
         let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
             .mode(0o600)
             .open(&tmp)
         else {
             return;
         };
+        // Set the mode on the opened handle: the temporary is new and
+        // user-private, and no pre-existing path is followed.
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         if file.write_all(&bytes).is_ok() && std::fs::rename(&tmp, path).is_ok() {
             return;
         }
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Deserialize a JSON array of strings while retaining only entries that fit
+/// the history bounds, so a large or corrupt file cannot allocate an
+/// unbounded vector.
+struct Loaded(VecDeque<String>);
+
+impl<'de> Deserialize<'de> for Loaded {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Bounded;
+        impl<'de> Visitor<'de> for Bounded {
+            type Value = VecDeque<String>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON array of history entries")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut entries = VecDeque::new();
+                let mut bytes = 0usize;
+                while let Some(entry) = seq.next_element::<String>()? {
+                    if entries.len() == HISTORY_ENTRIES {
+                        continue;
+                    }
+                    bytes += entry.len();
+                    if bytes > HISTORY_BYTES {
+                        continue;
+                    }
+                    entries.push_back(entry);
+                }
+                Ok(entries)
+            }
+        }
+        deserializer.deserialize_seq(Bounded).map(Loaded)
     }
 }

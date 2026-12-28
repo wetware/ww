@@ -616,9 +616,12 @@ impl Editor {
                     completion.range = range;
                     // A candidate too large for an Edit frame is unusable;
                     // drop it instead of letting acceptance fail the session.
+                    // Dropping may have removed other matches: signal
+                    // truncation so no singleton auto-accepts.
+                    let matched = candidates.len();
                     candidates.retain(|candidate| candidate.name.len() <= FRAME_BYTES - 8);
+                    completion.truncated = truncated || candidates.len() != matched;
                     completion.candidates = candidates;
-                    completion.truncated = truncated;
                     completion.selected = 0;
                 }
                 match self.completion.as_ref() {
@@ -641,7 +644,10 @@ impl Editor {
                     self.completion = None;
                 }
             }
-            Event::Closed => output.push_str("\r\n"),
+            Event::Closed => {
+                self.dismiss_menu(output);
+                output.push_str("\r\n");
+            }
         }
         Ok(())
     }
@@ -708,7 +714,9 @@ impl Editor {
             .as_ref()
             .filter(|c| !c.candidates.is_empty())
         {
-            let row = completion_row(completion, columns);
+            // Clip one column short of the edge so the row never wraps the
+            // cursor onto the next line.
+            let row = completion_row(completion, columns.saturating_sub(1).max(1));
             output.push_str("\r\n");
             output.push_str(&row);
             output.push_str("\x1b[J");
@@ -2182,6 +2190,71 @@ mod tests {
     }
 
     #[test]
+    fn history_load_is_bounded_and_rejects_corrupt_files() {
+        use super::super::history::History;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shell-history");
+        // An over-cap file retains only the first bounded entries.
+        let entries: Vec<String> = (0..100).map(|i| format!("let v{i} = {i}")).collect();
+        std::fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
+        let history = History::open(path.clone());
+        assert_eq!(history.len(), HISTORY_ENTRIES);
+        assert_eq!(history.entries().front().unwrap(), entries[0].as_str());
+        assert_eq!(
+            history.entries().back().unwrap(),
+            entries[HISTORY_ENTRIES - 1].as_str()
+        );
+        // Wrong shapes, invalid UTF-8 and trailing garbage load empty.
+        for bytes in [
+            &b"[1, 2, 3]"[..],
+            &b"{\"a\": 1}"[..],
+            &[0xff, 0xfe][..],
+            &b"[\"ok\"] trailing"[..],
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(History::open(path.clone()).is_empty());
+        }
+    }
+
+    #[test]
+    fn history_tightens_a_preexisting_directory() {
+        use super::super::history::History;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ww = dir.path().join(".ww");
+        std::fs::create_dir_all(&ww).unwrap();
+        std::fs::set_permissions(&ww, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = ww.join("shell-history");
+        let mut history = History::open(path.clone());
+        history.remember("let x = 1".into());
+        let dir_mode = std::fs::metadata(&ww).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+    }
+
+    #[test]
+    fn multiline_history_entries_recall_through_the_editor() {
+        use super::super::history::History;
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::with_history(History::open(dir.path().join("shell-history")));
+        let mut client = ready_client(21);
+        editor.remember("let first = 1\nlet second = 2".into());
+        editor.history_older(&mut client).unwrap();
+        let edit = editor.edit.as_ref().expect("recall edit");
+        assert_eq!(edit.text, "let first = 1\nlet second = 2");
+        assert!(client.next_write().unwrap().is_some());
+        // Applying the acknowledgment restores the multiline entry as
+        // editable draft text with the cursor at the end.
+        let mut out = String::new();
+        editor
+            .event(&mut client, Event::Draft(Change::Applied), 80, &mut out)
+            .unwrap();
+        assert_eq!(editor.text, "let first = 1\nlet second = 2");
+        assert_eq!(editor.cursor, editor.text.len());
+    }
+
+    #[test]
     fn a_truncated_singleton_does_not_auto_accept() {
         let mut client = ready_client(20);
         let mut editor = completion_editor();
@@ -2280,10 +2353,15 @@ mod tests {
                 &mut out,
             )
             .unwrap();
-        // The oversized spelling is dropped; the one usable candidate
-        // auto-accepts instead of failing the session.
+        // The oversized spelling is dropped and the answer is marked
+        // truncated: the remaining candidate is not auto-accepted.
+        assert!(editor.completion.is_some());
+        assert!(editor.completion.as_ref().unwrap().truncated);
+        assert!(editor.edit.is_none());
+        // Explicit confirmation accepts the remaining spelling as an edit.
+        editor.key(&mut client, Key::Enter).unwrap();
         assert!(editor.completion.is_none());
-        let edit = editor.edit.as_ref().expect("auto-accepted edit");
+        let edit = editor.edit.as_ref().expect("accepted edit");
         assert_eq!(edit.text, "ok");
     }
 }

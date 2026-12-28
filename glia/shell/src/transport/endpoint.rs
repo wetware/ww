@@ -195,7 +195,7 @@ impl Endpoint {
                 || session.state() != State::Editing
                 || !self.replies.is_empty()
                 || self.paste.is_some()
-                || revision != self.revision
+                || self.revision.checked_add(1) != Some(revision)
             {
                 return Err(Fault::Protocol);
             }
@@ -204,9 +204,12 @@ impl Endpoint {
             if at > SOURCE_BYTES {
                 return Err(Fault::Oversize);
             }
-            // Complete never advances the revision, so a finished
-            // submission's disposition must not swallow a later interrupt
-            // of this read-only query window.
+            // The query advances the wire action revision like every other
+            // action (so an interrupt at revision 0 is in range), but never
+            // an evaluation revision or ticket. A finished submission's
+            // disposition must not swallow a later interrupt of this query
+            // window.
+            self.revision = revision;
             self.finished = None;
             self.completion = Some((at, query as u32));
             return Ok(None);
@@ -325,8 +328,7 @@ impl Endpoint {
     fn interrupt(&mut self, revision: u32, ticket: u32, explicit: bool) -> Result<(), Fault> {
         // An interrupt abandons any pending completion query: the client
         // holds or drops its in-flight answer, and a direct Endpoint
-        // consumer must never answer an interrupted query. In default
-        // builds the slot is inert (nothing fills it).
+        // consumer must never answer an interrupted query.
         self.completion = None;
         let session = self.session.as_mut().unwrap();
         if revision == 0 {

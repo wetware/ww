@@ -583,8 +583,8 @@ fn completion_round_trips_without_disturbing_submissions() {
     assert!(!truncated);
     assert_eq!(candidates.len(), 2);
 
-    // The query consumed no revision or ticket: the next real submission is
-    // still the session's first.
+    // The query advances only the wire action revision, never a ticket or
+    // an evaluation: the next real submission is still the session's first.
     p.client
         .request(Action::Edit {
             range: 4..7,
@@ -740,12 +740,14 @@ fn a_repeated_completion_frame_resolves_to_the_last_query() {
         .unwrap();
     let frame = p.client.next_write().unwrap().unwrap();
     assert!(p.cell.receive(&mut frame.as_slice()).unwrap().is_none());
-    // A nonconforming peer repeats the action with the next sequence
-    // number. The endpoint resolves to the last query and the session
-    // stays healthy: revision, ticket and state are undisturbed.
+    // A peer repeats the action with the next sequence number and action
+    // revision. The endpoint resolves to the last query and the session
+    // stays healthy.
     let mut repeat = frame.clone();
     let sequence = frame_sequence(&repeat);
+    let revision = u32::from_be_bytes(repeat[24..28].try_into().unwrap());
     repeat[16..24].copy_from_slice(&(sequence + 1).to_be_bytes());
+    repeat[24..28].copy_from_slice(&(revision + 1).to_be_bytes());
     repeat[36..40].copy_from_slice(&2u32.to_be_bytes());
     assert!(p.cell.receive(&mut repeat.as_slice()).unwrap().is_none());
     assert_eq!(p.cell.take_completion(), Some((7, 2)));
@@ -862,7 +864,7 @@ fn an_interrupt_during_a_pending_completion_survives_either_ordering() {
 fn a_raw_completion_frame_fills_the_slot() {
     let mut p = Pair::reliable();
     let sequence = edit_and_sequence(&mut p) + 1;
-    let frame = raw_frame(25, sequence, 1, &complete_payload(7, 1));
+    let frame = raw_frame(25, sequence, 2, &complete_payload(7, 1));
     assert!(p.cell.receive(&mut frame.as_slice()).unwrap().is_none());
     assert_eq!(p.cell.take_completion(), Some((7, 1)));
 }
@@ -890,7 +892,7 @@ fn completion_bounds_reject_oversize_and_malformed_answers() {
     let frame = raw_frame(
         25,
         sequence,
-        1,
+        2,
         &complete_payload(SOURCE_BYTES as u32 + 1, 1),
     );
     assert!(matches!(
@@ -1039,6 +1041,42 @@ fn a_stray_completion_reply_after_settlement_fails_closed() {
     let frame = raw_frame(26, 4, 1, &candidates_payload(1, 4, 7, 0));
     let mut input = frame.as_slice();
     assert!(matches!(p.client.receive(&mut input), Err(Fault::Protocol)));
+}
+
+#[test]
+fn a_revision_zero_completion_interrupt_is_not_a_protocol_fault() {
+    let mut p = Pair::reliable();
+    // No draft edits: the completion query is the session's first action.
+    p.client
+        .request(Action::Complete { at: 0, query: 1 })
+        .unwrap();
+    assert!(p.send().is_none());
+    assert_eq!(p.cell.take_completion(), Some((0, 1)));
+    assert!(matches!(
+        p.client.interrupt(Instant::now()),
+        Control::Deadline(_)
+    ));
+    assert!(p.send().is_none());
+    assert_eq!(p.recv(), [Event::Discarded]);
+    assert!(p.client.editing());
+}
+
+#[test]
+fn interrupting_an_unsent_completion_query_settles() {
+    let mut p = Pair::reliable();
+    p.edit("let val");
+    p.client
+        .request(Action::Complete { at: 7, query: 1 })
+        .unwrap();
+    // The query frame was never sent; the interrupt replaces it.
+    assert!(matches!(
+        p.client.interrupt(Instant::now()),
+        Control::Deadline(_)
+    ));
+    assert!(p.send().is_none());
+    assert_eq!(p.cell.take_completion(), None);
+    assert_eq!(p.recv(), [Event::Discarded]);
+    assert!(p.client.editing());
 }
 
 #[test]

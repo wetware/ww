@@ -29,7 +29,7 @@ enum Handoff {
 }
 
 /// A single outstanding action. Keep the editor's last acknowledged draft
-/// until a complete reply arrives. Only a recall transfers text back.
+/// until a complete reply arrives. Only a reply transfers text back.
 pub struct Client {
     wire: Wire,
     revision: u32,
@@ -110,7 +110,6 @@ impl Client {
 
     fn queue(&mut self, action: Action<'_>) -> Result<(), Fault> {
         let mut payload = bounded(12)?;
-        let mut advance_revision = true;
         let kind = match action {
             Action::Edit { ref range, text } | Action::Paste { ref range, text } => {
                 if range.start > range.end || range.end > SOURCE_BYTES || text.len() > SOURCE_BYTES
@@ -159,14 +158,15 @@ impl Client {
                 payload.extend_from_slice(&(at as u32).to_be_bytes());
                 payload.extend_from_slice(&query.to_be_bytes());
                 self.completion = Some((query, at));
-                advance_revision = false;
+                // The query advances the wire action revision like every
+                // other action, so an interrupt after Tab is in range even
+                // at revision 0; it never advances an evaluation revision
+                // or a submission ticket.
                 Kind::Complete
             }
             Action::Close => Kind::Close,
         };
-        if advance_revision {
-            self.revision = self.revision.checked_add(1).ok_or(Fault::Exhausted)?;
-        }
+        self.revision = self.revision.checked_add(1).ok_or(Fault::Exhausted)?;
         self.request = Some(kind);
         self.outgoing = Some((kind, payload));
         Ok(())

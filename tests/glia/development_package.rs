@@ -182,6 +182,7 @@ fn measure(stock: &Descriptor, dev: &Descriptor) -> Result<()> {
         [
             "fhs/bin/status.wasm",
             "fhs/bin/welcome.wasm",
+            "fhs/boot/auth.wasm",
             "fhs/boot/kernel.wasm"
         ]
     );
