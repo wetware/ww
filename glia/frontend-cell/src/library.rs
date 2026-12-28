@@ -9,10 +9,10 @@ use glia_frontend::types::Planning;
 
 const LIMITS: SourceLimits = SourceLimits::new(64, 64 * 1024, 256 * 1024);
 
-fn resolve_error(error: ResolveError<String>) -> Vec<u8> {
+fn resolve_error(error: ResolveError<String>, command: u32, revision: u32) -> Vec<u8> {
     match error {
         ResolveError::Parse { slot, diagnostic } => super::diagnostic::check(Failure::Parse {
-            revision: slot,
+            revision: if slot == command { revision } else { slot },
             diagnostic,
         }),
         other => super::diagnostic::source(other),
@@ -37,7 +37,7 @@ pub(super) fn compile(
         .map_err(super::diagnostic::source)?;
     let declarations = ordinary_declarations(ordinary);
     let graph = resolve_modules(&mut sources, &[command], |name| library.load(name))
-        .map_err(resolve_error)?;
+        .map_err(|error| resolve_error(error, command, revision))?;
     let analysis = analyze_sources_with_graph(
         &sources,
         &graph,
@@ -60,15 +60,23 @@ mod tests {
     use super::*;
     use crate::profile::{EMIT, PLAN, WORK};
 
+    const ECHO: &str = include_str!("../../../tests/glia/conformance/m1/echo-byte.glia");
+
     #[test]
-    fn fhs_library_path_resolves_modules_and_reports_lowering_boundary() {
+    fn fhs_library_path_preserves_bootstrap_entries_and_reports_lowering_boundary() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("Leaf.glia"), "let value = 1\n").unwrap();
         let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
 
-        let mut work = WORK;
-        let compiled = compile(&library, "let main () = ()", 1, &mut work, PLAN, EMIT).unwrap();
-        assert!(compiled.contains("(module"), "{compiled}");
+        for source in [
+            "let main () = ()",
+            "let main () = let _ = Byte::of_i32 65 in ()",
+            ECHO,
+        ] {
+            let mut work = WORK;
+            let compiled = compile(&library, source, 1, &mut work, PLAN, EMIT).unwrap();
+            assert!(compiled.contains("(module"), "{compiled}");
+        }
 
         let mut work = WORK;
         let diagnostic = compile(
@@ -85,5 +93,75 @@ mod tests {
             diagnostic.contains("IR") && diagnostic.contains("InconsistentAnalysis"),
             "{diagnostic}"
         );
+    }
+
+    #[test]
+    fn fhs_library_reports_missing_malformed_and_source_owned_names() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("Broken.glia"), "let value = ").unwrap();
+        std::fs::write(directory.path().join("Option.glia"), "let fold x = x\n").unwrap();
+        let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
+
+        let mut work = WORK;
+        let program = compile(
+            &library,
+            "let main () = let _ = Option::fold 1 in ()",
+            1,
+            &mut work,
+            PLAN,
+            EMIT,
+        )
+        .unwrap_err();
+        let program = String::from_utf8(program).unwrap();
+        assert!(
+            program.contains("InconsistentAnalysis") && !program.contains("IR Unsupported"),
+            "{program}"
+        );
+        std::fs::write(directory.path().join("Option.glia"), "let other x = x\n").unwrap();
+
+        let mut work = WORK;
+        let missing = compile(
+            &library,
+            "let main () = let _ = Missing::value in ()",
+            1,
+            &mut work,
+            PLAN,
+            EMIT,
+        )
+        .unwrap_err();
+        assert!(
+            String::from_utf8(missing).unwrap().contains("Unsupported"),
+            "missing module must not use an embedded replacement"
+        );
+
+        let mut work = WORK;
+        let malformed = compile(
+            &library,
+            "let main () = let _ = Broken::value in ()",
+            1,
+            &mut work,
+            PLAN,
+            EMIT,
+        )
+        .unwrap_err();
+        assert!(
+            String::from_utf8(malformed).unwrap().contains("parse"),
+            "malformed module source must fail without fallback"
+        );
+
+        // The effective source module owns Option::fold. Its missing member
+        // does not silently revive the bootstrap declaration of that spelling.
+        let mut work = WORK;
+        let shadowed = compile(
+            &library,
+            "let main () = let _ = Option::fold 1 in ()",
+            1,
+            &mut work,
+            PLAN,
+            EMIT,
+        )
+        .unwrap_err();
+        let shadowed = String::from_utf8(shadowed).unwrap();
+        assert!(shadowed.contains("Unsupported"), "{shadowed}");
     }
 }

@@ -137,6 +137,10 @@ fn module_resolution_rejects_cycles_missing_and_mismatched_modules() {
     assert!(matches!(error, ResolveError::MissingModule(name) if name == "Missing"));
 
     let mut table = SourceTable::new(limits());
+    let error = resolve_modules(&mut table, &[99], |_| Ok::<_, ()>(None)).unwrap_err();
+    assert!(matches!(error, ResolveError::MissingRoot(99)));
+
+    let mut table = SourceTable::new(limits());
     let error = resolve_module(&mut table, "Expected", |_| {
         Ok::<_, ()>(Some(module("Other", "lib/other.glia", "let x = 1\n")))
     })

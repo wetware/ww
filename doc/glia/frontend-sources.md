@@ -23,6 +23,56 @@ Standard-library directory identity is ordinary FHS content identity. A
 standard-library overlay changes the effective directory and therefore the
 selected source observed by compiler and shell using the same effective FHS.
 
+### FHS path and authority
+
+The Host resolves `lib/glia/stdlib` from the effective composed FHS root with
+the existing `select_executable` UnixFS selector in
+`Installed::standard_library_directory`. Missing paths yield `None`; a file
+at the path or an unavailable or malformed directory fails the selection. The
+effective root is the epoch root after replacement and whiteout composition,
+so a replacement changes the directory CID and a whiteout can remove it.
+
+An ordinary Cell has a private empty root. Existing `fs_intercept` maps only
+`/ipfs/<cid>/...` to read-only `PinsetCache` reads; there is no existing
+ordinary-Cell API that mounts an FHS subtree at `/lib/glia/stdlib`. `CidTree`
+is attached only by `Builder::kernel`. The Host therefore passes the effective
+directory CID as `WW_GLIA_STDLIB=/ipfs/<dir-cid>`. The compiler and shell
+spawn wrappers reject caller-supplied environment; the Host sets this value
+from the verified generation. Passing the effective root CID instead would
+expose the whole FHS rather than the library subtree. `FhsLibrary` accepts only
+an `/ipfs/<alphanumeric-cid>` root, validates module names with the lexer's
+identifier rules and opens only `<root>/<Name>.glia`. No listing, mutation,
+network, Glia authentication or snapshot lifecycle is added.
+
+`/version` exposes `kernel_effective_root`. Developers can inspect the
+effective directory CID with the local Kubo node, for example
+`ipfs dag resolve /ipfs/<kernel_effective_root>/lib/glia/stdlib`.
+
+### Bootstrap declarations and missing libraries
+
+`byte_prelude.rs` contains provider operation declarations
+`IO::read_byte`, `IO::write_byte` and `IO::write_string`, plus ordinary
+bootstrap declarations `Byte::of_i32`, `Byte::to_i32` and `Option::fold`.
+`Byte`/`Option` representation conversions and I/O operations are genuine
+first-command primitives. `Option::fold` remains a temporary bootstrap
+requirement until source-module lowering and shell evaluation can execute a
+library-supplied implementation under an explicit first-command profile
+revision. Pinned collection declarations (`List::map`, `List::fold`, `Map::get`,
+`Map::update`) and pair projections are checker/IR representation primitives
+selected explicitly by callers, not command-prelude fallbacks. No embedded
+ordinary source-module implementation exists.
+
+When the effective FHS has no standard-library directory, the Host supplies no
+`WW_GLIA_STDLIB` and the frontend uses only these bootstrap declarations for
+older-generation compatibility. An absent module file returns `None` from the
+loader and can resolve only a bootstrap primitive or report an unsupported
+name; it never supplies an embedded module implementation. Malformed or
+unreadable module files fail compilation with a source diagnostic. A source
+module that exists owns its namespace, so a missing member does not revive a
+bootstrap declaration with the same spelling. The legacy bootstrap path can
+retire once supported generations always carry the standard-library directory
+and the first-command bootstrap contract is revised.
+
 ## Ordinary module resolution
 
 `source::resolve_modules` scans supplied root sources for qualified references

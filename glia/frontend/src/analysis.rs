@@ -1,6 +1,6 @@
 //! Check a source revision once. Syntax and immutable facts live as long as
 //! the result. Solver scratch and tentative refinements never escape.
-use crate::source::{span_in_bounds, ModuleIdentity, SourceRef, SourceTable};
+use crate::source::{scheme_matches, span_in_bounds, ModuleIdentity, SourceRef, SourceTable};
 use crate::types::{
     BindingId, Conflict, Constructor, Error, Graph, InstanceId, JoinOperand, Judgment, Origin,
     Planning, Row, SchemeStats,
@@ -1115,12 +1115,7 @@ fn validate_scheme_spelling(
     member: &str,
 ) -> Result<(), Failure> {
     let actual = sources.resolve(origin).ok_or(Failure::InvalidHandle)?;
-    let expected_len = namespace.len() + 2 + member.len();
-    if actual.len() != expected_len
-        || !actual.starts_with(namespace)
-        || actual.as_bytes().get(namespace.len()..namespace.len() + 2) != Some(b"::".as_slice())
-        || actual.as_bytes().get(namespace.len() + 2..) != Some(member.as_bytes())
-    {
+    if !scheme_matches(actual, namespace, member) {
         return Err(Failure::InvalidHandle);
     }
     Ok(())

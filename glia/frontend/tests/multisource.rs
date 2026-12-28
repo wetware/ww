@@ -381,6 +381,17 @@ fn source_table_bounds_and_module_identity_validation_are_explicit() {
 fn fhs_library_loads_validated_modules_lazily_from_directory() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("Leaf.glia"), "let value = 1\n").unwrap();
+    for root in [
+        "",
+        "/",
+        "relative",
+        "/ipfs/../x",
+        "/a/./b",
+        "/a//b",
+        "/a\\b",
+    ] {
+        assert!(FhsLibrary::new(root).is_err(), "{root:?}");
+    }
     let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
     let leaf = library.load("Leaf").unwrap().unwrap();
     assert_eq!(leaf.name(), "Leaf");

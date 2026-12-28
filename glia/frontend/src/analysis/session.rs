@@ -39,7 +39,6 @@ struct Entry {
     parent: Option<BindingId>,
     name: String,
     parameters: Option<Vec<ParameterFact>>,
-    origin: Option<Origin>,
 }
 
 pub(super) struct History<'a> {
@@ -364,19 +363,10 @@ impl<V> Checked<'_, V> {
         if entry.id != id {
             return Ok(None);
         }
-        if let Some(origin) = &entry.origin {
-            let Ok((_, binding_origin, _)) = self.graph.initializer(entry.id) else {
-                return Ok(None);
-            };
-            if binding_origin != origin {
-                return Ok(None);
-            }
-        }
         Ok(Some(Published {
             name: &entry.name,
             value: &self.directory.values[i],
             parameters: entry.parameters.as_deref(),
-            origin: entry.origin.as_ref(),
         }))
     }
 }
@@ -386,7 +376,6 @@ pub struct Published<'a, V> {
     pub name: &'a str,
     pub value: &'a V,
     pub parameters: Option<&'a [ParameterFact]>,
-    pub origin: Option<&'a Origin>,
 }
 
 impl<V> Directory<V> {
@@ -435,7 +424,6 @@ impl<V> Directory<V> {
             parent: binding.parent,
             name: owned,
             parameters,
-            origin: None,
         };
         Ok(Pending { entry, position })
     }

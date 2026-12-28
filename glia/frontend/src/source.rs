@@ -22,6 +22,13 @@ pub(crate) fn span_in_bounds(text: &str, span: &Span) -> bool {
         && text.is_char_boundary(span.end)
 }
 
+pub(crate) fn scheme_matches(text: &str, namespace: &str, member: &str) -> bool {
+    text.len() == namespace.len() + 2 + member.len()
+        && text.starts_with(namespace)
+        && text.as_bytes().get(namespace.len()..namespace.len() + 2) == Some(b"::".as_slice())
+        && text.as_bytes().get(namespace.len() + 2..) == Some(member.as_bytes())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceLimits {
     pub max_entries: usize,
@@ -101,8 +108,8 @@ impl std::error::Error for ModuleError {}
 /// One readable source module supplied by a library loader.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Module {
-    name: String,
-    path: String,
+    name: Arc<str>,
+    path: Arc<str>,
     text: Arc<str>,
 }
 
@@ -117,18 +124,18 @@ impl Module {
         validate_module_name(&name)?;
         validate_module_path(&path)?;
         Ok(Self {
-            name,
-            path,
+            name: Arc::from(name),
+            path: Arc::from(path),
             text: Arc::from(text.into()),
         })
     }
 
     pub fn name(&self) -> &str {
-        &self.name
+        self.name.as_ref()
     }
 
     pub fn path(&self) -> &str {
-        &self.path
+        self.path.as_ref()
     }
 
     pub fn text(&self) -> &str {
@@ -139,18 +146,18 @@ impl Module {
 /// Logical module identity bound to one local source slot.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ModuleIdentity {
-    name: String,
-    path: String,
+    name: Arc<str>,
+    path: Arc<str>,
     slot: u32,
 }
 
 impl ModuleIdentity {
     pub fn name(&self) -> &str {
-        &self.name
+        self.name.as_ref()
     }
 
     pub fn path(&self) -> &str {
-        &self.path
+        self.path.as_ref()
     }
 
     pub fn slot(&self) -> u32 {
@@ -197,10 +204,7 @@ impl SourceTable {
     pub fn push_module(&mut self, module: &Module) -> Result<u32, SourceError> {
         self.insert(
             Arc::clone(&module.text),
-            Some((
-                Arc::from(module.name.as_str()),
-                Arc::from(module.path.as_str()),
-            )),
+            Some((Arc::clone(&module.name), Arc::clone(&module.path))),
         )
     }
 
@@ -355,7 +359,9 @@ impl ModuleGraph {
     }
 
     pub fn module(&self, name: &str) -> Option<&ModuleIdentity> {
-        self.modules.iter().find(|module| module.name == name)
+        self.modules
+            .iter()
+            .find(|module| module.name.as_ref() == name)
     }
 
     pub fn dependencies(&self, name: &str) -> &[String] {
@@ -380,6 +386,7 @@ pub enum ResolveError<E> {
         diagnostic: crate::Diagnostic,
     },
     Provider(E),
+    MissingRoot(u32),
     MissingModule(String),
     Cycle(Vec<String>),
     IdentityMismatch {
@@ -397,6 +404,7 @@ impl<E: fmt::Display> fmt::Display for ResolveError<E> {
                 write!(f, "source slot {slot}: {diagnostic:?}")
             }
             Self::Provider(error) => error.fmt(f),
+            Self::MissingRoot(slot) => write!(f, "source slot {slot} not found"),
             Self::MissingModule(name) => write!(f, "source module {name:?} not found"),
             Self::Cycle(path) => {
                 write!(f, "module dependency cycle: {}", path.join(" -> "))
@@ -420,24 +428,12 @@ pub fn resolve_modules<E>(
     roots: &[u32],
     mut load: impl FnMut(&str) -> Result<Option<Module>, E>,
 ) -> Result<ModuleGraph, ResolveError<E>> {
-    let mut state = ResolveState {
-        table,
-        loaded: BTreeMap::new(),
-        stack: Vec::new(),
-        order: Vec::new(),
-        dependencies: BTreeMap::new(),
-        roots: BTreeMap::new(),
-    };
+    let mut state = ResolveState::new(table);
     for &slot in roots {
-        let text =
-            state
-                .table
-                .text_arc(slot)
-                .ok_or(ResolveError::Source(SourceError::LimitExceeded {
-                    field: "entries",
-                    limit: state.table.limits.max_entries,
-                    observed: slot as usize + 1,
-                }))?;
+        let text = state
+            .table
+            .text_arc(slot)
+            .ok_or(ResolveError::MissingRoot(slot))?;
         let references = collect_qualified_names(&text)
             .map_err(|diagnostic| ResolveError::Parse { slot, diagnostic })?;
         let mut root_dependencies = Vec::new();
@@ -461,14 +457,7 @@ pub fn resolve_module<E>(
     entry: &str,
     mut load: impl FnMut(&str) -> Result<Option<Module>, E>,
 ) -> Result<ModuleGraph, ResolveError<E>> {
-    let mut state = ResolveState {
-        table,
-        loaded: BTreeMap::new(),
-        stack: Vec::new(),
-        order: Vec::new(),
-        dependencies: BTreeMap::new(),
-        roots: BTreeMap::new(),
-    };
+    let mut state = ResolveState::new(table);
     visit_module(entry, &mut load, &mut state)?
         .ok_or_else(|| ResolveError::MissingModule(entry.to_owned()))?;
     Ok(ModuleGraph {
@@ -485,6 +474,19 @@ struct ResolveState<'a> {
     order: Vec<ModuleIdentity>,
     dependencies: BTreeMap<String, Vec<String>>,
     roots: BTreeMap<u32, Vec<String>>,
+}
+
+impl<'a> ResolveState<'a> {
+    fn new(table: &'a mut SourceTable) -> Self {
+        Self {
+            table,
+            loaded: BTreeMap::new(),
+            stack: Vec::new(),
+            order: Vec::new(),
+            dependencies: BTreeMap::new(),
+            roots: BTreeMap::new(),
+        }
+    }
 }
 
 fn visit_module<E>(
@@ -514,8 +516,8 @@ fn visit_module<E>(
         .push_module(&module)
         .map_err(ResolveError::Source)?;
     let identity = ModuleIdentity {
-        name: module.name().to_owned(),
-        path: module.path().to_owned(),
+        name: Arc::clone(&module.name),
+        path: Arc::clone(&module.path),
         slot,
     };
     state.stack.push(name.to_owned());
@@ -634,15 +636,19 @@ pub struct FhsLibrary {
 impl FhsLibrary {
     pub fn new(root: impl Into<String>) -> Result<Self, String> {
         let root = root.into();
-        if root.is_empty()
-            || !root.starts_with('/')
+        let trimmed = root.trim_end_matches('/');
+        let relative = trimmed.strip_prefix('/').unwrap_or("");
+        if relative.is_empty()
             || root.contains('\0')
-            || root.split('/').any(|part| part == ".." || part == ".")
+            || root.contains('\\')
+            || relative
+                .split('/')
+                .any(|part| part.is_empty() || part == ".." || part == ".")
         {
             return Err(format!("invalid standard library root {root:?}"));
         }
         Ok(Self {
-            root: root.trim_end_matches('/').to_owned(),
+            root: trimmed.to_owned(),
         })
     }
 
@@ -660,10 +666,6 @@ impl FhsLibrary {
             return Err(format!("{LIBRARY_ENV} must name an /ipfs/<cid> directory"));
         }
         Ok(Some(Self { root }))
-    }
-
-    pub fn root(&self) -> &str {
-        &self.root
     }
 
     pub fn load(&self, name: &str) -> Result<Option<Module>, String> {
