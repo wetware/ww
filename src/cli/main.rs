@@ -753,7 +753,6 @@ impl Commands {
                 with_http_admin,
                 ipfs_url,
             }) => {
-                installation::reject_obsolete_host_configuration()?;
                 let (installed_baseline, mounts) = Self::startup_mounts(
                     &mount_args,
                     fhs_root,

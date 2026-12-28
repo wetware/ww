@@ -36,7 +36,6 @@ impl RunArgs {
 
     #[cfg(unix)]
     pub(super) fn execute(self) -> Result<ExitCode> {
-        crate::installation::reject_obsolete_command_configuration()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;

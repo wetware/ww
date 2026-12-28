@@ -109,8 +109,8 @@ IPFS and IPNS operands through the authenticated user Terminal, as described in
 [ww run](cli.md#ww-run). `Runtime` loads immutable explicit inputs on the Host;
 a unique image-bound `command.executor` grant verifies exact bytes without
 general `Runtime`. Rejected admission or launch ends the invocation; never
-retry through a retired legacy grant or obsolete command settings. Explicitly
-delegated capabilities retain their existing scope without another login.
+retry through a retired legacy grant. Explicitly delegated capabilities retain
+their existing scope without another login.
 Administrative attribution follows trusted Executor issuance, independently of
 who holds the Process. The trusted provisioner selects operator-granted
 authority and constructs the child `Membrane`. Stock provisioned launch
