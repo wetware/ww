@@ -96,6 +96,10 @@ mod wire_type_id_tests {
         use crate::discovery_capnp::{candidate_sink, Transport};
         use capnp::message::Builder;
 
+        assert_eq!(
+            <crate::discovery_capnp::candidate::Reader as HasTypeId>::TYPE_ID,
+            0xf1a4_f4ed_2b45_afb4
+        );
         let mut msg = Builder::new_default();
         {
             let mut params = msg.init_root::<candidate_sink::submit_params::Builder>();
@@ -181,6 +185,21 @@ mod wire_type_id_tests {
                     candidates.get(0).require_transport()?,
                     Transport::Tcp | Transport::QuicV1
                 ));
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+        }
+        struct SingleTransportSink(Rc<Cell<usize>>);
+        impl single_transport_candidate_sink::Server for SingleTransportSink {
+            async fn submit(
+                self: Rc<Self>,
+                params: single_transport_candidate_sink::SubmitParams,
+                _: single_transport_candidate_sink::SubmitResults,
+            ) -> capnp::Result<()> {
+                let params = params.get()?;
+                assert_eq!(params.get_peer_id()?, b"peer");
+                assert_eq!(params.get_destination()?.get_port(), 2025);
+                assert_eq!(params.get_transport(), 1);
                 self.0.set(self.0.get() + 1);
                 Ok(())
             }
@@ -313,6 +332,38 @@ mod wire_type_id_tests {
             Some(CallFailureCode::PermissionDenied)
         );
         assert_eq!(old_admitted.get(), 2);
+
+        // The retired single-transport server also rejects current callers.
+        let single_admitted = Rc::new(Cell::new(0));
+        let raw_single: single_transport_candidate_sink::Client =
+            capnp_rpc::new_client_from_rc(Rc::new(SingleTransportSink(single_admitted.clone())));
+        single_transport_submit(&raw_single).await.unwrap();
+        assert_eq!(single_admitted.get(), 1);
+        let new_caller: candidate_sink::Client = raw_single.clone().cast_to();
+        let error = new_submit(&new_caller, Transport::QuicV1)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, capnp::ErrorKind::Unimplemented, "{error}");
+        assert_eq!(single_admitted.get(), 1);
+        let single_profile = MethodProfile::new()
+            .allow_method(single_transport_candidate_sink::Client::submit_request)
+            .unwrap()
+            .build();
+        let guarded_single_server: single_transport_candidate_sink::Client =
+            membrane_with_guarded_handoff(raw_single.clone(), Rc::new(single_profile));
+        single_transport_submit(&guarded_single_server)
+            .await
+            .unwrap();
+        assert_eq!(single_admitted.get(), 2);
+        let guarded_new_caller: candidate_sink::Client = guarded_single_server.clone().cast_to();
+        let error = new_submit(&guarded_new_caller, Transport::QuicV1)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            call_failure_code(&error),
+            Some(CallFailureCode::PermissionDenied)
+        );
+        assert_eq!(single_admitted.get(), 2);
     }
 
     #[test]

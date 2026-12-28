@@ -167,17 +167,17 @@ confinement is withdrawn as an R3 requirement (see
 [discovery transport](discovery-transport.md)). The custom scoped TCP
 transport has been removed.
 
-Alpha has no deployed `CandidateSink` consumers. Each earlier layout used a
-different argument shape: a pre-transport sink has no transport field and
-would read a QUIC v1 candidate as TCP, while a single-transport sink ignores
-the candidate list field. The interface ID changed instead of adding
-compatibility methods, legacy adapters, version negotiation or V2 naming.
-Calls using a retired ID fail at dispatch with `Unimplemented`, or with
-`PermissionDenied` when a current method-profile membrane permits only the
-new method key. Calls using the current ID fail the same way against either
-earlier sink. Neither direction reaches candidate admission or reinterprets
-transport. The authority tests pin both RPC dispatch rejections and retain
-the old reader layout as explanatory evidence.
+Alpha has no deployed `CandidateSink` consumers. The list contract is not
+wire-compatible with either earlier layout: a pre-transport sink has no
+transport field, and a single-transport sink expects `destination` where the
+candidate list pointer appears. Fresh interface and type IDs keep
+cross-version calls from reaching admission or reinterpreting fields; no
+compatibility methods, legacy adapters, version negotiation or V2 naming are
+provided. Calls using a retired ID fail at dispatch with `Unimplemented`, or
+with `PermissionDenied` when a current method-profile membrane permits only
+the new method key. Calls using the current ID fail the same way against
+either earlier sink. The authority tests pin both client-call and
+server-side rejections and the Candidate/CandidateSink IDs.
 
 On Linux and macOS, the Host can explicitly open a
 [`MulticastTopic`](../src/host/multicast.rs) for one IPv4 interface generation.

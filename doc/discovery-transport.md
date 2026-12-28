@@ -154,8 +154,11 @@ not install a separate fallback scheduler.
   `ConnectionId` stays in the four-attempt pending budget until that terminal
   event. Established connections remain independent of discovery retirement
   and stay usable. The Linux veth and multi-Host qualifications record
-  continuing handshakes and sockets after generation retirement, and late
-  admission denial when the blocked handshake is later allowed to complete.
+  continuing handshakes and sockets after generation retirement and the
+  absence of an admitted connection; the loopback
+  `discovery_rejects_late_admission_after_generation_retirement` test directly
+  asserts `DialError::Denied` when a blocked handshake completes after
+  retirement.
 
 ### Resource and lifecycle expectations
 
