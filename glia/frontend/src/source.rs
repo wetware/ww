@@ -197,7 +197,9 @@ fn module_entry_bytes(module: &Module) -> usize {
 }
 
 /// Bounded compiler-local source storage. Slots never move and are not reused.
-#[derive(Clone, Debug)]
+/// Identity and generation belong to this table instance; cloning is not
+/// supported so independently modified tables cannot share graph validity.
+#[derive(Debug)]
 pub struct SourceTable {
     id: u64,
     generation: u64,

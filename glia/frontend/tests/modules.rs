@@ -1036,6 +1036,79 @@ fn weak_or_shared_monomorphic_exports_are_rejected_at_interface_boundary() {
 }
 
 #[test]
+fn distinct_tables_with_equal_generations_reject_foreign_graphs() {
+    let command_text = "let main () = let _ = Leaf::value in ()\n";
+    let leaf_text = "let value = 1\n";
+    let library = [("Leaf", "lib/leaf.glia", leaf_text)];
+    let mut original = SourceTable::new(limits());
+    let original_command = original.push(command_text).unwrap();
+    let graph = resolve_modules(&mut original, &[original_command], |name, limit| {
+        load(&library)(name, limit)
+    })
+    .unwrap();
+    assert_eq!(original.len(), 2);
+
+    let mut work = 1 << 20;
+    let analysis = analyze_sources_with_graph(
+        &original,
+        &graph,
+        SourceAnalysis {
+            command: original_command,
+            prelude: None,
+            revision: 1,
+            planning: Planning::Guarded,
+            retention: Retention::Conservative,
+            selection: SourceSelection::Empty,
+        },
+        &mut work,
+    )
+    .unwrap();
+    assert!(analysis.imported("Leaf", "value").is_some());
+
+    // Same slot layout and generation as `original`, but an independent table.
+    let mut foreign = SourceTable::new(limits());
+    let foreign_command = foreign.push(command_text).unwrap();
+    foreign
+        .push_module(&module("Leaf", "lib/leaf.glia", leaf_text))
+        .unwrap();
+    assert_eq!(foreign.len(), original.len());
+
+    let mut work = 0;
+    let failure = analyze_sources_with_graph(
+        &foreign,
+        &graph,
+        SourceAnalysis {
+            command: foreign_command,
+            prelude: None,
+            revision: 1,
+            planning: Planning::Guarded,
+            retention: Retention::Conservative,
+            selection: SourceSelection::Empty,
+        },
+        &mut work,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(failure, Failure::InvalidHandle), "{failure:?}");
+    assert_eq!(work, 0);
+
+    let mut work = 0;
+    let failure = analyze_with_modules(
+        &foreign,
+        &graph,
+        ModuleSelection {
+            entry: "Leaf",
+            config: config(SourceSelection::Empty),
+        },
+        &mut work,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(failure, Failure::InvalidHandle), "{failure:?}");
+    assert_eq!(work, 0);
+}
+
+#[test]
 fn unresolved_shared_latent_effect_rows_are_rejected_at_interface_boundary() {
     let source = "let call h x = h x\nlet apply = call (func x -> x)\nlet force () = apply 1 + 1\n";
     let library = [("Helpers", "lib/helpers.glia", source)];
