@@ -50,22 +50,32 @@ discovery_delivery` qualifies production Host discovery extras through
 compiled PID0 to this Cell using actual Host event producers and a disposable
 in-memory image.
 
-## Optional staging and signed inventory
+## Stock staging and signed inventory
 
-`std/discovery/fhs-sources.json` is an opt-in source manifest that adds
-`boot/discovery.wasm` to the stock FHS inputs. `make fhs-discovery` stages it
-under `target/fhs-discovery/` with a separate inventory; `scripts/producer_artifacts.py validate-fhs --root <package-root> --sources std/discovery/fhs-sources.json` validates it. The stock `fhs-sources.json` intentionally omits the component. Signed schema-2 inventories accept, validate and install an optional `fhs/boot/discovery.wasm` component, and image upgrades can add or remove it; shell schema-2 installation still requires separately pinned verifiers.
+`fhs-sources.json` includes `boot/discovery.wasm` in sorted path order;
+`std/discovery/fhs-sources.json` remains an equivalent operator-selected
+manifest staged through `make fhs-discovery` under `target/fhs-discovery/` with
+a separate inventory. `scripts/producer_artifacts.py validate-fhs --root
+<package-root> --sources std/discovery/fhs-sources.json` validates against a
+selected manifest. Signed schema-2 inventories accept, validate and install the
+`fhs/boot/discovery.wasm` component, and image upgrades can add or remove it;
+shell schema-2 installation still requires separately pinned verifiers.
 
-## Inactive production scope
+## Production activation and scope
 
-PID0 composes one operator-selected `/boot/discovery.wasm` when that file exists
-in `WW_ROOT`, forwards `discovery.interfaces` and
-`discovery.connectivity` directly through the child bootstrap extras, resolves
-`WW_DISCOVER` to the default `228.8.8.8:8822` when absent, treats `off` as an
-explicit opt-out, forwards the effective endpoint to the child, and supervises
-the child Process. Absence or opt-out disables launch before root authority is
-required. Host event production and root/PID0 capability delivery, including
-component-presence gating and shared endpoint/off semantics, are implemented.
-Stock installations do not include `/boot/discovery.wasm`; stock FHS
-inclusion/default activation, CLI `--discover` precedence and physical LAN
-acceptance remain separate slices.
+Stock discovery is enabled by default when the effective FHS provides
+`/boot/discovery.wasm` and the Host supplies its discovery capabilities.
+The Host resolves explicit `--discover <ADDR|off>` before `WW_DISCOVER`, then
+the default `228.8.8.8:8822`, and forwards the canonical effective value or
+`off` to PID0 as `WW_DISCOVER`. PID0 launches one supervised discovery Cell
+with only `peerId` metadata and directly forwarded `discovery.interfaces` and
+`discovery.connectivity` extras, and forwards the effective endpoint to the
+child environment. Absence of the component, effective whiteout masking or
+explicit opt-out disables Host observer/multicast work and PID0 launch before
+root authority is required. Replacing the component in an overlay uses the
+replacement bytes. Physical LAN acceptance remains separate under #1050; see
+[discovery transport](../../doc/discovery-transport.md). `tests/pid0_e2e.rs`
+qualifies the stock FHS through the real CLI/Host/PID0 path for default
+activation, CLI/environment precedence, opt-out, component ordering and
+whiteout withdrawal/replacement; `tests/discovery_delivery.rs` qualifies
+production root extras and Cell delivery with deterministic interface events.

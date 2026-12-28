@@ -165,10 +165,10 @@ publish it as a Stem head. The command reference
 ([`ww image whiteout`](cli.md#ww-image-whiteout)) documents retention,
 failure, and validation limits.
 
-Masking the opt-in `/boot/discovery.wasm` component disables discovery for the
-composed image, and withdrawing the overlay restores it. Stock images do not
-include the component; stock inclusion and default activation remain separate
-decisions ([discovery transport](discovery-transport.md)).
+Masking the bundled `/boot/discovery.wasm` component disables discovery for the
+composed image, and withdrawing the overlay restores ordinary activation. The
+stock FHS includes the component and Host/PID0 honor an effective whiteout
+without fallback ([discovery transport](discovery-transport.md)).
 
 ### Materialize an image for a Stem
 
@@ -254,6 +254,8 @@ the local image root:
     publish/*.record     # durable signed records for the default publisher
   fhs/                   # publishable local image root
     boot/kernel.wasm     # PID0 selected through effective-root composition
+    boot/auth.wasm       # bundled user Terminal owner policy
+    boot/discovery.wasm  # default-on discovery Cell, opt-out supported
     bin/status.wasm      # status component used by the shipped Rust PID0
     bin/welcome.wasm     # command Cell in new packages, absent in v0.2.0
 ```

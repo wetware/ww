@@ -11,8 +11,10 @@ both TCP and QUIC. Wetware owns discovery policy and admission, libp2p owns
 connection establishment and transport selection, and the OS owns routing.
 Strict outbound interface confinement has been withdrawn as an R3
 requirement; it may be revisited upon demonstrated need, preferably through an
-upstream libp2p improvement. Stock discovery remains inactive in the stock
-FHS and this document makes no physical or NAT acceptance claim.
+upstream libp2p improvement. Stock discovery is enabled by default when the
+effective FHS includes `/boot/discovery.wasm`, with explicit
+`--discover <ADDR|off>` over `WW_DISCOVER` and the ratified default. This
+document makes no physical or NAT acceptance claim.
 
 The custom interface-scoped TCP transport (`src/host/scoped_tcp*`, its Linux
 driver and `doc/scoped-tcp.md`) has been removed. Ordinary TCP uses the stock
@@ -32,7 +34,8 @@ capability delivery through `HostDiscovery` are implemented. `HostDiscovery`
 starts only when the effective kernel root contains `/boot/discovery.wasm`
 and the shared `DiscoveryEndpoint` configuration is not `off`; absence,
 opt-out, invalid endpoints and missing extras follow the PID0 ordering. Stock
-inclusion/CLI activation and packaging changes remain separate checkpoints.
+FHS inclusion, `--discover` resolution, opt-out propagation and effective
+whiteout/absence handling are part of stock activation.
 
 ## CandidateSink admission
 
@@ -210,25 +213,23 @@ ordinals fail `Failed`). The Host validates generation liveness, on-link
 eligibility, PeerID/self, port and address rules atomically, then passes one
 deduplicated address list to one stock SmartDial `DialOpts`.
 
-**Bariloche handoff:** Bismarck's root/PID0 discovery capability delivery
-(#1351) is preserved; `HostDiscovery`, `DiscoverySink::new` and
-`DiscoveryDialer` constructor contracts are unchanged and
-`tests/discovery_delivery.rs` passes. Bariloche's unpublished activation
-patch `c8484463` was not absorbed or duplicated here. It predates this
-contract and still contains old `doc/capabilities.md` and
-`doc/discovery-transport.md` text describing single-transport/scoped TCP
-behavior; when rebasing activation, take this document's CandidateSink and
-R3 routing wording, do not reintroduce the removed scoped TCP transport or
-old IDs, and update any activation-side producer to emit one candidate list
-per peer. No CandidateSink producer code was present in `c8484463`; its
-CLI/`--discover`/FHS/default-opt-out work remains Bariloche's assignment.
+**Stock activation integration:** The activation path preserves Bismarck's
+root/PID0 discovery capability delivery (#1351) and Denver's stock SmartDial
+contract (#1358); `HostDiscovery`, `DiscoverySink::new` and `DiscoveryDialer`
+constructor contracts are unchanged. Stock activation adds explicit
+`--discover` precedence over `WW_DISCOVER` and the default
+`228.8.8.8:8822`, includes `/boot/discovery.wasm` in the stock FHS, preserves
+absence-first and opt-out ordering in Host and PID0, and forwards the
+canonical effective endpoint as `WW_DISCOVER`. It uses the current bounded
+candidate-list contract and introduces no retired IDs, scoped TCP transport or
+compatibility machinery.
 
-No stock FHS inclusion, CLI/--discover precedence or physical acceptance claim
-is made here. Production `HostDiscovery` supplies the discovery extras through
-root/PID0, honors component-presence gating and the shared `WW_DISCOVER`/`off`
-endpoint semantics, and uses `DiscoverySink` per interface generation; the
-production delivery test is
-[`tests/discovery_delivery.rs`](../tests/discovery_delivery.rs).
+Production `HostDiscovery` supplies the discovery extras through root/PID0,
+honors component-presence gating and the shared `WW_DISCOVER`/`off` endpoint
+semantics, and uses `DiscoverySink` per interface generation. Physical
+disconnected-LAN acceptance remains under
+[#1050](https://github.com/wetware/ww/issues/1050). The production delivery test
+is [`tests/discovery_delivery.rs`](../tests/discovery_delivery.rs).
 
 ## Loopback regressions
 
@@ -360,4 +361,5 @@ event on A, final B disconnected). The fixture's `contact_transports` field
 is conservative: TCP when an established TCP socket is observed, otherwise
 QUIC inferred from traffic plus authenticated connectivity; raw `ss` socket
 lines are recorded because multiple transports can coexist. These are
-container observations, not physical #1050 acceptance or stock activation.
+container observations, not physical #1050 acceptance; the fixture uses the
+fixture P3 executor and does not exercise stock CLI/FHS/PID0 activation.

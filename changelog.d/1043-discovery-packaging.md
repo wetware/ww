@@ -4,5 +4,5 @@
   constants and component validation, optional `--sources` producer
   validation, PID0 endpoint default and `off` opt-out resolution, broad-membrane
   confinement tests, and reproducible clean-target component construction
-  checks. Stock `fhs-sources.json` still omits the component and stock
-  activation remains separate ([#1043](https://github.com/wetware/ww/issues/1043)).
+  checks. Stock FHS inclusion and activation are delivered in the subsequent
+  stock discovery activation change ([#1043](https://github.com/wetware/ww/issues/1043)).

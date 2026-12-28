@@ -3,10 +3,10 @@
 This fixture implements the ratified Survey v1 wire contract and ordinary P3
 Cell behavior. It supersedes the wiring comparison in [survey-wire-review.md](survey-wire-review.md)
 for the protocol contract; the compact framing experiment remains as
-comparative research evidence. No stock discovery activation, packaging
-changes or PeerStore changes are included; ordinary OS routing is accepted
-for R3 and strict outbound interface confinement is withdrawn. Production
-root/PID0 discovery-extra delivery is implemented in the Host delivery slice.
+comparative research evidence. PeerStore changes are not included; ordinary OS
+routing is accepted for R3 and strict outbound interface confinement is
+withdrawn. Production Cell, Host root/PID0 delivery and stock activation are
+qualified in the Host delivery and activation slices.
 
 ## Wire contract
 
@@ -250,12 +250,12 @@ peer metadata, `WW_ROOT` and forwarded `WW_DISCOVER`.
 ## Deferred slices and qualification gaps
 
 - Production `Packet`/`Advertisement` schema, the `std/discovery` production
-  Cell, PID0 launch/composition of an operator-selected `/boot/discovery.wasm`,
-  native `CandidateSink` admission, and stock SmartDial discovery dialing
-  (QUIC preference with native staggered TCP fallback) are implemented with
-  opt-in root/PID0 delivery; stock FHS discovery remains inactive. Host
-  listener-suffix and connectivity event production are implemented in the
-  production Host runtime.
+  Cell, PID0 launch/composition of `/boot/discovery.wasm`, native
+  `CandidateSink` admission, and stock SmartDial discovery dialing (QUIC
+  preference with native staggered TCP fallback) are implemented with stock
+  root/PID0 delivery, CLI/env default resolution, opt-out and stock FHS
+  inclusion. Host listener-suffix and connectivity event production are
+  implemented in the production Host runtime.
 - Discovery submits one bounded single-peer candidate list to the production
   Host, which uses one stock SmartDial dial. The custom scoped TCP transport
   was removed; ordinary OS routing is accepted for R3 and strict outbound
@@ -264,11 +264,11 @@ peer metadata, `WW_ROOT` and forwarded `WW_DISCOVER`.
   networks and strict transport isolation remain qualification gaps. This
   fixture verifies both suffixes are advertised and nominated; it does not
   dial either transport.
-- Optional staging/signed-inventory support for `/boot/discovery.wasm`, PID0
-  default/opt-out environment handling, and Host component-presence/endpoint/
-  opt-out gating and capability delivery are implemented without changing the
-  stock FHS. Stock installation, `--discover` CLI precedence and default stock
-  activation remain deferred to the activation slice.
+- Stock staging/signed-inventory support for `/boot/discovery.wasm`, explicit
+  `--discover` before `WW_DISCOVER` before the default, opt-out propagation,
+  Host/PID0 component-presence gating and capability delivery, and effective
+  whiteout/absence handling are implemented with the stock FHS including the
+  component. Physical disconnected-LAN acceptance remains open under #1050.
 - Multi-Host Linux namespace/veth container evidence for the production Cell,
   Host sink, LAN provider discovery and authenticated Vat calls is recorded in
   [disconnected-lan.md](disconnected-lan.md) and
@@ -276,8 +276,8 @@ peer metadata, `WW_ROOT` and forwarded `WW_DISCOVER`.
   TCP-only, QUIC-only, dual healthy, silent UDP loss, immediate failure,
   identity mismatch, partition/restoration, retirement/cancellation,
   concurrent fan-out, pending sockets, handshake lifetimes and repeated
-  nominations. It is container evidence only; stock activation plus physical
-  #1050 acceptance remain deferred.
+  nominations. It is container evidence only; physical #1050 acceptance
+  remains deferred.
 - Physical disconnected-LAN acceptance remains open under #1050. This
   fixture's controlled Topics and loopback tests are not physical evidence.
 - Numerical limits and timings remain provisional. Application counters
