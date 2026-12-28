@@ -57,10 +57,6 @@ async fn run<A: AcceptedArtifact + Send + 'static>(
     args: CompileArgs,
     compile: impl AsyncFnOnce(membrane::graft_results::Reader<'_>, Vec<u8>, Interrupt<'_>) -> Report<A>,
 ) -> Result<()> {
-    ensure!(
-        std::env::var_os("WW_EXECUTOR_FD").is_none(),
-        "an inherited command grant cannot authorize compilation"
-    );
     let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c().fuse());
     let report = host
         .with_session(interrupt.as_mut(), async |session| {

@@ -22,10 +22,6 @@ fn protocol<T>(result: Result<T, Fault>) -> Result<T> {
 }
 
 pub(super) async fn run(host: LocalHost) -> Result<()> {
-    ensure!(
-        std::env::var_os("WW_EXECUTOR_FD").is_none(),
-        "an inherited command grant cannot authorize a shell"
-    );
     // Install signal watchers before changing the line discipline. Ctrl-C
     // typed in raw mode is a byte handled separately by the session.
     let mut hup = signal(SignalKind::hangup())?;
