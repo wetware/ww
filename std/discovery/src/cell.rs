@@ -268,8 +268,7 @@ async fn execute_actions(
             Action::Nominate {
                 generation,
                 peer_id,
-                transport,
-                destination,
+                targets,
             } => {
                 let Some(runtime) = runtimes.get(&generation) else {
                     continue;
@@ -278,8 +277,13 @@ async fn execute_actions(
                 {
                     let mut request = call.get();
                     request.set_peer_id(&peer_id);
-                    request.set_transport(transport);
-                    set_address(&mut request.reborrow().init_destination(), destination);
+                    let mut candidates = request.reborrow().init_candidates(targets.len() as u32);
+                    for (index, target) in targets.iter().enumerate() {
+                        let mut candidate = candidates.reborrow().get(index as u32);
+                        candidate.set_transport(target.transport);
+                        let mut destination = candidate.init_destination();
+                        set_address(&mut destination, target.destination);
+                    }
                 }
                 let result = call.send().promise.await;
                 let outcome = result

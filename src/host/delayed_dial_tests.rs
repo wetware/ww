@@ -343,8 +343,9 @@ async fn stale_route_falls_back_but_wrong_identity_fails_the_open() {
         let stream = &mut client.swarm.behaviour_mut().stream;
         assert!(stream.candidates(&wrong).is_empty());
         assert!(stream.candidates(&server_id).is_empty());
-        // The Host has no memory transport. Its first route fails immediately.
-        let stale: Multiaddr = "/memory/99".parse().unwrap();
+        // SmartDial ranks non-IP addresses behind IP routes. Use a private
+        // loopback TCP route that refuses immediately in the same ranked group.
+        let stale: Multiaddr = "/ip4/127.0.0.1/tcp/1".parse().unwrap();
         stream.store_mut().routed(server_id, DhtSource::Lan, &[stale.clone(), live.clone()]);
         let mut retry = client.stream_control();
         let mut open = std::pin::pin!(retry.open_stream(server_id, protocol));

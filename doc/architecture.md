@@ -200,31 +200,48 @@ temporary backoff.
 When an application stream needs a new connection, the Host selects routes
 again for the requested PeerID. An explicit address list excludes additional
 Identify and Kademlia candidates for that dial. An empty list fails the dial.
-The Host allows two concurrent transport attempts per application dial.
-The pinned Swarm starts every candidate's timeout before polling the first
-transport. A second attempt lets a healthy alternative negotiate while the
-first stalls. Existing connections and Kademlia's own dials retain their
-usual behavior.
+Ordinary stream dials and discovery dials use stock libp2p SmartDial enabled
+on the Swarm: SmartDial ranks QUIC first with native staggered TCP fallback
+instead of a Wetware fallback scheduler. The Host no longer sets a per-dial
+concurrency override (or a global dial concurrency factor, which SmartDial
+ignores). Existing connections, Kademlia, relay and DCUtR keep their own dial
+options and conditions within the same Swarm pending-connection limit.
 Peer authentication grants no application capability.
 
-On Linux and macOS, `Net::dial_scoped_tcp` binds one new IPv4 socket
-to the selected interface index and source address. The Host supplies
-one destination and the expected PeerID. Binding failure ends the attempt.
-The caller must cancel the generation on interface or address replacement.
-Cancellation covers TCP, Noise, Yamux and the final admission check.
-It does not close an admitted connection. The Swarm must keep polling
-after denial to release the rejected connection.
+Discovery admission is interface-scoped for candidate provenance and
+generation retirement, not for outbound socket binding. `Net::dial_discovered`
+hands one bounded, deduplicated candidate address list for one peer to a
+single stock `DialOpts`; OS routing selects the outbound interface for TCP
+and QUIC, and expected PeerID verification rejects a route to another
+identity on the first transport that completes (a wrong-peer completion fails
+the dial and can preempt other candidates; a wrong identity is never
+admitted). Ordinary OS routing is accepted for both transports: discovery on
+one interface does not guarantee unicast connection establishment through
+that interface, and strict outbound interface confinement is withdrawn as an
+R3 requirement (it may be revisited upon demonstrated need, preferably
+upstream). The custom interface-scoped TCP transport and its qualification
+were removed.
 
-The Host tracks scoped attempts by `ConnectionId` until success or failure.
-The provisional limit is four of the Host's 16 pending outbound connections.
-The Host excludes scoped dial results from ordinary route feedback.
-Identify and Kademlia still process their own evidence independently.
-A pending scoped dial permits one independent ordinary dial for the same peer.
-A scoped failure cannot complete that dial or drain its queued streams.
-The Host does not initiate LAN discovery.
+The Host tracks pending discovery attempts by `ConnectionId` until success or
+failure, with a provisional four-submission budget inside the Host's 16
+pending outbound connections. Each submission may carry up to eight candidate
+addresses and stock SmartDial constructs one dial future per address, so the
+budget bounds pending `ConnectionId`s/submissions, not transport sockets
+(worst case 32 TCP dial futures across four full submissions). Discovery
+results do not mix with ordinary route
+feedback; Identify and Kademlia still process their own evidence
+independently. A pending discovery dial permits one independent ordinary dial
+for the same peer, and discovery failure cannot complete that dial or drain
+its queued streams. Retiring a generation blocks new and stale submissions
+and denies a late authenticated result, but stock Swarm cannot abort an
+already-dispatched handshake; its pending ID and socket remain until the
+transport terminates. Established connections survive retirement. The Host
+does not initiate LAN discovery.
 
-The [scoped TCP qualification](scoped-tcp.md) covers overlapping Linux
-interfaces. Multi-interface qualification on macOS remains open.
+The [discovery transport](discovery-transport.md) qualification covers
+loopback SmartDial selection and fallback, overlapping Linux interfaces, the
+multi-Host container scenarios and cancellation limitations. Multi-interface
+qualification on macOS remains open.
 
 Each Announcer has an owner lease. Duplicate provision by one lease is
 idempotent. Multiple leases can own the same CID. The final owner release

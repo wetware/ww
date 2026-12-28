@@ -49,17 +49,24 @@ struct Packet @0x9e6f2d65d2b4471c {
   # independent random 32-bit values, stable throughout a sweep.
 }
 
-# CandidateSink uses a fresh interface ID after adding Transport. Reusing the
-# pre-transport ID would let an older sink ignore the added field and reinterpret
-# QUIC v1 as TCP. Alpha has no deployed consumers, so both directions reject at
-# dispatch without compatibility methods, negotiation or legacy adapters.
-interface CandidateSink @0xb95ccb7e0f6ca6f5 {
-  submit @0 (peerId :Data, destination :SocketAddress, transport :Transport) -> ();
-  # Propose a binary libp2p PeerID and a TCP or QUIC v1 destination. The sink
-  # fixes the interface generation. No prior datagram is required. Success
-  # acknowledges local admission only. A hint confers no identity, membership
-  # or execution rights. An omitted transport field reads as tcp. Unknown
-  # transport values are rejected and never select tcp.
+struct Candidate @0xf1a4f4ed2b45afb4 {
+  transport @0 :Transport;
+  destination @1 :SocketAddress;
+}
+
+# CandidateSink uses a fresh interface ID after changing submit from one
+# transport candidate to a bounded single-peer candidate list. Alpha has no
+# deployed consumers, so cross-version dispatch is rejected without
+# compatibility methods, negotiation or legacy adapters.
+interface CandidateSink @0xfefa1b3e2056ea3b {
+  submit @0 (peerId :Data, candidates :List(Candidate)) -> ();
+  # Propose one binary libp2p PeerID and a bounded nonempty list of eligible
+  # TCP or QUIC v1 destinations for that peer. The sink fixes the interface
+  # generation. The Host may pass the whole list to one libp2p dial so stock
+  # transport selection/fallback applies. No prior datagram is required.
+  # Success acknowledges local admission only. A hint confers no identity,
+  # membership or execution rights. An omitted Candidate.transport reads as
+  # tcp; unknown transport values are rejected.
 }
 
 using Topic = import "topic.capnp".Topic;

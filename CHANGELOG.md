@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   actual Host swarm events. Listener-only changes refresh metadata without
   replacing generations; only authenticated protocol-compatible Wetware
   connections set connectivity. Reconcile with production `DiscoverySink`
-  and stock QUIC discovery dialing; stock discovery remains inactive
+  and stock SmartDial discovery dialing; stock discovery remains inactive
   ([#1043](https://github.com/wetware/ww/issues/1043)).
 
 - Accept newly added `changelog.d/` fragments as an alternative to direct
@@ -21,13 +21,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `doc/changelog.md`, and regression coverage. Direct CHANGELOG.md edits
   remain valid during migration
   ([#1311](https://github.com/wetware/ww/issues/1311)).
-- Implement production `CandidateSink` admission for scoped TCP and stock
-  libp2p QUIC discovery dialing. Scoped TCP preserves interface binding; stock
-  QUIC uses OS routing and expected PeerID verification with shared bounded
-  pending admission, duplicate suppression and stale-generation rejection.
-  Strict interface-scoped QUIC dialing remains deferred to
-  [#1338](https://github.com/wetware/ww/issues/1338); stock discovery remains
-  inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+- Implement production `CandidateSink` admission for one bounded
+  single-peer candidate list and stock libp2p SmartDial discovery dialing
+  (QUIC preference, native staggered TCP fallback, OS routing, expected
+  PeerID verification and shared bounded pending admission, duplicate
+  suppression and stale-generation rejection). The custom interface-scoped
+  TCP transport was removed; ordinary OS routing is accepted for R3 and
+  strict outbound interface confinement is withdrawn as an R3 requirement
+  (revisited only upon demonstrated need, preferably upstream). Stock
+  discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
 
 - Promote the qualified Survey v1 fixture into the production discovery Cell
   in `std/discovery`. The shared schema carries the packed `Packet` and
@@ -71,10 +74,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Stock discovery remains inactive
   ([#1043](https://github.com/wetware/ww/issues/1043)).
 - Add explicit Host ownership of interface-bound IPv4 multicast Topics on Linux
-  and macOS, with separate receive and transmit sockets per generation, and
-  interface-bound IPv4 TCP dialing whose pending attempts are cancelled through
-  connection admission when a generation retires. Ordinary dials to the same
-  peer can use independent routes; stock discovery remains inactive
+  and macOS, with separate receive and transmit sockets per generation.
+  Ordinary dials to the same peer can use independent routes; stock discovery
+  remains inactive
   ([#1043](https://github.com/wetware/ww/issues/1043)).
 - Add a bounded in-memory `Topic(Datagram)` adapter with independent ingress and
   egress limits; only the Host supplies receive metadata. Share native and guest

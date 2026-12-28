@@ -347,33 +347,28 @@ fn v1_reply_delay_suppression_and_transport_nominations() {
             &mut actions,
         )
         .unwrap();
-    assert_eq!(actions.len(), 2);
+    assert_eq!(actions.len(), 1);
     match &actions[0] {
         Action::Nominate {
-            transport,
-            destination,
-            peer_id,
-            ..
+            peer_id, targets, ..
         } => {
-            assert_eq!(*transport, Transport::Tcp);
-            assert_eq!(*destination, SocketAddr::new(source(22).ip(), 2025));
             assert_eq!(peer_id, &peer(2));
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-    match &actions[1] {
-        Action::Nominate {
-            transport,
-            destination,
-            ..
-        } => {
-            assert_eq!(*transport, Transport::QuicV1);
-            assert_eq!(*destination, SocketAddr::new(source(22).ip(), 2026));
+            assert_eq!(targets.len(), 2);
+            assert_eq!(targets[0].transport, Transport::Tcp);
+            assert_eq!(
+                targets[0].destination,
+                SocketAddr::new(source(22).ip(), 2025)
+            );
+            assert_eq!(targets[1].transport, Transport::QuicV1);
+            assert_eq!(
+                targets[1].destination,
+                SocketAddr::new(source(22).ip(), 2026)
+            );
         }
         other => panic!("unexpected {other:?}"),
     }
     assert_eq!(engine.counters().inbound_ineligible, 1);
-    assert_eq!(engine.counters().sink_attempted, 2);
+    assert_eq!(engine.counters().sink_attempted, 1);
     assert_eq!(engine.next_deadline().unwrap(), reply_due);
 
     // Three distinct subsequent advertisements suppress the pending reply;
@@ -707,7 +702,7 @@ fn v1_overload_counters_warnings_and_revocation() {
     engine
         .receive(startup + 1, 1, &bytes, source(22), &mut actions)
         .unwrap();
-    assert_eq!(actions.len(), 2);
+    assert_eq!(actions.len(), 1);
     actions.clear();
     engine.record_sink(1, OpResult::Saturated, startup + 1, &mut actions);
     assert_eq!(engine.counters().sink_saturated, 1);

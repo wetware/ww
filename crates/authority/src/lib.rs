@@ -92,42 +92,62 @@ mod wire_type_id_tests {
     use capnp::traits::HasTypeId;
 
     #[test]
-    fn legacy_submit_sink_ignores_new_transport_field() -> capnp::Result<()> {
+    fn candidate_sink_carries_bounded_transport_list() -> capnp::Result<()> {
         use crate::discovery_capnp::{candidate_sink, Transport};
-        use crate::test_session_capnp::{legacy_socket_address, legacy_submit_params};
         use capnp::message::Builder;
 
         let mut msg = Builder::new_default();
         {
             let mut params = msg.init_root::<candidate_sink::submit_params::Builder>();
             params.set_peer_id(b"peer");
-            params.set_transport(Transport::QuicV1);
-            let mut destination = params.init_destination();
-            destination.set_ipv4(u32::from_be_bytes([192, 0, 2, 22]));
-            destination.set_port(2025);
+            let mut candidates = params.init_candidates(2);
+            {
+                let mut candidate = candidates.reborrow().get(0);
+                candidate.set_transport(Transport::Tcp);
+                let mut destination = candidate.init_destination();
+                destination.set_ipv4(u32::from_be_bytes([192, 0, 2, 22]));
+                destination.set_port(2025);
+            }
+            {
+                let mut candidate = candidates.reborrow().get(1);
+                candidate.set_transport(Transport::QuicV1);
+                let mut destination = candidate.init_destination();
+                destination.set_ipv4(u32::from_be_bytes([192, 0, 2, 22]));
+                destination.set_port(2026);
+            }
         }
         let current = msg.get_root_as_reader::<candidate_sink::submit_params::Reader>()?;
         assert_eq!(current.get_peer_id()?, b"peer");
-        assert_eq!(current.require_transport()?, Transport::QuicV1);
+        let candidates = current.get_candidates()?;
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates.get(0).require_transport()?, Transport::Tcp);
+        assert_eq!(candidates.get(0).get_destination()?.get_port(), 2025);
+        assert_eq!(candidates.get(1).require_transport()?, Transport::QuicV1);
+        assert_eq!(candidates.get(1).get_destination()?.get_port(), 2026);
 
-        // A pre-transport sink reads the unchanged fields and never sees transport.
-        let legacy = msg.get_root_as_reader::<legacy_submit_params::Reader>()?;
-        assert_eq!(legacy.get_peer_id()?, b"peer");
-        let destination = legacy.get_destination()?;
-        assert_eq!(destination.get_port(), 2025);
-        match destination.which()? {
-            legacy_socket_address::Which::Ipv4(ip) => {
-                assert_eq!(ip, u32::from_be_bytes([192, 0, 2, 22]));
-            }
-            _ => panic!("expected IPv4 destination"),
+        // The Cap'n Proto enum default still reads an omitted field as TCP.
+        let mut omitted = Builder::new_default();
+        {
+            let mut params = omitted.init_root::<candidate_sink::submit_params::Builder>();
+            params.set_peer_id(b"peer");
+            let mut candidates = params.init_candidates(1);
+            let mut candidate = candidates.reborrow().get(0);
+            let mut destination = candidate.init_destination();
+            destination.set_ipv4(u32::from_be_bytes([192, 0, 2, 22]));
+            destination.set_port(2025);
         }
+        let omitted = omitted.get_root_as_reader::<candidate_sink::submit_params::Reader>()?;
+        assert_eq!(
+            omitted.get_candidates()?.get(0).require_transport()?,
+            Transport::Tcp
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn candidate_sink_interface_id_rejects_cross_version_dispatch() {
         use crate::discovery_capnp::{candidate_sink, Transport};
-        use crate::test_session_capnp::legacy_candidate_sink;
+        use crate::test_session_capnp::{legacy_candidate_sink, single_transport_candidate_sink};
         use call_guard::{
             call_failure_code, membrane_with_guarded_handoff, CallFailureCode, MethodProfile,
         };
@@ -137,11 +157,15 @@ mod wire_type_id_tests {
 
         assert_eq!(
             <candidate_sink::Client as HasTypeId>::TYPE_ID,
-            0xb95c_cb7e_0f6c_a6f5
+            0xfefa_1b3e_2056_ea3b
         );
         assert_eq!(
             <legacy_candidate_sink::Client as HasTypeId>::TYPE_ID,
             0x9036_4404_6d2a_e01c
+        );
+        assert_eq!(
+            <single_transport_candidate_sink::Client as HasTypeId>::TYPE_ID,
+            0xb95c_cb7e_0f6c_a6f5
         );
 
         struct NewSink(Rc<Cell<usize>>);
@@ -151,8 +175,10 @@ mod wire_type_id_tests {
                 params: candidate_sink::SubmitParams,
                 _: candidate_sink::SubmitResults,
             ) -> capnp::Result<()> {
+                let candidates = params.get()?.get_candidates()?;
+                assert_eq!(candidates.len(), 1);
                 assert!(matches!(
-                    params.get()?.require_transport()?,
+                    candidates.get(0).require_transport()?,
                     Transport::Tcp | Transport::QuicV1
                 ));
                 self.0.set(self.0.get() + 1);
@@ -180,8 +206,10 @@ mod wire_type_id_tests {
             {
                 let mut params = request.get();
                 params.set_peer_id(b"peer");
-                params.set_transport(transport);
-                let mut destination = params.init_destination();
+                let mut candidates = params.init_candidates(1);
+                let mut candidate = candidates.reborrow().get(0);
+                candidate.set_transport(transport);
+                let mut destination = candidate.init_destination();
                 destination.set_ipv4(u32::from_be_bytes([192, 0, 2, 22]));
                 destination.set_port(2025);
             }
@@ -200,6 +228,21 @@ mod wire_type_id_tests {
             request.send().promise.await?;
             Ok(())
         }
+        async fn single_transport_submit(
+            client: &single_transport_candidate_sink::Client,
+        ) -> capnp::Result<()> {
+            let mut request = client.submit_request();
+            {
+                let mut params = request.get();
+                params.set_peer_id(b"peer");
+                let mut destination = params.reborrow().init_destination();
+                destination.set_ipv4(u32::from_be_bytes([192, 0, 2, 22]));
+                destination.set_port(2025);
+                params.set_transport(1);
+            }
+            request.send().promise.await?;
+            Ok(())
+        }
 
         let new_admitted = Rc::new(Cell::new(0));
         let raw_new: candidate_sink::Client =
@@ -209,6 +252,11 @@ mod wire_type_id_tests {
         // An old caller reaches the new server dispatch and rejects before admission.
         let old_caller: legacy_candidate_sink::Client = raw_new.clone().cast_to();
         let error = legacy_submit(&old_caller).await.unwrap_err();
+        assert_eq!(error.kind, capnp::ErrorKind::Unimplemented, "{error}");
+        assert_eq!(new_admitted.get(), 1);
+        // The retired single-transport caller also rejects before admission.
+        let single_caller: single_transport_candidate_sink::Client = raw_new.clone().cast_to();
+        let error = single_transport_submit(&single_caller).await.unwrap_err();
         assert_eq!(error.kind, capnp::ErrorKind::Unimplemented, "{error}");
         assert_eq!(new_admitted.get(), 1);
 
@@ -222,6 +270,13 @@ mod wire_type_id_tests {
         assert_eq!(new_admitted.get(), 2);
         let guarded_old_caller: legacy_candidate_sink::Client = guarded_new.clone().cast_to();
         let error = legacy_submit(&guarded_old_caller).await.unwrap_err();
+        assert_eq!(
+            call_failure_code(&error),
+            Some(CallFailureCode::PermissionDenied)
+        );
+        assert_eq!(new_admitted.get(), 2);
+        let guarded_single: single_transport_candidate_sink::Client = guarded_new.clone().cast_to();
+        let error = single_transport_submit(&guarded_single).await.unwrap_err();
         assert_eq!(
             call_failure_code(&error),
             Some(CallFailureCode::PermissionDenied)

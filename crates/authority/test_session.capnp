@@ -33,3 +33,8 @@ struct LegacySubmitParams @0x9a2b3c4d5e6f7081 {
 interface LegacyCandidateSink @0x903644046d2ae01c {
   submit @0 (peerId :Data, destination :LegacySocketAddress) -> ();
 }
+
+# Retired single-transport CandidateSink identity for list-contract rejection tests.
+interface SingleTransportCandidateSink @0xb95ccb7e0f6ca6f5 {
+  submit @0 (peerId :Data, destination :LegacySocketAddress, transport :UInt16) -> ();
+}

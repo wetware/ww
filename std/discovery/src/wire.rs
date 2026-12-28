@@ -11,6 +11,7 @@ pub use system::discovery_capnp::Transport;
 pub const MAX_PACKET_BYTES: usize = 512;
 pub const MIN_PEER_ID_BYTES: usize = 2;
 pub const MAX_PEER_ID_BYTES: usize = 64;
+// Keep aligned with authority discovery_types::MAX_CANDIDATES.
 pub const MAX_TRANSPORTS: usize = 8;
 pub const MAX_TRANSPORT_SUFFIX_BYTES: usize = 16;
 pub const FULL_COVERAGE: u8 = 32;

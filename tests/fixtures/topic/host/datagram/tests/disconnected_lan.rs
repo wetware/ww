@@ -18,9 +18,10 @@ use libp2p::{core::SignedEnvelope, identity::Keypair, multiaddr::Protocol, Multi
 use std::{
     cell::{Cell, RefCell},
     io::{self, BufRead, Write},
-    net::SocketAddrV4,
+    net::{Ipv4Addr, SocketAddrV4},
     rc::Rc,
     str::FromStr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, Notify};
@@ -28,7 +29,7 @@ use ww::{
     auth_capnp::{self, LoginStatus},
     host::{
         discovery::{DiscoveryDialer, DiscoverySink},
-        interfaces::InterfaceManager,
+        interfaces::{Generation, InterfaceManager},
         Net,
     },
     routing_capnp::{announcer, finder, provider_sink},
@@ -106,48 +107,61 @@ impl candidate_sink::Server for ObservingSink {
         params: candidate_sink::SubmitParams,
         results: candidate_sink::SubmitResults,
     ) -> capnp::Result<()> {
-        let (transport, destination, peer) = {
+        let (peer, targets) = {
             let proposal = params.get()?;
-            let transport = proposal.require_transport()?;
-            let address = proposal.get_destination()?;
-            let ip = address.require_ipv4()?;
-            let port = address.get_port();
             let peer = PeerId::from_bytes(proposal.get_peer_id()?)
                 .map(|id| id.to_string())
                 .unwrap_or_else(|_| "invalid".into());
-            (transport, SocketAddrV4::new(ip, port), peer)
+            let mut targets = Vec::new();
+            for candidate in proposal.get_candidates()?.iter() {
+                let transport = candidate.require_transport()?;
+                let address = candidate.get_destination()?;
+                let ip = address.require_ipv4()?;
+                let port = address.get_port();
+                targets.push((transport, SocketAddrV4::new(ip, port)));
+            }
+            (peer, targets)
         };
         {
             let mut stats = self.stats.borrow_mut();
             stats.attempted += 1;
-            match transport {
-                Transport::Tcp => stats.tcp += 1,
-                Transport::QuicV1 => stats.quic += 1,
+            for (transport, _) in &targets {
+                match transport {
+                    Transport::Tcp => stats.tcp += 1,
+                    Transport::QuicV1 => stats.quic += 1,
+                }
             }
         }
+        let rendered = targets
+            .iter()
+            .map(|(transport, destination)| {
+                format!("{}@{}", transport_name(*transport), destination)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         emit(format!(
-            "SUBMIT host={} transport={} destination={} peer={} elapsed_ms={}",
+            "SUBMIT host={} peer={} count={} candidates={} elapsed_ms={}",
             self.host,
-            transport_name(transport),
-            destination,
             peer,
+            targets.len(),
+            rendered,
             self.started.elapsed().as_millis()
         ));
         let result = candidate_sink::Server::submit(self.inner.clone(), params, results).await;
         match &result {
             Ok(()) => emit(format!(
-                "SUBMIT_RESULT host={} transport={} outcome=ok elapsed_ms={}",
+                "SUBMIT_RESULT host={} outcome=ok count={} elapsed_ms={}",
                 self.host,
-                transport_name(transport),
+                targets.len(),
                 self.started.elapsed().as_millis()
             )),
             Err(error) => {
                 self.stats.borrow_mut().failed += 1;
                 emit(format!(
-                    "SUBMIT_RESULT host={} transport={} outcome=error:{} elapsed_ms={}",
+                    "SUBMIT_RESULT host={} outcome=error:{} count={} elapsed_ms={}",
                     self.host,
-                    transport_name(transport),
                     error.kind,
+                    targets.len(),
                     self.started.elapsed().as_millis()
                 ));
             }
@@ -518,6 +532,13 @@ async fn host(executor: crate::executor::Client) -> capnp::Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    if std::env::var_os("WW_LAN_FAKE_QUIC").is_some() {
+        let advertised = Multiaddr::from(Ipv4Addr::UNSPECIFIED)
+            .with(Protocol::Udp(quic_port))
+            .with(Protocol::QuicV1);
+        assert!(state.add_listen_addr(advertised.to_vec()).await);
+        emit(format!("ADVERTISE host={} address={}", host, advertised));
+    }
     emit(format!(
         "IDENTITY host={} peer_id={} peer_hex={} public_key={}",
         host,
@@ -571,14 +592,20 @@ async fn host(executor: crate::executor::Client) -> capnp::Result<()> {
     let sink_stats = stats.clone();
     let generation_host = host.clone();
     let sink_dialer = dialer.clone();
+    let controller_dialer = dialer.clone();
     let local_peer = peer_id;
+    let watcher_stop = stop.child_token();
+    let watch_stop = watcher_stop.clone();
+    let current_generation: Rc<RefCell<Option<Arc<Generation>>>> = Rc::new(RefCell::new(None));
+    let generation_slot = current_generation.clone();
     let watcher = manager.watch_multicast(
-        stop.clone(),
+        watch_stop,
         view.clone(),
         state.clone(),
         group,
         limits(),
         move |generation| {
+            *generation_slot.borrow_mut() = Some(generation.clone());
             emit(format!(
                 "EVENT GENERATION host={} elapsed_ms={}",
                 generation_host,
@@ -597,11 +624,11 @@ async fn host(executor: crate::executor::Client) -> capnp::Result<()> {
             })
         },
     );
-    let watcher_task = tokio::task::spawn_local(async move {
+    let mut watcher_task = Some(tokio::task::spawn_local(async move {
         if let Err(error) = watcher.await {
             emit(format!("ERROR watcher error={error}"));
         }
-    });
+    }));
 
     let _cell: process::Client = launch_with_peer(
         &executor,
@@ -746,6 +773,93 @@ async fn host(executor: crate::executor::Client) -> capnp::Result<()> {
                     challenge_calls.get()
                 ));
             }
+            "SUBMIT" => {
+                let peer = parts
+                    .next()
+                    .unwrap_or("")
+                    .parse::<PeerId>()
+                    .map_err(|error| capnp::Error::failed(format!("invalid peer: {error}")))?;
+                let spec = parts.next().unwrap_or("");
+                let mut candidates = Vec::new();
+                for item in spec.split(',').filter(|item| !item.is_empty()) {
+                    let (name, destination) = item
+                        .split_once('@')
+                        .ok_or_else(|| capnp::Error::failed(format!("invalid candidate {item}")))?;
+                    let transport = match name {
+                        "tcp" => Transport::Tcp,
+                        "quic" => Transport::QuicV1,
+                        other => {
+                            return Err(capnp::Error::failed(format!("unknown transport {other}")));
+                        }
+                    };
+                    let destination = destination.parse::<SocketAddrV4>().map_err(|error| {
+                        capnp::Error::failed(format!("invalid destination {destination}: {error}"))
+                    })?;
+                    candidates.push((transport, destination));
+                }
+                let generation = current_generation
+                    .borrow()
+                    .clone()
+                    .ok_or_else(|| capnp::Error::failed("no current generation".into()))?;
+                let inner = Rc::new(DiscoverySink::new(
+                    generation,
+                    local_peer,
+                    controller_dialer.clone(),
+                ));
+                let sink = Rc::new(ObservingSink {
+                    inner,
+                    stats: stats.clone(),
+                    started,
+                    host: host.clone(),
+                });
+                let client: candidate_sink::Client = capnp_rpc::new_client_from_rc(sink);
+                let mut request = client.submit_request();
+                {
+                    let mut proposal = request.get();
+                    let peer_bytes = peer.to_bytes();
+                    proposal.set_peer_id(&peer_bytes);
+                    let mut list = proposal.reborrow().init_candidates(candidates.len() as u32);
+                    for (index, (transport, destination)) in candidates.iter().enumerate() {
+                        let mut candidate = list.reborrow().get(index as u32);
+                        candidate.set_transport(*transport);
+                        let mut address = candidate.init_destination();
+                        address.set_ipv4((*destination.ip()).into());
+                        address.set_port(destination.port());
+                    }
+                }
+                let outcome = match request.send().promise.await {
+                    Ok(_) => "ok".to_string(),
+                    Err(error) => format!("error:{}", error.kind),
+                };
+                emit(format!(
+                    "DIRECT host={} peer={} count={} outcome={} elapsed_ms={}",
+                    host,
+                    peer,
+                    candidates.len(),
+                    outcome,
+                    started.elapsed().as_millis()
+                ));
+            }
+            "RANDOM_PEER" => {
+                let peer = Keypair::generate_ed25519().public().to_peer_id();
+                emit(format!("RANDOM_PEER host={} id={}", host, peer));
+            }
+            "RETIRE" => {
+                watcher_stop.cancel();
+                if let Some(task) = watcher_task.take() {
+                    let joined = tokio::time::timeout(Duration::from_secs(5), task)
+                        .await
+                        .map_err(|_| capnp::Error::failed("watcher retire timed out".into()))?;
+                    joined.map_err(|error| {
+                        capnp::Error::failed(format!("watcher join failed: {error}"))
+                    })?;
+                }
+                emit(format!(
+                    "RETIRED host={} elapsed_ms={}",
+                    host,
+                    started.elapsed().as_millis()
+                ));
+            }
             "STATS" => {
                 emit(resource_stats(&stats.borrow(), started));
             }
@@ -758,7 +872,9 @@ async fn host(executor: crate::executor::Client) -> capnp::Result<()> {
     }
 
     stop.cancel();
-    drop(watcher_task);
+    if let Some(task) = watcher_task.take() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
     let _ = connectivity_driver;
     let _ = service_listener;
     let _ = provider_announcers;
