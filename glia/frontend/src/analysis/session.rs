@@ -163,12 +163,13 @@ impl<V> Default for Session<V> {
     }
 }
 
-/// Explicit bounds for the disposable #1256 completion experiment. These are
-/// read-only projection limits; they never charge or advance checking work.
+/// Explicit bounds for read-only completion projection: candidate count,
+/// response size, and the lexical observation window. They never charge or
+/// advance checking work. Every visible definition is eligible regardless
+/// of age.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompletionLimits {
     pub max_candidates: usize,
-    pub max_entries: usize,
     pub max_response_bytes: usize,
     pub max_observation_bytes: usize,
     pub max_observation_tokens: usize,
@@ -178,7 +179,6 @@ impl Default for CompletionLimits {
     fn default() -> Self {
         Self {
             max_candidates: 32,
-            max_entries: 128,
             max_response_bytes: 8 * 1024,
             max_observation_bytes: 4096,
             max_observation_tokens: 512,
@@ -197,14 +197,14 @@ pub struct CompletionCandidate {
 
 /// A bounded completion answer for one exact draft cursor. `range` is the
 /// replacement byte range for the current token; an empty prefix may use
-/// `cursor..cursor`. A scan-bound result is truncated, never a definitive miss.
+/// `cursor..cursor`. A truncated answer may omit matches: it is neither a
+/// definitive miss nor a unique match.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Completion {
     pub range: Range<usize>,
     pub prefix: String,
     pub candidates: Vec<CompletionCandidate>,
     pub truncated: bool,
-    pub scanned: usize,
 }
 
 impl Completion {
@@ -214,7 +214,6 @@ impl Completion {
             prefix: String::new(),
             candidates: Vec::new(),
             truncated,
-            scanned: 0,
         }
     }
 }
@@ -222,7 +221,9 @@ impl Completion {
 impl<V> Session<V> {
     /// Authoritative read-only candidate discovery for the shell Cell. It
     /// never calls `prepare`, advances a revision, publishes a binding,
-    /// replays an initializer or runs inference on the live graph.
+    /// replays an initializer or runs inference on the live graph. Every
+    /// visible definition is eligible regardless of age; shadowing keeps the
+    /// newest publication, and bounds limit only the returned answer.
     pub fn completion(&self, source: &str, cursor: usize, limits: CompletionLimits) -> Completion {
         // Callers pass a valid cursor. An out-of-range or mid-character
         // position is suppressed at the floored boundary, never returned as
@@ -254,15 +255,9 @@ impl<V> Session<V> {
         }
 
         let mut candidates: Vec<CompletionCandidate> = Vec::new();
-        let mut scanned = 0;
         let mut projected = 0usize;
         let mut truncated = false;
         for entry in self.directory.entries.iter().rev() {
-            if scanned == limits.max_entries {
-                truncated = true;
-                break;
-            }
-            scanned += 1;
             if !entry.name.starts_with(&prefix)
                 || candidates
                     .iter()
@@ -291,18 +286,11 @@ impl<V> Session<V> {
                 arity: entry.parameters.as_ref().map_or(0, Vec::len),
             });
         }
-        // Defensive: every break path above already reports truncation, and
-        // a completed scan cannot truncate. This keeps a future break from
-        // silently claiming a definitive answer.
-        if self.directory.entries.len() > scanned {
-            truncated = true;
-        }
         Completion {
             range,
             prefix,
             candidates,
             truncated,
-            scanned,
         }
     }
 }
