@@ -150,31 +150,33 @@ These are [source checking rules](source-analysis.md#branching),
 [option and pattern rules](source-analysis.md#options-and-local-patterns) and
 [pinned collection declarations](source-analysis.md#pinned-collection-declarations).
 Checked IR retains each pipeline stage, operator span, cumulative span,
-ordered joins and application occurrence. Command specialization and
-emission execute scalar comparisons and expression conditionals, supported
-closed unary scalar/string pipeline stages and closed callback literals.
-Pipelines evaluate their input once and stages left-to-right; short-circuit
-expressions retain explicit operator identity, original operands and ordered
-joins through checked IR, evaluate the left operand once and the right only
-when selected, preserve both static effects and short-circuit typed failure
-without replay. Unsupported stage constructions, captures and dynamic
-targets remain `Unsupported`.
+ordered joins and application occurrence. The shared plan and emitter execute
+scalar comparisons and expression conditionals, supported named/local and
+literal pipeline stages, and closed callback literals. Pipelines evaluate
+their input once and stages left-to-right; short-circuit expressions retain
+explicit operator identity, original operands and ordered joins through
+checked IR, evaluate the left operand once and the right only when selected,
+preserve both static effects and short-circuit typed failure without replay.
+Unsupported stage constructions, capturing literal callbacks and dynamic
+targets remain `Unsupported`; named stages share general capture lowering.
 
-Command emission also routes checked sources containing managed-value forms
-through the private WasmGC backend described in [managed values](managed-values.md).
-It lowers ground Option constructors and exhaustive matches, Boolean and
-local pair patterns, immutable pairs/projections/destructuring, ground
-immutable lists with spreads and structural sharing, and saturated
-`List::map`/`List::fold` over closed literal or referenced callbacks, along
-with scalar arithmetic, strings, byte I/O and existing `OptionByte` paths.
-List collection declarations remain caller-selected pinned declarations;
-map literals, `Map::get`/`Map::update`, managed pipes, captures, function
-values and non-ground runtime values remain `Unsupported` at their source
-spans. Programs without managed forms keep the unchanged scalar/byte emitter.
-The scalar shell adapter and checked IR builder retain their earlier
-rejection boundaries. This slice makes no installed profile, map
-representation/profile, engine configuration, authority or public ABI
-claim.
+One shared typed plan and emitter lower all checked sources, with type-directed
+layouts described in [managed values](managed-values.md). They lower ground
+Option constructors and exhaustive matches, Boolean/local pair patterns,
+immutable pairs/projections/destructuring, ground immutable lists with
+spreads and structural sharing, saturated `List::map`/`List::fold` over
+closed literal or referenced callbacks, scalar arithmetic, strings, byte I/O,
+pipes and `OptionByte` paths in the same program. Named functions, local
+functions and referenced/literal callbacks compile to shared private bodies
+keyed by origin, concrete representations and lexical parent, with hidden
+capture parameters propagated from the wrapper. Captures on named functions
+and `Option::fold` callbacks are supported; closed collection callback
+targets that capture remain `Unsupported`. List collection declarations
+remain caller-selected pinned declarations; map literals,
+`Map::get`/`Map::update`, function values and non-ground runtime values
+remain `Unsupported` at their source spans. This slice makes no installed
+profile, map representation/profile, engine configuration, authority or
+public ABI claim.
 
 Group parameters by juxtaposition. `let f x y = body` invokes `body` when
 the second argument arrives. Allow `!pure` after the last parameter to pin
@@ -213,18 +215,23 @@ can separately select up to four pinned collection declarations for
 caller-supplied revision-qualified origins, not extra ordinary slots,
 module imports or runtime authority. Their schemes and observation
 contract are in [source analysis](source-analysis.md#pinned-collection-declarations).
+`Prelude` also carries explicit `OperationDeclaration` contracts; a contract
+is valid only when its revision and declaration-name span match the selected
+prelude declaration and its kind matches the expected signature and effect
+row. Perform lowering maps primitives only by the exact resolved
+`OperationId` and validated contract, never by spelling or signature alone.
+Ordinary bootstrap primitives are likewise recognized by resolved binding
+identity; direct calls and used alias chains are supported while standalone
+ordinary values or unused aliases are rejected at the IR boundary.
 `Analysis::collection` and `Checked::collection` expose partial and saturated
 pinned collection calls with exact argument/invocation joins, callback
 schemas targeting `Literal`, `Reference` and `Unsupported`, and compact
 indexed static effect sites with exact checker join prefixes validated for
 source, span, result and owner identity. Callback target, definition and
 capture metadata are precomputed once and charged; collection observation
-uses a bounded lookup over ordered entries. The checked IR builder still
-rejects recognized collection applications at their outer call span before
-callee or children after one charged call-span lookup. Command emission
-lowers only saturated `List::map`/`List::fold` with supported closed
-callbacks through the private WasmGC backend ([managed values](managed-values.md));
-`Map::get`/`Map::update` and unsupported callback targets remain
+uses a bounded lookup over ordered entries. The checked IR builder lowers
+saturated `List::map`/`List::fold` with supported closed callbacks into the
+shared plan; `Map::get`/`Map::update` and unsupported callback targets remain
 `Unsupported`.
 
 ## Operand order (#866)
@@ -279,9 +286,8 @@ still issues one valid empty range. Preserve each `WriteError` at its
 originating operation. Evaluate the argument once before writing. A
 local immutable string can be bound, aliased and reused in its scope.
 Keep all initializer effects, including those of discarded bindings.
-String-valued calls and captures remain unsupported in the scalar string
-path; managed closed calls use the private WasmGC backend
-([managed values](managed-values.md)).
+String-valued calls, local functions and top-level or lexical captures use
+the shared string/function lowering in [managed values](managed-values.md).
 
 Evaluate each `IO::write_byte` argument once. Store its octet in application
 memory and issue one length-one write. Prove the `Byte` invariant or check

@@ -96,14 +96,14 @@ and the value restriction. `!pure` constraints cover the cumulative effect.
 `||` and `&&` are checked by [Boolean short-circuit](#boolean-short-circuit)
 below; single-bar pipelines remain lowest precedence. Checked IR retains
 each stage expression, `|` span, cumulative span, ordered inner and outer
-joins and the exact application occurrence. Command specialization and
-emission execute flat pipelines over closed unary scalar/string
-transformations and closed callback literals. They preserve input-first
-once-only evaluation, exactly-once stage construction, left associativity,
-callback latent effects only at invocation and typed failure
+joins and the exact application occurrence. The shared planner and emitter
+execute flat pipelines over named/local functions and closed literal
+callbacks with the supported ground representations. They preserve
+input-first once-only evaluation, exactly-once stage construction, left
+associativity, callback latent effects only at invocation and typed failure
 short-circuiting. Computed or dynamic targets, partial applications and
-captures remain `Unsupported` at the stage span. The scalar shell adapter
-still reports checked pipeline forms as `Unsupported`. Executable ordinary
+capturing literal callbacks remain `Unsupported` at the stage span; named
+stage functions share the general capture lowering. Executable ordinary
 Cell probes are in [the forward-application checks](../../tests/glia/emission/pipe.rs).
 
 ### Forward application qualification
@@ -246,11 +246,10 @@ most two heads, so lengths zero through three cover all distinctions.
 
 Persistent tests retain polymorphic empty lists and check rollback of
 weak element refinements after a failed check or rejected admission.
-The checked IR builder and scalar command path retain their earlier list
-rejection, while command emission lowers ground immutable-list construction,
-spread sharing, list patterns and saturated `List::map`/`List::fold` with
-closed callbacks through private WasmGC types
-([managed values](managed-values.md)). Map lowering and a production
+The shared checked IR builder, planner and emitter lower ground
+immutable-list construction, spread sharing, list patterns and saturated
+`List::map`/`List::fold` with closed callbacks using private WasmGC list
+layouts ([managed values](managed-values.md)). Map lowering and a production
 list/map representation or profile commitment remain deferred.
 
 ### List qualification
@@ -357,9 +356,9 @@ return the original type handle and optional source binding ID. Follow
 `PatternKind` children for the payload or specific field. On each case
 root, `PatternFact::arm_effect` identifies the cumulative join through
 that arm. The final join agrees with the enclosing expression even
-when several calls share one physical row. Command emission lowers
+when several calls share one physical row. The shared plan and emitter lower
 exhaustive ground matches and local pair destructuring by selecting the
-first matching arm in the private WasmGC backend
+first matching arm with private WasmGC layouts for managed values
 ([managed values](managed-values.md)).
 
 The [coverage check](../../glia/frontend/src/analysis/check/patterns.rs)
@@ -778,85 +777,49 @@ missing source facts cannot establish external ownership.
 The [checked IR builder](../../glia/frontend/src/ir/build.rs) validates
 each reference and immediate alias target, including unused aliases.
 It checks the graph handle and the source binder's revision and span.
-When no source binding matches, the builder requires positive registration
-with the same full ID and graph origin. Projections and ordinary sites
-outside the command profile yield `Unsupported`. An unexplained gap,
-stale ID or origin mismatch yields `InconsistentAnalysis`.
-The [guard tests](../../glia/frontend/src/ir/external_tests.rs) cover
-both outcomes. The [command profile](../../glia/frontend-cell/src/prelude.rs)
+When no source binding matches, the builder accepts only an exact registered
+ordinary or pinned declaration identity and origin; standalone ordinary
+values and unused aliases yield `Unsupported`, while direct calls and used
+ordinary alias chains lower. An unexplained gap, stale ID or origin mismatch
+yields `InconsistentAnalysis`. Operation uses require a validated
+`OperationDeclaration` contract for the exact declaration. The
+[frontend source tests](../../glia/frontend/tests/source_ordinary.rs) and
+[focused IR tests](../../glia/frontend/src/ir/tests.rs) cover these
+boundaries. The [command profile](../../glia/frontend-cell/src/prelude.rs)
 selects `IO::read_byte`, `IO::write_byte`, `IO::write_string`, `Byte::of_i32`, `Byte::to_i32`
-and `Option::fold` via `analyze_with_ordinary`. Other checker callers keep
-their own selections. The provider uses `Analysis::ordinary`
-for all five kinds. The [command tests](../../glia/frontend/src/ir/command/tests.rs)
-check unused inventories of zero, two and five declarations against the
-same scalar output and exercise exact resource limits at each offset.
+and `Option::fold` via `analyze_with_ordinary` with its explicit contracts;
+other checker callers keep their own selections. The provider uses
+`Analysis::ordinary` for all five kinds.
 
-### Byte command IR
+### Byte command and ordinary lowering
 
-The Cell and [IR builder](../../glia/frontend/src/ir/build/bytes.rs)
-share [one declaration inventory](../../glia/byte_prelude.rs).
-Ordinary references retain the exact instance and registered declaration.
-The builder checks each direct alias edge against the graph. The first
-`perform` verifies the operation revision and complete prelude text.
-Each use retains its selected ID, declaration, original argument and
-ordered effect occurrence. The signature distinguishes `fail(ReadError)`
-from `fail(WriteError)`. No declaration grants access to a stream.
+The Cell and [command builder](../../glia/frontend/src/ir/build.rs) share
+[one declaration inventory](../../glia/byte_prelude.rs). `Prelude` carries
+explicit `OperationDeclaration` contracts whose revision, exact
+declaration-name span, kind, signature and effect row are validated during
+checking. The builder looks up the contract by the exact resolved
+`OperationId` and rejects a missing contract as `Unsupported` at the perform
+span; spelling, signature-only matching and ordinary-library source text
+never identify a primitive. Each use retains its selected declaration,
+original argument and ordered effect occurrence. The signature distinguishes
+`fail(ReadError)` from `fail(WriteError)`. No declaration grants access to a
+stream.
 
-For a three-stage call, the builder follows the checked instance
-correspondence to the original `Option::fold`. It keeps the callee and
-three ordered argument indices with their borrowed `Application` records.
-Nested calls can interleave these records in the checker. A group can wrap
-the inline unary callback. The callback keeps its formal and body, including
-the original body judgment even if the arrow loses a type merge. Creating
-the callback does not execute its body. The final stage retains the
-checker-recorded latent row and its equality evidence in the graph.
-
-Construction charges the fixed profile comparison once, each stage and
-group traversed, and growth of the fold table and temporary callback stack.
-Only a completed program escapes. The command borrows its analysis for
-the entire IR lifetime. No session values or executable byte operations
-are created.
-
-### Byte write specialization
-
-The [specializer](../../glia/frontend/src/ir/specialize/write.rs) admits
-byte I/O in initializers and the command entry. Static aliases
-retain their registered ordinary declaration. The planner checks each
-instance against its original declaration. `Byte::to_i32` still stops
-planning even in dormant definitions. A read in an unreachable function
-requires no stream. Calls to effectful named helpers remain unsupported.
-`Byte` and `Option Byte` are local logical values. Neither changes the
-four scalar function signatures.
-
-The plan evaluates a unit fallback, a closed unary callback literal and
-the option expression in order. `Byte::of_i32` gives `None` outside
-0 through 255. `IfSome` consumes the option. Only a present byte enters
-the callback region and binds its formal. `End` joins the two paths at
-unit. The builder restores the enclosing callback after each nested
-region. A reference to runtime data from another activation or callback
-is unsupported. `WriteOrFail` identifies one original operation. Success
-leaves unit. A typed write failure exits immediately without retry.
-
-`ReadOrFail` evaluates its unit argument exactly once and produces an
-optional byte. EOF supplies absence. A typed `ReadError` exits before
-the enclosing callback. Both I/O actions refer to the original checked
-operation, including its declared effect and source occurrence. The
-planner charges one call per action. Buffer refills are an emission detail.
-
-Each fold keeps its three stage records in checked IR. The planner
-requires the final latent row to equal the callback body row directly
-or through a recorded equality. A temporary sorted index of equality
-slots narrows lookup to a revision and span. The two exact row handles
-establish the link. The planner charges index construction, sorting,
-lookup and each candidate inspection against the shared work allowance.
-The storage budget includes the index and all vector growth. Each fold
-charges three calls and one potential callback, even for an absent
-value. Conversions and writes each charge another call. The action and
-pending limits also apply inside conditional regions.
-
-The [plan tests](../../glia/frontend/src/ir/specialize/write_tests.rs)
-model successful and failed writes. The [command emitter](core-emission.md#byte-output)
-uses the ABI v2 adapters for reachable reads and writes.
+Ordinary bootstrap declarations (`Byte::of_i32`, `Byte::to_i32`,
+`Option::fold`, projections) are selected through `analyze_with_ordinary`
+and recognized by resolved binding identity. Direct calls and used alias
+chains lower; standalone ordinary values and unused aliases are rejected by
+the IR builder with their source spans. The unified plan represents `Byte`
+and `Option Byte` as unboxed i32 values with the private `None` sentinel 256,
+lowers `Byte::of_i32`, `Byte::to_i32`, `Option::fold` and read/write/write
+string actions, and propagates typed failures without replay. Effectful named
+helpers and named/top-level or lexical captures use the same shared call and
+capture lowering as other representations; closed `List::map`/`List::fold`
+callback captures remain rejected. The [focused frontend tests](../../glia/frontend/src/ir/tests.rs)
+cover contract validation, exact limits, retry and deterministic output; the
+[execution tests](../../tests/glia_compiler.rs) cover byte and mixed programs;
+the [command emitter](core-emission.md#byte-output) and production emission
+suite qualify ABI v2 reads/writes and failure prefixes.
 
 ## Ordered products (2d.6a.2)
 
@@ -898,27 +861,17 @@ as two ordered child indices and a borrow of the exact committed join.
 The child nodes retain their original judgments, including shared type
 handles and latent arrow effects. Construction charges two additional
 edges per product and requires no separate product table.
-The checked IR builder and legacy scalar command path reject the first
-product in arena order as `IR Unsupported` before specialization, including
-in an unused body. Command emission routes checked sources containing
-managed-value forms to the private WasmGC backend, which materializes ground
-pairs as private nullable structs; function-valued pairs, captures and
-non-ground runtime values remain `Unsupported`
-([managed values](managed-values.md)).
 
-The private [specializer](../../glia/frontend/src/ir/specialize.rs) can
-plan a flat pair within one activation. Each field resolves independently
-to unit or i32. The function cache still admits only scalar arguments and
-results. A saved left field and its pending completion refer to the same
-checked node, including when the left field is unit. A right field can
-construct and discard another pair before returning its scalar result.
-Bindings store the entire logical value once. Reads retain their own
-reference occurrences. No physical product layout is selected.
-
-The [plan tests](../../glia/frontend/src/ir/specialize/tests/pairs.rs)
-observe field order, calls and binding reuse. An interrupted left call
-stops the test interpreter before the right field. Generated product
-execution, forced collection, escaping failure and component behavior are
+The shared [type table and planner](../../glia/frontend/src/ir/value.rs)
+resolve ground products to interned structural `TypeKey::Pair` values and
+materialize them as private nullable WasmGC structs; unit fields are omitted
+from the machine layout. Field evaluation order, once-only construction,
+saved-left suspension and pair projection/destructuring selectors are owned
+by the shared plan. Products containing function values, arrows or other
+non-ground runtime types remain `Unsupported` during specialization
+([managed values](managed-values.md)). The [focused frontend tests](../../glia/frontend/src/ir/tests.rs)
+and [execution tests](../../tests/glia_compiler.rs) observe pair order,
+projection and layout; forced collection, failure and component behavior are
 qualified by the managed emission tests ([managed values](managed-values.md)).
 
 ## Staged calls
@@ -1907,10 +1860,10 @@ adding equalities or joins. The checker pays for every selected scheme.
 Under both planners, five unused declarations added 360 requested bytes
 to the specialization plan and 120 bytes to emitter scratch for both
 R06 and R13. Planning and emission each used five additional work units.
-The [prefix test](../../glia/frontend/src/ir/command/tests.rs) checks
-identical WAT per source with zero, two and five registered declarations.
-It retries at the exact storage and work limits after testing each limit
-one unit short. Only the 512-slot stress control uses synthetic roots.
+The [focused frontend tests](../../glia/frontend/src/ir/tests.rs) check
+contract validation, ordinary alias identity, exact planner/emitter limits,
+work and allocation retry and deterministic WAT across planners and
+revisions. Only the 512-slot stress control uses synthetic roots.
 
 The 72 focused cases, eight additional inventory controls and 16 original
 M1 files ran under both planners and both retention policies. All 384
