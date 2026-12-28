@@ -96,10 +96,12 @@ drop data traffic and fill the pending budget deterministically.
   B, no connection is admitted, and the production unit tests assert the
   terminal `WrongPeerId` result on each transport and on an all-wrong combined
   list. The fixture records admission acknowledgement and observed traffic
-  (in this run 6 QUIC packets and zero TCP SYN at B), not the terminal dial
-  error; SmartDial is first-success, so a wrong-peer completion can preempt
-  another candidate. Submitting the same list with B's correct PeerID then
-  authenticates and authorized challenge calls succeed in both directions.
+  (in this run 6 QUIC packets plus 1 TCP SYN / 3 TCP packets at B), not the
+  terminal dial error; SmartDial is first-success, so a wrong-peer completion
+  can preempt another candidate, while the stock TCP stagger may still start
+  and emit packets before the dial fails. Submitting the same list with B's
+  correct PeerID then authenticates and authorized challenge calls succeed in
+  both directions.
 - **lifecycle**: Hosts are on isolated multicast groups and B's ingress drops
   TCP SYN, QUIC and all TCP to the service ports. Host A submits one real B
   peer plus three distinct random peers concurrently (four pending attempts),
@@ -146,7 +148,7 @@ TCP/QUIC traffic separately and the JSON retains raw socket lines.
 | dual | 640.9 | 66.0 | 67 | quic, tcp | 0/0, 0/0 | 29/28 | quic |
 | silent | 669.1 | 76.9 | 77 | quic, tcp | 1/16, 1/37 | 3/3 | tcp |
 | closed | 662.2 | 62.4 | 63 | quic, tcp | 0/5, 1/17 | 15/3 | tcp |
-| identity | 666.6 | — | — | quic, tcp | 0/0 (wrong and correct deltas) | wrong 6, correct 15 | wrong no connection; correct QUIC |
+| identity | 666.6 | — | — | quic, tcp | wrong 1/3 at B; correct 0/0 at B | wrong 6, correct 15 | wrong no connection; correct QUIC |
 | lifecycle | 673.6 | — | — | quic, tcp | 4 SYN-SENT pending | 2 + 10 dropped at B | pending then stale rejection |
 
 In this run dual healthy reported QUIC as the established contact evidence
@@ -156,7 +158,7 @@ contact 62–65 ms; one earlier full-suite run reported TCP evidence after the
 stagger, so the preference is timing-sensitive under simultaneous
 cross-dial: TCP starts after the stagger and whichever transport establishes
 first wins. In `identity`, the wrong-peer submission took
-44.6 ms and delivered 6 QUIC packets to B with zero TCP SYN packets; no
+44.6 ms and delivered 6 QUIC packets plus 1 TCP SYN / 3 TCP packets to B; no
 connection or connected event appeared. The correct submission reached
 authenticated contact in 49.5 ms with 15 QUIC packets and zero TCP
 SYN/established sockets, and both authorized calls succeeded (challenge counts

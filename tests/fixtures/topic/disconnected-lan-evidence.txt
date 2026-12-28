@@ -1,7 +1,7 @@
 Multi-Host disconnected-LAN container/veth fixture | 2026-12-28
 Base origin/master 5e2b78f7 (includes #1351 and #1352-#1357) plus production SmartDial integration on branch lthibault/1043-production-smart-dial; Linux arm64 Docker runtime (ww-quic-runtime:local, Debian 13 + iproute2); rustc 1.99.1
 Production discovery component SHA-256 866659c5afc88a589fff4ac175f4a23b07508f4eda41fa45a01f558a2fb8af13
-Selected driver stdout SHA-256 2308ecb745c85866c52845b533457b9f042200369c1f258b4c01035fb1ffc7ab
+Selected evidence body SHA-256 42eed8cbc723a80f7fa4057116b2e78f7917c114a16dd2cf8ce86864adfb5e56 (bytes from "## scenario tcp" to EOF)
 Topology: private bridge lan0 with one veth pair per Host network namespace; 10.42.0.0/24
 No ipfs executable or IPFS_API in either Host namespace; Net::new(kubo_bootstrap=None, kubo_peers=[])
 A=10.42.0.1, B=10.42.0.2; TCP scenario replaces B with 10.42.0.3 after link partition
