@@ -3,16 +3,19 @@
 This fixture implements the ratified Survey v1 wire contract and ordinary P3
 Cell behavior. It supersedes the wiring comparison in [survey-wire-review.md](survey-wire-review.md)
 for the protocol contract; the compact framing experiment remains as
-comparative research evidence. No stock discovery activation, Host
-integration, interface-scoped QUIC dialing or PeerStore changes are included.
+comparative research evidence. No stock discovery activation, packaging
+changes or PeerStore changes are included; ordinary OS routing is accepted
+for R3 and strict outbound interface confinement is withdrawn. Production
+root/PID0 discovery-extra delivery is implemented in the Host delivery slice.
 
 ## Wire contract
 
 Full packed Cap'n Proto uses the standard bounded decoder
 (`traversal_limit_in_words = 128`, `nesting_limit = 4`, maximum frame 512
-bytes, trailing data and truncation rejected). The schema is also recorded in
-[survey_v1_fixture.capnp](survey_v1_fixture.capnp) for this fixture; promotion
-to the production schema occurs with the Host integration slice.
+bytes, trailing data and truncation rejected). The fixture records the schema in
+[survey_v1_fixture.capnp](survey_v1_fixture.capnp). The ratified wire structs
+are promoted to the shared [discovery schema](../../../capnp/discovery.capnp)
+and the ordinary production Cell lives in [std/discovery](../../../std/discovery/).
 
 ```capnp
 struct Advertisement {
@@ -93,9 +96,11 @@ The ordinary P3 Cell receives only fixture `interfaces`, `connectivity`,
 routing, identity or stat capability. `interfaces.watch()` supplies complete
 revisioned snapshots with generation, `Topic(Datagram)`, `SurveySink`, and
 `listenSuffixes`; `connectivity.watch()` supplies the Host-wide connected
-Boolean. The fixture's `SurveySink` submits PeerID, transport (TCP or QUIC
-v1), and destination socket address; production `CandidateSink` transport
-extension belongs to the Host integration slice.
+Boolean. The fixture's local `SurveySink` schema submits PeerID, transport (TCP or
+QUIC v1), and destination socket address for this fixture-local protocol.
+The production Cell uses the production bounded `CandidateSink` list
+contract; the Host `DiscoverySink` validates each list and submits one stock
+SmartDial dial, so QUIC is preferred with native staggered TCP fallback.
 
 | Event or input | Behavior |
 | --- | --- |
@@ -225,17 +230,54 @@ recorded 2026-12-24 under the same three-run protocol; its jitter
 percentiles are deterministic (virtual clock, fixed seed), while its
 absolute wall values reflect that session's host load.
 
+## Production Cell qualification
+
+The production component in `std/discovery` runs the same packed wire contract
+with shared discovery bindings and WASI-clock/random runtime inputs. Its
+native tests pin the three published wire vectors, layout, bounds, eligibility,
+active/passive startup, suppression, retries, refresh, overload and revocation.
+Controlled P3 tests in
+[discovery_cell.rs](host/datagram/tests/discovery_cell.rs) launch the compiled
+production component against the production `InterfaceView`,
+`ConnectivityView`, `DatagramTopic` and native `CandidateSink` servers. They
+verify active startup retries and compatible-contact stop, passive
+advertisement and TCP/QUIC v1 nomination, listener updates and withdrawal,
+immediate overload recovery and independent runtime origins. PID0 composition
+tests in `std/kernel` verify absence disables discovery without requiring
+authority and that activation spawns with only the two discovery extras,
+peer metadata, `WW_ROOT` and forwarded `WW_DISCOVER`.
+
 ## Deferred slices and qualification gaps
 
-- Production schema promotion, Host `Interfaces.watch` listener suffixes,
-  `CandidateSink` transport field, connectivity capability wiring and PID0
-  delegation are deferred to the Host integration slice.
-- Interface-scoped TCP and QUIC v1 dialing, QUIC preference/fallback timing,
-  overlapping physical networks and transport isolation are deferred to the
-  transport integration slice. This fixture verifies both suffixes are
-  advertised and nominated; it does not dial either transport.
-- Stock `/boot/discovery.wasm`, `WW_DISCOVER`/`--discover` resolution,
-  default activation and opt-out are deferred to the activation slice.
+- Production `Packet`/`Advertisement` schema, the `std/discovery` production
+  Cell, PID0 launch/composition of an operator-selected `/boot/discovery.wasm`,
+  native `CandidateSink` admission, and stock SmartDial discovery dialing
+  (QUIC preference with native staggered TCP fallback) are implemented with
+  opt-in root/PID0 delivery; stock FHS discovery remains inactive. Host
+  listener-suffix and connectivity event production are implemented in the
+  production Host runtime.
+- Discovery submits one bounded single-peer candidate list to the production
+  Host, which uses one stock SmartDial dial. The custom scoped TCP transport
+  was removed; ordinary OS routing is accepted for R3 and strict outbound
+  interface confinement is withdrawn as an R3 requirement (it may be
+  revisited upon demonstrated need, preferably upstream). Overlapping physical
+  networks and strict transport isolation remain qualification gaps. This
+  fixture verifies both suffixes are advertised and nominated; it does not
+  dial either transport.
+- Optional staging/signed-inventory support for `/boot/discovery.wasm`, PID0
+  default/opt-out environment handling, and Host component-presence/endpoint/
+  opt-out gating and capability delivery are implemented without changing the
+  stock FHS. Stock installation, `--discover` CLI precedence and default stock
+  activation remain deferred to the activation slice.
+- Multi-Host Linux namespace/veth container evidence for the production Cell,
+  Host sink, LAN provider discovery and authenticated Vat calls is recorded in
+  [disconnected-lan.md](disconnected-lan.md) and
+  [disconnected-lan-evidence.txt](disconnected-lan-evidence.txt). It covers
+  TCP-only, QUIC-only, dual healthy, silent UDP loss, immediate failure,
+  identity mismatch, partition/restoration, retirement/cancellation,
+  concurrent fan-out, pending sockets, handshake lifetimes and repeated
+  nominations. It is container evidence only; stock activation plus physical
+  #1050 acceptance remain deferred.
 - Physical disconnected-LAN acceptance remains open under #1050. This
   fixture's controlled Topics and loopback tests are not physical evidence.
 - Numerical limits and timings remain provisional. Application counters
@@ -244,12 +286,16 @@ absolute wall values reflect that session's host load.
 ## Reproduction
 
 ```sh
-make -f Makefile -f tests/fixtures/topic/probe.mk topic-probe
+make -f Makefile -f tests/fixtures/topic/probe.mk topic-probe discovery-cell
 cargo test --locked --manifest-path tests/fixtures/topic/Cargo.toml --lib
-TOPIC_WASM="$PWD/target/wasip3/wasm32-wasip3/release/topic_probe.wasm"
+cargo test --locked --manifest-path std/discovery/Cargo.toml
 manifest=tests/fixtures/topic/host/Cargo.toml
+DISCOVERY_WASM="$PWD/std/discovery/bin/discovery.wasm"
+TOPIC_WASM="$PWD/target/wasip3/wasm32-wasip3/release/topic_probe.wasm"
 cargo test --locked --manifest-path "$manifest" --test fanout \
   datagram::tests::survey_v1:: -- --test-threads=1
+cargo test --locked --manifest-path "$manifest" --test fanout \
+  datagram::tests::discovery_cell:: -- --test-threads=1
 cargo test --locked --manifest-path "$manifest" --test fanout \
   datagram::tests::survey_v1::v1_p3_scheduler_timing_measurement \
   -- --ignored --exact --nocapture --test-threads=1

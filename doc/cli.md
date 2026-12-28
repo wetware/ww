@@ -153,14 +153,9 @@ once to an immutable target before loading. Directory operands select immediate
 Kubo resolution when needed.
 
 `ww run` never falls back to legacy command authorization after denial or
-failure. The retired settings `WW_EXECUTOR_FD`, `WW_COMMAND_RECIPIENT`,
-`WW_COMMAND_IMAGE`, `WW_COMMAND_HOST` and `WW_COMMAND_IDENTITY`, together with
-`~/.ww/command-recipient`, `~/.ww/command-identity`, `~/.ww/command-host` and
-`~/.ww/welcome-grant.json`, are rejected with actionable diagnostics without
-deleting preserved private state. `ww boot` likewise rejects retired Host
-provisioning variables and legacy welcome grants. Existing installations that
-predate the bundled policy require an explicit policy migration; never copy a
-legacy welcome grant or promote its recipient.
+failure. Existing installations that predate the bundled policy require an
+explicit policy migration; never copy a legacy welcome grant or promote its
+recipient.
 
 **Select the executable.** A bare command name such as `welcome` searches the
 authenticated session's `commandPath` through `WW_PATH` as described above.
@@ -189,10 +184,9 @@ child `Membrane` as an explicit file.
 
 **Capability delegation.** Child Cells receive only explicit parent grants.
 Native capability delegation is independent of CLI admission and never uses
-environment descriptors or legacy command files. Retired `WW_EXECUTOR_FD` is
-rejected with a diagnostic instead of falling back to ordinary user authority.
-Application-specific authenticated vats may still delegate their own scoped
-capabilities explicitly.
+environment descriptors or legacy command files. Application-specific
+authenticated vats may still delegate their own scoped capabilities
+explicitly.
 
 **Terminal output.** When the CLI's stdout is a terminal, `ww run` sets
 `WW_STDOUT_TTY=1` for that Cell invocation. If the caller also sets a nonempty
@@ -212,7 +206,7 @@ disconnect. A missing grant, incompatible Host or failed RPC produces a native
 diagnostic on stderr.
 
 With Kubo and the pinned WASI toolchain installed, run
-`python3 tests/test_cli_run.py` to exercise packaged owner-policy commands, streams, lifecycle and obsolete-configuration rejection.
+`python3 tests/test_cli_run.py` to exercise packaged owner-policy commands, streams and lifecycle.
 
 ## ww boot
 
@@ -631,6 +625,41 @@ pins in place so another owner can keep using them.
 Use the CID with an existing [Stem publisher](images.md#materialize-an-image-for-a-stem).
 The operator controls the separate pointer update and the lifetime of the Kubo
 pins. Static PID0 validation grants no release attestation.
+
+## ww image whiteout
+
+Author one Composer whiteout layer and retain it in Kubo.
+
+```text
+ww image whiteout [OPTIONS] PATH...
+```
+
+Each `PATH` is a guest path to remove, absolute and canonical, following the
+[Composer whiteout profile](composer-v1.md#opt-in-whiteout-profile). At most
+128 non-overlapping paths apply, and the descriptor block stays within 64 KiB.
+
+`--payload <CID>` attaches an optional UnixFS directory payload that Composer
+merges after the removals. The payload must already be present in the
+configured Kubo. `--ipfs-url` or `IPFS_API` selects the Kubo API, which
+defaults to `http://localhost:5001`.
+
+```sh
+whiteouts=$(ww image whiteout /boot/discovery.wasm)
+root=$(ww image materialize --root-cid "$base" "/ipfs/$whiteouts")
+```
+
+Stdout contains one descriptor CID on success. Invalid paths, excessive
+counts, an invalid payload CID, and a payload that is not a retrievable
+directory fail before the descriptor is stored, with no CID on stdout. An
+error after storage can leave the descriptor block or shared pins in Kubo;
+the command leaves shared pins in place so another owner can keep using them,
+and unpinned blocks remain subject to GC.
+
+Authoring validates path syntax and the payload CID format only. Composer
+validates the payload DAG fully at composition time. Use the CID as a
+whole-root overlay for `ww boot`, `ww image check`, or `ww image materialize`;
+never publish it as a Stem head. See
+[authoring a whiteout descriptor](images.md#author-a-whiteout-descriptor).
 
 ## ww push
 

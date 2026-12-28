@@ -23,16 +23,16 @@ DEFERRED_TARGETS = {
     "chess": {"cdylib,rlib:chess", "test:authority_proof"},
     # The dictionary integration test loads the P3 example built by `make examples`.
     "dictionary": {"cdylib,rlib:dictionary", "test:untrusted_dictionary"},
-    # All of these link the Host. Fast P3 runs scoped TCP loopback tests
-    # from lib:ww. Fast Glia runs glia_stage and the signed installation
-    # case in cli_image_update. Full supplies fixtures, Kubo and the FHS.
-    # Measurement probes and Linux veth qualification require explicit invocation.
+    # All of these link the Host. Fast P3 also runs the interface/discovery loopback
+    # tests from lib:ww. Fast Glia runs glia_stage and the signed installation case
+    # in cli_image_update. Full supplies fixtures, Kubo and the FHS. Measurement
+    # probes and the Linux veth qualification require explicit invocation.
     "ww": {
         "lib:ww", "bin:ww",
         *("test:" + name for name in """
             canonical_package child_authority_confinement cli_daemon_integration
             cli_image_contract cli_image_update cli_lifecycle_contract cli_run
-            discovery_integration executor_liveness executor_overhead finite_wagi_output
+            discovery_delivery discovery_integration executor_liveness executor_overhead finite_wagi_output
             fuel_overhead gate2b_cell_sessions glia_parser glia_stage image_check inbound_admission installation_mutation
             ipfs_integration ipns_kubo_interop kad_integration kernel_preparation
             lifecycle_observed lifecycle_overhead lifecycle_service logging_contract

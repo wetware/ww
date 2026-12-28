@@ -125,6 +125,7 @@ jobs:
         path: |
           std/kernel/bin/main.wasm
           std/status/bin/status.wasm
+          std/discovery/bin/discovery.wasm
           target/owner-policy.wasm
           target/fhs/
           target/fhs-inventory.json
@@ -204,6 +205,7 @@ jobs:
       run: |
         test -s std/kernel/bin/main.wasm
         test -s std/status/bin/status.wasm
+        test -s std/discovery/bin/discovery.wasm
         test -s examples/welcome/bin/welcome.wasm
         test -s examples/counter/bin/counter.wasm
         test -s examples/oracle/bin/oracle.wasm

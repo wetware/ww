@@ -1,3 +1,6 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod disconnected_lan;
+mod discovery_cell;
 mod interfaces;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod multicast;
@@ -144,16 +147,31 @@ async fn submit_with(
     port: u16,
     transport: Option<Transport>,
 ) -> capnp::Result<()> {
+    submit_candidates(
+        sink,
+        peer,
+        &[(ip, port, transport.unwrap_or(Transport::Tcp))],
+    )
+    .await
+}
+
+async fn submit_candidates(
+    sink: &candidate_sink::Client,
+    peer: &[u8],
+    candidates: &[(Ipv4Addr, u16, Transport)],
+) -> capnp::Result<()> {
     let mut request = sink.submit_request();
     {
         let mut proposal = request.get();
         proposal.set_peer_id(peer);
-        if let Some(transport) = transport {
-            proposal.set_transport(transport);
+        let mut list = proposal.init_candidates(candidates.len() as u32);
+        for (index, (ip, port, transport)) in candidates.iter().enumerate() {
+            let mut candidate = list.reborrow().get(index as u32);
+            candidate.set_transport(*transport);
+            let mut dest = candidate.init_destination();
+            dest.set_ipv4((*ip).into());
+            dest.set_port(*port);
         }
-        let mut dest = proposal.init_destination();
-        dest.set_ipv4(ip.into());
-        dest.set_port(port);
     }
     request.send().promise.await?;
     Ok(())
@@ -535,10 +553,16 @@ async fn address_eligibility_and_aggregate_limits() {
             ),
         ] {
             let mut request = left.submit_request();
-            request.get().set_peer_id(&peer_id);
-            let mut dest = request.get().init_destination();
-            dest.set_ipv6(bytes);
-            dest.set_port(PORT);
+            {
+                let mut params = request.get();
+                params.set_peer_id(&peer_id);
+                let mut list = params.init_candidates(1);
+                let mut candidate = list.reborrow().get(0);
+                candidate.set_transport(Transport::Tcp);
+                let mut dest = candidate.init_destination();
+                dest.set_ipv6(bytes);
+                dest.set_port(PORT);
+            }
             assert_eq!(
                 request
                     .send()

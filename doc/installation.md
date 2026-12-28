@@ -448,6 +448,10 @@ signed release, including the release you started from.
 
 ## Build and container contract
 
+`make fhs-discovery` stages the same stock inputs plus `boot/discovery.wasm` from
+`std/discovery/fhs-sources.json` under `target/fhs-discovery/` with a separate
+inventory; stock activation remains separate.
+
 `make fhs` builds the components listed in `fhs-sources.json` and stages `target/fhs` through one
 validator. The producer remaps checkout, Cargo cache and pinned Rust sysroot
 paths so release WASM does not embed builder-specific absolute paths.
@@ -538,9 +542,9 @@ in place.
    and trusted Host settings in the private backup. Review their migration
    explicitly. Do not copy legacy `command-identity`, `command-host`,
    `command-recipient` or `welcome-grant.json` into a new R3 installation;
-   retired settings are rejected with actionable diagnostics. Do not promote
-   a legacy welcome grant's recipient to owner. If the intended owner or policy
-   is unclear, stop before activation.
+   those files are retired and carry no authority. Do not promote a legacy
+   welcome grant's recipient to owner. If the intended owner or policy is
+   unclear, stop before activation.
 
 5. Run the public installer. Verify the release CID, version, readiness and
    intended Peer ID. Review private configuration and keys individually.

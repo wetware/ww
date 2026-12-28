@@ -86,7 +86,6 @@ impl LocalHost {
         interrupt: impl Future<Output = std::io::Result<()>>,
         operation: impl AsyncFnOnce(UserSession<'_>) -> Result<T>,
     ) -> Result<T> {
-        crate::installation::reject_obsolete_command_configuration()?;
         let key = local_key()?;
         // Never learn the expected PeerID from the server or admin endpoint.
         let pin = key.public().to_peer_id();
