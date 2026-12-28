@@ -857,10 +857,15 @@ async fn interactive() -> Result<()> {
     let eight = &shell.descriptor;
     ensure!(
         six.hosts == eight.hosts
-            && six.deployment.files.len() == 6
+            && six.deployment.files.len() == 7
             && eight.deployment.files.len() == 8
     );
     for file in six.deployment.artifacts() {
+        // The shell image pins the source policy at boot/auth.wasm; the
+        // control image keeps the stock manifest's owner policy.
+        if file.path == "fhs/boot/auth.wasm" {
+            continue;
+        }
         ensure!(eight.deployment.files.contains(file));
     }
     measure_tools(eight)?;

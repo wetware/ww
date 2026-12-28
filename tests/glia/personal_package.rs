@@ -423,7 +423,7 @@ async fn owner_package() -> Result<()> {
     let seven = &personal.descriptor;
     ensure!(
         six.hosts == seven.hosts
-            && six.deployment.files.len() == 6
+            && six.deployment.files.len() == 7
             && seven.deployment.files.len() == 7
     );
     for file in six.deployment.artifacts() {
