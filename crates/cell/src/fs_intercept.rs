@@ -487,10 +487,24 @@ fn materialization_error(error: anyhow::Error) -> MaterializeError {
         .chain()
         .find_map(|cause| cause.downcast_ref::<cache::AdmissionError>())
     {
-        MaterializeError::Busy(error.clone())
-    } else {
-        MaterializeError::Io
+        return MaterializeError::Busy(error.clone());
     }
+    if error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<crate::image::CompositionError>(),
+            Some(crate::image::CompositionError::MissingPath(_))
+        )
+    }) {
+        return MaterializeError::NoEntry;
+    }
+    if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
+    }) {
+        return MaterializeError::Cancelled;
+    }
+    MaterializeError::Io
 }
 
 async fn materialize_cache_path(

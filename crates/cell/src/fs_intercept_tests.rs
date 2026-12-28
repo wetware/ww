@@ -1297,3 +1297,176 @@ async fn oversized_kubo_file_releases_staging_and_guest_can_retry() {
     assert_eq!(read_contents(&store, &file), "payload");
     server.await.unwrap();
 }
+
+struct VerifiedPinner {
+    client: ipfs::HttpClient,
+}
+
+#[async_trait::async_trait]
+impl cache::Pinner for VerifiedPinner {
+    async fn pin(&self, _: &Cid) -> Result<()> {
+        Ok(())
+    }
+    async fn unpin(&self, _: &Cid) -> Result<()> {
+        Ok(())
+    }
+    async fn fetch(&self, cid: &Cid) -> Result<Vec<u8>> {
+        crate::image::read_verified_path(&self.client, *cid, "").await
+    }
+    async fn fetch_path(&self, cid: &Cid, path: &str) -> Result<Vec<u8>> {
+        crate::image::read_verified_path(&self.client, *cid, path).await
+    }
+    async fn size(&self, _: &Cid) -> Result<u64> {
+        Ok(1 << 20)
+    }
+}
+
+async fn install_shared_pinner(
+    store: &mut Store<Harness>,
+    pinner: Arc<dyn cache::Pinner>,
+) -> Arc<cache::PinsetCache> {
+    let shared = Arc::new(
+        cache::PinsetCache::new(pinner, 1 << 20, Arc::clone(store.data().resources.host()))
+            .await
+            .unwrap(),
+    );
+    store.data_mut().cache = Some(Arc::new(cache::CacheMode::Shared(Arc::clone(&shared))));
+    shared
+}
+
+#[tokio::test]
+async fn shared_route_preserves_verified_missing_edge_as_no_entry() {
+    let (mut store, root, _) = harness().await;
+    let client = store.data().blocks.client.clone();
+    let nested = store.data().blocks.nested;
+    install_shared_pinner(&mut store, Arc::new(VerifiedPinner { client })).await;
+
+    assert_error(
+        read_open(&mut store, root, &format!("ipfs/{nested}/Byte.glia")).await,
+        p3_types::ErrorCode::NoEntry,
+    );
+    let file = read_open(&mut store, root, &format!("ipfs/{nested}/child"))
+        .await
+        .unwrap();
+    assert_eq!(read_contents(&store, &file), "nested");
+}
+
+#[tokio::test]
+async fn shared_route_preserves_whiteout_removed_edge_as_no_entry() {
+    let (mut store, root, _) = harness().await;
+    let client = store.data().blocks.client.clone();
+    let byte_file = block_cid(0x55, b"byte");
+    let other_file = block_cid(0x55, b"other");
+    let (base, base_block) =
+        directory(&[("Byte.glia", byte_file, 4), ("Other.glia", other_file, 5)]);
+    {
+        let mut blocks = store.data().blocks.blocks.lock().unwrap();
+        blocks.insert(byte_file, b"byte".to_vec());
+        blocks.insert(other_file, b"other".to_vec());
+        blocks.insert(base, base_block);
+    }
+    let (whiteout, whiteout_block) =
+        crate::image::encode_whiteout_layer(None, &["/Byte.glia"]).unwrap();
+    store
+        .data()
+        .blocks
+        .blocks
+        .lock()
+        .unwrap()
+        .insert(whiteout, whiteout_block);
+    let (effective, composed) =
+        crate::image::compose_whiteout_blocks_for_test(&[base, whiteout], &client)
+            .await
+            .unwrap();
+    {
+        let mut blocks = store.data().blocks.blocks.lock().unwrap();
+        for (cid, bytes) in composed {
+            blocks.insert(cid, bytes);
+        }
+    }
+    install_shared_pinner(&mut store, Arc::new(VerifiedPinner { client })).await;
+
+    assert_error(
+        read_open(&mut store, root, &format!("ipfs/{effective}/Byte.glia")).await,
+        p3_types::ErrorCode::NoEntry,
+    );
+    let file = read_open(&mut store, root, &format!("ipfs/{effective}/Other.glia"))
+        .await
+        .unwrap();
+    assert_eq!(read_contents(&store, &file), "other");
+}
+
+enum FetchFailure {
+    Unavailable,
+    Malformed,
+    Cancelled,
+}
+
+struct FailingPinner(FetchFailure);
+
+#[async_trait::async_trait]
+impl cache::Pinner for FailingPinner {
+    async fn pin(&self, _: &Cid) -> Result<()> {
+        Ok(())
+    }
+    async fn unpin(&self, _: &Cid) -> Result<()> {
+        Ok(())
+    }
+    async fn fetch(&self, _: &Cid) -> Result<Vec<u8>> {
+        Err(self.failure())
+    }
+    async fn fetch_path(&self, _: &Cid, _: &str) -> Result<Vec<u8>> {
+        Err(self.failure())
+    }
+    async fn size(&self, _: &Cid) -> Result<u64> {
+        Ok(1 << 20)
+    }
+}
+
+impl FailingPinner {
+    fn failure(&self) -> anyhow::Error {
+        match self.0 {
+            FetchFailure::Unavailable => anyhow::anyhow!("block was not found locally"),
+            FetchFailure::Malformed => anyhow::Error::new(
+                crate::image::CompositionError::InvalidDag("malformed UnixFS data".into()),
+            ),
+            FetchFailure::Cancelled => {
+                std::io::Error::new(std::io::ErrorKind::Interrupted, "filesystem root closed")
+                    .into()
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn shared_route_keeps_unavailable_malformed_and_cancelled_reads_distinct() {
+    for (failure, expected) in [
+        (FetchFailure::Unavailable, p3_types::ErrorCode::Io),
+        (FetchFailure::Malformed, p3_types::ErrorCode::Io),
+        (FetchFailure::Cancelled, p3_types::ErrorCode::Interrupted),
+    ] {
+        let (mut store, root, _) = harness().await;
+        install_shared_pinner(&mut store, Arc::new(FailingPinner(failure))).await;
+        let cid = block_cid(0x55, b"failed fetch");
+        assert_error(
+            read_open(&mut store, root, &format!("ipfs/{cid}/Byte.glia")).await,
+            expected,
+        );
+    }
+
+    let (mut store, root, _) = harness().await;
+    let client = store.data().blocks.client.clone();
+    let malformed = block_cid(0x55, b"not a directory");
+    store
+        .data()
+        .blocks
+        .blocks
+        .lock()
+        .unwrap()
+        .insert(malformed, b"not a directory".to_vec());
+    install_shared_pinner(&mut store, Arc::new(VerifiedPinner { client })).await;
+    assert_error(
+        read_open(&mut store, root, &format!("ipfs/{malformed}/Byte.glia")).await,
+        p3_types::ErrorCode::Io,
+    );
+}
