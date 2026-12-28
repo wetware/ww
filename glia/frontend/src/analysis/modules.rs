@@ -366,7 +366,7 @@ impl<'a> ModuleInterface<'a> {
             charge(work, 1)?;
             if exports
                 .source
-                .has_unresolved_shared_type(export.binding, work)
+                .has_unresolved_shared_scheme(export.binding, work)
                 .map_err(Failure::Resource)?
             {
                 return Err(Failure::Unsupported(export.origin.clone()));
@@ -628,6 +628,9 @@ fn analyze_graph_modules<'s>(
     config: ModuleAnalysisConfig<'_>,
     work: &mut u32,
 ) -> Result<Vec<Analysis<'s>>, Failure> {
+    if !graph.belongs_to(sources) {
+        return Err(Failure::InvalidHandle);
+    }
     let ModuleAnalysisConfig {
         revision,
         planning,
@@ -694,6 +697,9 @@ pub fn analyze_with_modules<'s>(
     selection: ModuleSelection<'_>,
     work: &mut u32,
 ) -> Result<ModuleSet<'s>, Failure> {
+    if !graph.belongs_to(sources) {
+        return Err(Failure::InvalidHandle);
+    }
     let entry_module = graph
         .module(selection.entry)
         .ok_or(Failure::InvalidHandle)?;
@@ -719,6 +725,12 @@ pub fn analyze_sources_with_graph<'s>(
     config: SourceAnalysis<'_>,
     work: &mut u32,
 ) -> Result<Analysis<'s>, Failure> {
+    if !graph.belongs_to(sources) {
+        return Err(Failure::InvalidHandle);
+    }
+    let dependencies = graph
+        .root_dependencies(config.command)
+        .ok_or(Failure::InvalidHandle)?;
     let analyses = analyze_graph_modules(
         sources,
         graph,
@@ -731,7 +743,6 @@ pub fn analyze_sources_with_graph<'s>(
         },
         work,
     )?;
-    let dependencies = graph.root_dependencies(config.command);
     let mut interfaces = Vec::new();
     interfaces
         .try_reserve_exact(dependencies.len())

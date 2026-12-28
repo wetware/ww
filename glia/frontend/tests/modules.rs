@@ -66,7 +66,7 @@ fn resolves_only_transitive_modules_in_dependency_order() {
     let names: Vec<_> = graph.modules().map(ModuleIdentity::name).collect();
     assert_eq!(names, ["Prelude", "Leaf"]);
     assert!(graph.module("Unused").is_none());
-    assert_eq!(graph.root_dependencies(command), ["Leaf"]);
+    assert_eq!(graph.root_dependencies(command).unwrap(), ["Leaf"]);
     assert_eq!(graph.dependencies("Leaf"), ["Prelude"]);
     assert_eq!(graph.dependencies("Prelude").len(), 0);
     assert_eq!(graph.module("Leaf").unwrap().path(), "lib/leaf.glia");
@@ -1033,6 +1033,201 @@ fn weak_or_shared_monomorphic_exports_are_rejected_at_interface_boundary() {
             "{name}: wrong export origin"
         );
     }
+}
+
+#[test]
+fn unresolved_shared_latent_effect_rows_are_rejected_at_interface_boundary() {
+    let source = "let call h x = h x\nlet apply = call (func x -> x)\nlet force () = apply 1 + 1\n";
+    let library = [("Helpers", "lib/helpers.glia", source)];
+    let mut table = SourceTable::new(limits());
+    let graph = resolve_module(&mut table, "Helpers", load(&library)).unwrap();
+    let identity = graph.module("Helpers").unwrap();
+    let mut work = 1 << 20;
+    let analysis = analyze_module(
+        &table,
+        identity,
+        &[],
+        config(SourceSelection::Empty),
+        &mut work,
+    )
+    .unwrap();
+    let mut work = 1 << 16;
+    let exports = analysis.module_exports(&mut work).unwrap();
+    let weak = exports
+        .exports()
+        .iter()
+        .find(|export| export.name == "apply")
+        .unwrap();
+    let (root, shape) = analysis
+        .graph()
+        .resolve(weak.judgment.ty, &mut work)
+        .unwrap();
+    assert_ne!(
+        analysis.graph().resolve(root, &mut work).unwrap().1,
+        glia_frontend::types::Shape::Variable
+    );
+    let glia_frontend::types::Shape::Arrow {
+        argument,
+        latent,
+        result,
+    } = shape
+    else {
+        panic!("weak export is not an arrow: {shape:?}");
+    };
+    assert_eq!(
+        analysis.graph().resolve(argument, &mut work).unwrap().1,
+        glia_frontend::types::Shape::I32
+    );
+    assert_eq!(
+        analysis.graph().resolve(result, &mut work).unwrap().1,
+        glia_frontend::types::Shape::I32
+    );
+    assert!(matches!(
+        analysis.graph().inspect(latent, &mut work).unwrap(),
+        glia_frontend::types::RowExpr::Unknown
+    ));
+    let mut work = 1 << 16;
+    let failure = ModuleInterface::new(&exports, &mut work).err().unwrap();
+    let Failure::Unsupported(origin) = &failure else {
+        panic!("expected Unsupported, got {failure:?}");
+    };
+    assert_eq!(table.resolve(origin), Some("apply"));
+}
+
+#[test]
+fn shared_export_type_dag_traversal_is_bounded_and_retries_exactly() {
+    let mut source = String::from("let id x = x\nlet p0 = id (1, 1)\n");
+    for index in 1..=24 {
+        source.push_str(&format!(
+            "let p{index} = id (p{}, p{})\n",
+            index - 1,
+            index - 1
+        ));
+    }
+    let library = [("Dag", "lib/dag.glia", source.as_str())];
+    let mut table = SourceTable::new(limits());
+    let graph = resolve_module(&mut table, "Dag", load(&library)).unwrap();
+    let mut work = 1 << 20;
+    let analysis = analyze_module(
+        &table,
+        graph.module("Dag").unwrap(),
+        &[],
+        config(SourceSelection::Empty),
+        &mut work,
+    )
+    .unwrap();
+    let mut work = 1 << 16;
+    let exports = analysis.module_exports(&mut work).unwrap();
+    let low = minimal_work(|work| {
+        let mut work = work;
+        ModuleInterface::new(&exports, &mut work).is_ok()
+    });
+    let mut work = low;
+    assert_eq!(
+        ModuleInterface::new(&exports, &mut work).err(),
+        Some(Failure::Resource(glia_frontend::types::Error::WorkLimit))
+    );
+    let exact = low + 1;
+    assert!(
+        exact < 200_000,
+        "shared DAG traversal exceeded linear work: {exact}"
+    );
+    let mut first_work = exact;
+    let first = ModuleInterface::new(&exports, &mut first_work).unwrap();
+    let mut second_work = exact;
+    let second = ModuleInterface::new(&exports, &mut second_work).unwrap();
+    assert_eq!(first_work, second_work);
+    assert_eq!(first.len(), second.len());
+    assert_eq!(first.len(), exports.len());
+}
+
+#[test]
+fn foreign_module_graph_and_unknown_command_roots_reject_before_analysis() {
+    let library = [
+        ("Leaf", "lib/leaf.glia", "let value = 1\n"),
+        ("Entry", "lib/entry.glia", "let main () = Leaf::value\n"),
+    ];
+    let mut table = SourceTable::new(limits());
+    let command = table.push("let main () = Leaf::value\n").unwrap();
+    let unrooted = table.push("let main () = ()\n").unwrap();
+    let graph = resolve_modules(&mut table, &[command], |name, limit| {
+        load(&library)(name, limit)
+    })
+    .unwrap();
+    assert_eq!(graph.root_dependencies(command).unwrap(), ["Leaf"]);
+
+    let mut work = 0;
+    let failure = analyze_sources_with_graph(
+        &table,
+        &graph,
+        SourceAnalysis {
+            command: unrooted,
+            prelude: None,
+            revision: 1,
+            planning: Planning::Guarded,
+            retention: Retention::Conservative,
+            selection: SourceSelection::Empty,
+        },
+        &mut work,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(failure, Failure::InvalidHandle), "{failure:?}");
+    assert_eq!(work, 0);
+
+    let mut foreign = SourceTable::new(limits());
+    let foreign_command = foreign.push("let main () = Leaf::value\n").unwrap();
+    let mut work = 0;
+    let failure = analyze_sources_with_graph(
+        &foreign,
+        &graph,
+        SourceAnalysis {
+            command: foreign_command,
+            prelude: None,
+            revision: 1,
+            planning: Planning::Guarded,
+            retention: Retention::Conservative,
+            selection: SourceSelection::Empty,
+        },
+        &mut work,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(failure, Failure::InvalidHandle), "{failure:?}");
+    assert_eq!(work, 0);
+
+    let mut work = 0;
+    let failure = analyze_with_modules(
+        &foreign,
+        &graph,
+        ModuleSelection {
+            entry: "Entry",
+            config: config(SourceSelection::Empty),
+        },
+        &mut work,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(failure, Failure::InvalidHandle), "{failure:?}");
+    assert_eq!(work, 0);
+
+    table
+        .push("let extra = ()  // table mutation after resolution invalidates graph\n")
+        .unwrap();
+    let mut work = 0;
+    let failure = analyze_with_modules(
+        &table,
+        &graph,
+        ModuleSelection {
+            entry: "Entry",
+            config: config(SourceSelection::Empty),
+        },
+        &mut work,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(failure, Failure::InvalidHandle), "{failure:?}");
+    assert_eq!(work, 0);
 }
 
 #[test]

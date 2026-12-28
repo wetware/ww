@@ -409,7 +409,7 @@ fn fhs_library_loads_validated_modules_lazily_from_directory() {
         library.load_within(name, limit)
     })
     .unwrap();
-    assert_eq!(graph.root_dependencies(command), ["Leaf"]);
+    assert_eq!(graph.root_dependencies(command).unwrap(), ["Leaf"]);
     let modules: Vec<_> = graph.modules().map(|module| module.name()).collect();
     assert_eq!(modules, ["Leaf"]);
     assert_eq!(
@@ -543,7 +543,7 @@ fn perform_operation_names_do_not_trigger_imports_or_false_cycles() {
     .unwrap();
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].0, "IO");
-    assert_eq!(graph.root_dependencies(wrapper), ["IO"]);
+    assert_eq!(graph.root_dependencies(wrapper).unwrap(), ["IO"]);
     assert!(graph.dependencies("IO").is_empty());
 
     let leaf = module("Leaf", "let value = 1\n").unwrap();
@@ -562,5 +562,5 @@ fn perform_operation_names_do_not_trigger_imports_or_false_cycles() {
     .unwrap();
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].0, "Leaf");
-    assert_eq!(graph.root_dependencies(argument), ["Leaf"]);
+    assert_eq!(graph.root_dependencies(argument).unwrap(), ["Leaf"]);
 }

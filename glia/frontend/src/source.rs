@@ -13,7 +13,10 @@ use crate::types::Origin;
 use crate::Span;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+static NEXT_SOURCE_TABLE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn span_in_bounds(text: &str, span: &Span) -> bool {
     span.start <= span.end
@@ -196,6 +199,8 @@ fn module_entry_bytes(module: &Module) -> usize {
 /// Bounded compiler-local source storage. Slots never move and are not reused.
 #[derive(Clone, Debug)]
 pub struct SourceTable {
+    id: u64,
+    generation: u64,
     limits: SourceLimits,
     entries: Vec<Entry>,
     total_bytes: usize,
@@ -206,6 +211,8 @@ pub struct SourceTable {
 impl SourceTable {
     pub fn new(limits: SourceLimits) -> Self {
         Self {
+            id: NEXT_SOURCE_TABLE_ID.fetch_add(1, Ordering::Relaxed),
+            generation: 0,
             limits,
             entries: Vec::new(),
             total_bytes: 0,
@@ -329,6 +336,7 @@ impl SourceTable {
             self.limited_entries = limited_count;
             self.limited_bytes = total;
         }
+        self.generation = self.generation.wrapping_add(1);
         Ok((self.entries.len() - 1) as u32)
     }
 
@@ -381,20 +389,26 @@ impl SourceTable {
         self.limits.max_source_bytes.min(remaining)
     }
 
-    fn checkpoint(&self) -> (usize, usize, usize, usize) {
+    fn checkpoint(&self) -> (usize, usize, usize, usize, u64) {
         (
             self.entries.len(),
             self.total_bytes,
             self.limited_entries,
             self.limited_bytes,
+            self.generation,
         )
     }
 
-    fn rollback(&mut self, checkpoint: (usize, usize, usize, usize)) {
+    fn rollback(&mut self, checkpoint: (usize, usize, usize, usize, u64)) {
         self.entries.truncate(checkpoint.0);
         self.total_bytes = checkpoint.1;
         self.limited_entries = checkpoint.2;
         self.limited_bytes = checkpoint.3;
+        self.generation = checkpoint.4;
+    }
+
+    pub(crate) fn belongs_to_graph(&self, graph: &ModuleGraph) -> bool {
+        graph.source == self.id && graph.generation == self.generation
     }
     pub fn get(&self, slot: u32) -> Option<SourceRef<'_>> {
         let entry = self.entries.get(slot as usize)?;
@@ -487,6 +501,8 @@ pub fn validate_module_path(path: &str) -> Result<(), ModuleError> {
 /// Resolved transitive source-module set in dependency-first order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModuleGraph {
+    source: u64,
+    generation: u64,
     modules: Vec<ModuleIdentity>,
     dependencies: BTreeMap<String, Vec<String>>,
     roots: BTreeMap<u32, Vec<String>>,
@@ -509,10 +525,12 @@ impl ModuleGraph {
             .map_or(&[], |dependencies| dependencies.as_slice())
     }
 
-    pub fn root_dependencies(&self, slot: u32) -> &[String] {
-        self.roots
-            .get(&slot)
-            .map_or(&[], |dependencies| dependencies.as_slice())
+    pub fn root_dependencies(&self, slot: u32) -> Option<&[String]> {
+        self.roots.get(&slot).map(Vec::as_slice)
+    }
+
+    pub(crate) fn belongs_to(&self, sources: &SourceTable) -> bool {
+        sources.belongs_to_graph(self)
     }
 }
 
@@ -742,6 +760,8 @@ fn commit_state<E>(state: ResolveState<'_>) -> Result<ModuleGraph, ResolveError<
         return Err(error);
     }
     Ok(ModuleGraph {
+        source: table.id,
+        generation: table.generation,
         modules,
         dependencies,
         roots,
@@ -840,9 +860,12 @@ fn collect_expr(expr: crate::Expr<'_>, names: &mut BTreeSet<String>) {
 /// The directory is read lazily by validated module file name. No directory
 /// enumeration, network, mutation or independent authentication policy exists.
 /// The Host verifies directory selection. The ordinary Cell treats the
-/// known-CID path as read-only; its shared cache delegates subpath reads to
-/// Kubo without independently verifying each returned file against the
-/// directory CID.
+/// known-CID path as read-only; its shared cache materializes subpaths through
+/// the configured pinner. The Host's `RetainedPinner` reads them through
+/// `cell::image::read_verified_path`, which verifies UnixFS directory and file
+/// blocks and returns `MissingPath` for an absent edge; the generic
+/// `HttpClient` pinner delegates to Kubo `cat` without that per-file
+/// verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FhsLibrary {
     root: String,

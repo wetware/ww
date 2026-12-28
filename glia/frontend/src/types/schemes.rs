@@ -225,44 +225,88 @@ impl Graph {
         Ok((binding.judgment, &binding.origin, binding.alias_of))
     }
 
-    /// Whether this binding's type contains a shared unresolved variable that
-    /// is not generalized by its own declaration plan. Such an export cannot
-    /// be copied into independent consumer graphs without changing its meaning.
-    pub(crate) fn has_unresolved_shared_type(
+    /// Whether this binding's exported scheme contains a shared unresolved
+    /// type variable or effect row that is not generalized by its own
+    /// declaration plan. Such an export cannot be copied into independent
+    /// consumer graphs without changing its meaning. Traversal follows each
+    /// resolved type and row node once, matching the planning walk pattern.
+    pub(crate) fn has_unresolved_shared_scheme(
         &self,
         id: BindingId,
         work: &mut u32,
     ) -> Result<bool, Error> {
         let binding = self.schemes.binding(id)?;
         let original = self.schemes.binding(binding.original)?;
+        let judgment = original.judgment;
         let local_types = original.plan.as_ref().map(|plan| plan.local_types.clone());
-        let mut pending = Vec::new();
-        push(&mut pending, binding.judgment.ty)?;
-        while let Some(ty) = pending.pop() {
-            let (root, shape) = self.resolve(ty, work)?;
-            match shape {
-                Shape::Variable => {
-                    if !local_types
+        let local_rows = original.plan.as_ref().map(|plan| plan.local_rows.clone());
+        let mut visited_types = Visits {
+            first: 0,
+            slots: table(work, self.type_table_len(), Visit::Unseen)?,
+        };
+        let mut visited_rows = Visits {
+            first: 0,
+            slots: table(work, self.row_table_len(), Visit::Unseen)?,
+        };
+        let mut pending_types = Vec::new();
+        let mut pending_rows = Vec::new();
+        push(&mut pending_types, judgment.ty)?;
+        push(&mut pending_rows, judgment.evaluation)?;
+        while !pending_types.is_empty() || !pending_rows.is_empty() {
+            if let Some(ty) = pending_types.pop() {
+                let (root, shape) = self.resolve(ty, work)?;
+                if !visited_types.mark(root.index, Visit::Local) {
+                    continue;
+                }
+                match shape {
+                    Shape::Variable => {
+                        if !local_types
+                            .as_ref()
+                            .is_some_and(|range| range.contains(&(root.index as usize)))
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Shape::Option(inner) | Shape::Map(inner) | Shape::List(inner) => {
+                        push(&mut pending_types, inner)?;
+                    }
+                    Shape::Pair(left, right) => {
+                        push(&mut pending_types, left)?;
+                        push(&mut pending_types, right)?;
+                    }
+                    Shape::Arrow {
+                        argument,
+                        latent,
+                        result,
+                    } => {
+                        push(&mut pending_types, argument)?;
+                        push(&mut pending_types, result)?;
+                        push(&mut pending_rows, latent)?;
+                    }
+                    Shape::Unit | Shape::I32 | Shape::Bool | Shape::Byte | Shape::String => {}
+                }
+                continue;
+            }
+            let row = pending_rows
+                .pop()
+                .expect("row pending when type stack empty");
+            if !visited_rows.mark(row.index, Visit::Local) {
+                continue;
+            }
+            match self.inspect(row, work)? {
+                RowExpr::Unknown => {
+                    if !local_rows
                         .as_ref()
-                        .is_some_and(|range| range.contains(&(root.index as usize)))
+                        .is_some_and(|range| range.contains(&(row.index as usize)))
                     {
                         return Ok(true);
                     }
                 }
-                Shape::Option(inner) | Shape::Map(inner) | Shape::List(inner) => {
-                    push(&mut pending, inner)?
+                RowExpr::Fixed(..) => {}
+                RowExpr::Union(left, right, _) => {
+                    push(&mut pending_rows, left)?;
+                    push(&mut pending_rows, right)?;
                 }
-                Shape::Pair(left, right) => {
-                    push(&mut pending, left)?;
-                    push(&mut pending, right)?;
-                }
-                Shape::Arrow {
-                    argument, result, ..
-                } => {
-                    push(&mut pending, argument)?;
-                    push(&mut pending, result)?;
-                }
-                Shape::Unit | Shape::I32 | Shape::Bool | Shape::Byte | Shape::String => {}
             }
         }
         Ok(false)
