@@ -611,14 +611,15 @@ async fn forwarding_no_path_lookup_or_fallback() -> Result<()> {
     Ok(())
 }
 
-struct PtySession {
-    name: &'static str,
-    child: std::process::Child,
-    master: File,
-    slave: File,
-    saved: libc::termios,
-    flags: i32,
-    pending: Vec<u8>,
+pub(super) struct PtySession {
+    pub(super) name: &'static str,
+    pub(super) child: std::process::Child,
+    pub(super) master: File,
+    pub(super) slave: File,
+    pub(super) saved: libc::termios,
+    pub(super) flags: i32,
+    pub(super) pending: Vec<u8>,
+    pub(super) transcript: Vec<(bool, Vec<u8>)>,
 }
 
 impl Drop for PtySession {
@@ -631,7 +632,12 @@ impl Drop for PtySession {
 }
 
 impl PtySession {
-    fn open(name: &'static str, home: &Path, port: &str, via_shim: bool) -> Result<Self> {
+    pub(super) fn open(
+        name: &'static str,
+        home: &Path,
+        port: &str,
+        via_shim: bool,
+    ) -> Result<Self> {
         let (mut master, mut slave) = open_pty();
         slave.write_all(b".")?;
         ensure!(poll(&master, libc::POLLIN, 1000)?, "PTY setup timed out");
@@ -680,6 +686,7 @@ impl PtySession {
             saved,
             flags,
             pending: Vec::new(),
+            transcript: Vec::new(),
         };
         session.expect("\x1b[?2004h")?;
         session.expect("\x1b[?2004$p")?;
@@ -693,7 +700,8 @@ impl PtySession {
         Ok(session)
     }
 
-    fn send(&mut self, mut keys: &[u8]) -> Result<()> {
+    pub(super) fn send(&mut self, mut keys: &[u8]) -> Result<()> {
+        let sent = keys.to_vec();
         let start = Instant::now();
         while !keys.is_empty() {
             ensure!(start.elapsed() < LIMIT_PTY, "timeout writing PTY input");
@@ -707,10 +715,11 @@ impl PtySession {
                 Err(e) => return Err(e.into()),
             }
         }
+        self.transcript.push((true, sent));
         Ok(())
     }
 
-    fn expect(&mut self, marker: &str) -> Result<()> {
+    pub(super) fn expect(&mut self, marker: &str) -> Result<()> {
         let start = Instant::now();
         let mut buffer = [0; 4096];
         loop {
@@ -726,6 +735,7 @@ impl PtySession {
             if poll(&self.master, libc::POLLIN, 100)? {
                 let n = self.master.read(&mut buffer)?;
                 ensure!(n > 0, "unexpected PTY EOF");
+                self.transcript.push((false, buffer[..n].to_vec()));
                 self.pending.extend_from_slice(&buffer[..n]);
             } else if let Some(status) = self.child.try_wait()? {
                 anyhow::bail!(
@@ -743,7 +753,7 @@ impl PtySession {
         }
     }
 
-    fn phrase(&mut self, keys: &str, result: &str) -> Result<()> {
+    pub(super) fn phrase(&mut self, keys: &str, result: &str) -> Result<()> {
         self.send(keys.as_bytes())?;
         self.send(b"\r")?;
         let rendered = result.replace('\n', "\r\n");
@@ -752,14 +762,52 @@ impl PtySession {
         Ok(())
     }
 
-    fn discard(&mut self) -> Result<()> {
+    pub(super) fn discard(&mut self) -> Result<()> {
         self.send(b"\x03")?;
         self.expect("^C")?;
         self.expect(PROMPT)?;
         Ok(())
     }
 
-    fn close(mut self) -> Result<()> {
+    /// Drain whatever the PTY produces within `window`, returning those
+    /// bytes. Used to assert the absence of output, such as an empty
+    /// completion answer that auto-clears its menu without a trace.
+    pub(super) fn drain_quiet(&mut self, window: Duration) -> Result<Vec<u8>> {
+        let start = Instant::now();
+        let mut drained = Vec::new();
+        let mut buffer = [0; 4096];
+        while start.elapsed() < window {
+            if poll(&self.master, libc::POLLIN, 50)? {
+                let n = self.master.read(&mut buffer)?;
+                ensure!(n > 0, "unexpected PTY EOF");
+                drained.extend_from_slice(&buffer[..n]);
+            }
+        }
+        Ok(drained)
+    }
+
+    pub(super) fn write_transcript(&self, path: &Path) -> Result<()> {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for (input, bytes) in &self.transcript {
+            out.push_str(if *input { "> " } else { "< " });
+            for &b in bytes {
+                match b {
+                    b'\n' => out.push_str("\\n\n"),
+                    b'\r' => out.push_str("\\r"),
+                    0x20..=0x7e => out.push(b as char),
+                    _ => {
+                        let _ = write!(out, "\\x{b:02x}");
+                    }
+                }
+            }
+            out.push('\n');
+        }
+        fs::write(path, out)?;
+        Ok(())
+    }
+
+    pub(super) fn close(mut self) -> Result<()> {
         self.send(b"\x04")?;
         self.expect("\x1b[?2004l")?;
         let start = Instant::now();
