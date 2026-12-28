@@ -366,6 +366,9 @@ fn enter_after_correction(running: &Running) -> Result<()> {
         ("pasted", "\x1b[200~", "\x1b[201~"),
         ("recalled", "\x1b[A\x15", ""), // Up, then clear the recalled text.
     ] {
+        // The persisted history is per Unix user: start each variant from an
+        // empty history so the recalled case sees no prior entries.
+        let _ = fs::remove_file(running.installation.join(".ww").join("shell-history"));
         let mut s = Session::open(name, running, true)?;
         s.phrase(
             "let square = x * x",
@@ -455,6 +458,7 @@ fn transcript(running: &Running) -> Result<()> {
 }
 
 fn integrated_experience(running: &Running) -> Result<()> {
+    let _ = fs::remove_file(running.installation.join(".ww").join("shell-history"));
     let mut s = Session::open_color("integrated", running, true, 80)?;
 
     s.send(b"let double x = x * 2")?;
@@ -766,6 +770,9 @@ fn unicode_edit(running: &Running) -> Result<()> {
 }
 
 fn history_search(running: &Running) -> Result<()> {
+    // Start from an empty persisted history so navigation and search see
+    // exactly the entries this session submits.
+    let _ = fs::remove_file(running.installation.join(".ww").join("shell-history"));
     let mut s = Session::open("history", running, true)?;
     s.phrase("let x = 21", "- : i32 = 21")?;
     s.phrase("let y = 7", "- : i32 = 7")?;
@@ -821,16 +828,18 @@ fn history_search(running: &Running) -> Result<()> {
     s.phrase("x", "- : i32 = 22")?;
     s.close()?;
 
+    // History is per Unix user: another session of the same user searches
+    // the persisted entries.
     let mut other = Session::open("history-other", running, true)?;
     other.send(b"\x12")?;
     other.expect("^R ")?;
     other.send(b"let y")?;
-    other.expect("^R let y (no match)")?;
+    other.expect("^R let y -> let y = 7")?;
     other.send(b"\x1b")?;
     other.expect(PROMPT)?;
     other.close()?;
     eprintln!(
-        "history navigation, cursor restoration, search cancellation, paste safety, no submission and isolation passed"
+        "history navigation, cursor restoration, search cancellation, paste safety, no submission and per-user persistence passed"
     );
     Ok(())
 }

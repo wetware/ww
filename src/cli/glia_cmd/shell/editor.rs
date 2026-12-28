@@ -1,18 +1,17 @@
 //! Native display mirror. Apply an edit only after the Cell accepts it.
-use super::{keys::Key, protocol};
+use super::{history::History, keys::Key, protocol};
 use anyhow::{ensure, Context, Result};
 use glia_lex::geometry::{escape_char, grapheme_width, is_escaped, source_column, write_grapheme};
 use glia_lex::{lexical_observation, LexicalClass, LexicalObservation};
 use glia_shell::{
-    transport::{Action, Change, Client, Event, SOURCE_BYTES},
+    transport::{Action, Candidate, Change, Client, Event, FRAME_BYTES},
     Mode, Outcome,
 };
-use std::collections::VecDeque;
+use std::cell::Cell;
 use std::fmt::Write;
 use std::ops::Range;
 use unicode_segmentation::GraphemeCursor;
 
-const HISTORY_ENTRIES: usize = 32;
 const SEARCH_BYTES: usize = 256;
 const HIGHLIGHT_BYTES: usize = 4096;
 const HIGHLIGHT_TOKENS: usize = 512;
@@ -42,15 +41,37 @@ struct PendingEdit {
     history: bool,
 }
 
+struct Completion {
+    query: u32,
+    cursor: usize,
+    text_len: usize,
+    range: Range<usize>,
+    candidates: Vec<Candidate>,
+    selected: usize,
+    truncated: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Editor {
     text: String,
     cursor: usize,
-    entries: VecDeque<String>,
+    history: History,
     nav: Option<Nav>,
     search: Option<Search>,
     edit: Option<PendingEdit>,
+    completion: Option<Completion>,
+    completion_query: u32,
+    menu_rows: Cell<usize>,
     pending: bool,
+}
+
+impl Editor {
+    pub(super) fn with_history(history: History) -> Self {
+        Self {
+            history,
+            ..Self::default()
+        }
+    }
 }
 
 fn previous_boundary(text: &str, at: usize) -> usize {
@@ -108,29 +129,35 @@ impl Editor {
         }
     }
 
+    /// Erase an open menu row before a terminal event appends output or
+    /// resets at the cursor, and drop any completion state: from here the
+    /// event owns the screen, and the menu must not survive into its
+    /// output.
+    fn dismiss_menu(&mut self, output: &mut String) {
+        self.completion = None;
+        if self.menu_rows.get() > 0 {
+            output.push_str("\r\x1b[2K\x1b[1A");
+            self.menu_rows.set(0);
+        }
+    }
+
     fn reset_draft(&mut self) {
         self.text.clear();
         self.cursor = 0;
         self.edit = None;
         self.nav = None;
         self.search = None;
+        self.completion = None;
+        self.menu_rows.set(0);
         self.pending = false;
     }
 
     fn remember(&mut self, text: String) {
-        if self.entries.len() == HISTORY_ENTRIES {
-            self.entries.pop_back();
-        }
-        self.entries.push_front(text);
-        let mut bytes = 0;
-        self.entries.retain(|entry| {
-            bytes += entry.len();
-            bytes <= SOURCE_BYTES
-        });
+        self.history.remember(text);
     }
 
     fn begin_search(&mut self) {
-        let index = (!self.entries.is_empty()).then_some(0);
+        let index = (!self.history.is_empty()).then_some(0);
         self.search = Some(Search {
             query: String::new(),
             index,
@@ -139,7 +166,11 @@ impl Editor {
 
     fn refresh_search(&mut self) {
         let index = match self.search.as_ref() {
-            Some(search) => self.entries.iter().position(|e| e.contains(&search.query)),
+            Some(search) => self
+                .history
+                .entries()
+                .iter()
+                .position(|e| e.contains(&search.query)),
             None => return,
         };
         if let Some(search) = self.search.as_mut() {
@@ -157,7 +188,8 @@ impl Editor {
         };
         let start = current.map_or(0, |index| index + 1);
         let found = self
-            .entries
+            .history
+            .entries()
             .iter()
             .enumerate()
             .skip(start)
@@ -207,10 +239,95 @@ impl Editor {
 
     fn search_accept(&mut self) -> Option<String> {
         let index = self.search.as_ref()?.index?;
-        let text = self.entries.get(index)?.clone();
+        let text = self.history.get(index)?.clone();
         self.search = None;
         self.nav = None;
         Some(text)
+    }
+
+    fn begin_completion(&mut self, client: &mut Client) -> Result<()> {
+        let prefix = &self.text[..self.cursor];
+        if !prefix.is_empty() && prefix.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+            let range = self.cursor..self.cursor;
+            let text = "\t".to_owned();
+            protocol(client.request(Action::Edit {
+                range: range.clone(),
+                text: &text,
+            }))?;
+            self.edit = Some(PendingEdit {
+                range,
+                text,
+                cursor: Some(self.cursor + 1),
+                history: false,
+            });
+            self.completion = None;
+            return Ok(());
+        }
+        let query = self
+            .completion_query
+            .checked_add(1)
+            .context("completion query exhausted")?;
+        self.completion_query = query;
+        protocol(client.request(Action::Complete {
+            at: self.cursor,
+            query,
+        }))?;
+        self.completion = Some(Completion {
+            query,
+            cursor: self.cursor,
+            text_len: self.text.len(),
+            range: 0..0,
+            candidates: Vec::new(),
+            selected: 0,
+            truncated: false,
+        });
+        Ok(())
+    }
+
+    fn cycle_completion(&mut self, backward: bool) {
+        let Some(completion) = self.completion.as_mut() else {
+            return;
+        };
+        if completion.candidates.is_empty() {
+            return;
+        }
+        let len = completion.candidates.len();
+        completion.selected = if backward {
+            (completion.selected + len - 1) % len
+        } else {
+            (completion.selected + 1) % len
+        };
+    }
+
+    fn accept_completion(&mut self, client: &mut Client) -> Result<()> {
+        let Some(completion) = self.completion.take() else {
+            return Ok(());
+        };
+        let Some(candidate) = completion.candidates.get(completion.selected) else {
+            return Ok(());
+        };
+        if completion.text_len != self.text.len()
+            || completion.cursor != self.cursor
+            || !self.text.is_char_boundary(completion.range.start)
+            || !self.text.is_char_boundary(completion.range.end)
+            || completion.range.end > self.text.len()
+        {
+            return Ok(());
+        }
+        let range = completion.range.clone();
+        let text = candidate.name.clone();
+        let cursor = range.start + text.len();
+        protocol(client.request(Action::Edit {
+            range: range.clone(),
+            text: &text,
+        }))?;
+        self.edit = Some(PendingEdit {
+            range,
+            text,
+            cursor: Some(cursor),
+            history: false,
+        });
+        Ok(())
     }
 
     fn search_key(&mut self, client: &mut Client, key: Key) -> Result<()> {
@@ -264,17 +381,17 @@ impl Editor {
     fn history_older(&mut self, client: &mut Client) -> Result<()> {
         let (index, text, original) = if let Some(nav) = &self.nav {
             let next = nav.index + 1;
-            if next >= self.entries.len() {
+            if next >= self.history.len() {
                 return Ok(());
             }
-            (next, self.entries[next].clone(), None)
+            (next, self.history.entries()[next].clone(), None)
         } else {
-            if self.entries.is_empty() {
+            if self.history.is_empty() {
                 return Ok(());
             }
             (
                 0,
-                self.entries[0].clone(),
+                self.history.entries()[0].clone(),
                 Some((self.text.clone(), self.cursor)),
             )
         };
@@ -297,7 +414,7 @@ impl Editor {
         };
         if nav.index > 0 {
             let index = nav.index - 1;
-            let text = self.entries[index].clone();
+            let text = self.history.entries()[index].clone();
             self.replace_paste(client, text, true)?;
             if let Some(nav) = self.nav.as_mut() {
                 nav.index = index;
@@ -313,6 +430,30 @@ impl Editor {
     pub(super) fn key(&mut self, client: &mut Client, key: Key) -> Result<()> {
         if self.search.is_some() {
             return self.search_key(client, key);
+        }
+        if self.completion.is_some() {
+            match key {
+                Key::Tab => {
+                    self.cycle_completion(false);
+                    return Ok(());
+                }
+                Key::BackTab => {
+                    self.cycle_completion(true);
+                    return Ok(());
+                }
+                // The confirmation key accepts in either framing mode:
+                // reliable CR is Enter, unreliable CR is Newline, and
+                // Ctrl-G is Submit. The menu must never close into a draft
+                // mutation or an unaccepted submission.
+                Key::Enter | Key::Newline | Key::Submit => {
+                    return self.accept_completion(client);
+                }
+                Key::Escape => {
+                    self.completion = None;
+                    return Ok(());
+                }
+                _ => self.completion = None,
+            }
         }
         let at = self.cursor;
         let empty = String::new();
@@ -344,6 +485,8 @@ impl Editor {
             Key::Escape => return Ok(()),
             Key::Older => return self.history_older(client),
             Key::Newer => return self.history_newer(client),
+            Key::Tab => return self.begin_completion(client),
+            Key::BackTab => return Ok(()),
             Key::Insert(s) | Key::Paste(s) => (at..at, s),
             Key::Clear => (0..self.text.len(), empty),
             Key::Backspace => (self.backspace_range(), empty),
@@ -408,18 +551,13 @@ impl Editor {
                 self.nav = None;
             }
             Event::Draft(Change::Cleared) => {
+                self.dismiss_menu(output);
                 self.reset_draft();
                 output.push_str("\r\n");
             }
             Event::Draft(Change::Explicit) => {}
-            Event::Recalled(text) => {
-                self.edit = None;
-                self.nav = None;
-                self.search = None;
-                self.cursor = text.len();
-                self.text = text;
-            }
             Event::Discarded => {
+                self.dismiss_menu(output);
                 self.reset_draft();
                 // Repeated Ctrl-C bypasses the normal one-action display
                 // backpressure. Retain at most one pending discard marker.
@@ -428,6 +566,7 @@ impl Editor {
                 }
             }
             Event::Error { span, message } => {
+                self.dismiss_menu(output);
                 self.edit = None;
                 self.nav = None;
                 self.search = None;
@@ -440,6 +579,7 @@ impl Editor {
             }
             Event::Cancelling(_) => {}
             Event::Finished(_, outcome) => {
+                self.dismiss_menu(output);
                 let display = client.take_display().context("missing shell result")?;
                 ensure!(self.pending, "unexpected shell result");
                 if display.text.contains('\n') {
@@ -459,6 +599,48 @@ impl Editor {
                     self.reset_draft();
                 }
             }
+            Event::Candidates {
+                query,
+                range,
+                mut candidates,
+                truncated,
+            } => {
+                let stale = self.completion.as_ref().is_none_or(|completion| {
+                    completion.query != query
+                        || completion.cursor != self.cursor
+                        || completion.text_len != self.text.len()
+                });
+                if stale {
+                    self.completion = None;
+                } else if let Some(completion) = self.completion.as_mut() {
+                    completion.range = range;
+                    // A candidate too large for an Edit frame is unusable;
+                    // drop it instead of letting acceptance fail the session.
+                    candidates.retain(|candidate| candidate.name.len() <= FRAME_BYTES - 8);
+                    completion.candidates = candidates;
+                    completion.truncated = truncated;
+                    completion.selected = 0;
+                }
+                match self.completion.as_ref() {
+                    // A unique, untruncated match auto-accepts. A truncated
+                    // singleton may not be the only match: keep the menu
+                    // open for an explicit choice.
+                    Some(completion)
+                        if completion.candidates.len() == 1 && !completion.truncated =>
+                    {
+                        return self.accept_completion(client);
+                    }
+                    Some(_) => {}
+                    None => {}
+                }
+                if self
+                    .completion
+                    .as_ref()
+                    .is_some_and(|completion| completion.candidates.is_empty())
+                {
+                    self.completion = None;
+                }
+            }
             Event::Closed => output.push_str("\r\n"),
         }
         Ok(())
@@ -471,8 +653,15 @@ impl Editor {
     }
 
     fn draw_styled(&self, mode: Mode, columns: usize, style: bool, output: &mut String) {
+        let previous_rows = self.menu_rows.replace(0);
+        if previous_rows > 0 {
+            write!(output, "\x1b[{}A", previous_rows).unwrap();
+        }
         if let Some(search) = &self.search {
             draw_search(self, search, mode, columns, style, output);
+            if previous_rows > 0 {
+                output.push_str("\x1b[J");
+            }
             return;
         }
         let columns = columns.max(8);
@@ -512,7 +701,41 @@ impl Editor {
         } else if view.right_width > 0 {
             write!(output, "\x1b[{}D", view.right_width).unwrap();
         }
+        // Draw the row only once candidates exist: a pending query or an
+        // empty answer never flashes a blank row.
+        if let Some(completion) = self
+            .completion
+            .as_ref()
+            .filter(|c| !c.candidates.is_empty())
+        {
+            let row = completion_row(completion, columns);
+            output.push_str("\r\n");
+            output.push_str(&row);
+            output.push_str("\x1b[J");
+            self.menu_rows.set(1);
+        } else if previous_rows > 0 {
+            output.push_str("\x1b[J");
+        }
     }
+}
+
+fn completion_row(completion: &Completion, columns: usize) -> String {
+    let Some(candidate) = completion.candidates.get(completion.selected) else {
+        return String::new();
+    };
+    let mut suffix = format!(
+        " ({}/{})",
+        completion.selected + 1,
+        completion.candidates.len()
+    );
+    if completion.truncated {
+        suffix.push_str(" …");
+    }
+    if candidate.function {
+        write!(suffix, " fn/{}", candidate.arity).unwrap();
+    }
+    let (content, _) = clip_segments(&["> ", &candidate.name, &suffix], columns);
+    content
 }
 
 struct Chunk {
@@ -546,7 +769,7 @@ fn draw_search(
     });
     let matched = search
         .index
-        .and_then(|index| editor.entries.get(index).map(String::as_str));
+        .and_then(|index| editor.history.get(index).map(String::as_str));
     let mut segments = Vec::new();
     if !search.query.is_empty() {
         segments.push(search.query.as_str());
@@ -899,7 +1122,9 @@ fn line(out: &mut String, text: &str, truncated: bool) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::history::HISTORY_ENTRIES;
     use super::*;
+    use glia_shell::transport::{PROTOCOL_VERSION, SOURCE_BYTES};
     use unicode_width::UnicodeWidthStr;
 
     fn strip_sgr(line: &str) -> String {
@@ -1342,9 +1567,9 @@ mod tests {
         for i in 0..40 {
             e.remember(format!("let v{i} = {i}"));
         }
-        assert_eq!(e.entries.len(), HISTORY_ENTRIES);
-        assert_eq!(e.entries.front().unwrap(), "let v39 = 39");
-        assert_eq!(e.entries.back().unwrap(), "let v8 = 8");
+        assert_eq!(e.history.len(), HISTORY_ENTRIES);
+        assert_eq!(e.history.entries().front().unwrap(), "let v39 = 39");
+        assert_eq!(e.history.entries().back().unwrap(), "let v8 = 8");
         e.text = "draft".into();
         e.cursor = 5;
         e.begin_search();
@@ -1352,7 +1577,7 @@ mod tests {
         e.reset_draft();
         assert!(e.text.is_empty());
         assert!(e.search.is_none());
-        assert_eq!(e.entries.len(), HISTORY_ENTRIES);
+        assert_eq!(e.history.len(), HISTORY_ENTRIES);
 
         let mut bounded = Editor::default();
         for i in 0..3 {
@@ -1360,10 +1585,18 @@ mod tests {
             entry.push(char::from(b'0' + i));
             bounded.remember(entry);
         }
-        assert_eq!(bounded.entries.len(), 2);
-        assert!(bounded.entries.iter().map(String::len).sum::<usize>() <= SOURCE_BYTES);
-        assert!(bounded.entries.front().unwrap().ends_with('2'));
-        assert!(bounded.entries.back().unwrap().ends_with('1'));
+        assert_eq!(bounded.history.len(), 2);
+        assert!(
+            bounded
+                .history
+                .entries()
+                .iter()
+                .map(String::len)
+                .sum::<usize>()
+                <= SOURCE_BYTES
+        );
+        assert!(bounded.history.entries().front().unwrap().ends_with('2'));
+        assert!(bounded.history.entries().back().unwrap().ends_with('1'));
     }
 
     #[test]
@@ -1612,5 +1845,445 @@ mod tests {
         let (line, _) = displayed(&out);
         assert_eq!(line, "# cdef  g");
         assert_eq!(UnicodeWidthStr::width(line.as_str()), 9);
+    }
+
+    fn candidate(name: &str, function: bool, arity: u16) -> Candidate {
+        Candidate {
+            name: name.into(),
+            function,
+            arity,
+        }
+    }
+
+    fn ready_client(id: u64) -> Client {
+        let mut client = Client::new(
+            std::num::NonZeroU64::new(id).unwrap(),
+            glia_shell::PasteFraming::Reliable,
+        );
+        let mut frame = Vec::new();
+        assert!(client.next_write().unwrap().is_some());
+        frame.extend_from_slice(&[b'G', b'S', PROTOCOL_VERSION]);
+        frame.push(14); // Ready
+        frame.extend_from_slice(&0u32.to_be_bytes());
+        frame.extend_from_slice(&id.to_be_bytes());
+        frame.extend_from_slice(&1u64.to_be_bytes());
+        frame.extend_from_slice(&0u32.to_be_bytes());
+        frame.extend_from_slice(&0u32.to_be_bytes());
+        assert!(matches!(
+            client.receive(&mut frame.as_slice()).unwrap(),
+            Some(Event::Ready)
+        ));
+        client
+    }
+
+    fn completion_editor() -> Editor {
+        Editor {
+            text: "let val".into(),
+            cursor: 7,
+            completion: Some(Completion {
+                query: 1,
+                cursor: 7,
+                text_len: 7,
+                range: 4..7,
+                candidates: vec![
+                    candidate("value_count", true, 1),
+                    candidate("value", false, 0),
+                ],
+                selected: 0,
+                truncated: false,
+            }),
+            ..Editor::default()
+        }
+    }
+
+    #[test]
+    fn completion_menu_renders_selected_candidate_and_clips_narrow() {
+        let mut editor = completion_editor();
+        let mut out = String::new();
+        editor.draw(Mode::SingleLine, 80, &mut out);
+        assert!(out.contains("value_count"));
+        assert!(out.contains("(1/2)"));
+        assert!(out.ends_with("\x1b[J"));
+
+        editor.completion.as_mut().unwrap().selected = 1;
+        out.clear();
+        editor.draw(Mode::SingleLine, 80, &mut out);
+        assert!(out.contains("(2/2)"));
+        assert!(out.contains("> value"));
+
+        out.clear();
+        editor.draw(Mode::SingleLine, 8, &mut out);
+        let row = out
+            .rsplit("\r\n")
+            .next()
+            .unwrap()
+            .split("\x1b[")
+            .next()
+            .unwrap();
+        assert!(UnicodeWidthStr::width(row) <= 8, "{row:?}");
+    }
+
+    #[test]
+    fn completion_acceptance_is_an_edit_not_a_submission() {
+        let mut client = ready_client(7);
+        let mut editor = completion_editor();
+        editor.completion.as_mut().unwrap().selected = 1;
+        editor.accept_completion(&mut client).unwrap();
+        assert!(editor.edit.is_some());
+
+        let mut out = String::new();
+        editor
+            .event(&mut client, Event::Draft(Change::Applied), 80, &mut out)
+            .unwrap();
+        assert_eq!(editor.text, "let value");
+        assert_eq!(editor.cursor, 9);
+        assert!(editor.completion.is_none());
+        assert!(editor.edit.is_none());
+    }
+
+    #[test]
+    fn stale_completion_response_is_dropped() {
+        let mut client = Client::new(
+            std::num::NonZeroU64::new(8).unwrap(),
+            glia_shell::PasteFraming::Reliable,
+        );
+        let mut editor = completion_editor();
+        editor.text = "let value_count".into();
+        editor.cursor = editor.text.len();
+        let mut out = String::new();
+        editor
+            .event(
+                &mut client,
+                Event::Candidates {
+                    query: 1,
+                    range: 4..7,
+                    candidates: vec![candidate("value", false, 0)],
+                    truncated: false,
+                },
+                80,
+                &mut out,
+            )
+            .unwrap();
+        assert!(editor.completion.is_none());
+        assert_eq!(editor.text, "let value_count");
+    }
+
+    #[test]
+    fn tab_indentation_in_leading_whitespace_does_not_query() {
+        let mut client = ready_client(9);
+        let mut editor = Editor {
+            text: "  ".into(),
+            cursor: 2,
+            ..Editor::default()
+        };
+        editor.begin_completion(&mut client).unwrap();
+        assert!(editor.completion.is_none());
+        assert!(editor.edit.is_some());
+        assert_eq!(editor.edit.as_ref().unwrap().text, "\t");
+    }
+
+    #[test]
+    fn tab_cycles_candidates_in_both_directions_and_wraps() {
+        let mut client = ready_client(10);
+        let mut editor = completion_editor();
+        assert_eq!(editor.completion.as_ref().unwrap().selected, 0);
+        // Tab cycles forward while the menu is open; it never re-queries,
+        // edits or submits.
+        editor.key(&mut client, Key::Tab).unwrap();
+        assert_eq!(editor.completion.as_ref().unwrap().selected, 1);
+        editor.key(&mut client, Key::Tab).unwrap();
+        assert_eq!(editor.completion.as_ref().unwrap().selected, 0);
+        editor.key(&mut client, Key::BackTab).unwrap();
+        assert_eq!(editor.completion.as_ref().unwrap().selected, 1);
+        assert!(editor.edit.is_none());
+        assert_eq!(editor.text, "let val");
+        assert_eq!(editor.cursor, 7);
+    }
+
+    #[test]
+    fn escape_during_a_pending_query_dismisses_and_later_replies_are_dropped() {
+        let mut client = ready_client(11);
+        let mut editor = completion_editor();
+        // Escape dismisses the menu without touching the draft or creating
+        // an edit, and leaves no history trace.
+        editor.key(&mut client, Key::Escape).unwrap();
+        assert!(editor.completion.is_none());
+        assert_eq!(editor.text, "let val");
+        assert!(editor.edit.is_none());
+        assert!(editor.history.is_empty());
+        // The late reply for the dismissed query is dropped, not applied.
+        let mut out = String::new();
+        editor
+            .event(
+                &mut client,
+                Event::Candidates {
+                    query: 1,
+                    range: 4..7,
+                    candidates: vec![candidate("value", false, 0)],
+                    truncated: false,
+                },
+                80,
+                &mut out,
+            )
+            .unwrap();
+        assert!(editor.completion.is_none());
+        assert_eq!(editor.text, "let val");
+    }
+
+    #[test]
+    fn completion_acceptance_never_records_history() {
+        let mut client = ready_client(12);
+        let mut editor = completion_editor();
+        editor.completion.as_mut().unwrap().selected = 1;
+        editor.accept_completion(&mut client).unwrap();
+        let mut out = String::new();
+        editor
+            .event(&mut client, Event::Draft(Change::Applied), 80, &mut out)
+            .unwrap();
+        // The accepted spelling is draft text with history suppressed: the
+        // history mirror stays empty until an explicit submission consumes
+        // the draft.
+        assert!(editor.history.is_empty());
+        assert_eq!(editor.text, "let value");
+        assert_eq!(editor.cursor, 9);
+    }
+
+    #[test]
+    fn the_confirmation_key_accepts_in_every_framing_mode() {
+        for key in [Key::Enter, Key::Newline, Key::Submit] {
+            let mut client = ready_client(13);
+            let mut editor = completion_editor();
+            editor.completion.as_mut().unwrap().selected = 1;
+            editor.key(&mut client, key).unwrap();
+            // The menu consumed the confirmation key as acceptance: an
+            // editable edit is pending and the draft is untouched.
+            let edit = editor.edit.as_ref().expect("acceptance edit");
+            assert_eq!(edit.text, "value");
+            assert!(editor.completion.is_none());
+            assert_eq!(editor.text, "let val");
+        }
+    }
+
+    #[test]
+    fn a_discarded_event_erases_an_open_menu_row() {
+        let mut client = ready_client(14);
+        let mut editor = completion_editor();
+        // Draw once so the menu row and its accounting exist.
+        let mut out = String::new();
+        editor.draw(Mode::SingleLine, 80, &mut out);
+        assert_eq!(editor.menu_rows.get(), 1);
+        out.clear();
+        editor
+            .event(&mut client, Event::Discarded, 80, &mut out)
+            .unwrap();
+        // The menu row is erased before the discard marker is appended.
+        assert!(out.starts_with("\r\x1b[2K\x1b[1A"), "{out:?}");
+        assert!(out.contains("^C\r\n"));
+        assert_eq!(editor.menu_rows.get(), 0);
+        assert!(editor.completion.is_none());
+    }
+
+    #[test]
+    fn a_single_candidate_auto_accepts_as_an_edit() {
+        let mut client = ready_client(15);
+        let mut editor = completion_editor();
+        let mut out = String::new();
+        editor
+            .event(
+                &mut client,
+                Event::Candidates {
+                    query: 1,
+                    range: 4..7,
+                    candidates: vec![candidate("value", false, 0)],
+                    truncated: false,
+                },
+                80,
+                &mut out,
+            )
+            .unwrap();
+        // The reply auto-accepted: an edit is pending, the menu is gone.
+        assert!(editor.completion.is_none());
+        let edit = editor.edit.as_ref().expect("auto-accepted edit");
+        assert_eq!(edit.range, 4..7);
+        assert_eq!(edit.text, "value");
+        assert!(!edit.history);
+    }
+
+    #[test]
+    fn an_empty_answer_auto_clears_the_menu() {
+        let mut client = ready_client(16);
+        let mut editor = completion_editor();
+        let mut out = String::new();
+        editor
+            .event(
+                &mut client,
+                Event::Candidates {
+                    query: 1,
+                    range: 4..7,
+                    candidates: vec![],
+                    truncated: false,
+                },
+                80,
+                &mut out,
+            )
+            .unwrap();
+        assert!(editor.completion.is_none());
+        assert!(editor.edit.is_none());
+        assert_eq!(editor.text, "let val");
+    }
+
+    #[test]
+    fn acceptance_and_indentation_send_edit_frames_not_submissions() {
+        // Acceptance: the outgoing frame is an Edit (tag 2), never Enter
+        // (6) or Submit (8).
+        let mut client = ready_client(17);
+        let mut editor = completion_editor();
+        editor.accept_completion(&mut client).unwrap();
+        let frame = client.next_write().unwrap().expect("outgoing frame");
+        assert_eq!(frame[3], 2, "expected an Edit frame, got tag {}", frame[3]);
+        // Indentation: leading-whitespace Tab also sends an Edit.
+        let mut client = ready_client(18);
+        let mut editor = Editor {
+            text: "  ".into(),
+            cursor: 2,
+            ..Editor::default()
+        };
+        editor.begin_completion(&mut client).unwrap();
+        let frame = client.next_write().unwrap().expect("outgoing frame");
+        assert_eq!(frame[3], 2);
+    }
+
+    #[test]
+    fn completion_menu_never_splits_wide_clusters() {
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let mut editor = completion_editor();
+        editor.completion.as_mut().unwrap().candidates = vec![
+            candidate("界", false, 0),
+            candidate(family, false, 0),
+            candidate("wide_name_x", false, 0),
+        ];
+        editor.completion.as_mut().unwrap().selected = 1;
+        let mut out = String::new();
+        editor.draw(Mode::SingleLine, 8, &mut out);
+        let row = out
+            .rsplit("\r\n")
+            .next()
+            .unwrap()
+            .split("\x1b[")
+            .next()
+            .unwrap();
+        assert!(UnicodeWidthStr::width(row) <= 8, "{row:?}");
+        // The ZWJ family cluster is either fully present or fully absent;
+        // its leading codepoint never appears alone.
+        assert!(
+            row.contains(family) || !row.contains('👨'),
+            "split cluster: {row:?}"
+        );
+    }
+
+    #[test]
+    fn a_truncated_singleton_does_not_auto_accept() {
+        let mut client = ready_client(20);
+        let mut editor = completion_editor();
+        let mut out = String::new();
+        editor
+            .event(
+                &mut client,
+                Event::Candidates {
+                    query: 1,
+                    range: 4..7,
+                    candidates: vec![candidate("value", false, 0)],
+                    truncated: true,
+                },
+                80,
+                &mut out,
+            )
+            .unwrap();
+        // More matches may exist behind the truncation: the sole returned
+        // candidate stays in the menu until an explicit confirmation.
+        assert!(editor.completion.is_some());
+        assert!(editor.edit.is_none());
+        // Confirmation accepts it as an editable edit.
+        editor.key(&mut client, Key::Enter).unwrap();
+        assert!(editor.completion.is_none());
+        let edit = editor.edit.as_ref().expect("accepted edit");
+        assert_eq!(edit.text, "value");
+    }
+
+    #[test]
+    fn history_persists_across_sessions_with_private_permissions() {
+        use super::super::history::History;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".ww").join("shell-history");
+
+        // First session: submitted text is remembered and persisted,
+        // including multiline entries; drafts and edits are not.
+        let mut history = History::open(path.clone());
+        history.remember("let first = 1".into());
+        history.remember("let main () = ()\n".into());
+        drop(history);
+
+        // Reopening recovers the entries newest-first as editable text.
+        let history = History::open(path.clone());
+        assert_eq!(
+            history.entries().iter().cloned().collect::<Vec<_>>(),
+            vec!["let main () = ()\n".to_owned(), "let first = 1".to_owned()]
+        );
+        // The file is user-private (0600) and its directory private (0700).
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let dir_mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        // A malformed file never breaks the shell: history starts empty.
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(History::open(path).is_empty());
+    }
+
+    #[test]
+    fn history_persists_within_the_entry_and_byte_bounds() {
+        use super::super::history::History;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shell-history");
+        let mut history = History::open(path.clone());
+        for i in 0..40 {
+            history.remember(format!("let v{i} = {i}"));
+        }
+        assert_eq!(history.len(), HISTORY_ENTRIES);
+        let reloaded = History::open(path);
+        assert_eq!(reloaded.len(), HISTORY_ENTRIES);
+        assert_eq!(reloaded.entries().front().unwrap(), "let v39 = 39");
+        assert_eq!(reloaded.entries().back().unwrap(), "let v8 = 8");
+    }
+
+    #[test]
+    fn oversized_candidate_names_are_dropped_not_fatal() {
+        let mut client = ready_client(19);
+        let mut editor = completion_editor();
+        let oversized = "x".repeat(FRAME_BYTES);
+        let mut out = String::new();
+        editor
+            .event(
+                &mut client,
+                Event::Candidates {
+                    query: 1,
+                    range: 4..7,
+                    candidates: vec![candidate("ok", false, 0), candidate(&oversized, false, 0)],
+                    truncated: false,
+                },
+                80,
+                &mut out,
+            )
+            .unwrap();
+        // The oversized spelling is dropped; the one usable candidate
+        // auto-accepts instead of failing the session.
+        assert!(editor.completion.is_none());
+        let edit = editor.edit.as_ref().expect("auto-accepted edit");
+        assert_eq!(edit.text, "ok");
     }
 }

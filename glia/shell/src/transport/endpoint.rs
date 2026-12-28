@@ -1,5 +1,7 @@
 use super::wire::{Frame, Kind, Wire, MAX};
-use super::{bounded, bounds, number, Display, Fault, DISPLAY_BYTES, SOURCE_BYTES};
+use super::{
+    bounded, bounds, number, CompletionReply, Display, Fault, DISPLAY_BYTES, SOURCE_BYTES,
+};
 use crate::{Error, Mode, Outcome, PasteFraming, Session, State, Submission, Ticket};
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
@@ -27,9 +29,9 @@ pub struct Endpoint {
     session: Option<Session>,
     revision: u32,
     paste: Option<Paste>,
-    snapshot: Option<usize>,
     replies: VecDeque<Vec<u8>>,
     cancellation: Option<Ticket>,
+    completion: Option<(usize, u32)>,
     finished: Option<u32>,
     closed: bool,
 }
@@ -49,9 +51,9 @@ impl Endpoint {
             session: None,
             revision: 0,
             paste: None,
-            snapshot: None,
             replies: VecDeque::new(),
             cancellation: None,
+            completion: None,
             finished: None,
             closed: false,
         }
@@ -80,6 +82,41 @@ impl Endpoint {
         Some(self.wire.interrupt_key(self.revision, ticket.revision()))
     }
 
+    /// Take one pending read-only completion query.
+    pub fn take_completion(&mut self) -> Option<(usize, u32)> {
+        self.completion.take()
+    }
+
+    /// Answer one pending completion query with the query sequence taken by
+    /// [`Self::take_completion`].
+    pub fn respond_completion(&mut self, query: u32, reply: CompletionReply) -> Result<(), Fault> {
+        if reply.candidates.len() > u16::MAX as usize {
+            return Err(Fault::Oversize);
+        }
+        if reply.range.start > reply.range.end {
+            return Err(Fault::Protocol);
+        }
+        if reply.range.end > SOURCE_BYTES {
+            return Err(Fault::Oversize);
+        }
+        let mut payload = bounded(15)?;
+        payload.extend_from_slice(&query.to_be_bytes());
+        payload.extend_from_slice(&(reply.range.start as u32).to_be_bytes());
+        payload.extend_from_slice(&(reply.range.end as u32).to_be_bytes());
+        payload.push(u8::from(reply.truncated));
+        payload.extend_from_slice(&(reply.candidates.len() as u16).to_be_bytes());
+        for candidate in &reply.candidates {
+            if candidate.name.len() > u16::MAX as usize {
+                return Err(Fault::Oversize);
+            }
+            payload.extend_from_slice(&(candidate.name.len() as u16).to_be_bytes());
+            payload.extend_from_slice(candidate.name.as_bytes());
+            payload.push(u8::from(candidate.function));
+            payload.extend_from_slice(&candidate.arity.to_be_bytes());
+        }
+        self.reply(Kind::Candidates, 0, &payload)
+    }
+
     /// Deliver only a bootstrap write matching the current launch, action
     /// and pending ticket. Stale RPCs cannot cancel a later submission.
     pub fn interrupt_pending(&mut self, key: &[u8]) -> Result<(), Fault> {
@@ -94,26 +131,7 @@ impl Endpoint {
     /// A frame is handed off once. Drain the final Closed response on a
     /// normal close. Never retry a write with unknown progress.
     pub fn next_write(&mut self) -> Result<Option<Vec<u8>>, Fault> {
-        if let Some(reply) = self.replies.pop_front() {
-            return Ok(Some(reply));
-        }
-        let Some(at) = self.snapshot else {
-            return Ok(None);
-        };
-        let draft = self.session.as_ref().unwrap().draft().as_bytes();
-        let end = (at + MAX).min(draft.len());
-        let kind = if end == draft.len() {
-            self.snapshot = None;
-            Kind::SnapshotEnd
-        } else {
-            self.snapshot = Some(end);
-            Kind::Snapshot
-        };
-        let result = self.wire.encode(self.revision, 0, kind, &draft[at..end]);
-        if result.is_err() {
-            self.disconnect();
-        }
-        result.map(Some)
+        Ok(self.replies.pop_front())
     }
 
     fn reply(&mut self, kind: Kind, ticket: u32, payload: &[u8]) -> Result<(), Fault> {
@@ -171,11 +189,29 @@ impl Endpoint {
             return Ok(None);
         }
         let session = self.session.as_mut().unwrap();
-        if ticket != 0
-            || !self.replies.is_empty()
-            || self.snapshot.is_some()
-            || session.state() != State::Editing
-        {
+        if kind == Kind::Complete {
+            if bytes.len() != 8
+                || ticket != 0
+                || session.state() != State::Editing
+                || !self.replies.is_empty()
+                || self.paste.is_some()
+                || revision != self.revision
+            {
+                return Err(Fault::Protocol);
+            }
+            let at = number(&bytes[..4])?;
+            let query = number(&bytes[4..])?;
+            if at > SOURCE_BYTES {
+                return Err(Fault::Oversize);
+            }
+            // Complete never advances the revision, so a finished
+            // submission's disposition must not swallow a later interrupt
+            // of this read-only query window.
+            self.finished = None;
+            self.completion = Some((at, query as u32));
+            return Ok(None);
+        }
+        if ticket != 0 || !self.replies.is_empty() || session.state() != State::Editing {
             return Err(Fault::Protocol);
         }
         if let Some(paste) = &mut self.paste {
@@ -230,7 +266,6 @@ impl Endpoint {
             Kind::Enter => session.enter(number(bytes)?),
             Kind::Newline => session.newline(number(bytes)?).map(|_| None),
             Kind::Eof => session.eof(number(bytes)?).map(|_| None),
-            Kind::Recall => session.recall(number(bytes)?).map(|_| None),
             Kind::Submit if bytes.is_empty() => session.submit(),
             Kind::Explicit if bytes.is_empty() => session.require_explicit().map(|_| None),
             Kind::Close if bytes.is_empty() => {
@@ -253,7 +288,6 @@ impl Endpoint {
             Err(error) => {
                 let (span, message) = match error {
                     Error::Parse(d) => (d.span.clone(), d.to_string()),
-                    Error::NoHistory => (0..0, "no such history entry".into()),
                     Error::InvalidRange => (0..0, "invalid edit range".into()),
                     Error::SourceLimit => (0..0, "draft exceeds source limit".into()),
                     other => return Err(fatal(other)),
@@ -266,6 +300,8 @@ impl Endpoint {
                 self.reply(Kind::Error, 0, &payload)?;
             }
             Ok(Some(submission)) => {
+                // A submission boundary abandons any pre-submission query.
+                self.completion = None;
                 self.reply(Kind::Pending, submission.ticket().revision(), &[])?;
                 return Ok(Some(submission));
             }
@@ -273,7 +309,6 @@ impl Endpoint {
                 self.closed = true;
                 self.reply(Kind::Closed, 0, &[])?;
             }
-            Ok(None) if kind == Kind::Recall => self.snapshot = Some(0),
             Ok(None) => {
                 let change = match kind {
                     Kind::Enter | Kind::Submit if session.draft().is_empty() => 1,
@@ -288,6 +323,11 @@ impl Endpoint {
     }
 
     fn interrupt(&mut self, revision: u32, ticket: u32, explicit: bool) -> Result<(), Fault> {
+        // An interrupt abandons any pending completion query: the client
+        // holds or drops its in-flight answer, and a direct Endpoint
+        // consumer must never answer an interrupted query. In default
+        // builds the slot is inert (nothing fills it).
+        self.completion = None;
         let session = self.session.as_mut().unwrap();
         if revision == 0 {
             return Err(Fault::Protocol);
@@ -299,7 +339,6 @@ impl Endpoint {
                 || session.state() != State::Editing
                 || !self.replies.is_empty()
                 || self.paste.is_some()
-                || self.snapshot.is_some()
             {
                 return Err(Fault::Protocol);
             }
@@ -322,7 +361,6 @@ impl Endpoint {
                     session.require_explicit().map_err(fatal)?;
                 }
                 self.paste = None;
-                self.snapshot = None;
                 let _ = session.cancel();
                 let mode = mode_byte(session);
                 self.reply(Kind::Discarded, 0, &[mode])
@@ -389,7 +427,7 @@ impl Endpoint {
     pub fn disconnect(&mut self) {
         self.closed = true;
         self.paste = None;
-        self.snapshot = None;
+        self.completion = None;
         self.replies.clear();
         if let Some(mut session) = self.session.take() {
             if let Some(ticket) = session.close() {

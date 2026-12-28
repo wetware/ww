@@ -14,7 +14,9 @@ pub use shell::{EvalError, Report, Scalar, Shell};
 mod tests;
 
 use super::{Session, State, Submission, Ticket};
+use crate::transport::{Candidate, CompletionReply};
 use body::Body;
+use glia_frontend::analysis::session::CompletionLimits;
 use glia_frontend::analysis::session::{self, Rejected};
 use glia_frontend::types::{BindingId, Error, Origin};
 use glia_frontend::SOURCE_BYTES;
@@ -117,6 +119,36 @@ impl<V> Scalars<V> {
 
     pub(crate) fn source(&self, revision: u32) -> Option<&str> {
         self.store.source(revision)
+    }
+
+    /// Answer one read-only completion query from the authoritative frontend
+    /// directory. It never prepares, evaluates, publishes or advances a
+    /// revision. Gated so default guests link no
+    /// completion discovery at all.
+    pub(crate) fn completion(&self, editor: &Session, at: usize) -> CompletionReply {
+        let result = self
+            .checker
+            .completion(editor.draft(), at, CompletionLimits::default());
+        let mut truncated = result.truncated;
+        let mut candidates = Vec::with_capacity(result.candidates.len());
+        for candidate in result.candidates {
+            // Arity is display-shape metadata: a value that does not fit
+            // the wire marks the answer truncated instead of misreporting.
+            if candidate.arity > u16::MAX as usize {
+                truncated = true;
+                continue;
+            }
+            candidates.push(Candidate {
+                name: candidate.name,
+                function: candidate.function,
+                arity: candidate.arity as u16,
+            });
+        }
+        CompletionReply {
+            range: result.range,
+            candidates,
+            truncated,
+        }
     }
 
     pub(crate) fn prepare<'a>(
