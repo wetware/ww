@@ -4,7 +4,8 @@ Checkpoint 2C.3 runs the [opt-in harness](host/datagram/tests/multicast.rs)
 against the [Host multicast owner](../../../src/host/multicast.rs) and
 the [bounded adapter](../../../crates/rpc/src/topic/datagram.rs).
 The ordinary Rust Cell uses the production Topic bindings, `Membrane.extras`
-and P3 transport. Stock discovery remains inactive.
+and P3 transport. Stock activation is qualified through Host/PID0 tests; this
+fixture isolates the multicast primitive.
 The [recording sink](host/datagram.rs) accepts bounded hints only. It never
 dials, updates PeerStore or grants authority.
 
@@ -142,7 +143,7 @@ link, address replacement and retirement tests on a Mac with two controlled
 links. Record whether the kernel actually reuses the interface index.
 Neither platform establishes physical disconnected-LAN discovery.
 
-The fixture injects retirement events. Production still needs interface
-change detection and qualification of the interval before notification.
-Configuration parsing, stock activation, Survey, authentication and
-PeerStore admission remain outside this experiment.
+The fixture injects retirement events. Production interface-change
+qualification is covered by the Host observer tests. Configuration parsing,
+stock activation, Survey, authentication and PeerStore admission remain
+outside this experiment.

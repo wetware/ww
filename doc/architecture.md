@@ -96,14 +96,18 @@ Inside `initialize`, the Rust PID0 follows this sequence:
 3. If the Host supplies `auth.register`, load `$WW_ROOT/boot/auth.wasm` and
    spawn the policy Cell with a [separate grant](capabilities.md#stock-policy-cell).
    Register its bootstrap export and wait for the Host's readiness handshake.
-4. If `$WW_ROOT/boot/discovery.wasm` exists and `WW_DISCOVER` is not `off`,
-   read the root `discovery.interfaces` and `discovery.connectivity` extras,
-   load the component, and spawn one discovery Cell with a narrow `Membrane`
-   containing only `peerId` metadata and those directly forwarded extras.
-   Absent `WW_DISCOVER` resolves to `228.8.8.8:8822`; the effective endpoint is
-   passed as `WW_DISCOVER` in the child environment. Absence of the component
-   or opt-out disables discovery launch before root authority is required.
-   Stock installations do not include the component.
+4. If `$WW_ROOT/boot/discovery.wasm` exists and the effective `WW_DISCOVER`
+   value is not `off`, read the root `discovery.interfaces` and
+   `discovery.connectivity` extras, load the component, and spawn one
+   discovery Cell with a narrow `Membrane` containing only `peerId` metadata
+   and those directly forwarded extras. The Host resolves explicit `--discover`
+   before `WW_DISCOVER`, then the default `228.8.8.8:8822`, and supplies the
+   canonical effective value or `off` to PID0 as `WW_DISCOVER`. PID0 forwards
+   the effective endpoint to the child environment. Absence of the component or
+   opt-out disables discovery launch before root authority is required. The
+   stock FHS includes the component; an effective whiteout that removes it or
+   an explicit opt-out disables activation, while an effective replacement uses
+   the replacement bytes.
 5. Return `ok` only after all selected services initialize.
 
 During `run`, PID0 retains the policy and discovery `Process` objects and waits
@@ -235,8 +239,10 @@ for the same peer, and discovery failure cannot complete that dial or drain
 its queued streams. Retiring a generation blocks new and stale submissions
 and denies a late authenticated result, but stock Swarm cannot abort an
 already-dispatched handshake; its pending ID and socket remain until the
-transport terminates. Established connections survive retirement. The Host
-does not initiate LAN discovery.
+transport terminates. Established connections survive retirement. When the
+effective root contains `/boot/discovery.wasm` and discovery is not opted out,
+the Host initiates LAN discovery through the production `HostDiscovery`
+runtime; absence or opt-out starts no observer or multicast membership.
 
 The [discovery transport](discovery-transport.md) qualification covers
 loopback SmartDial selection and fallback, overlapping Linux interfaces, the
@@ -423,9 +429,11 @@ The image root visible to pid0 follows the FHS convention:
   bin/<name>.wasm   # application component produced by ww build
   bin/status.wasm   # status component loaded by the shipped Rust PID0
   boot/auth.wasm    # active user Terminal authorization policy
+  boot/discovery.wasm # supervised discovery Cell (default-on, opt-out)
 ```
 
-PID0 uses explicit FHS paths for the status component and `/boot/auth.wasm`.
+PID0 uses explicit FHS paths for the status component, `/boot/auth.wasm` and
+`/boot/discovery.wasm`.
 All ordinary command admission uses the authenticated user Terminal and active
 policy. The proposed stock application path uses the
 [provisioned application launch contract](application-launch.md).

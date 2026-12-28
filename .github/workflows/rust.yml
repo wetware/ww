@@ -213,6 +213,7 @@ jobs:
         test -s target/fhs-inventory.json
         test -s target/fhs/boot/kernel.wasm
         test -s target/fhs/boot/auth.wasm
+        test -s target/fhs/boot/discovery.wasm
         test -s target/owner-policy.wasm
         test -s target/fhs/bin/status.wasm
         test -s target/fhs/bin/welcome.wasm

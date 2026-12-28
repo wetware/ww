@@ -3,13 +3,14 @@
 Checkpoint 1 implements the selected full-coverage Survey exchange in one
 ordinary Rust P3 Cell. It compares two wire encodings, exercises deterministic
 timing and bounded state, and runs the same compiled component on controlled
-and loopback multicast Topics. Stock discovery remains inactive. The
+and loopback multicast Topics. Stock discovery activation is qualified through
+Host/PID0 tests; this fixture isolates the Survey protocol. The
 [production Interfaces schema](../../../capnp/discovery.capnp) and
 [production Topic schema](../../../capnp/topic.capnp) are unchanged.
 
 ## Authority boundary
 
-The operator-selected discovery Cell interprets datagrams and nominates
+The discovery Cell interprets datagrams and nominates
 candidates. The Host retains sockets, interface generations, candidate
 admission, dialing, authentication, compatibility and PeerStore ownership.
 

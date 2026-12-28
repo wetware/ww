@@ -4,7 +4,7 @@
 //! contract: boot/serving identity, host-owned generation replacement with
 //! replacement-byte identity, initialization failure, and TTY process lifetime.
 //!
-//! CI must run `make std` before compiling this test. Missing artifacts are a
+//! CI must run `make fhs` before compiling this test. Missing artifacts are a
 //! hard failure: silently skipping would recreate the false-green gap this
 //! baseline exists to close.
 
@@ -181,6 +181,8 @@ struct NodeOptions {
     tty: bool,
     stem: Option<StemOptions>,
     pid0_result_race: Option<(u64, SocketAddr)>,
+    discover_flag: Option<String>,
+    discover_env: Option<String>,
 }
 
 struct StemOptions {
@@ -204,6 +206,8 @@ impl NodeOptions {
             tty: true,
             stem: None,
             pid0_result_race: None,
+            discover_flag: None,
+            discover_env: None,
         }
     }
 }
@@ -269,6 +273,13 @@ impl RunningNode {
             command.env("WW_TEST_PID0_RESULT_RACE", format!("{seq}@{address}"));
         } else {
             command.env_remove("WW_TEST_PID0_RESULT_RACE");
+        }
+        if let Some(discover) = options.discover_flag.as_deref() {
+            command.arg("--discover").arg(discover);
+        }
+        command.env_remove("WW_DISCOVER");
+        if let Some(discover) = options.discover_env.as_deref() {
+            command.env("WW_DISCOVER", discover);
         }
 
         command
@@ -2872,6 +2883,390 @@ async fn explicit_fhs_root_boots_complete_source_without_installation() {
         "{}",
         node.logs()
     );
+}
+
+fn stock_node_options(fhs_root: &Path) -> NodeOptions {
+    let mut options = NodeOptions::installed(None);
+    options.installed_baseline = false;
+    options.mounts.clear();
+    options.fhs_root = Some(fhs_root.to_path_buf());
+    options
+}
+
+fn staged_stock_fhs() -> (tempfile::TempDir, PathBuf) {
+    let temporary = tempfile::tempdir().unwrap();
+    let base = temporary.path().canonicalize().unwrap();
+    let root = base.join("fhs");
+    let inventory = base.join("fhs-inventory.json");
+    ww::packaging::stage_fhs(Path::new("fhs-sources.json"), &inventory, &root)
+        .expect("stage stock FHS; run `make fhs` before `pid0_e2e`");
+    (temporary, root)
+}
+
+#[cfg(target_os = "linux")]
+fn host_udp_ports(pid: u32) -> Vec<u16> {
+    use std::collections::BTreeSet;
+    let mut inodes = BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        for entry in entries.flatten() {
+            if let Ok(link) = std::fs::read_link(entry.path()) {
+                if let Some(inode) = link
+                    .to_str()
+                    .and_then(|text| text.strip_prefix("socket:["))
+                    .and_then(|text| text.strip_suffix(']'))
+                {
+                    inodes.insert(inode.to_owned());
+                }
+            }
+        }
+    }
+    let mut ports = Vec::new();
+    if let Ok(table) = std::fs::read_to_string(format!("/proc/{pid}/net/udp")) {
+        for line in table.lines().skip(1) {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            if fields.len() < 10 || !inodes.contains(fields[9]) {
+                continue;
+            }
+            if let Some((_, port)) = fields[1].rsplit_once(':') {
+                if let Ok(port) = u16::from_str_radix(port, 16) {
+                    ports.push(port);
+                }
+            }
+        }
+    }
+    ports
+}
+
+#[cfg(not(target_os = "linux"))]
+fn host_udp_ports(pid: u32) -> Vec<u16> {
+    let output = Command::new("lsof")
+        .args(["-nP", "-a", "-p", &pid.to_string(), "-iUDP", "-F", "n"])
+        .output()
+        .expect("lsof is required for Host discovery socket observation");
+    assert!(
+        output.status.success() || (output.status.code() == Some(1) && output.stderr.is_empty()),
+        "lsof discovery socket observation failed ({:?}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut ports = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some(name) = line.strip_prefix('n') else {
+            continue;
+        };
+        let local = name.split("->").next().unwrap_or(name);
+        if let Some((_, port)) = local.rsplit_once(':') {
+            if let Ok(port) = port.parse() {
+                ports.push(port);
+            }
+        }
+    }
+    ports
+}
+
+async fn wait_for_host_udp_port(node: &mut RunningNode, port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = node.try_wait() {
+            panic!(
+                "ww exited before opening discovery UDP port {port}: {status}\n{}",
+                node.logs()
+            );
+        }
+        if host_udp_ports(node.child.id()).contains(&port) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for discovery UDP port {port}; active ports: {:?}\n{}",
+            host_udp_ports(node.child.id()),
+            node.logs()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn assert_no_host_udp_port(node: &mut RunningNode, ports: &[u16], grace: Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        if let Some(status) = node.try_wait() {
+            panic!(
+                "ww exited while asserting discovery silence: {status}\n{}",
+                node.logs()
+            );
+        }
+        let active = host_udp_ports(node.child.id());
+        if let Some(port) = ports.iter().find(|port| active.contains(port)) {
+            panic!(
+                "unexpected discovery UDP port {port} while disabled; active ports: {active:?}\n{}",
+                node.logs()
+            );
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn boot_stock_node(
+    home: &Path,
+    admin_addr: SocketAddr,
+    kubo_addr: SocketAddr,
+    options: &NodeOptions,
+    client: &reqwest::Client,
+) -> RunningNode {
+    let mut node = RunningNode::spawn(home, admin_addr, kubo_addr, options);
+    wait_for_ready(client, &format!("http://{admin_addr}/readyz"), &mut node).await;
+    wait_for_log(&mut node, "[kernel][INFO] ready", "").await;
+    node
+}
+
+async fn stop_node(mut node: RunningNode) {
+    node.close_stdin();
+    assert_eq!(
+        node.wait(EXIT_TIMEOUT).await.code(),
+        Some(0),
+        "{}",
+        node.logs()
+    );
+}
+
+/// Real CLI/Host/PID0 activation against the staged stock FHS.
+///
+/// Host multicast socket presence/absence provides activation, opt-out and
+/// whiteout evidence at the production process boundary. Compiled PID0 and Cell
+/// delivery, positive Survey publications and no-authority confinement are
+/// qualified by `tests/discovery_delivery.rs`, the compiled Cell P3 tests, and
+/// the Host discovery tests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_fhs_discovery_default_precedence_opt_out_and_ordering() {
+    let _guard = e2e_lock().await;
+    let (kubo_addr, client) = require_kubo().await;
+    let (_stock, stock_fhs) = staged_stock_fhs();
+
+    // Default activation without configuration: stock FHS, no env or CLI.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let admin = unused_addr().await;
+        let options = stock_node_options(&stock_fhs);
+        let mut node = boot_stock_node(home.path(), admin, kubo_addr, &options, &client).await;
+        wait_for_host_udp_port(&mut node, 8822).await;
+        stop_node(node).await;
+    }
+
+    // Environment override selects the canonical custom endpoint.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let admin = unused_addr().await;
+        let mut options = stock_node_options(&stock_fhs);
+        options.discover_env = Some("239.1.2.3:18822".into());
+        let mut node = boot_stock_node(home.path(), admin, kubo_addr, &options, &client).await;
+        wait_for_host_udp_port(&mut node, 18822).await;
+        assert_no_host_udp_port(&mut node, &[8822], Duration::from_millis(750)).await;
+        stop_node(node).await;
+    }
+
+    // Environment opt-out starts no Host observer or multicast membership.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let admin = unused_addr().await;
+        let mut options = stock_node_options(&stock_fhs);
+        options.discover_env = Some("off".into());
+        let mut node = boot_stock_node(home.path(), admin, kubo_addr, &options, &client).await;
+        assert_no_host_udp_port(&mut node, &[8822, 18822], Duration::from_millis(1000)).await;
+        stop_node(node).await;
+    }
+
+    // Invalid environment fails closed when the component is present.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let admin = unused_addr().await;
+        let mut options = stock_node_options(&stock_fhs);
+        options.discover_env = Some("not-an-endpoint".into());
+        let mut node = RunningNode::spawn(home.path(), admin, kubo_addr, &options);
+        let (exit, _) = wait_for_exit_without_readiness(&client, admin, &mut node).await;
+        let logs = node.logs();
+        assert!(!exit.success(), "invalid WW_DISCOVER booted\n{logs}");
+        assert!(
+            logs.contains("Kernel generation failed to initialize")
+                && !logs.contains("[kernel][INFO] ready"),
+            "invalid endpoint did not fail generation initialization: {logs}"
+        );
+    }
+
+    // Invalid explicit CLI fails generation initialization when present.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let admin = unused_addr().await;
+        let mut options = stock_node_options(&stock_fhs);
+        options.discover_flag = Some("not-an-endpoint".into());
+        let mut node = RunningNode::spawn(home.path(), admin, kubo_addr, &options);
+        let (exit, _) = wait_for_exit_without_readiness(&client, admin, &mut node).await;
+        let logs = node.logs();
+        assert!(!exit.success(), "invalid --discover booted\n{logs}");
+        assert!(
+            logs.contains("Kernel generation failed to initialize")
+                && !logs.contains("[kernel][INFO] ready"),
+            "invalid --discover did not fail generation initialization: {logs}"
+        );
+    }
+
+    // Explicit CLI overrides both environment and default, including override
+    // of an invalid environment value.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let admin = unused_addr().await;
+        let mut options = stock_node_options(&stock_fhs);
+        options.discover_env = Some("not-an-endpoint".into());
+        options.discover_flag = Some("239.1.2.3:18823".into());
+        let mut node = boot_stock_node(home.path(), admin, kubo_addr, &options, &client).await;
+        wait_for_host_udp_port(&mut node, 18823).await;
+        assert_no_host_udp_port(&mut node, &[8822, 18822], Duration::from_millis(750)).await;
+        stop_node(node).await;
+    }
+
+    // Explicit CLI opt-out overrides a valid environment endpoint.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let admin = unused_addr().await;
+        let mut options = stock_node_options(&stock_fhs);
+        options.discover_env = Some("239.1.2.3:18822".into());
+        options.discover_flag = Some("off".into());
+        let mut node = boot_stock_node(home.path(), admin, kubo_addr, &options, &client).await;
+        assert_no_host_udp_port(
+            &mut node,
+            &[8822, 18822, 18823],
+            Duration::from_millis(1000),
+        )
+        .await;
+        stop_node(node).await;
+    }
+
+    // Explicit opt-out is honored before opening or validating the component.
+    {
+        let (_bad, bad_fhs) = staged_stock_fhs();
+        let component = bad_fhs.join("boot/discovery.wasm");
+        std::fs::remove_file(&component).unwrap();
+        std::fs::create_dir(&component).unwrap();
+        std::fs::write(component.join("marker"), b"invalid component directory").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let admin = unused_addr().await;
+        let mut options = stock_node_options(&bad_fhs);
+        options.discover_flag = Some("off".into());
+        let mut node = boot_stock_node(home.path(), admin, kubo_addr, &options, &client).await;
+        assert_no_host_udp_port(&mut node, &[8822], Duration::from_millis(750)).await;
+        stop_node(node).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_fhs_discovery_whiteout_masks_without_fallback_and_withdrawal_restores() {
+    let _guard = e2e_lock().await;
+    let (kubo_addr, client) = require_kubo().await;
+    let (_stock, stock_fhs) = staged_stock_fhs();
+    let (descriptor, bytes) =
+        cell::image::encode_whiteout_layer(None, &["/boot/discovery.wasm"]).unwrap();
+    store_descriptor_block(&client, kubo_addr, &descriptor, &bytes).await;
+    let whiteout = format!("/ipfs/{descriptor}");
+
+    // Masked stock FHS boots without activating discovery or fallback.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let admin = unused_addr().await;
+        let mut options = stock_node_options(&stock_fhs);
+        options.mounts = vec![whiteout.clone()];
+        let mut node = boot_stock_node(home.path(), admin, kubo_addr, &options, &client).await;
+        assert_no_host_udp_port(&mut node, &[8822], Duration::from_millis(1000)).await;
+        let root = activated_root(&client, admin, 0).await;
+        assert!(
+            resolve_path_option(&client, kubo_addr, &root, "boot/discovery.wasm")
+                .await
+                .is_none(),
+            "whiteout left discovery component in effective root"
+        );
+        stop_node(node).await;
+    }
+
+    // Effective absence wins before parsing invalid environment and CLI values.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let admin = unused_addr().await;
+        let mut options = stock_node_options(&stock_fhs);
+        options.mounts = vec![whiteout.clone()];
+        options.discover_env = Some("not-an-endpoint".into());
+        options.discover_flag = Some("not-an-endpoint".into());
+        let mut node = boot_stock_node(home.path(), admin, kubo_addr, &options, &client).await;
+        assert_no_host_udp_port(&mut node, &[8822], Duration::from_millis(750)).await;
+        stop_node(node).await;
+    }
+
+    // Withdrawal restores ordinary default activation.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let admin = unused_addr().await;
+        let options = stock_node_options(&stock_fhs);
+        let mut node = boot_stock_node(home.path(), admin, kubo_addr, &options, &client).await;
+        wait_for_host_udp_port(&mut node, 8822).await;
+        stop_node(node).await;
+    }
+
+    // Withdrawal with an invalid environment fails closed, proving activation
+    // is restored rather than remaining silently disabled.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let admin = unused_addr().await;
+        let mut options = stock_node_options(&stock_fhs);
+        options.discover_env = Some("not-an-endpoint".into());
+        let mut node = RunningNode::spawn(home.path(), admin, kubo_addr, &options);
+        let (exit, _) = wait_for_exit_without_readiness(&client, admin, &mut node).await;
+        let logs = node.logs();
+        assert!(!exit.success(), "invalid endpoint activated\n{logs}");
+        assert!(
+            logs.contains("Kernel generation failed to initialize")
+                && !logs.contains("[kernel][INFO] ready"),
+            "invalid endpoint did not fail generation initialization: {logs}"
+        );
+    }
+
+    // Effective-root replacement selects the replacement component bytes.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let admin = unused_addr().await;
+        let mut replacement = required_artifact("std/discovery/bin/discovery.wasm");
+        append_custom_section(
+            &mut replacement,
+            b"ww.test.discovery",
+            b"stock activation replacement",
+        );
+        let replacement_dir = tempfile::tempdir().unwrap();
+        let replacement_path = replacement_dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("discovery-replacement.wasm");
+        std::fs::write(&replacement_path, &replacement).unwrap();
+        let mut options = stock_node_options(&stock_fhs);
+        options.mounts = vec![format!(
+            "{}:/boot/discovery.wasm",
+            replacement_path.display()
+        )];
+        let mut node = boot_stock_node(home.path(), admin, kubo_addr, &options, &client).await;
+        wait_for_host_udp_port(&mut node, 8822).await;
+        let root = activated_root(&client, admin, 0).await;
+        let effective = kubo_call(
+            &client,
+            kubo_addr,
+            "cat",
+            &[("arg", &format!("/ipfs/{root}/boot/discovery.wasm"))],
+        )
+        .await
+        .bytes()
+        .await
+        .unwrap();
+        assert_eq!(effective, replacement);
+        stop_node(node).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -169,14 +169,15 @@ packaging remains supported for the baseline without a bundled policy. The R3
 release inventory also includes `bin/welcome.wasm`. See
 [cutover](#fresh-install-cutover).
 
-`boot/discovery.wasm` is an optional production component. Component
-validation accepts it in schema-2 signed inventories, installation records it
-as an additional signed FHS file, and image upgrades can add or remove it.
-The stock `fhs-sources.json` deliberately omits it until stock activation is
-approved; `std/discovery/fhs-sources.json` is the opt-in source manifest for
-operator-selected or activation builds, staged through `make fhs-discovery`.
-`scripts/producer_artifacts.py validate-fhs --sources` validates against that
-manifest. Historical schema-1 descriptors reject `fhs/boot/discovery.wasm`.
+`boot/discovery.wasm` is a production component. Component validation accepts
+it in schema-2 signed inventories, installation records it as a signed FHS
+file, and image upgrades can add or remove it. The stock `fhs-sources.json`
+includes it in sorted path order between `boot/auth.wasm` and
+`boot/kernel.wasm`; `std/discovery/fhs-sources.json` remains an equivalent
+operator-selected manifest staged through `make fhs-discovery`.
+`scripts/producer_artifacts.py validate-fhs --sources` validates against the
+selected manifest. Historical schema-1 descriptors reject
+`fhs/boot/discovery.wasm`.
 
 Consumers authenticate the manifest and binding before descriptor interpretation.
 Artifact selection requires a supported platform, matching compatibility profile,
