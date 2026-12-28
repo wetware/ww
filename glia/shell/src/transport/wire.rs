@@ -1,34 +1,20 @@
 //! One ordered stream per direction. Each frame uses a big-endian v1 header.
 //! The transport owns delivery. A partial write must never be replayed.
 
-use super::Fault;
+use super::{Fault, PROTOCOL_VERSION};
 use std::num::NonZeroU64;
 
-const PREFIX: [u8; 3] = *b"GS\x01";
+const MAGIC: [u8; 2] = *b"GS";
+const PREFIX: [u8; 3] = [MAGIC[0], MAGIC[1], PROTOCOL_VERSION];
 const HEADER: usize = 32;
 pub(super) const MAX: usize = 16 * 1024;
 
 // Keep the encoder and the decoder on the same explicit wire discriminants.
-macro_rules! kinds {
-    ($($kind:ident = $tag:literal),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        #[repr(u8)]
-        pub(super) enum Kind {
-            $($kind = $tag),+
-        }
-
-        impl Kind {
-            fn decode(tag: u8) -> Result<Self, Fault> {
-                match tag {
-                    $($tag => Ok(Self::$kind),)+
-                    _ => Err(Fault::Protocol),
-                }
-            }
-        }
-    };
-}
-
-kinds! {
+// Version 2 adds read-only completion (tags 25 and 26) and retires the
+// Cell-side recall and snapshot frames (former tags 9, 16 and 17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Kind {
     Hello = 1,
     Edit = 2,
     PasteStart = 3,
@@ -37,15 +23,12 @@ kinds! {
     Enter = 6,
     Newline = 7,
     Submit = 8,
-    Recall = 9,
     Eof = 10,
     Interrupt = 11,
     Close = 12,
     Explicit = 13,
     Ready = 14,
     Draft = 15,
-    Snapshot = 16,
-    SnapshotEnd = 17,
     Pending = 18,
     Cancelling = 19,
     Finished = 20,
@@ -54,6 +37,39 @@ kinds! {
     Error = 23,
     // Finished plus a truncation flag and bounded display text.
     Reported = 24,
+    Complete = 25,
+    Candidates = 26,
+}
+
+impl Kind {
+    fn decode(tag: u8) -> Result<Self, Fault> {
+        match tag {
+            1 => Ok(Self::Hello),
+            2 => Ok(Self::Edit),
+            3 => Ok(Self::PasteStart),
+            4 => Ok(Self::PasteChunk),
+            5 => Ok(Self::PasteEnd),
+            6 => Ok(Self::Enter),
+            7 => Ok(Self::Newline),
+            8 => Ok(Self::Submit),
+            10 => Ok(Self::Eof),
+            11 => Ok(Self::Interrupt),
+            12 => Ok(Self::Close),
+            13 => Ok(Self::Explicit),
+            14 => Ok(Self::Ready),
+            15 => Ok(Self::Draft),
+            18 => Ok(Self::Pending),
+            19 => Ok(Self::Cancelling),
+            20 => Ok(Self::Finished),
+            21 => Ok(Self::Discarded),
+            22 => Ok(Self::Closed),
+            23 => Ok(Self::Error),
+            24 => Ok(Self::Reported),
+            25 => Ok(Self::Complete),
+            26 => Ok(Self::Candidates),
+            _ => Err(Fault::Protocol),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -144,7 +160,13 @@ impl Wire {
     fn begin(&mut self) -> Result<(usize, Frame), Fault> {
         let h = &self.header;
         if h[..3] != PREFIX {
-            return Err(Fault::Protocol);
+            // A peer speaking another version is reported explicitly at
+            // connection time; there is no cross-version compatibility.
+            return Err(if h[..2] == MAGIC {
+                Fault::Incompatible(h[2])
+            } else {
+                Fault::Protocol
+            });
         }
         let id = NonZeroU64::new(u64::from_be_bytes(h[8..16].try_into().unwrap()))
             .ok_or(Fault::Protocol)?;
@@ -223,14 +245,14 @@ mod tests {
     }
 
     #[test]
-    fn every_split_of_a_v1_frame_and_a_coalesced_empty_frame() {
+    fn every_split_of_a_frame_and_a_coalesced_empty_frame() {
         let mut tx = wire();
         let mut bytes = tx
             .encode(0x1122_3344, 0x5566_7788, Kind::Edit, b"abc")
             .unwrap();
         assert_eq!(
             bytes,
-            b"GS\x01\x02\0\0\0\x03\x01\x02\x03\x04\x05\x06\x07\x08\
+            b"GS\x02\x02\0\0\0\x03\x01\x02\x03\x04\x05\x06\x07\x08\
               \0\0\0\0\0\0\0\x01\x11\x22\x33\x44\x55\x66\x77\x88abc"
         );
         let first = bytes.len();
@@ -281,7 +303,7 @@ mod tests {
     #[test]
     fn reject_invalid_headers_wrong_connections_gaps_and_replays() {
         let valid = wire().encode(0, 0, Kind::Hello, &[]).unwrap();
-        for (index, bad) in [(0, 0), (2, 2), (3, 0), (3, 255), (8, 0), (23, 0), (23, 2)] {
+        for (index, bad) in [(0, 0), (3, 0), (3, 255), (8, 0), (23, 0), (23, 2)] {
             let mut rx = wire();
             let mut bytes = valid.clone();
             bytes[index] = bad;
@@ -307,5 +329,60 @@ mod tests {
         assert!(rx.read(&mut &bytes[..]).unwrap().is_some());
         assert_eq!(tx.encode(0, 0, Kind::Close, &[]), Err(Fault::Exhausted));
         assert_eq!(rx.read(&mut &bytes[..]).unwrap_err(), Fault::Exhausted);
+    }
+
+    #[test]
+    fn kind_tags_pin_the_documented_wire_values() {
+        // The decode arms restate the enum discriminants; pin every
+        // mapping so a drift fails here instead of misrouting confusingly.
+        let expected = [
+            (1, Kind::Hello),
+            (2, Kind::Edit),
+            (3, Kind::PasteStart),
+            (4, Kind::PasteChunk),
+            (5, Kind::PasteEnd),
+            (6, Kind::Enter),
+            (7, Kind::Newline),
+            (8, Kind::Submit),
+            (10, Kind::Eof),
+            (11, Kind::Interrupt),
+            (12, Kind::Close),
+            (13, Kind::Explicit),
+            (14, Kind::Ready),
+            (15, Kind::Draft),
+            (18, Kind::Pending),
+            (19, Kind::Cancelling),
+            (20, Kind::Finished),
+            (21, Kind::Discarded),
+            (22, Kind::Closed),
+            (23, Kind::Error),
+            (24, Kind::Reported),
+            (25, Kind::Complete),
+            (26, Kind::Candidates),
+        ];
+        for (tag, kind) in expected {
+            assert_eq!(Kind::decode(tag).unwrap(), kind, "tag {tag}");
+            assert_eq!(kind as u8, tag, "discriminant {tag}");
+        }
+        // Version 2 retires the Cell-side recall and snapshot tags.
+        for retired in [9u8, 16, 17] {
+            assert_eq!(Kind::decode(retired).unwrap_err(), Fault::Protocol);
+        }
+        assert_eq!(Kind::decode(0).unwrap_err(), Fault::Protocol);
+        assert_eq!(Kind::decode(27).unwrap_err(), Fault::Protocol);
+    }
+
+    #[test]
+    fn version_mismatch_reports_incompatible() {
+        let mut tx = wire();
+        let bytes = tx.encode(0, 0, Kind::Hello, &[1]).unwrap();
+        let mut old = bytes.clone();
+        old[2] = 1;
+        let mut rx = wire();
+        assert_eq!(rx.read(&mut &old[..]).unwrap_err(), Fault::Incompatible(1));
+        let mut foreign = bytes;
+        foreign[0] = b'X';
+        let mut rx = wire();
+        assert_eq!(rx.read(&mut &foreign[..]).unwrap_err(), Fault::Protocol);
     }
 }

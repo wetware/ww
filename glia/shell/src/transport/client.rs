@@ -1,5 +1,8 @@
 use super::wire::{Frame, Kind, Wire, MAX};
-use super::{bounded, bounds, Action, Change, Display, Event, Fault, DISPLAY_BYTES, SOURCE_BYTES};
+use super::{
+    bounded, bounds, number, Action, Candidate, Change, Display, Event, Fault, DISPLAY_BYTES,
+    SOURCE_BYTES,
+};
 use crate::{Mode, Outcome, PasteFraming};
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
@@ -26,7 +29,7 @@ enum Handoff {
 }
 
 /// A single outstanding action. Keep the editor's last acknowledged draft
-/// until a complete reply arrives. Only a recall transfers text back.
+/// until a complete reply arrives. Only a reply transfers text back.
 pub struct Client {
     wire: Wire,
     revision: u32,
@@ -34,11 +37,11 @@ pub struct Client {
     request: Option<Kind>,
     outgoing: Option<(Kind, Vec<u8>)>,
     paste: Option<(Vec<u8>, usize)>,
-    snapshot: Vec<u8>,
     ticket: u32,
     handoff: Handoff,
     display: Option<Display>,
     deadline: Option<Instant>,
+    completion: Option<(u32, usize)>,
     closed: bool,
     lost: bool,
 }
@@ -58,11 +61,11 @@ impl Client {
                 vec![u8::from(framing == PasteFraming::Reliable)],
             )),
             paste: None,
-            snapshot: Vec::new(),
             ticket: 0,
             handoff: Handoff::None,
             display: None,
             deadline: None,
+            completion: None,
             closed: false,
             lost: false,
         }
@@ -132,19 +135,35 @@ impl Client {
                     Kind::Edit
                 }
             }
-            Action::Newline(n) | Action::Enter(n) | Action::Eof(n) | Action::Recall(n) => {
+            Action::Newline(n) | Action::Enter(n) | Action::Eof(n) => {
                 payload.extend_from_slice(
                     &u32::try_from(n).map_err(|_| Fault::Oversize)?.to_be_bytes(),
                 );
                 match action {
                     Action::Enter(_) => Kind::Enter,
                     Action::Newline(_) => Kind::Newline,
-                    Action::Eof(_) => Kind::Eof,
-                    _ => Kind::Recall,
+                    _ => Kind::Eof,
                 }
             }
             Action::Submit => Kind::Submit,
             Action::Explicit => Kind::Explicit,
+            Action::Complete { at, query } => {
+                // Protocol covers an out-of-range cursor: Oversize would
+                // wrongly trigger the Explicit downgrade path, which is
+                // inappropriate for a read-only query that never touches a
+                // ticket.
+                if at > SOURCE_BYTES {
+                    return Err(Fault::Protocol);
+                }
+                payload.extend_from_slice(&(at as u32).to_be_bytes());
+                payload.extend_from_slice(&query.to_be_bytes());
+                self.completion = Some((query, at));
+                // The query advances the wire action revision like every
+                // other action, so an interrupt after Tab is in range even
+                // at revision 0; it never advances an evaluation revision
+                // or a submission ticket.
+                Kind::Complete
+            }
             Action::Close => Kind::Close,
         };
         self.revision = self.revision.checked_add(1).ok_or(Fault::Exhausted)?;
@@ -177,6 +196,10 @@ impl Client {
     /// even if the first frame has not yet reached the Process.
     pub fn interrupt(&mut self, received: Instant) -> Control {
         self.display = None;
+        // Keep a pending completion slot: an in-flight Candidates answer is
+        // held by the deadline guard until Discarded settles and clears it.
+        // Dropping the slot here would turn that answer into a protocol
+        // fault and kill a healthy session.
         if self.deadline.is_some()
             || self.closed
             || matches!(self.request, Some(Kind::Hello | Kind::Close))
@@ -331,43 +354,14 @@ impl Client {
             return Err(Fault::Protocol);
         }
 
-        if !self.snapshot.is_empty()
-            && !matches!(kind, Kind::Snapshot | Kind::SnapshotEnd | Kind::Discarded)
-        {
-            return Err(Fault::Protocol);
-        }
-        if kind == Kind::Snapshot || kind == Kind::SnapshotEnd {
-            if request != Kind::Recall
-                || payload.len() > SOURCE_BYTES - self.snapshot.len()
-                || (kind == Kind::Snapshot && payload.len() != MAX)
-            {
-                return Err(Fault::Protocol);
-            }
-            self.snapshot
-                .try_reserve(payload.len())
-                .map_err(|_| Fault::Allocation)?;
-            self.snapshot.extend_from_slice(&payload);
-            if kind == Kind::Snapshot {
-                return Ok(None);
-            }
-        }
-
         let event = match (kind, payload.as_slice()) {
             (Kind::Ready, []) if request == Kind::Hello => Event::Ready,
             (Kind::Closed, []) if matches!(request, Kind::Eof | Kind::Close) => {
                 self.closed = true;
                 Event::Closed
             }
-            (Kind::SnapshotEnd, _) => {
-                self.mode = Mode::Multiline;
-                Event::Recalled(
-                    String::from_utf8(std::mem::take(&mut self.snapshot))
-                        .map_err(|_| Fault::Protocol)?,
-                )
-            }
             (Kind::Discarded, [mode]) if self.deadline.is_some() && self.outgoing.is_none() => {
                 self.mode = mode_byte(*mode)?;
-                self.snapshot.clear();
                 Event::Discarded
             }
             (Kind::Draft, [mode, change]) => {
@@ -417,6 +411,63 @@ impl Client {
                     message: String::from_utf8(payload).map_err(|_| Fault::Protocol)?,
                 }
             }
+            (Kind::Candidates, _) if request == Kind::Complete => {
+                let Some((query, _at)) = self.completion else {
+                    return Err(Fault::Protocol);
+                };
+                let bytes = std::mem::take(&mut payload);
+                if bytes.len() < 15 {
+                    return Err(Fault::Protocol);
+                }
+                if number(&bytes[..4])? as u32 != query {
+                    return Err(Fault::Protocol);
+                }
+                let start = number(&bytes[4..8])?;
+                let end = number(&bytes[8..12])?;
+                if start > end || end > SOURCE_BYTES || bytes[12] > 1 {
+                    return Err(Fault::Protocol);
+                }
+                let count = u16::from_be_bytes(bytes[13..15].try_into().unwrap()) as usize;
+                let mut offset = 15;
+                // Every candidate consumes at least 5 payload bytes; bound
+                // the reservation by the payload instead of the wire count.
+                let mut candidates = Vec::with_capacity(count.min(bytes.len() / 5 + 1));
+                for _ in 0..count {
+                    if bytes.len() < offset + 2 {
+                        return Err(Fault::Protocol);
+                    }
+                    let len =
+                        u16::from_be_bytes(bytes[offset..offset + 2].try_into().unwrap()) as usize;
+                    offset += 2;
+                    if bytes.len() < offset + len + 3 {
+                        return Err(Fault::Protocol);
+                    }
+                    let name = String::from_utf8(bytes[offset..offset + len].to_vec())
+                        .map_err(|_| Fault::Protocol)?;
+                    offset += len;
+                    let function = bytes[offset];
+                    let arity =
+                        u16::from_be_bytes(bytes[offset + 1..offset + 3].try_into().unwrap());
+                    offset += 3;
+                    if function > 1 {
+                        return Err(Fault::Protocol);
+                    }
+                    candidates.push(Candidate {
+                        name,
+                        function: function == 1,
+                        arity,
+                    });
+                }
+                if offset != bytes.len() {
+                    return Err(Fault::Protocol);
+                }
+                Event::Candidates {
+                    query,
+                    range: start..end,
+                    candidates,
+                    truncated: bytes[12] == 1,
+                }
+            }
             _ => return Err(Fault::Protocol),
         };
         if self.deadline.is_some()
@@ -432,6 +483,7 @@ impl Client {
         self.handoff = Handoff::None;
         self.outgoing = None;
         self.deadline = None;
+        self.completion = None;
         Ok(Some(event))
     }
 
@@ -443,21 +495,16 @@ impl Client {
         self.deadline = None;
         self.paste = None;
         self.outgoing = None;
-        self.snapshot.clear();
+        self.completion = None;
     }
 
     pub fn eof(&mut self) -> Result<(), Fault> {
         if self.closed && !self.lost {
             return Ok(());
         }
-        let partial = !self.snapshot.is_empty();
         self.disconnect();
         self.wire.eof()?;
-        Err(if partial {
-            Fault::Truncated
-        } else {
-            Fault::Disconnected
-        })
+        Err(Fault::Disconnected)
     }
 }
 

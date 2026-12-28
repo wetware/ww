@@ -1,5 +1,4 @@
 use crate::{Mode, Outcome, PasteFraming};
-use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -69,18 +68,16 @@ pub enum Error {
     Busy,
     Closed,
     InvalidRange,
-    NoHistory,
     SourceLimit,
     Allocation,
     IdentityLimit,
     Parse(Diagnostic),
 }
 
-const HISTORY_ENTRIES: usize = 32;
-
 /// One command-entry draft and at most one outstanding submission. The client
-/// supplies UTF-8 byte offsets into the current draft. History retains up to
-/// 32 submissions and at most [`SOURCE_BYTES`] bytes of source in total.
+/// supplies UTF-8 byte offsets into the current draft. Command history lives
+/// only in the interactive client; live source retention for bindings and
+/// diagnostics lives in the scalar store.
 pub struct Session {
     owner: u32,
     revision: u32,
@@ -88,7 +85,6 @@ pub struct Session {
     mode: Mode,
     state: State,
     draft: String,
-    history: VecDeque<Box<str>>,
 }
 
 impl Session {
@@ -97,10 +93,6 @@ impl Session {
         let owner = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Error::IdentityLimit)?;
-        let mut history = VecDeque::new();
-        history
-            .try_reserve(HISTORY_ENTRIES)
-            .map_err(|_| Error::Allocation)?;
         Ok(Self {
             owner,
             revision: 0,
@@ -108,7 +100,6 @@ impl Session {
             mode: framing.initial_mode(),
             state: State::Editing,
             draft: String::new(),
-            history,
         })
     }
 
@@ -164,15 +155,6 @@ impl Session {
         self.editing()?;
         self.mode = Mode::Multiline;
         replace(&mut self.draft, range, text)
-    }
-
-    /// Recall a completed submission. Index zero is the most recent one.
-    pub fn recall(&mut self, index: usize) -> Result<(), Error> {
-        self.editing()?;
-        let source = self.history.get(index).ok_or(Error::NoHistory)?;
-        self.mode = Mode::Multiline;
-        let end = self.draft.len();
-        replace(&mut self.draft, 0..end, source)
     }
 
     pub fn newline(&mut self, at: usize) -> Result<(), Error> {
@@ -240,17 +222,6 @@ impl Session {
             self.draft = submission.source.into_string();
             return Ok(());
         }
-        if outcome == Outcome::Consumed {
-            if self.history.len() == HISTORY_ENTRIES {
-                self.history.pop_back();
-            }
-            self.history.push_front(submission.source);
-            let mut bytes = 0;
-            self.history.retain(|entry| {
-                bytes += entry.len();
-                bytes <= SOURCE_BYTES
-            });
-        }
         self.reset();
         Ok(())
     }
@@ -290,7 +261,6 @@ impl Session {
         let cancel = self.cancel();
         self.state = State::Closed;
         self.draft = String::new();
-        self.history.clear();
         cancel
     }
 }

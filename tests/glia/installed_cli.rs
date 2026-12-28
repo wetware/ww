@@ -35,6 +35,8 @@ const SHELL: &str = "bin/glia/shell.wasm";
 const WAT_CORE: &[u8] = include_bytes!("abi/copy-byte.wat");
 const WAT_COMPONENT: &[u8] = include_bytes!("../fixtures/counted-start-component.wat");
 
+#[path = "completion_e2e.rs"]
+mod completion_e2e;
 #[path = "shim_forwarding.rs"]
 mod shim_forwarding;
 

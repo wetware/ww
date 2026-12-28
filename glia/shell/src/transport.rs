@@ -20,8 +20,8 @@ pub use endpoint::{Endpoint, FinishError};
 use crate::Outcome;
 use std::ops::Range;
 
-/// The frame limit excludes the 32-byte header. Paste and history may span
-/// multiple frames. Ordinary edits must fit in one frame including the range.
+/// The frame limit excludes the 32-byte header. Paste may span multiple
+/// frames. Ordinary edits must fit in one frame including the range.
 pub const FRAME_BYTES: usize = wire::MAX;
 /// Maximum UTF-8 bytes in the display attached to a completed submission.
 pub const DISPLAY_BYTES: usize = 4096;
@@ -38,11 +38,36 @@ pub const SOURCE_BYTES: usize = 1 << 20;
 #[cfg(feature = "session")]
 const _: () = assert!(SOURCE_BYTES == glia_frontend::SOURCE_BYTES);
 
+/// Shell protocol version carried by every frame prefix. Version 2 adds
+/// read-only completion and retires Cell-side command history (the recall
+/// and snapshot frames). A peer speaking another version is reported as
+/// incompatible at connection time.
+pub const PROTOCOL_VERSION: u8 = 2;
+
+/// One bounded read-only completion candidate. The executable identity stays
+/// inside the shell Cell; only spelling and display shape cross the wire.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub name: String,
+    pub function: bool,
+    pub arity: u16,
+}
+
+/// A bounded read-only completion answer for one exact draft cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletionReply {
+    pub range: Range<usize>,
+    pub candidates: Vec<Candidate>,
+    pub truncated: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     /// Local flow control. No part of the new action was accepted.
     Busy,
     Protocol,
+    /// The peer speaks another shell protocol version.
+    Incompatible(u8),
     Oversize,
     Truncated,
     Allocation,
@@ -65,11 +90,17 @@ pub enum Action<'a> {
     Newline(usize),
     Enter(usize),
     Submit,
-    Recall(usize),
     Eof(usize),
     /// Lost confidence in paste boundaries. Disable automatic Enter for
     /// this session, including after resetting the current draft.
     Explicit,
+    /// Ask the Cell for bounded candidates at one exact cursor. It never
+    /// submits or evaluates and never advances an evaluation revision; the
+    /// wire action revision advances like every other action.
+    Complete {
+        at: usize,
+        query: u32,
+    },
     Close,
 }
 
@@ -87,7 +118,6 @@ pub enum Change {
 pub enum Event {
     Ready,
     Draft(Change),
-    Recalled(String),
     /// Keep the original text. Treat this diagnostic as untrusted display data.
     Error {
         span: Range<usize>,
@@ -96,6 +126,13 @@ pub enum Event {
     Pending(u32),
     /// Receipt only. Keep the timer and the pending ticket.
     Cancelling(u32),
+    /// Bounded candidates for one pending completion query.
+    Candidates {
+        query: u32,
+        range: Range<usize>,
+        candidates: Vec<Candidate>,
+        truncated: bool,
+    },
     Finished(u32, Outcome),
     Discarded,
     Closed,

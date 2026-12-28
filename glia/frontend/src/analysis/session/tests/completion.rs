@@ -72,7 +72,7 @@ fn completion_suppresses_non_identifier_and_token_start_contexts() {
 }
 
 #[test]
-fn completion_scan_and_candidate_bounds_are_truncated_not_definitive() {
+fn completion_candidate_bounds_are_truncated_not_definitive() {
     let mut s = State::default();
     for i in 0..8 {
         bind(&mut s, &format!("let value{i} = {i}"));
@@ -83,7 +83,6 @@ fn completion_scan_and_candidate_bounds_are_truncated_not_definitive() {
         7,
         CompletionLimits {
             max_candidates: 2,
-            max_entries: 128,
             max_response_bytes: 8192,
             max_observation_bytes: 4096,
             max_observation_tokens: 512,
@@ -92,19 +91,30 @@ fn completion_scan_and_candidate_bounds_are_truncated_not_definitive() {
     assert_eq!(limited.candidates.len(), 2);
     assert!(limited.truncated);
 
-    let scan = s.completion(
-        "let val",
-        7,
-        CompletionLimits {
-            max_candidates: 32,
-            max_entries: 1,
-            max_response_bytes: 8192,
-            max_observation_bytes: 4096,
-            max_observation_tokens: 512,
-        },
+    // The default bound returns all eight and is definitive.
+    let full = s.completion("let val", 7, CompletionLimits::default());
+    assert_eq!(full.candidates.len(), 8);
+    assert!(!full.truncated);
+}
+
+#[test]
+fn completion_unique_old_match_beyond_128_newer_definitions_is_found() {
+    let mut s = State::default();
+    bind(&mut s, "let ancient_value = 1");
+    for i in 0..200 {
+        bind(&mut s, &format!("let newer{i:03} = {i}"));
+    }
+
+    // Every visible definition is eligible regardless of age: the unique
+    // match is found past more than 128 newer definitions, is not truncated,
+    // and is therefore safe for automatic acceptance.
+    let completion = s.completion("let ancient", 11, CompletionLimits::default());
+    assert_eq!(completion.range, 4..11);
+    assert_eq!(
+        candidates(&completion),
+        vec![("ancient_value".to_owned(), false, 0)]
     );
-    assert!(scan.truncated);
-    assert!(scan.scanned <= 1);
+    assert!(!completion.truncated);
 }
 
 #[test]
@@ -115,26 +125,25 @@ fn completion_oversized_directory_stays_bounded_and_honest() {
     }
     assert!(s.directory.entries.len() > 1_000);
 
-    // The scan stays within max_entries regardless of directory size, and a
-    // scan-bound answer is never a definitive miss.
+    // Bounds limit only the answer: newest matches come first, capped by
+    // the candidate bound, with honest truncation.
     let start = Instant::now();
     let completion = s.completion("let item19", 10, CompletionLimits::default());
     let elapsed = start.elapsed();
-    assert!(completion.scanned <= 128);
-    assert!(completion.candidates.len() <= 32);
+    assert_eq!(completion.candidates.len(), 32);
     assert!(completion.truncated);
-    // Newest matching spellings still come first.
     assert_eq!(
         completion.candidates.first().map(|c| c.name.as_str()),
         Some("item1999")
     );
     assert!(elapsed.as_millis() < 100, "{elapsed:?}");
 
-    // A prefix whose only match is older than the scan bound reports honest
-    // truncation instead of a definitive miss.
+    // The oldest definition is still eligible: a unique match beyond
+    // thousands of newer definitions is found and definitive.
     let old = s.completion("let item0000", 12, CompletionLimits::default());
-    assert!(old.candidates.is_empty());
-    assert!(old.truncated);
+    assert_eq!(candidates(&old), vec![("item0000".to_owned(), false, 0)]);
+    assert!(!old.truncated);
+    assert!(start.elapsed().as_millis() < 100);
 }
 
 #[test]
@@ -185,7 +194,6 @@ fn completion_response_byte_budget_truncates_candidates() {
         22,
         CompletionLimits {
             max_candidates: 32,
-            max_entries: 128,
             max_response_bytes: 96,
             max_observation_bytes: 4096,
             max_observation_tokens: 512,
@@ -282,17 +290,15 @@ fn completion_is_isolated_per_session_directory() {
 
 #[test]
 fn completion_probe_latency() {
+    // A representative long session: 2,000 visible definitions.
     let mut s = State::default();
-    for i in 0..256 {
-        bind(&mut s, &format!("let item{i:03} = {i}"));
+    for i in 0..2_000 {
+        bind(&mut s, &format!("let item{i:04} = {i}"));
     }
-    for i in [3usize, 17, 99, 200] {
-        bind(&mut s, &format!("let item{i:03} = {}", i + 1));
-    }
-    let iterations = 10_000;
+    let iterations = 2_000;
     let start = Instant::now();
     for _ in 0..iterations {
-        let completion = s.completion("let item1", 8, CompletionLimits::default());
+        let completion = s.completion("let item19", 10, CompletionLimits::default());
         std::hint::black_box((completion.candidates.len(), completion.truncated));
     }
     let hit = start.elapsed();
@@ -304,7 +310,7 @@ fn completion_probe_latency() {
     let miss = start.elapsed();
     let per = |d: std::time::Duration| d.as_nanos() as f64 / iterations as f64;
     println!(
-        "candidate probe: entries={} hit_ns_per_query={:.0} scan_bound_miss_ns_per_query={:.0}",
+        "candidate probe: entries={} bounded_hit_ns_per_query={:.0} full_scan_miss_ns_per_query={:.0}",
         s.directory.entries.len(),
         per(hit),
         per(miss)
