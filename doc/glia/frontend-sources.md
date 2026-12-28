@@ -95,8 +95,10 @@ and loads only referenced source modules transitively. A loader returning
 compiler primitive or reports an unresolved name. The resolver reports cycles,
 missing named entry modules and loader identity mismatches, and orders the
 resolved closure dependency-first. `ModuleGraph` records modules and direct
-dependencies; it never enumerates or validates an entire library directory.
-Whole-library validation belongs in CI.
+dependencies, is bound to the source-table identity and generation, and never
+enumerates or validates an entire library directory. Foreign or stale graphs
+and unknown command roots reject before analysis rather than silently linking
+nothing. Whole-library validation belongs in CI.
 
 `resolve_module` loads one named entry module and its transitive dependencies.
 The checker's qualified-name resolution checks linked source modules first. A
@@ -119,9 +121,11 @@ rows; function values may retain latent effects. Duplicate export names
 report `DuplicateBinder` at the second binder and are checked for entry modules
 as well as requested exports. Foreign or absent source slots, interfaces from a
 different source table and provenance mismatches reject deterministically.
-Unresolved monomorphic exports (shared weak types not generalized by the
-declaring module) are rejected at interface construction because independent
-consumer graphs cannot preserve their shared constraints.
+Unresolved monomorphic exports (shared weak types or unresolved shared latent
+effect rows not generalized by the declaring module) are rejected at interface
+construction because independent consumer graphs cannot preserve their shared
+constraints. Export-boundary traversal visits each resolved type and row node
+once with bounded charged scratch.
 
 Analysis source access is limited to ordinary lookup: `source_text(&Origin)`
 returns the exact span and `source_ref(&Origin)` returns text with optional
