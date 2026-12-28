@@ -16,6 +16,7 @@ fn check(source: &str, planner: Planning) -> Result<Analysis<'_>, Failure> {
         Prelude {
             source: "operation emit : i32 -> i32 !{output}",
             revision: 23,
+                    contracts: &[],
         },
         &mut (1 << 21),
         planner,
@@ -97,10 +98,7 @@ fn crawler_and_reference_examples_share_one_polymorphic_checker() {
             }
         }
         assert_eq!(elements, [Shape::String, Shape::String, Shape::I32]);
-        assert!(matches!(
-            ir::Program::build(&a, &mut 10000),
-            Err(ir::Failure::Unsupported(_))
-        ));
+        assert!(ir::Program::build(&a, &mut 10000).is_ok());
     }
 }
 

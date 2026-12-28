@@ -71,22 +71,68 @@ pub(super) fn run(engine: &Engine, bytes: &[u8], fail: usize) -> (i32, Vec<Event
 // the Wasm stack, preserving its value. Record the formal slot at each test
 // so exchanging two equal-valued callback regions remains observable.
 pub(super) fn trace(engine: &Engine, text: &str) -> Vec<Event> {
-    let mut copy = String::new();
-    for line in text.lines() {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut imported_funcs = 0usize;
+    let mut headers: Vec<(usize, String)> = Vec::new();
+    for line in &lines {
         let op = line.trim();
-        if op == "call 2" {
-            copy.push_str("i32.const -3 call 1\n");
+        if op.starts_with("(import \"glia.command.v2\" \"write\"")
+            || op.starts_with("(import \"glia.command.v2\" \"read\"")
+        {
+            imported_funcs += 1;
         }
-        match op {
-            "call 1" => copy.push_str("call 2\n"),
-            "call 2" => copy.push_str("call 3\ni32.const -4 call 1\n"),
-            _ => {
-                copy.push_str(line);
-                copy.push('\n');
+    }
+    let mut next = imported_funcs;
+    for line in &lines {
+        if line.starts_with("  (func") {
+            headers.push((next, line.to_string()));
+            next += 1;
+        }
+    }
+    let probe_index = imported_funcs;
+    let mut copy = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        let op = line.trim();
+        if op.starts_with("local.set ") {
+            let slot = &op["local.set ".len()..];
+            let get = format!("local.get {slot}");
+            let test = lines.get(index + 1..index + 4).is_some_and(|rest| {
+                rest[0].trim() == get
+                    && rest[1].trim() == "i32.const 256"
+                    && rest[2].trim() == "i32.ne"
+            });
+            if test {
+                copy.push_str(&format!("i32.const {slot} call {probe_index}\n"));
             }
         }
+        if let Some(target) = op.strip_prefix("call ").and_then(|t| t.parse::<usize>().ok()) {
+            if target < imported_funcs {
+                copy.push_str(line);
+                copy.push('\n');
+            } else {
+                let header = headers
+                    .iter()
+                    .find_map(|(index, header)| (*index == target).then_some(header.as_str()))
+                    .unwrap_or("");
+                let scalar_result = header.contains("(result i32)")
+                    && !header.contains("(result i32 i32)");
+                let indent = &line[..line.len() - line.trim_start().len()];
+                if scalar_result {
+                    copy.push_str(&format!("{indent}i32.const -3 call {probe_index}\n"));
+                }
+                copy.push_str(&format!("{indent}call {}\n", target + 1));
+                if scalar_result {
+                    copy.push_str(&format!("{indent}i32.const -4 call {probe_index}\n"));
+                }
+            }
+        } else {
+            copy.push_str(line);
+            copy.push('\n');
+        }
         if op.starts_with("(import \"glia.data.v2\"") {
-            copy.push_str("(import \"test\" \"probe\" (func (param i32 i32) (result i32)))\n");
+            copy.push_str(&format!(
+                "(import \"test\" \"probe\" (func (param i32 i32) (result i32)))\n"
+            ));
         }
         let event = match op {
             "local.tee 0" => -1,
@@ -95,7 +141,7 @@ pub(super) fn trace(engine: &Engine, text: &str) -> Vec<Event> {
             _ if op.starts_with("local.tee ") => op[10..].parse().unwrap(),
             _ => continue,
         };
-        copy.push_str(&format!("i32.const {event} call 1\n"));
+        copy.push_str(&format!("i32.const {event} call {probe_index}\n"));
     }
     let (status, events) = run(engine, &wat::parse_str(copy).unwrap(), 0);
     assert_eq!(status, 0);

@@ -16,6 +16,7 @@ fn explicit_purity_under_both_planners() {
             let prelude = Prelude {
                 source: cases::PRELUDE,
                 revision: 9,
+                            contracts: &[],
             };
             let verdict =
                 match analyze_with_prelude_and_planning(&source, 1, prelude, &mut work, planner) {

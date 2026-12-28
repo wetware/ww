@@ -3,8 +3,9 @@ use super::{check, compile, timeout, Duration, Inject, Outcome, Pipeline};
 use cell::{engine::wasm_engine, Builder, Program};
 use glia_frontend::{
     analysis::{
-        analyze_with_ordinary, analyze_with_pinned, OrdinaryDeclaration, OrdinaryKind,
-        PinnedDeclaration, PinnedKind, Prelude, ProjectionField, Retention,
+        analyze_with_ordinary, analyze_with_pinned, OperationDeclaration, OperationKind,
+        OrdinaryDeclaration, OrdinaryKind, PinnedDeclaration, PinnedKind, Prelude,
+        ProjectionField, Retention,
     },
     command::{core_wat, STAGE_LIMIT},
     types::{Origin, Planning},
@@ -54,8 +55,32 @@ fn list_declarations() -> Vec<PinnedDeclaration> {
     .collect()
 }
 
+fn contracts(
+    source: &str,
+    revision: u32,
+) -> Vec<OperationDeclaration> {
+    [
+        ("IO::read_byte", OperationKind::ReadByte),
+        ("IO::write_byte", OperationKind::WriteByte),
+        ("IO::write_string", OperationKind::WriteString),
+    ]
+    .into_iter()
+    .map(|(name, kind)| {
+        let start = source.find(name).unwrap();
+        OperationDeclaration {
+            kind,
+            origin: Origin {
+                source: revision,
+                span: start..start + name.len(),
+            },
+        }
+    })
+    .collect()
+}
+
 fn list_wat(source: &str) -> String {
     let declarations = list_declarations();
+    let operations = contracts(LIST_PRELUDE, 9);
     let mut first = None;
     for planner in [Planning::Full, Planning::Guarded] {
         for revision in [1, 1, 7] {
@@ -66,6 +91,7 @@ fn list_wat(source: &str) -> String {
                 Some(Prelude {
                     source: LIST_PRELUDE,
                     revision: 9,
+                    contracts: &operations,
                 }),
                 &declarations,
                 &mut work,
@@ -124,6 +150,7 @@ fn ordinary_wat(source: &str) -> String {
         },
     })
     .collect::<Vec<_>>();
+    let operations = contracts(IO_PRELUDE, 4);
     let mut work = 10_000_000;
     let analysis = analyze_with_ordinary(
         source,
@@ -131,6 +158,7 @@ fn ordinary_wat(source: &str) -> String {
         Some(Prelude {
             source: IO_PRELUDE,
             revision: 4,
+            contracts: &operations,
         }),
         &declarations,
         &mut work,

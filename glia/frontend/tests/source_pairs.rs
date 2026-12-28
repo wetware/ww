@@ -22,6 +22,7 @@ fn product_sources_under_both_planners_and_retention_policies() {
                     Some(Prelude {
                         source: cases::PRELUDE,
                         revision: 9,
+                                            contracts: &[],
                     }),
                     &mut work,
                     planner,

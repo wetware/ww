@@ -12,6 +12,7 @@ fn prelude(source: &str) -> Prelude<'_> {
     Prelude {
         source,
         revision: 9,
+            contracts: &[],
     }
 }
 

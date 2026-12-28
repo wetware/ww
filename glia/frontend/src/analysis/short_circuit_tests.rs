@@ -61,6 +61,7 @@ fn short_circuit_observation_preserves_operands_joins_and_missing_facts() {
                 Prelude {
                     source: PRELUDE,
                     revision: 23,
+                                    contracts: &[],
                 },
                 work,
                 planner,

@@ -22,6 +22,7 @@ fn arithmetic_under_both_planners_and_retention_policies() {
                     Some(Prelude {
                         source: cases::PRELUDE,
                         revision: 9,
+                                            contracts: &[],
                     }),
                     &mut work,
                     planner,
@@ -60,6 +61,7 @@ fn arithmetic_keeps_argument_effects_separate_from_returned_function_effects() {
                 Prelude {
                     source: cases::PRELUDE,
                     revision: 9,
+                                    contracts: &[],
                 },
                 &mut work,
                 planner,

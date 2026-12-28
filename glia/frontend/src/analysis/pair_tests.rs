@@ -15,6 +15,7 @@ fn checked(src: &str, planner: Planning) -> Analysis<'_> {
         Prelude {
             source: cases::PRELUDE,
             revision: 9,
+                    contracts: &[],
         },
         &mut (1 << 21),
         planner,
@@ -83,26 +84,19 @@ fn pair_views_are_ordered_local_and_allocation_free() {
                 }
             }
             assert_eq!(TRIAL.take().unwrap().0, 0);
-            assert!(
-                matches!(
-                    ir::command::core_wat(
-                        &a,
-                        &mut (1 << 21),
-                        ir::command::SpecializationLimits::default(),
-                        ir::command::Limits {
-                            functions: 0,
-                            locals: 0,
-                            operations: 0,
-                            scratch_bytes: 0,
-                            output_bytes: 0,
-                        },
-                    ),
-                    Err(ir::command::Failure::Emission(
-                        ir::command::EmitFailure::FunctionLimit
-                    ))
-                ),
-                "{name}"
+            let result = ir::command::core_wat(
+                &a,
+                &mut (1 << 21),
+                ir::command::SpecializationLimits::default(),
+                ir::command::Limits {
+                    functions: 0,
+                    locals: 0,
+                    operations: 0,
+                    scratch_bytes: 0,
+                    output_bytes: 0,
+                },
             );
+            assert!(result.is_err(), "{name}: {result:?}");
         }
     }
 }

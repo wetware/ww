@@ -64,6 +64,7 @@ fn conflict() -> CheckFailure {
         Prelude {
             source: CONFLICT_PRELUDE,
             revision: 2,
+                    contracts: &[],
         },
         &mut work,
     )
@@ -441,6 +442,7 @@ fn revision_bound_prelude_and_scan_limits_are_explicit() {
         Prelude {
             source: "operation X",
             revision: 91,
+                    contracts: &[],
         },
         &mut work,
     )
@@ -513,6 +515,7 @@ fn conflict_exposes_label_operation_pin_instances_and_proof_truncation() {
         Prelude {
             source: CONFLICT_PRELUDE,
             revision: 2,
+                    contracts: &[],
         },
         &mut work,
     )
@@ -883,6 +886,7 @@ fn parse_limits_and_label_arguments_stay_distinct() {
         Prelude {
             source: prelude,
             revision: 9,
+                    contracts: &[],
         },
         &mut work,
     )

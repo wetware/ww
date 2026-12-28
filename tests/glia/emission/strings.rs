@@ -249,6 +249,12 @@ pub(super) async fn test(p: &Pipeline<'_>) {
         let obs = check(p.pool.runtime_engine(), &large, outcome, mode).await;
         assert!(obs.bytes == payload.as_bytes()[..len]);
     }
+    case(
+        p,
+        r#"let name = "x" let main () = perform IO::write_string name"#,
+        &[b"x"],
+    )
+    .await;
     // A literal write must leave previously fetched bytes available.
     let mixed = br#"let main () =
         let _ = perform IO::read_byte () in
@@ -282,10 +288,6 @@ pub(super) async fn test(p: &Pipeline<'_>) {
         (
             r#"let main () !pure = perform IO::write_string """#,
             "check Conflict",
-        ),
-        (
-            r#"let name = "x" let main () = perform IO::write_string name"#,
-            "specialization Unsupported",
         ),
     ] {
         p.production

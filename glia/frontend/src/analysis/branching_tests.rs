@@ -21,6 +21,7 @@ fn run(src: &str, planner: Planning) -> Result<Analysis<'_>, Failure> {
         Prelude {
             source: OPS,
             revision: 23,
+                    contracts: &[],
         },
         &mut (1 << 21),
         planner,

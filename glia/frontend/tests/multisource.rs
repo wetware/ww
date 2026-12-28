@@ -433,6 +433,7 @@ fn legacy_mixed_opaque_origins_are_preserved_without_a_registry() {
         Some(Prelude {
             source: PRELUDE,
             revision: 9,
+                    contracts: &[],
         }),
         &ordinary,
         &mut work,

@@ -57,6 +57,7 @@ fn trial_with(
         check::Declarations {
             operations: Some((9, ops)),
             selection,
+                    contracts: &[],
         },
         retention,
     )
@@ -160,7 +161,7 @@ fn arithmetic_matches_binary_replay() {
 
 #[test]
 fn annotated_functions_are_outside_unary_ir() {
-    use crate::ir::{Failure as IrFailure, Program};
+    use crate::ir::Program;
     for planner in [Planning::Full, Planning::Guarded] {
         for src in [
             "let f x !pure = x let main () = f ()",
@@ -171,14 +172,8 @@ fn annotated_functions_are_outside_unary_ir() {
                 let mut work = 4096;
                 let analysis =
                     analyze_with_retention(src, 1, None, &mut work, planner, policy).unwrap();
-                let start = src.find("let f").unwrap();
                 for _ in 0..2 {
-                    let Err(IrFailure::Unsupported(site)) = Program::build(&analysis, &mut work)
-                    else {
-                        panic!()
-                    };
-                    assert_eq!(site.source, 1);
-                    assert_eq!(site.span, start..start + "let f x !pure = x".len());
+                    assert!(Program::build(&analysis, &mut work).is_ok());
                 }
             }
         }

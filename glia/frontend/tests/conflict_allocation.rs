@@ -734,6 +734,7 @@ fn sweep_source(source: &str, profile: Option<(&str, Planning)>) {
                 Prelude {
                     source: declarations,
                     revision: 3,
+                                    contracts: &[],
                 },
                 work,
                 planner,
@@ -794,6 +795,7 @@ fn purity_conflicts_survive_optional_failures_and_exact_retry() {
     let prelude = Prelude {
         source: "operation emit : i32 -> unit !{output}",
         revision: 2,
+            contracts: &[],
     };
     TRIAL.set(Some((0, 0)));
     let file = glia_frontend::parse_file(src).unwrap();
