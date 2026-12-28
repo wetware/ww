@@ -361,12 +361,21 @@ impl<'a> ModuleInterface<'a> {
                 .fold(0usize, usize::saturating_add),
         )?;
         validate_unique_exports(&exports.exports, work)?;
+        let mut traversal = if exports.exports.is_empty() {
+            None
+        } else {
+            Some(
+                crate::types::SchemeTraversal::new(exports.source, work)
+                    .map_err(Failure::Resource)?,
+            )
+        };
         let mut validated = reserve(exports.exports.len())?;
         for export in &exports.exports {
             charge(work, 1)?;
-            if exports
-                .source
-                .has_unresolved_shared_scheme(export.binding, work)
+            if traversal
+                .as_mut()
+                .expect("nonempty exports have traversal")
+                .has_unresolved_shared_scheme(exports.source, export.binding, work)
                 .map_err(Failure::Resource)?
             {
                 return Err(Failure::Unsupported(export.origin.clone()));

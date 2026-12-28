@@ -10,6 +10,7 @@ pub use effects::{
     Conflict, Label, Labels, Origin, Pin, Reason, RowExpr, Step, MAX_EQUALITIES, MAX_EVIDENCE,
     MAX_LABELS, MAX_LABEL_BYTES, MAX_ROWS,
 };
+pub(crate) use schemes::SchemeTraversal;
 pub use schemes::{
     BindingId, Correspondence, Declaration, Derivation, Endpoint, EndpointOperand, Identity,
     Initializer, Instance, InstanceId, Join, JoinOperand, JoinSource, Mapping, Obligation,
