@@ -248,6 +248,10 @@ impl<V> Running<'_, V> {
         self.provisional.store
     }
 
+    fn revision(&self) -> Option<usize> {
+        self.provisional.revision
+    }
+
     /// Call only with a successful value. If cancellation won the race,
     /// return the unpublished value to its owner for disposal.
     pub(crate) fn publish(self, editor: &Session, value: V) -> Result<BindingId, V> {

@@ -630,3 +630,23 @@ fn patterns_distinguish_incomplete_coverage_from_unsupported_execution() {
     }
     d.succeeds("n * 2", Scalar::I32(42));
 }
+
+#[test]
+fn discarded_function_does_not_panic_or_retain_source() {
+    let mut fresh = Driver::new();
+    let report = fresh.run("let _ x = x + 1");
+    assert_eq!(report.outcome, Outcome::Consumed);
+    assert_eq!(report.result, Ok(Scalar::Function));
+    assert_eq!(fresh.shell.source(1), None);
+    fresh.succeeds("21", Scalar::I32(21));
+
+    let mut retained = Driver::new();
+    retained.succeeds("let x = 21", Scalar::I32(21));
+    let report = retained.run("let _ y = y + 1");
+    assert_eq!(report.outcome, Outcome::Consumed);
+    assert_eq!(report.result, Ok(Scalar::Function));
+    assert_eq!(retained.shell.source(1), Some("let x = 21"));
+    assert_eq!(retained.shell.source(2), None);
+    retained.succeeds("x", Scalar::I32(21));
+    retained.succeeds("21", Scalar::I32(21));
+}
