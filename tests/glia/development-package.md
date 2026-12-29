@@ -64,11 +64,13 @@ presented to the correctly pinned Host must receive no session. The test
 also checks a wrong pin, an operator override, invalid policy activation and
 refusal to overwrite a locally modified policy.
 
-The test interrupts a tool update and recovers the signed tools offline.
-Removing the cached driver forces rollback to the stock receipt. The test
-checks the running root and owner login before and after each disk change.
-Restart restores the original effective root. The installed policy, identity
-and native locator stay unchanged.
+The test reconstructs a partial tool update and recovers the signed tools
+offline. Removing the cached driver forces rollback to the stock receipt.
+The running Host retains its effective root and accepts fresh owner logins
+across the update and rollback. After restart the Host serves the signed
+stock files without compiler tools. An empty `bin/glia` directory can change
+the effective root CID. The installed policy, identity and native locator
+stay unchanged.
 
 ### Separate compilation and execution grants
 

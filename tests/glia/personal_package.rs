@@ -363,8 +363,8 @@ async fn transition(
     let offline = kubo.url.clone();
     drop(kubo);
 
-    // Reconstruct an interruption before the new tools and receipt became
-    // durable. Retain the complete journal, including any proof associations.
+    // Reconstruct an interruption after only the first tool became durable.
+    // Retain the complete journal, including any proof associations.
     let journal = root.join("image-update.json");
     let retained = root.join("image-update-retained.json");
     fs::copy(&retained, &journal)?;
@@ -409,7 +409,11 @@ async fn transition(
     active.child.kill().await?;
     let mut restored = Running::boot(&home, &empty, None).await?;
     restored.verify(&empty, control, None).await?;
-    ensure!(restored.root == initial.root && restored.pin == initial.pin);
+    ensure!(restored.pin == initial.pin && restored.root != active.root);
+    // Rollback removes managed files. An empty directory can change the root CID.
+    let client = ipfs::HttpClient::new(empty.url.clone());
+    let tools = cell::image::read_verified_directory(&client, restored.root, "bin/glia").await?;
+    ensure!(tools.is_none_or(|entries| entries.is_empty()));
     restored.check(&home, &["auth", "check"], None).await?;
     restored.child.kill().await?;
     println!(
