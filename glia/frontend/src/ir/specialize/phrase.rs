@@ -2,14 +2,15 @@
 //! borrows syntax. The resulting operations own their operands and sites.
 //! Graph identities belong to the originating session, and become durable only
 //! at begin_evaluation. Never publish a plan from an abandoned preparation.
-use super::{Action, Budget, Id, Node, Op, Planner, Program, Scalar, Task, ValueKind};
+use super::{Action, Budget, Id, IfAction, Node, Op, Planner, Program, Scalar, Task, ValueKind};
 pub use super::{Failure, Limits};
 use crate::analysis::{session::Checked, ArithmeticOperator};
 use crate::ir::{build::checked_join, Stage};
 use crate::types::{BindingId, Graph, InstanceId, JoinOperand, Judgment, Origin, Ty};
 mod bindings;
-use crate::{Expression, Phrase, Span};
+use crate::{Comparison, Expression, Phrase, Span};
 pub use bindings::{Call, Declaration, Dependency, Reference};
+use std::ops::Range;
 
 #[cfg(test)]
 mod tests;
@@ -23,6 +24,15 @@ pub enum Kind {
     Load(Reference),
     Call(Reference),
     Arithmetic(ArithmeticOperator),
+    /// Calls a member in this group without looking up a published value.
+    PeerCall {
+        reference: Reference,
+        member: usize,
+    },
+    Compare(Comparison),
+    /// Pop a Boolean. Both destinations are absolute operation offsets.
+    BranchFalse(usize),
+    Jump(usize),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -34,8 +44,29 @@ pub struct Operation {
     pub arithmetic: Option<(JoinOperand, Span)>,
 }
 
+/// One deferred recursive body. Both ranges index the enclosing plan.
+/// The exclusive operation end is also a valid branch destination.
+#[derive(Debug)]
+pub struct Member {
+    pub declaration: Declaration,
+    pub operations: Range<usize>,
+    pub calls: Range<usize>,
+    root: Id,
+}
+
+/// Checker evidence for comparisons and branching, in operation order.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Control {
+    pub operation: usize,
+    pub effect: JoinOperand,
+    pub prefix: Option<JoinOperand>,
+    pub operator: Option<Span>,
+}
+
 #[derive(Debug)]
 pub struct Plan {
+    members: Vec<Member>,
+    controls: Vec<Control>,
     operations: Vec<Operation>,
     declaration: Option<Declaration>,
     dependencies: Vec<Dependency>,
@@ -50,6 +81,16 @@ impl Plan {
         &self.operations
     }
 
+    /// All recursive declarations, including singleton groups, in publication order.
+    /// No group body runs at declaration time. Publish the entire group together.
+    pub fn members(&self) -> &[Member] {
+        &self.members
+    }
+    pub fn controls(&self) -> &[Control] {
+        &self.controls
+    }
+
+    /// Only a nonrecursive declaration. Check members() before executing.
     pub fn definition(&self) -> Option<&Declaration> {
         self.declaration.as_ref()
     }
@@ -78,6 +119,8 @@ impl Plan {
     /// session graph. The caller accounts for the containing storage.
     pub fn retained_bytes(&self) -> usize {
         self.operations.capacity() * size_of::<Operation>()
+            + self.members.capacity() * size_of::<Member>()
+            + self.controls.capacity() * size_of::<Control>()
             + self.dependencies.capacity() * size_of::<Dependency>()
             + self.calls.capacity() * size_of::<Call>()
     }
@@ -98,31 +141,179 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
             span,
         })
     };
+    let mut members = Vec::new();
     let body = match checked.parsed.root() {
         Phrase::Expression(expr) => expr,
-        Phrase::Definition(def) if !def.recursive => def.body,
-        Phrase::Definition(def) => return Err(unsupported(def.span)),
-        Phrase::Group(group) => return Err(unsupported(group.span())),
+        Phrase::Definition(def) => {
+            let body = def.body;
+            if def.recursive {
+                bindings::member(checked, def, &mut members, &mut budget)?;
+            }
+            body
+        }
+        Phrase::Group(group) => {
+            let mut last = None;
+            for def in group.definitions() {
+                last = Some(def.body);
+                bindings::member(checked, def, &mut members, &mut budget)?;
+            }
+            last.ok_or(Failure::InconsistentAnalysis)?
+        }
         Phrase::Types(types) => return Err(unsupported(types[0].span.clone())),
     };
-    let declaration = bindings::declaration(checked, &mut budget)?;
+    let declaration = if members.is_empty() {
+        bindings::declaration(checked, &mut budget)?
+    } else {
+        None
+    };
     let parameter = declaration.as_ref().and_then(|d| d.parameter);
     let mut prior = Vec::new();
-    let (program, root) = build(checked, &mut budget, body, parameter, &mut prior)?;
+    let (program, root) = build(checked, &mut budget, body, parameter, &members, &mut prior)?;
     let dependencies = bindings::dependencies(checked, prior, &mut budget)?;
     let mut planner = Planner::new(&program, budget.work, limits);
     planner.budget.usage = budget.usage;
     let mut draft = planner.root_draft()?;
     let mut tasks = Vec::new();
-    planner.schedule(&mut tasks, Task::Eval(root, parameter.is_some()))?;
-    planner.drain(&mut draft, &mut tasks)?;
+    let mut output = Output::default();
+    for index in 0..members.len().max(1) {
+        let member = members.get_mut(index);
+        let start = output.operations.len();
+        let calls = output.calls.len();
+        let body = member.as_ref().map_or(root, |m| m.root);
+        planner.schedule(
+            &mut tasks,
+            Task::Eval(body, member.is_some() || parameter.is_some()),
+        )?;
+        planner.drain(&mut draft, &mut tasks)?;
+        for action in draft.actions.drain(..) {
+            output.append(checked, &mut planner, action)?;
+        }
+        if !output.pending.is_empty() {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        if let Some(m) = member {
+            m.operations = start..output.operations.len();
+            m.calls = calls..output.calls.len();
+        }
+    }
+    // Comparisons may drive control flow. This profile does not publish
+    // persistent Boolean values, even through parenthesized expressions.
+    if !output.controls.is_empty()
+        && matches!(
+            checked
+                .graph
+                .resolve(checked.judgment.ty, planner.budget.work)?
+                .1,
+            crate::types::Shape::Bool
+        )
+    {
+        return Err(unsupported(body.span()));
+    }
+    Ok(Plan {
+        members,
+        controls: output.controls,
+        operations: output.operations,
+        declaration,
+        dependencies,
+        calls: output.calls,
+        judgment: checked.judgment,
+        effect: checked.effect,
+        requested: planner.budget.usage.requested,
+    })
+}
 
-    let mut operations = Vec::new();
-    let mut calls = Vec::new();
-    for action in draft.actions {
+#[derive(Default)]
+struct Output {
+    operations: Vec<Operation>,
+    calls: Vec<Call>,
+    controls: Vec<Control>,
+    pending: Vec<usize>,
+}
+
+impl Output {
+    fn append<'p, V>(
+        &mut self,
+        checked: &Checked<'_, V>,
+        planner: &mut Planner<'p, '_>,
+        action: Action<'p>,
+    ) -> Result<(), Failure> {
+        let program = planner.program;
+        let operations = &mut self.operations;
+        let pc = operations.len();
         let op = match action {
             // The owned operand stack already preserves the left value.
-            Action::BeginRhs(_) => continue,
+            Action::BeginRhs(_) | Action::CompareLeft(..) => return Ok(()),
+            Action::Compare(node, kind) => {
+                if kind != ValueKind::Scalar(Scalar::I32) {
+                    return Err(planner.unsupported(&node.span));
+                }
+                let Op::Compare {
+                    comparison,
+                    operator_start,
+                    operator_end,
+                    join,
+                    ..
+                } = node.op
+                else {
+                    return Err(Failure::InconsistentAnalysis);
+                };
+                planner.budget.push(
+                    &mut self.controls,
+                    Control {
+                        operation: pc,
+                        effect: join.result,
+                        prefix: None,
+                        operator: Some(operator_start..operator_end),
+                    },
+                )?;
+                Operation {
+                    kind: Kind::Compare(comparison),
+                    origin: planner.origin(&node.span),
+                    result: node.judgment,
+                    arithmetic: None,
+                }
+            }
+            Action::If(action) => {
+                let (node, kind) = match action {
+                    IfAction::Begin(node, _) => {
+                        let Op::If { prefix, join, .. } = node.op else {
+                            return Err(Failure::InconsistentAnalysis);
+                        };
+                        planner.budget.push(
+                            &mut self.controls,
+                            Control {
+                                operation: pc,
+                                effect: join.result,
+                                prefix: Some(prefix.result),
+                                operator: None,
+                            },
+                        )?;
+                        planner.budget.pending(0, self.pending.len())?;
+                        planner.budget.push(&mut self.pending, pc)?;
+                        (node, Kind::BranchFalse(0))
+                    }
+                    IfAction::Else(node, _) => {
+                        let at = self
+                            .pending
+                            .last_mut()
+                            .ok_or(Failure::InconsistentAnalysis)?;
+                        operations[*at].kind = Kind::BranchFalse(pc + 1);
+                        *at = pc;
+                        (node, Kind::Jump(0))
+                    }
+                    IfAction::End(..) => {
+                        let at = self.pending.pop().ok_or(Failure::InconsistentAnalysis)?;
+                        operations[at].kind = Kind::Jump(pc);
+                        return Ok(());
+                    }
+                };
+                Operation {
+                    kind,
+                    origin: planner.origin(&node.span),
+                    result: node.judgment,
+                    arithmetic: None,
+                }
+            }
             Action::Value(node, kind) => {
                 let kind = match (node.op, kind) {
                     (Op::Integer(value), ValueKind::Scalar(Scalar::I32)) => Kind::I32(value),
@@ -163,7 +354,7 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
                         return Err(Failure::InconsistentAnalysis);
                     }
                     planner.budget.push(
-                        &mut calls,
+                        &mut self.calls,
                         Call {
                             operation: operations.len(),
                             tail,
@@ -175,7 +366,14 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
                             effect: stage.effect,
                         },
                     )?;
-                    Kind::Call(operand)
+                    if let Some(member) = checked.target_position(instance.binding) {
+                        Kind::PeerCall {
+                            reference: operand,
+                            member,
+                        }
+                    } else {
+                        Kind::Call(operand)
+                    }
                 } else {
                     Kind::Load(operand)
                 };
@@ -194,17 +392,8 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
             },
             _ => return Err(Failure::InconsistentAnalysis),
         };
-        planner.budget.push(&mut operations, op)?;
+        planner.budget.push(operations, op)
     }
-    Ok(Plan {
-        operations,
-        declaration,
-        dependencies,
-        calls,
-        judgment: checked.judgment,
-        effect: checked.effect,
-        requested: planner.budget.usage.requested,
-    })
 }
 
 // Normalize the checked arena once, without an entry declaration or text.
@@ -213,6 +402,7 @@ fn build<'a, V>(
     budget: &mut Budget<'_>,
     root: crate::Expr<'a>,
     parameter: Option<BindingId>,
+    members: &[Member],
     prior: &mut Vec<bindings::Prior<'a>>,
 ) -> Result<(Program<'a>, Id), Failure> {
     let revision = checked.revision;
@@ -225,7 +415,12 @@ fn build<'a, V>(
     let mut nodes = Vec::new();
     let mut stages = Vec::new();
     let mut steps = Vec::new();
+    let mut bodies = members.iter().peekable();
     for expr in root.arena_expressions() {
+        if bodies.peek().is_some_and(|m| expr.index() > m.root.0) {
+            bodies.next();
+        }
+        let parameter = bodies.peek().map_or(parameter, |m| m.declaration.parameter);
         budget.charge(1)?;
         let fact = checked.fact(expr).ok_or(Failure::InconsistentAnalysis)?;
         if fact.constructor.is_some() {
@@ -234,6 +429,12 @@ fn build<'a, V>(
         let op = match expr.kind() {
             Expression::Unit => Op::Unit,
             Expression::Integer(value) => Op::Integer(value),
+            Expression::Compare(..) | Expression::If(..) => {
+                crate::ir::build::checked_control(checked.graph, revision, expr, |e| {
+                    Some((*checked.fact(e)?, checked.effect(e)?))
+                })
+                .ok_or(Failure::InconsistentAnalysis)?
+            }
             Expression::Name(name) if name.module.is_none() => {
                 let instance = checked
                     .graph

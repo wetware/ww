@@ -49,11 +49,19 @@ pub(super) fn declaration<V>(
     checked: &Checked<'_, V>,
     budget: &mut Budget<'_>,
 ) -> Result<Option<Declaration>> {
-    let Some(binding) = checked.definition() else {
-        return Ok(None);
-    };
+    checked
+        .definition()
+        .map(|binding| describe(checked, binding, budget))
+        .transpose()
+}
+
+fn describe<V>(
+    checked: &Checked<'_, V>,
+    binding: &crate::analysis::Binding,
+    budget: &mut Budget<'_>,
+) -> Result<Declaration> {
     budget.charge(1)?;
-    let (_, origin, alias) = checked.graph.initializer(binding.id)?;
+    let (judgment, origin, alias) = checked.graph.initializer(binding.id)?;
     if origin.source != checked.revision || origin.span != binding.span {
         return Err(Failure::InconsistentAnalysis);
     }
@@ -80,13 +88,48 @@ pub(super) fn declaration<V>(
             let (_, site, _) = checked.graph.initializer(id)?;
             definition.parameter = Some(id);
             definition.parameter_origin = Some(site.clone());
-            function(checked.graph, checked.judgment.ty, origin, budget)?;
+            function(checked.graph, judgment.ty, origin, budget)?;
         }
         BindingKind::Value if alias.is_none() => {}
         BindingKind::Alias(target) if alias == Some(target) => {}
         _ => return Err(Failure::InconsistentAnalysis),
     }
-    Ok(Some(definition))
+    Ok(definition)
+}
+
+pub(super) fn member<V>(
+    checked: &Checked<'_, V>,
+    def: crate::Definition<'_>,
+    members: &mut Vec<Member>,
+    budget: &mut Budget<'_>,
+) -> Result<()> {
+    if members.len() >= budget.limits.bodies {
+        return Err(Failure::BodyLimit);
+    }
+    let id = checked
+        .target_at(members.len())
+        .ok_or(Failure::InconsistentAnalysis)?;
+    let binding = checked.binding(id).ok_or(Failure::InconsistentAnalysis)?;
+    if !def.recursive
+        || !binding.recursive
+        || binding.span != def.binder.span
+        || binding.group != checked.target
+    {
+        return Err(Failure::InconsistentAnalysis);
+    }
+    let declaration = describe(checked, binding, budget)?;
+    if declaration.parameter.is_none() {
+        return Err(Failure::InconsistentAnalysis);
+    }
+    budget.push(
+        members,
+        Member {
+            declaration,
+            root: Id(def.body.index()),
+            operations: 0..0,
+            calls: 0..0,
+        },
+    )
 }
 
 fn function(graph: &Graph, ty: Ty, site: &Origin, budget: &mut Budget<'_>) -> Result<()> {
@@ -123,6 +166,11 @@ pub(super) fn reference<'a, V>(
         ) {
             return Err(Failure::InconsistentAnalysis);
         }
+        return Ok(Op::Session(instance));
+    }
+    if checked.target_position(binding).is_some()
+        && checked.binding(binding).is_some_and(|b| b.recursive)
+    {
         return Ok(Op::Session(instance));
     }
     if checked.binding(binding).is_some() {

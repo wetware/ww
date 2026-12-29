@@ -405,19 +405,40 @@ fn repeated_uses_retain_each_alias_edge_once() {
 }
 
 #[test]
-fn recursive_group_is_rejected_as_one_submission() {
+fn recursive_group_admits_and_publishes_all_or_none() {
     use crate::analysis::session::Rejected;
     let mut session = Session::<()>::default();
-    let text = "let rec f x = g x and g x = x + 1";
+    let text = "let rec even n = if n == 0 then 1 else odd (n - 1) and odd n = if n == 0 then 0 else even (n - 1)";
     let parsed = parse_phrase(text).unwrap();
-    let Phrase::Group(group) = parsed.root() else {
-        panic!()
-    };
-    assert!(matches!(
-        session.prepare(&parsed, 1, &mut 100000, |v,w| plan(v,w,Limits::default())),
-        Err(Rejected::Admission(Failure::Unsupported(Origin { source:1, span }))) if span == group.span()
-    ));
-    for (revision, name) in [(2, "f"), (3, "g")] {
+    for (revision, (limits, reason)) in (1..).zip([
+        (
+            Limits {
+                bodies: 1,
+                ..Limits::default()
+            },
+            Failure::BodyLimit,
+        ),
+        (
+            Limits {
+                calls: 1,
+                ..Limits::default()
+            },
+            Failure::CallLimit,
+        ),
+        (
+            Limits {
+                operations: 13,
+                ..Limits::default()
+            },
+            Failure::OperationLimit,
+        ),
+    ]) {
+        assert!(
+            matches!(session.prepare(&parsed,revision,&mut 100000,|v,w|plan(v,w,limits)),Err(Rejected::Admission(error)) if error==reason)
+        );
+    }
+    exact(&mut session, 4, text);
+    for (revision, name) in [(5, "even"), (6, "odd")] {
         assert!(matches!(
             session.prepare(
                 &parse_phrase(name).unwrap(),
@@ -428,6 +449,58 @@ fn recursive_group_is_rejected_as_one_submission() {
             Err(Rejected::Check(_))
         ));
     }
+    let mut work = 100000;
+    let (p, e) = session
+        .prepare(&parsed, 7, &mut work, |v, w| plan(v, w, Limits::default()))
+        .unwrap()
+        .begin_evaluation();
+    assert!(p.definition().is_none() && p.dependencies().is_empty());
+    assert_eq!(p.members().len(), 2);
+    for (i, m) in p.members().iter().enumerate() {
+        let start = 10 * i;
+        assert_eq!(m.operations, start..start + 10);
+        assert_eq!(m.calls, i..i + 1);
+        let ops = &p.operations()[m.operations.clone()];
+        assert_eq!(ops[2].kind, Kind::Compare(Comparison::Equal));
+        assert_eq!(ops[3].kind, Kind::BranchFalse(start + 6));
+        assert_eq!(ops[5].kind, Kind::Jump(start + 10));
+        assert!(matches!(ops[0].kind,Kind::Load(r) if Some(r.binding)==m.declaration.parameter));
+        assert!(
+            matches!(ops[9].kind,Kind::PeerCall{reference,member} if member==1-i && reference.binding==p.members()[member].declaration.binding)
+        );
+        assert_eq!(p.calls()[i].operation, start + 9);
+        assert!(p.calls()[i].tail);
+        assert!(p.controls()[2 * i + 1].prefix.is_some());
+        assert_eq!(&text[p.controls()[2 * i].operator.clone().unwrap()], "==");
+    }
+    assert_eq!(
+        e.publish_group((), vec![()]).unwrap(),
+        p.members()[0].declaration.binding
+    );
+    assert!(
+        matches!(submit(&mut session,8,"odd 5").operations()[1].kind,Kind::Call(r) if r.binding==p.members()[1].declaration.binding)
+    );
+}
+
+#[test]
+fn self_recursion_keeps_captures_and_nested_destinations() {
+    let mut session = Session::default();
+    let prior = submit(&mut session, 1, "let seed = 41");
+    let text = "let rec sum n = if n < 0 then seed else if n == 0 then 0 else n + sum (n - 1)";
+    exact(&mut session, 2, text);
+    let p = submit(&mut session, 3, text);
+    assert_eq!(p.members().len(), 1);
+    assert_eq!(
+        p.dependencies()[0].binding,
+        prior.definition().unwrap().binding
+    );
+    assert!(!p.calls()[0].tail);
+    assert!(matches!(
+        p.operations()[p.calls()[0].operation].kind,
+        Kind::PeerCall { member: 0, .. }
+    ));
+    assert_eq!(p.operations()[5].kind, Kind::Jump(p.operations().len()));
+    assert_eq!(p.operations()[11].kind, Kind::Jump(p.operations().len()));
 }
 
 #[test]
