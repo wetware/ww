@@ -472,6 +472,7 @@ glia-production-package:
 		export WW_GLIA_DEV_HOST="$(abspath $(or $(CARGO_TARGET_DIR),target))/release/ww" WW_TEST_REQUIRE_KUBO=1; \
 		for name in \
 			glia_development::disposable_package \
+			glia_development::source_only_update \
 			glia_development::personal::installed_shell::interactive \
 			glia_development::personal::installed_shell::host_profile \
 			glia_cli::production_stock_package \

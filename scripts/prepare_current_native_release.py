@@ -279,7 +279,14 @@ def build(checkout, output, revision, component_revision, profile, run_id=None, 
     (output / "fhs").mkdir(mode=0o755)
     for name in sources:
         destination = output / name
-        destination.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        parent = destination.parent
+        missing = []
+        while not parent.exists():
+            missing.append(parent)
+            parent = parent.parent
+        for directory in reversed(missing):
+            directory.mkdir(mode=0o755)
+            directory.chmod(0o755)
         shutil.copyfile(checkout / "target" / name, destination)
         destination.chmod(0o644)
     builder = (f"local-native-diagnostic:{revision}:{TARGET}:{profile}" if local_diagnostic

@@ -23,9 +23,12 @@ and shell with `glia-fhs-tools` and stages the ordinary library sources.
 
 The `.glia` files are provisional library sources available before the final
 #1101 inventory lands. Mixed-case source paths remain ordinary FHS paths;
-path validation rejects case-insensitive collisions. Meter and probe outputs,
-including `target/glia/driver.wasm`, stay outside the package. The stock
-`boot/auth.wasm` is the ordinary owner policy.
+path validation rejects case-insensitive collisions. A Host binary whose path
+validator predates mixed-case support rejects this inventory, so use the
+matching Host/installer pair and supported fresh installation or installer
+bootstrap; do not mix older producers or validators with these generations.
+Meter and probe outputs, including `target/glia/driver.wasm`, stay outside the
+package. The stock `boot/auth.wasm` is the ordinary owner policy.
 
 The development harness builds a legacy package without Glia entries and a
 production package from the unmodified stock manifest, using one fresh
@@ -72,10 +75,11 @@ stock inventory but sign the existing opt-in source policy at
 package keeps the stock owner policy without that pin, so it supplies general
 owner Runtime and has no standard-library directory; the compiled artifact
 runs there without source modules. The target qualifies installation, upgrades,
-interrupted recovery, rollback, altered-file refusal, installed shell startup,
-compiled execution of imported provisional library modules, execution of the
-compiled artifact without source modules, and bounded missing-frontend and
-missing-source-grant denial. These pins and observations are disposable
+source-only updates with unchanged tool artifacts, interrupted recovery,
+rollback, altered-file refusal, installed shell startup, compiled execution of
+imported provisional library modules, execution of the compiled artifact
+without source modules, and bounded missing-frontend and missing-source-grant
+denial. These pins and observations are disposable
 development evidence. They do not publish, sign, activate a release or replace
 the private release integration profile.
 

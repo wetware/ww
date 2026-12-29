@@ -701,7 +701,8 @@ for path in [f["path"] for f in files]:
             sys.exit("Unsafe FHS path")
         folded[key] = (directory, False)
     key = path.lower()
-    if key in folded:
+    previous = folded.get(key)
+    if previous is not None and previous != (path, True):
         sys.exit("Unsafe FHS path")
     folded[key] = (path, True)
 

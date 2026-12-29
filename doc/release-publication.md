@@ -161,20 +161,28 @@ records producer inputs. Consumers use the authenticated descriptor.
 
 Require `boot/kernel.wasm` and `bin/status.wasm`. Sort by ASCII path and
 reject duplicates, file/directory conflicts and symlinks. Each component
-matches `[a-z0-9][a-z0-9_.-]*` and cannot end in a dot. Allow up to 60
-components below `fhs/`, 255 bytes including that prefix, 128 nonempty
-files, 256 MiB per file and 1 GiB total. Schema 2 requires the bundled
-`boot/auth.wasm` owner policy in the signed inventory; historical schema-1
-packaging remains supported for the baseline without a bundled policy. The R3
-release inventory also includes `bin/welcome.wasm`. See
+starts with an ASCII alphanumeric, continues with ASCII letters, digits, `_`,
+`.` or `-`, and cannot end in a dot. Preserve path case and reject paths whose
+ASCII case-folded files or directories collide or name one entry with
+inconsistent directory case. Allow up to 60 components below `fhs/`, 255 bytes
+including that prefix, 128 nonempty files, 256 MiB per file and 1 GiB total.
+Hosts from before mixed-case path support reject such an inventory; use a
+compatible Host/installer pair or supported fresh installation for mixed-case
+source delivery. Schema 2 requires the bundled `boot/auth.wasm` owner policy in
+the signed inventory; historical schema-1 packaging remains supported for the
+baseline without a bundled policy. The R3 release inventory also includes
+`bin/welcome.wasm` and the stock Glia tools and library sources. See
 [cutover](#fresh-install-cutover).
 
 `boot/discovery.wasm` is a production component. Component validation accepts
 it in schema-2 signed inventories, installation records it as a signed FHS
 file, and image upgrades can add or remove it. The stock `fhs-sources.json`
 includes it in sorted path order between `boot/auth.wasm` and
-`boot/kernel.wasm`; `std/discovery/fhs-sources.json` remains an equivalent
-operator-selected manifest staged through `make fhs-discovery`.
+`boot/kernel.wasm`, alongside the real Glia tools at `bin/glia/` built by
+`glia-fhs-tools` and ordinary library sources from `glia/stdlib/` staged at
+`lib/glia/stdlib/`. `std/discovery/fhs-sources.json` remains a reduced
+discovery-only operator manifest staged through `make fhs-discovery`; it does
+not select the stock Glia inventory.
 `scripts/producer_artifacts.py validate-fhs --sources` validates against the
 selected manifest. Historical schema-1 descriptors reject
 `fhs/boot/discovery.wasm`.

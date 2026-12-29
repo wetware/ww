@@ -168,6 +168,11 @@ class ProducerArtifacts(unittest.TestCase):
         self.assertEqual(entries['boot/discovery.wasm'], {
             'path': 'boot/discovery.wasm', 'build': 'discovery-cell',
             'source': 'std/discovery/bin/discovery.wasm'})
+        for path in ('bin/glia/assembler.wasm', 'bin/glia/driver.wasm',
+                     'bin/glia/frontend.wasm', 'bin/glia/shell.wasm',
+                     'lib/glia/stdlib/Base.glia', 'lib/glia/stdlib/Left.glia',
+                     'lib/glia/stdlib/Right.glia'):
+            self.assertIn(path, entries)
         root = self.root / 'ww-linux-x86_64'
         discovery = root / 'fhs/boot/discovery.wasm'
         discovery.write_bytes(b'discovery')

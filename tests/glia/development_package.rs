@@ -20,6 +20,7 @@ enum Image {
     Glia = 2,
     Personal = 3,
     Shell = 4,
+    Library = 5,
 }
 
 const POLICY: (&str, &str) = ("boot/auth.wasm", "target/owner-policy.wasm");
@@ -94,6 +95,18 @@ fn build(
         // source policy at boot/auth.wasm.
         files.retain(|entry| entry["path"].as_str() != Some(POLICY.0));
         files.push(json!({"path": SOURCE_POLICY.0, "source": SOURCE_POLICY.1}));
+        files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    } else if image == Image::Library {
+        // A source-only generation change keeps every tool artifact bytes-equal.
+        let library = output.join("library/Right.glia");
+        fs::create_dir_all(library.parent().unwrap())?;
+        fs::write(&library, "pub let step x = Base::add (Base::add x)\n")?;
+        let source = library.to_str().context("library source path")?;
+        for entry in files.iter_mut() {
+            if entry["path"] == "lib/glia/stdlib/Right.glia" {
+                entry["source"] = json!(source);
+            }
+        }
         files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
     }
     let sources = output.join("fhs-sources.json");
@@ -293,6 +306,7 @@ fn build_pair(
             Image::Glia => "glia",
             Image::Personal => "personal",
             Image::Shell => "shell",
+            Image::Library => "library",
         };
         build(
             &out.join(name),
@@ -441,5 +455,91 @@ async fn disposable_package() -> Result<()> {
     assert_eq!(fs::read(root.join("installed-release.json"))?, locator);
     println!("offline completion and rollback verified, native locator and identity preserved");
     println!("disposable packages: {}", output.keep().display());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "make glia-production-package builds the release Host and real Cells"]
+async fn source_only_update() -> Result<()> {
+    let host = std::env::var_os("WW_GLIA_DEV_HOST").context("run make glia-production-package")?;
+    let host = Path::new(&host);
+    let output = tempfile::Builder::new()
+        .prefix("source-update-")
+        .tempdir_in("target/glia")?;
+    let out = output.path().canonicalize()?;
+    let kubo = Kubo::start().expect("requires WW_TEST_REQUIRE_KUBO=1");
+    let (first, next, trust) = build_pair(&out, host, &kubo, Image::Glia, Image::Library)?;
+    for (path, _) in TOOLS {
+        let before = first
+            .descriptor
+            .deployment
+            .artifacts()
+            .find(|f| f.path.strip_prefix("fhs/") == Some(path))
+            .context("missing baseline tool")?;
+        let after = next
+            .descriptor
+            .deployment
+            .artifacts()
+            .find(|f| f.path.strip_prefix("fhs/") == Some(path))
+            .context("missing updated tool")?;
+        ensure!(before == after, "source-only update changed {path}");
+    }
+    let changed: Vec<_> = first
+        .descriptor
+        .deployment
+        .artifacts()
+        .filter(|artifact| !next.descriptor.deployment.files.contains(artifact))
+        .map(|artifact| artifact.path.strip_prefix("fhs/").unwrap())
+        .collect();
+    ensure!(
+        changed == ["lib/glia/stdlib/Right.glia"],
+        "unexpected source-only difference: {changed:?}"
+    );
+
+    let home = tempfile::tempdir()?;
+    let home = home.path().canonicalize()?;
+    fs::write(home.join("release-keys"), &trust)?;
+    first.command(&home, host, &kubo.url, &["install"]).await?;
+    first.installed(&home, host)?;
+    let root = home.join(".ww");
+    let binary = root.join("bin/ww");
+    let library = root.join("fhs/lib/glia/stdlib/Right.glia");
+    let original = fs::read(&library)?;
+    let tools: Vec<_> = TOOLS
+        .iter()
+        .map(|(path, _)| Ok((*path, fs::read(root.join("fhs").join(path))?)))
+        .collect::<Result<_>>()?;
+    let upgrade = next
+        .command(&home, &binary, &kubo.url, &["image", "upgrade"])
+        .await?;
+    ensure!(upgrade["release"] == next.root.to_string());
+    next.installed(&home, host)?;
+    ensure!(fs::read(&library)? != original);
+    for (path, bytes) in &tools {
+        ensure!(
+            fs::read(root.join("fhs").join(path))? == *bytes,
+            "source-only update changed {path}"
+        );
+    }
+
+    let offline = kubo.url.clone();
+    drop(kubo);
+    let journal = root.join("image-update.json");
+    let retained = root.join("image-update-retained.json");
+    fs::copy(&retained, &journal)?;
+    let digest = blake3::hash(&fs::read(&library)?).to_hex();
+    fs::remove_file(root.join(".fhs-recovery").join(digest.as_str()))?;
+    let rollback = next
+        .command(&home, &binary, &offline, &["image", "upgrade"])
+        .await?;
+    ensure!(
+        rollback["release"].is_null() && rollback["recovery"] == "restored previous FHS baseline"
+    );
+    first.installed(&home, host)?;
+    ensure!(fs::read(&library)? == original);
+    for (path, bytes) in &tools {
+        ensure!(fs::read(root.join("fhs").join(path))? == *bytes);
+    }
+    println!("source-only update preserved tools, rollback restored the previous library");
     Ok(())
 }
