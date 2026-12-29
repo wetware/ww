@@ -153,14 +153,9 @@ once to an immutable target before loading. Directory operands select immediate
 Kubo resolution when needed.
 
 `ww run` never falls back to legacy command authorization after denial or
-failure. The retired settings `WW_EXECUTOR_FD`, `WW_COMMAND_RECIPIENT`,
-`WW_COMMAND_IMAGE`, `WW_COMMAND_HOST` and `WW_COMMAND_IDENTITY`, together with
-`~/.ww/command-recipient`, `~/.ww/command-identity`, `~/.ww/command-host` and
-`~/.ww/welcome-grant.json`, are rejected with actionable diagnostics without
-deleting preserved private state. `ww boot` likewise rejects retired Host
-provisioning variables and legacy welcome grants. Existing installations that
-predate the bundled policy require an explicit policy migration; never copy a
-legacy welcome grant or promote its recipient.
+failure. Existing installations that predate the bundled policy require an
+explicit policy migration; never copy a legacy welcome grant or promote its
+recipient.
 
 **Select the executable.** A bare command name such as `welcome` searches the
 authenticated session's `commandPath` through `WW_PATH` as described above.
@@ -189,10 +184,9 @@ child `Membrane` as an explicit file.
 
 **Capability delegation.** Child Cells receive only explicit parent grants.
 Native capability delegation is independent of CLI admission and never uses
-environment descriptors or legacy command files. Retired `WW_EXECUTOR_FD` is
-rejected with a diagnostic instead of falling back to ordinary user authority.
-Application-specific authenticated vats may still delegate their own scoped
-capabilities explicitly.
+environment descriptors or legacy command files. Application-specific
+authenticated vats may still delegate their own scoped capabilities
+explicitly.
 
 **Terminal output.** When the CLI's stdout is a terminal, `ww run` sets
 `WW_STDOUT_TTY=1` for that Cell invocation. If the caller also sets a nonempty
@@ -212,7 +206,7 @@ disconnect. A missing grant, incompatible Host or failed RPC produces a native
 diagnostic on stderr.
 
 With Kubo and the pinned WASI toolchain installed, run
-`python3 tests/test_cli_run.py` to exercise packaged owner-policy commands, streams, lifecycle and obsolete-configuration rejection.
+`python3 tests/test_cli_run.py` to exercise packaged owner-policy commands, streams and lifecycle.
 
 ## ww boot
 
@@ -261,6 +255,23 @@ before mounting a policy. Stock PID0 shares the public `peerId` and keeps node
 signing private. An absent policy leaves the user Terminal disabled.
 A failed policy blocks startup or retires the running generation.
 
+Stock discovery is enabled by default when the effective FHS provides
+`/boot/discovery.wasm` and the Host supplies its discovery capabilities.
+`--discover <ADDR>` overrides `WW_DISCOVER`; the default endpoint is
+`228.8.8.8:8822`. An effective FHS that omits the component, discovery whiteout
+masking, or an explicit `--discover off` / `WW_DISCOVER=off` disables Host
+multicast and observer work and PID0 Cell launch. The effective endpoint is
+passed to the discovery Cell as `WW_DISCOVER`. Multicast traffic stays on the
+selected interface generation with outgoing UDP TTL 1; discovery-initiated
+connections use stock libp2p SmartDial with QUIC preference and native TCP
+fallback, and the OS selects the outbound unicast route. Advertisements
+disclose the stable Host PeerID and eligible listener transport suffixes, not
+application, tenant, account or grant data. The default endpoint uses a
+reserved RFC 5771 section 13 multicast address per Go Circuit precedent; TTL 1
+limits forwarding but does not prevent local conflicts. Choose a site-selected
+multicast endpoint to avoid local conflicts. See
+[discovery transport](discovery-transport.md).
+
 Targets must be absolute and canonical: no trailing slash, repeated slash, `.`,
 `..`, or control characters. Root mounts require directories. Files require an
 explicit target. Source paths reject symlink traversal. A colon separates the
@@ -281,6 +292,7 @@ See [local snapshots](local-snapshots.md) for exclusions, limits, and failure be
 | `--http-listen <ADDR>` | none | Enable WAGI HTTP server (e.g. `127.0.0.1:2080`) |
 | `--http-dial <GRANT>` | none | Grant outbound HTTP to a DNS name, IP address, CIDR, `*.example.com`, or `*`. Repeat for additional grants. Each grant accepts an optional port. |
 | `--with-http-admin <ADDR>` | `127.0.0.1:2026` | Local HTTP admin endpoint (`/healthz`, `/readyz`, `/version`, `/metrics`, `/host/id`, `/host/addrs`); set `off` to disable (case-insensitive). Also reads `WW_HTTP_ADMIN`. A non-loopback address exposes unauthenticated host diagnostics. |
+| `--discover <ADDR>` | `228.8.8.8:8822` | IPv4 multicast discovery endpoint, or `off` to disable stock discovery. Overrides `WW_DISCOVER`; an explicit value accepts only a multicast IP address and a nonzero port. Also reads `WW_DISCOVER` when the component is present. |
 | `--fhs-root <PATH>` | `~/.ww/fhs` | Installed root directory, captured once when selected. Requires an absolute path or `~/path`. Also reads `WW_FHS_ROOT`. |
 | `--root-cid <CID>` | none | Select a complete immutable UnixFS image. |
 | `--wasm-debug` | off | Enable WASM debug info for guest processes |
@@ -401,6 +413,7 @@ RPC listener and does not serve this path. Wetware does not fall back to Kubo's
 | `IPFS_API` | user | Default IPFS HTTP API endpoint |
 | `IPFS_ROUTING_API` | user | Kubo Gateway listener for HTTP Routing V1. Default: `http://localhost:8080`. |
 | `WW_HTTP_ADMIN` | user | Admin listener address, or `off` to disable it |
+| `WW_DISCOVER` | user | IPv4 multicast discovery endpoint, or `off` to disable stock discovery. `--discover` overrides this value. The effective endpoint is forwarded to the discovery Cell. |
 | `WW_COMPILE_WORKERS` | operator | Positive compiler worker count. Missing or invalid values use half the available CPUs, clamped to 1–4 workers. |
 | `WW_CWASM_DIR` | operator | Optional directory for Wasmtime's native compilation cache. Wasmtime owns artifact compatibility; an unavailable directory falls back to uncached compilation. |
 | `WW_CWASM_CACHE_MAX_BYTES` | operator | Wasmtime cache cleanup threshold in bytes (default: `335544320`). This is a soft limit, so leave filesystem headroom. |
@@ -631,6 +644,41 @@ pins in place so another owner can keep using them.
 Use the CID with an existing [Stem publisher](images.md#materialize-an-image-for-a-stem).
 The operator controls the separate pointer update and the lifetime of the Kubo
 pins. Static PID0 validation grants no release attestation.
+
+## ww image whiteout
+
+Author one Composer whiteout layer and retain it in Kubo.
+
+```text
+ww image whiteout [OPTIONS] PATH...
+```
+
+Each `PATH` is a guest path to remove, absolute and canonical, following the
+[Composer whiteout profile](composer-v1.md#opt-in-whiteout-profile). At most
+128 non-overlapping paths apply, and the descriptor block stays within 64 KiB.
+
+`--payload <CID>` attaches an optional UnixFS directory payload that Composer
+merges after the removals. The payload must already be present in the
+configured Kubo. `--ipfs-url` or `IPFS_API` selects the Kubo API, which
+defaults to `http://localhost:5001`.
+
+```sh
+whiteouts=$(ww image whiteout /boot/discovery.wasm)
+root=$(ww image materialize --root-cid "$base" "/ipfs/$whiteouts")
+```
+
+Stdout contains one descriptor CID on success. Invalid paths, excessive
+counts, an invalid payload CID, and a payload that is not a retrievable
+directory fail before the descriptor is stored, with no CID on stdout. An
+error after storage can leave the descriptor block or shared pins in Kubo;
+the command leaves shared pins in place so another owner can keep using them,
+and unpinned blocks remain subject to GC.
+
+Authoring validates path syntax and the payload CID format only. Composer
+validates the payload DAG fully at composition time. Use the CID as a
+whole-root overlay for `ww boot`, `ww image check`, or `ww image materialize`;
+never publish it as a Stem head. See
+[authoring a whiteout descriptor](images.md#author-a-whiteout-descriptor).
 
 ## ww push
 

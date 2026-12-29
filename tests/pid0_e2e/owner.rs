@@ -570,3 +570,197 @@ async fn rust_pid0_policy_absent_disables_terminal() -> Result<()> {
 async fn rust_pid0_policy_requires_bound_proof() -> Result<()> {
     boot_owner(Case::BoundProof).await
 }
+
+/// One isolated Host with the owner policy mounted at `/boot/auth.wasm` and,
+/// optionally, a whole-root whiteout overlay applied after every mount.
+struct PolicyHost {
+    home: tempfile::TempDir,
+    node: RunningNode,
+    listen: std::net::SocketAddr,
+    admin: std::net::SocketAddr,
+    owner: ed25519_dalek::SigningKey,
+    pin: PeerId,
+}
+
+impl PolicyHost {
+    fn address(&self) -> Multiaddr {
+        format!("/ip4/127.0.0.1/tcp/{}", self.listen.port())
+            .parse()
+            .expect("loopback listener address")
+    }
+
+    async fn finish(mut self) -> Result<()> {
+        self.node.close_stdin();
+        ensure!(
+            self.node.wait(EXIT_TIMEOUT).await.success(),
+            "{}",
+            self.node.logs()
+        );
+        Ok(())
+    }
+}
+
+async fn policy_host(
+    policy: &Path,
+    overlay: Option<String>,
+    kubo: std::net::SocketAddr,
+    client: &reqwest::Client,
+) -> Result<PolicyHost> {
+    let home = tempfile::tempdir()?;
+    let owner = ww::keys::generate()?;
+    ww::keys::save(&owner, &home.path().join(".ww/identity"))?;
+    let pin = ww::keys::to_libp2p(&owner)?.public().to_peer_id();
+    let admin = unused_addr().await;
+    let listen = unused_addr().await;
+    let mut options = NodeOptions::installed(Some(unused_addr().await));
+    options.insecure_ephemeral = false;
+    options.listen_addr = Some(listen);
+    options
+        .mounts
+        .push(format!("{}:/boot/auth.wasm", policy.display()));
+    if let Some(overlay) = overlay {
+        options.mounts.push(overlay);
+    }
+    let mut node = RunningNode::spawn(home.path(), admin, kubo, &options);
+    wait_for_ready(client, &format!("http://{admin}/readyz"), &mut node).await;
+    Ok(PolicyHost {
+        home,
+        node,
+        listen,
+        admin,
+        owner,
+        pin,
+    })
+}
+
+/// Owner admission through the user Terminal. The swarm probe needs a
+/// `LocalSet`; the CLI check runs the native client in its own process.
+async fn assert_admission_enabled(host: &PolicyHost) -> Result<()> {
+    check_cli(host.home.path(), host.listen.port(), host.pin).await?;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut presentations = 0;
+            ensure!(
+                probe(
+                    host.address(),
+                    host.pin,
+                    &host.owner,
+                    Probe::Current,
+                    &mut presentations
+                )
+                .await?
+                    == LoginStatus::Granted,
+                "owner admission must succeed"
+            );
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?;
+    Ok(())
+}
+
+/// Masked admission must not expose the user Terminal and must not present a
+/// credential. The swarm probe needs a `LocalSet`.
+async fn assert_admission_disabled(host: &PolicyHost) -> Result<()> {
+    cli(
+        host.home.path(),
+        host.listen.port(),
+        &["auth", "check"],
+        Some("user Terminal unavailable"),
+    )
+    .await?;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut presentations = 0;
+            let error = probe(
+                host.address(),
+                host.pin,
+                &host.owner,
+                Probe::Current,
+                &mut presentations,
+            )
+            .await
+            .unwrap_err();
+            ensure!(
+                matches!(
+                    error.downcast_ref::<OpenStreamError>(),
+                    Some(OpenStreamError::UnsupportedProtocol(_))
+                ),
+                "masked admission must not expose the Terminal: {error:#}"
+            );
+            ensure!(
+                presentations == 0,
+                "masked admission presented a credential"
+            );
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?;
+    Ok(())
+}
+
+/// A Composer whiteout that masks the bundled policy disables user admission
+/// for the composed effective root without consulting any lower layer, and
+/// withdrawing the overlay restores admission. The policy blocks stay
+/// retrievable by CID: masking removes the entry, not the content.
+#[tokio::test]
+#[ignore = "requires make std owner-policy and Kubo"]
+async fn rust_pid0_whiteout_masked_auth_disables_admission_and_withdrawal_restores_it() -> Result<()>
+{
+    let _guard = e2e_lock().await;
+    let (kubo, client) = require_kubo().await;
+    let policy = Path::new("target/owner-policy.wasm")
+        .canonicalize()
+        .context("run make owner-policy")?;
+
+    // Control: the mounted policy admits the owner through the user Terminal.
+    let host = policy_host(&policy, None, kubo, &client).await?;
+    assert_admission_enabled(&host).await?;
+    let control_root = activated_root(&client, host.admin, 0).await;
+    let auth_cid = immutable_path_cid(&client, kubo, &control_root, "boot/auth.wasm").await;
+    host.finish().await?;
+
+    // Masked: the same baseline and policy overlay remain mounted; a later
+    // whole-root whiteout removes the composed /boot/auth.wasm entry.
+    let (descriptor, bytes) = cell::image::encode_whiteout_layer(None, &["/boot/auth.wasm"])?;
+    store_descriptor_block(&client, kubo, &descriptor, &bytes).await;
+    let host = policy_host(&policy, Some(format!("/ipfs/{descriptor}")), kubo, &client).await?;
+    assert_admission_disabled(&host).await?;
+    let masked_root = activated_root(&client, host.admin, 0).await;
+    ensure!(
+        masked_root != control_root,
+        "masking left the effective root unchanged"
+    );
+    ensure!(
+        resolve_path_option(&client, kubo, &masked_root, "boot/kernel.wasm")
+            .await
+            .is_some(),
+        "masking the policy removed the kernel"
+    );
+    ensure!(
+        resolve_path_option(&client, kubo, &masked_root, "boot/auth.wasm")
+            .await
+            .is_none(),
+        "the policy entry survived masking"
+    );
+    // Masking does not delete blocks or revoke access by CID.
+    kubo_call(
+        &client,
+        kubo,
+        "block/get",
+        &[("arg", &auth_cid.to_string())],
+    )
+    .await;
+    host.finish().await?;
+
+    // Withdrawn: the identical control configuration restores admission.
+    let host = policy_host(&policy, None, kubo, &client).await?;
+    assert_admission_enabled(&host).await?;
+    let restored_root = activated_root(&client, host.admin, 0).await;
+    ensure!(
+        resolve_path_option(&client, kubo, &restored_root, "boot/auth.wasm")
+            .await
+            .is_some(),
+        "withdrawal did not restore the policy entry"
+    );
+    host.finish().await?;
+    Ok(())
+}

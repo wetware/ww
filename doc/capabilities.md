@@ -144,32 +144,40 @@ The limits cover application queues and registrations. A dequeued
 publication belongs to the Host. RPC, allocator and Wasm memory are
 outside these limits.
 
-A separate `CandidateSink` grant accepts a binary PeerID and proposed TCP
-or QUIC v1 destination without requiring a previous datagram. `Transport`
-defines `tcp @0` and `quicV1 @1`. `submit` carries `transport :Transport`
-after `peerId` and `destination`. An omitted transport field reads as
-`tcp`. Unknown transport ordinals fail with `Failed` and never select
-`tcp`. `CandidateSink` uses the fresh interface ID
-`0xb95ccb7e0f6ca6f5`; the pre-transport interface ID
-`0x903644046d2ae01c` is retired. The sink fixes the interface generation.
+A separate `CandidateSink` grant accepts a binary PeerID and a bounded
+nonempty list of proposed TCP or QUIC v1 destinations without requiring a
+previous datagram. `Transport` defines `tcp @0` and `quicV1 @1`;
+`Candidate` carries `transport :Transport` and `destination :SocketAddress`;
+`submit` carries `peerId :Data, candidates :List(Candidate)` with at most
+eight entries. An unset transport enum field reads as `tcp`; unknown
+transport ordinals fail with `Failed` and never select `tcp`.
+`CandidateSink` uses the fresh interface ID
+`0xfefa1b3e2056ea3b` and `Candidate` type ID `0xf1a4f4ed2b45afb4`; the
+pre-transport ID `0x903644046d2ae01c` and single-transport ID
+`0xb95ccb7e0f6ca6f5` are retired. The sink fixes the interface generation.
 Acknowledgement means local admission only. A nomination establishes no
 authenticated identity, membership or execution authority. The
-[fixture](../tests/fixtures/topic/datagram.md) supplies a recording sink;
-production transport dialing belongs to the interface-scoped QUIC
-integration.
+[fixture](../tests/fixtures/topic/datagram.md) supplies a recording sink.
+The production Host `DiscoverySink` validates every candidate and passes the
+deduplicated address list to one stock libp2p SmartDial dial; SmartDial ranks
+QUIC first with native staggered TCP fallback. Both discovery and ordinary
+dials use OS routing and do not pin the outbound interface; that ordinary
+routing behavior is accepted for R3, and strict outbound interface
+confinement is withdrawn as an R3 requirement (see
+[discovery transport](discovery-transport.md)). The custom scoped TCP
+transport has been removed.
 
-Alpha has no deployed `CandidateSink` consumers. Reusing the
-pre-transport interface ID would have shared one dispatch method between
-both layouts. A pre-transport sink has no transport field and ignores the
-added data word, so it would read a QUIC v1 candidate as TCP without an
-error. The interface ID changed instead of adding compatibility methods,
-legacy adapters, version negotiation or V2 naming. Calls using the retired
-ID fail at dispatch with `Unimplemented`, or with `PermissionDenied` when
-a current method-profile membrane permits only the new method key. Calls
-using the current ID fail the same way against a pre-transport sink.
-Neither direction reaches candidate admission or reinterprets transport.
-The authority tests pin both RPC dispatch rejections and retain the old
-reader layout as explanatory evidence.
+Alpha has no deployed `CandidateSink` consumers. The list contract is not
+wire-compatible with either earlier layout: a pre-transport sink has no
+transport field, and a single-transport sink expects `destination` where the
+candidate list pointer appears. Fresh interface and type IDs keep
+cross-version calls from reaching admission or reinterpreting fields; no
+compatibility methods, legacy adapters, version negotiation or V2 naming are
+provided. Calls using a retired ID fail at dispatch with `Unimplemented`, or
+with `PermissionDenied` when a current method-profile membrane permits only
+the new method key. Calls using the current ID fail the same way against
+either earlier sink. The authority tests pin both client-call and
+server-side rejections and the Candidate/CandidateSink IDs.
 
 On Linux and macOS, the Host can explicitly open a
 [`MulticastTopic`](../src/host/multicast.rs) for one IPv4 interface generation.
@@ -184,7 +192,9 @@ Stock PID0 does not open a membership.
 
 [`InterfaceManager`](../src/host/interfaces.rs) accepts injected observations
 on one executor `LocalSet`. The [platform observer](interface-observation.md)
-can drive it explicitly. Stock discovery remains inactive.
+can drive it explicitly. When stock discovery is enabled and the effective
+component is present without opt-out, the production Host drives this manager
+for each kernel generation.
 Run one manager at a time per epoch. Keep the `Observer` handle for the lifetime of
 the subscription. Subscribe before starting a scan. Drain pending changes
 before submitting a complete snapshot. A concurrent change, a newer scan
@@ -203,9 +213,11 @@ The platform observer must distinguish a request to rescan from actual loss.
 
 Each owner future must check liveness before exposing resources, respond to
 cancellation and join its work before returning. Use a generation child
-token for a pending [scoped TCP attempt](scoped-tcp.md). Cancellation never
-targets admitted connections. Poll `next_exit` alongside observations and
-rescan after a worker exits. The manager charges starting and retiring
+token for a pending discovery attempt and check liveness before admission.
+Cancellation blocks new and stale discovery submissions and denies a late
+authenticated result, but stock Swarm cannot abort an already-dispatched
+handshake. Cancellation never targets admitted connections. Poll `next_exit`
+alongside observations and rescan after a worker exits. The manager charges starting and retiring
 workers against the same limit until joined. Dropping the manager requests
 cancellation. Await `shutdown` for deterministic cleanup.
 
@@ -213,11 +225,17 @@ cancellation. Await `shutdown` for deterministic cleanup.
 
 The Host owns an [`InterfaceView`](../crates/rpc/src/topic/datagram/view.rs)
 on the same LocalSet as its Datagram owners. Its `Interfaces` capability
-authorizes access to current and future grants. The intended path passes
-the capability through PID0's root `Membrane` extras. PID0 delegates it to
-one supervised discovery Cell through the child's bootstrap extras.
-The [P3 fixture](../tests/fixtures/topic/interfaces.md) exercises this path.
-Stock PID0 does not launch discovery.
+authorizes access to current and future grants. The Host supplies the
+capability through PID0's root `Membrane` extras. When `/boot/discovery.wasm`
+exists under `WW_ROOT` and discovery is not opted out, stock PID0 launches one
+supervised discovery Cell and forwards the root `discovery.interfaces` and
+`discovery.connectivity` extras directly through the child's bootstrap extras.
+Absence of the component or explicit opt-out disables launch. The
+[P3 fixture](../tests/fixtures/topic/interfaces.md) exercises direct and
+filtered delegation through PID0. The compiled production Cell has no Host
+routing, network, runtime, identity, stat or authority fields. The stock FHS
+includes `/boot/discovery.wasm`; effective composition honors replacement and
+whiteout removal.
 
 Publish a ready Datagram owner with a native `CandidateSink` server scoped
 to the same generation. The view checks the Datagram epoch channel and
@@ -254,8 +272,17 @@ the snapshot revision and preserves the generation key, both grant
 clients and established subscriptions. Invalid metadata fails with
 `Failed`; capacity exhaustion fails with `Overloaded`; a withdrawn or
 stale generation fails with `TargetRevoked` or `StaleEpoch`.
-`InterfaceGrants::update_listeners` refreshes one live interface by index
-and prunes retired generations before reporting revocation.
+`InterfaceGrants::update_listeners` requires the live generation and
+refuses an older generation at a reused interface index.
+
+`InterfaceGrants::serve_host` derives the initial suffix list from
+`NetworkState`, which records the Host's actual bound listen addresses.
+Only exact IPv4 `/tcp/<port>` and `/udp/<port>/quic-v1` listeners bound to
+the interface-local address or unspecified IPv4 are eligible. The Host
+sorts, deduplicates and bounds the projected suffixes to eight entries.
+Listener add/remove revisions refresh metadata through
+`update_listeners`; they never replace a healthy generation or its
+grants. An empty list stays request-only.
 
 The view retains only the current inventory up to a configurable limit
 and one pending call across aliases. The fixture uses two entries.
@@ -278,10 +305,107 @@ closes the view without reusing a revision.
 changes. Repeating the current value is a no-op and does not wake a
 pending watch. The Boolean is true while the Host has at least one
 authenticated, protocol-compatible Wetware connection. A nomination or
-pending dial does not qualify. Stock discovery does not yet provide the
-Host event producer or PID0 activation. The
+pending dial does not qualify.
+
+`Net::run` records `ConnectionEstablished`, `Identify::Received` and
+`ConnectionClosed` in a bounded tracker keyed by active connection ID.
+Only Identify `protocol_version` equal to `wetware/0.1.0` marks an active
+connection compatible; a connection is authenticated at establishment
+but does not qualify until compatible Identify arrives. Closing a
+compatible connection recomputes the Boolean across remaining
+connections. `NetworkState` publishes the Boolean through a watch channel
+and `ConnectivityView::drive` attaches one epoch-scoped view to it,
+exiting on epoch retirement, owner release or a closed source. Stock PID0
+forwards `discovery.connectivity` when it launches the discovery Cell from
+`/boot/discovery.wasm`; the stock FHS includes that component and explicit
+opt-out or an effective whiteout omits launch. The
 [fixture](../tests/fixtures/topic/interfaces.md) exercises transitions
 and watch cancellation through PID0.
+
+### Production Host delivery
+
+[`HostDiscovery`](../src/host/discovery/runtime.rs) is the production Host
+owner for one kernel generation. When the Host `Bootstrap` carries the `Net`
+discovery dialer and the effective kernel root contains
+`/boot/discovery.wasm`, `Generation::run` resolves the shared
+`DiscoveryEndpoint` rule and starts one runtime on the executor LocalSet with
+the generation's exact epoch channel and `NetworkState`. It merges two clients
+into the root `Membrane` extras as `discovery.interfaces` and
+`discovery.connectivity`. Only PID0 receives these root extras. Stock PID0
+forwards them directly to the narrow discovery Cell grant; `PolicyGrant`
+continues to withhold root extras from the policy Cell and custom kernels
+cannot acquire discovery authority from PID0.
+
+Absence of `/boot/discovery.wasm` keeps stock discovery inactive: the Host
+starts no observer, joins no multicast group, exports no discovery extras and
+does not parse or inject `WW_DISCOVER`. When the component exists, an explicit
+`--discover` selection supplied through `Bootstrap` overrides `WW_DISCOVER`;
+otherwise the Host reads `WW_DISCOVER` and falls back to the ratified
+`228.8.8.8:8822` default. Both the Host and PID0 use the same shared
+`DiscoveryEndpoint` parser: overrides are canonicalized, `off` disables Host
+multicast/observation and forwards `off` so PID0 disables launch before
+requiring root extras, and invalid endpoints fail the generation closed. The
+Host uses the resolved multicast endpoint for its Topic and passes the
+canonical effective value to PID0 as `WW_DISCOVER`.
+
+The runtime creates an `InterfaceView` and `ConnectivityView`, drives
+connectivity from `NetworkState`, and runs
+`InterfaceManager::watch_multicast` with a generation-scoped `DiscoverySink`.
+Each eligible interface generation owns one multicast `DatagramTopic`;
+`InterfaceGrants::serve_host` supplies listener-derived suffixes and refreshes
+metadata without replacing the generation. The provisional production bounds
+are 64 assignments, 8 owners, 8 published interfaces, 512-byte datagrams, 32
+ingress queued messages and 16 egress queued messages. Normal shutdown cancels
+the observer and connectivity drivers, joins local tasks and releases both
+views, revoking grants and closing retained clients. Abrupt drop cancels the
+drivers, clears published entries synchronously and lets tracked task cleanup
+finish on the LocalSet. Epoch retirement invalidates the capability clients
+before cleanup.
+
+The stock `fhs-sources.json` includes `/boot/discovery.wasm`;
+`std/discovery/fhs-sources.json` and `make fhs-discovery` remain an equivalent
+operator-selected staging alias. Signed schema-2 packages and image upgrades
+include or update the component, and an effective root can replace it or mask
+it with a whiteout. Stock PID0 launches the discovery Cell by default; absence,
+effective whiteout masking or explicit opt-out disables it without fallback.
+Custom-kernel composition beyond filtering and physical LAN acceptance remain
+separate. The
+[production delivery test](../tests/discovery_delivery.rs) starts the
+production `HostDiscovery` runtime with a deterministic interface-driver seam
+that replaces the OS observer and multicast socket/Topic driver, feeds its
+named extras into compiled production PID0 and the production Survey Cell in a
+disposable in-memory image, and exercises actual `NetworkState`
+listener/connectivity events, `InterfaceManager` generations, a per-interface
+`DatagramTopic`, production `DiscoverySink` wiring through `serve_host`,
+listener updates, passive/active transitions, generation replacement, shutdown
+and epoch retirement. Native `CandidateSink` admission and stock SmartDial discovery dialing
+are covered separately by the Host discovery tests.
+
+### Production discovery Cell
+
+The shared schema also carries the ratified packed Survey v1 `Packet` and
+`Advertisement` wire structs. The [production Cell](../std/discovery/)
+promotes the qualified fixture behavior, uses the shared bounded listen
+suffix validation and production discovery capabilities, and sources origin
+randomness and monotonic timing from WASI at runtime. Native library tests
+pin the published wire vectors and deterministic state transitions. The
+[controlled P3 tests](../tests/fixtures/topic/host/datagram/tests/discovery_cell.rs)
+run the compiled component with production `InterfaceView`,
+`ConnectivityView`, `DatagramTopic` and native `CandidateSink` servers,
+including broad-membrane and missing-extra confinement rejections, and
+[`discovery_delivery.rs`](../tests/discovery_delivery.rs) qualifies production
+root extras through compiled PID0 to this Cell in a disposable environment.
+Stock activation resolves explicit `--discover` before `WW_DISCOVER` then the
+default, includes the component in the stock FHS, and disables Host and PID0
+work on opt-out or effective absence; physical LAN qualification remains
+separate. Native `CandidateSink` admission and stock SmartDial discovery dialing
+(QUIC preference with native TCP fallback) are implemented by the Host
+(`DiscoverySink`); ordinary OS routing is accepted for R3 and strict
+outbound interface confinement is withdrawn as an R3 requirement. Discovery grants and nominations confer no
+identity, membership or execution authority; the production Cell receives
+only peer metadata and the two discovery extras. PID0 resolves an absent
+`WW_DISCOVER` to `228.8.8.8:8822` and treats `off` as explicit opt-out before
+requesting root discovery extras.
 
 ### Publication
 
@@ -668,7 +792,7 @@ Existing installations require explicit migration. Before activating this
 policy, review any selected `/boot/auth.wasm` for how it handles execution
 offers. Preserve operator policies and existing keys. Legacy command grants
 and obsolete command-specific settings were retired; they do not enroll users
-or authorize migration and are rejected with actionable diagnostics.
+or authorize migration.
 
 #### Stock delegation
 

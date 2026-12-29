@@ -88,6 +88,33 @@ fn definition(platform: Platform, home: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn daemon_discovery_preserves_absence_first_raw_values() {
+    use std::ffi::OsStr;
+    assert_eq!(frozen_discovery(None, None), "228.8.8.8:8822");
+    assert_eq!(frozen_discovery(None, Some(OsStr::new("off"))), "off");
+    assert_eq!(
+        frozen_discovery(None, Some(OsStr::new("239.1.2.3:1234"))),
+        "239.1.2.3:1234"
+    );
+    assert_eq!(
+        frozen_discovery(Some("off"), Some(OsStr::new("239.1.2.3:1234"))),
+        "off"
+    );
+    assert_eq!(
+        frozen_discovery(None, Some(OsStr::new("invalid"))),
+        "invalid"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(
+            frozen_discovery(None, Some(OsStr::from_bytes(b"invalid\xff"))),
+            "invalid\u{FFFD}"
+        );
+    }
+}
+
+#[test]
 fn fresh_registration_is_disabled_before_plist_publication() {
     let home = tempfile::tempdir().unwrap();
     let lock = MutationLock::acquire(home.path()).unwrap();
@@ -567,6 +594,7 @@ fn service_argv_preserves_custom_boot_options_and_absolute_sources() {
         ["--http-dial", "[fd00::/64]:443"],
         ["--http-dial", "*.example.com:443"],
         ["--with-http-admin", "127.0.0.1:2040"],
+        ["--discover", "228.8.8.8:8822"],
         ["--ipfs-url", "http://127.0.0.1:5009"],
         ["--stem", "0x0000000000000000000000000000000000000001"],
         ["--chain-id", "31337"],

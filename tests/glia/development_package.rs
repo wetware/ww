@@ -183,10 +183,11 @@ fn measure(stock: &Descriptor, dev: &Descriptor) -> Result<()> {
             "fhs/bin/status.wasm",
             "fhs/bin/welcome.wasm",
             "fhs/boot/auth.wasm",
+            "fhs/boot/discovery.wasm",
             "fhs/boot/kernel.wasm"
         ]
     );
-    assert_eq!(dev.deployment.files.len(), 4 + TOOLS.len());
+    assert_eq!(dev.deployment.files.len(), 5 + TOOLS.len());
     for file in stock.deployment.artifacts() {
         assert!(dev.deployment.files.contains(file));
     }

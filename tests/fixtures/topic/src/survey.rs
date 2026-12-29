@@ -277,7 +277,10 @@ async fn execute(
                 {
                     let mut request = call.get();
                     request.set_peer_id(&peer_id);
-                    let mut address = request.init_destination();
+                    let mut candidates = request.init_candidates(1);
+                    let mut candidate = candidates.reborrow().get(0);
+                    candidate.set_transport(system::discovery_capnp::Transport::Tcp);
+                    let mut address = candidate.init_destination();
                     match destination.ip() {
                         IpAddr::V4(ip) => address.set_ipv4(ip.into()),
                         IpAddr::V6(ip) => address.set_ipv6(&ip.octets()),

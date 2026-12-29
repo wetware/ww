@@ -61,6 +61,39 @@ pub(super) async fn launch(
     spawn_cell(executor, role, graft).await
 }
 
+// Multi-Host test helpers need the real Host PeerID in the discovery Cell's
+// bootstrap metadata instead of the fixed fixture peer.
+struct PeerExtras {
+    peer_id: Vec<u8>,
+    caps: NamedCapabilities,
+}
+
+impl GraftBuilder for PeerExtras {
+    fn build(
+        &self,
+        _: &EpochGuard,
+        mut builder: membrane::graft_results::Builder<'_>,
+    ) -> capnp::Result<()> {
+        builder.set_peer_id(&self.peer_id);
+        encode_exports(&self.caps, builder.init_extras(self.caps.len() as u32))
+    }
+}
+
+pub(super) async fn launch_with_peer(
+    executor: &executor::Client,
+    epoch: &EpochGuard,
+    role: &str,
+    peer_id: &[u8],
+    pairs: impl IntoIterator<Item = (&'static str, Client)>,
+) -> capnp::Result<process::Client> {
+    let extras = PeerExtras {
+        peer_id: peer_id.to_vec(),
+        caps: NamedCapabilities::try_from_pairs(pairs)?,
+    };
+    let graft = capnp_rpc::new_client(MembraneServer::new(epoch.receiver.clone(), extras));
+    spawn_cell(executor, role, graft).await
+}
+
 pub(super) struct Probe {
     pub(super) process: process::Client,
     pub(super) control: Rc<Control>,

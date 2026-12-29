@@ -22,17 +22,51 @@ enum Transport {
   quicV1 @1;
 }
 
-# CandidateSink uses a fresh interface ID after adding Transport. Reusing the
-# pre-transport ID would let an older sink ignore the added field and reinterpret
-# QUIC v1 as TCP. Alpha has no deployed consumers, so both directions reject at
-# dispatch without compatibility methods, negotiation or legacy adapters.
-interface CandidateSink @0xb95ccb7e0f6ca6f5 {
-  submit @0 (peerId :Data, destination :SocketAddress, transport :Transport) -> ();
-  # Propose a binary libp2p PeerID and a TCP or QUIC v1 destination. The sink
-  # fixes the interface generation. No prior datagram is required. Success
-  # acknowledges local admission only. A hint confers no identity, membership
-  # or execution rights. An omitted transport field reads as tcp. Unknown
-  # transport values are rejected and never select tcp.
+# Packed Cap'n Proto Survey v1 datagram. The multicast group and port select
+# the namespace; no namespace field is carried on the wire. The standard
+# decoder limits traversal to 128 words and nesting to 4, rejects frames over
+# 512 bytes, truncation and trailing data. Request, distance and origin share
+# the root's first data word; the optional advertisement is behind a separate
+# pointer.
+struct Advertisement @0xa4d55c87d7f3b921 {
+  peerId @0 :Data;
+  # Stable binary libp2p PeerID, 2..=64 bytes.
+  transports @1 :List(Data);
+  # Nonempty bounded list (at most 8, each at most 16 bytes) of binary
+  # multiaddr transport suffixes. Each entry is exactly /tcp/<nonzero port> or
+  # /udp/<nonzero port>/quic-v1. A suffix cannot carry a host, zone or /p2p
+  # identity. The receiver combines the observed UDP source IP with each port.
+}
+
+struct Packet @0x9e6f2d65d2b4471c {
+  request @0 :Bool;
+  distance @1 :UInt8 = 32;
+  origin @2 :UInt32;
+  advertisement @3 :Advertisement;
+  # Request-only has no advertisement. Advertisement-only and combined carry
+  # one. distance 32 is full coverage; responders accept 0..=32 and compare
+  # ((local_origin XOR requester_origin) >> distance) == 0. Origins are
+  # independent random 32-bit values, stable throughout a sweep.
+}
+
+struct Candidate @0xf1a4f4ed2b45afb4 {
+  transport @0 :Transport;
+  destination @1 :SocketAddress;
+}
+
+# CandidateSink uses a fresh interface ID after changing submit from one
+# transport candidate to a bounded single-peer candidate list. Alpha has no
+# deployed consumers, so cross-version dispatch is rejected without
+# compatibility methods, negotiation or legacy adapters.
+interface CandidateSink @0xfefa1b3e2056ea3b {
+  submit @0 (peerId :Data, candidates :List(Candidate)) -> ();
+  # Propose one binary libp2p PeerID and a bounded nonempty list of eligible
+  # TCP or QUIC v1 destinations for that peer. The sink fixes the interface
+  # generation. The Host may pass the whole list to one libp2p dial so stock
+  # transport selection/fallback applies. No prior datagram is required.
+  # Success acknowledges local admission only. A hint confers no identity,
+  # membership or execution rights. An omitted Candidate.transport reads as
+  # tcp; unknown transport values are rejected.
 }
 
 using Topic = import "topic.capnp".Topic;

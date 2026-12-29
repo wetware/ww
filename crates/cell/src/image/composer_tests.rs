@@ -1742,10 +1742,14 @@ async fn whiteout_noops_and_unlink_preserve_directory_metadata_and_symlink_bound
         base.cid
     );
     let only_deletion = compose_whiteout_layers(&memory, &[absent]).await.unwrap();
-    assert!(memory
-        .result_dir(&only_deletion, only_deletion.root)
-        .entries
-        .is_empty());
+    let canonical_empty = memory.result_dir(&only_deletion, only_deletion.root);
+    assert!(canonical_empty.entries.is_empty());
+    assert_eq!(canonical_empty.data.as_ref(), &[8, 1]);
+    assert_eq!(
+        only_deletion.root.to_string(),
+        "bafybeiczsscdsbs7ffqz55asqdf3smv6klcw3gofszvwlyarci47bgf354",
+        "deletion-only sequence must produce the canonical empty directory"
+    );
     let removed = compose_whiteout_layers(&memory, &[base.cid, remove])
         .await
         .unwrap();
@@ -1824,6 +1828,36 @@ async fn whiteout_path_limit_is_inclusive_across_layers() {
         error.downcast_ref::<CompositionError>(),
         Some(&CompositionError::ResourceLimit(
             "composition exceeds 128 whiteout paths"
+        ))
+    );
+}
+
+#[tokio::test]
+async fn whiteout_layers_count_toward_the_source_operation_limit() {
+    let mut memory = Memory::default();
+    let paths: Vec<String> = (0..129).map(|index| format!("/absent-{index}")).collect();
+    let descriptors: Vec<Cid> = paths
+        .iter()
+        .map(|path| memory.whiteout(None, &[path.as_str()]))
+        .collect();
+    // 128 no-op descriptors exhaust the inclusive operation and path limits
+    // exactly and compose to the canonical empty directory.
+    let composed = compose_whiteout_layers(&memory, &descriptors[..128])
+        .await
+        .unwrap();
+    assert_eq!(
+        composed.root.to_string(),
+        "bafybeiczsscdsbs7ffqz55asqdf3smv6klcw3gofszvwlyarci47bgf354"
+    );
+    // The 129th descriptor exceeds the source-operation allowance; the layer
+    // limit is checked before any descriptor application.
+    let error = compose_whiteout_layers(&memory, &descriptors)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<CompositionError>(),
+        Some(&CompositionError::ResourceLimit(
+            "Composer v1 layer limit exceeded"
         ))
     );
 }

@@ -3,20 +3,21 @@
 Checkpoint 1 implements the selected full-coverage Survey exchange in one
 ordinary Rust P3 Cell. It compares two wire encodings, exercises deterministic
 timing and bounded state, and runs the same compiled component on controlled
-and loopback multicast Topics. Stock discovery remains inactive. The
+and loopback multicast Topics. Stock discovery activation is qualified through
+Host/PID0 tests; this fixture isolates the Survey protocol. The
 [production Interfaces schema](../../../capnp/discovery.capnp) and
 [production Topic schema](../../../capnp/topic.capnp) are unchanged.
 
 ## Authority boundary
 
-The operator-selected discovery Cell interprets datagrams and nominates
+The discovery Cell interprets datagrams and nominates
 candidates. The Host retains sockets, interface generations, candidate
 admission, dialing, authentication, compatibility and PeerStore ownership.
 
 | Fixture reference | Cell use | Host responsibility |
 | --- | --- | --- |
 | `Topic(Datagram)` | Subscribe and publish bytes | Interface generation, multicast group, source metadata and queue limits |
-| `CandidateSink` | Submit a PeerID and proposed TCP destination | Interface scope, address eligibility, budgets and later dialing |
+| `CandidateSink` | This checkpoint's fixture-local sink submits a PeerID and proposed TCP destination; current production `CandidateSink` takes a bounded TCP/QUIC candidate list | Interface scope, address eligibility, budgets and later dialing |
 | `Config` | Read the fixture identity, codec and timing | Supplies stable PeerID, advertised TCP port, origin and seed |
 | `Control` | Receive virtual time, contact and exit commands; report progress | Fixture driver only |
 

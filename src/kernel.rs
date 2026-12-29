@@ -211,6 +211,8 @@ pub struct Bootstrap {
     stream_control: libp2p_stream::Control,
     route_registry: Option<crate::dispatcher::server::RouteRegistry>,
     http_dial: rpc::http_client::HttpDialGrants,
+    discovery_dialer: Option<crate::host::discovery::DiscoveryDialer>,
+    discovery: Option<String>,
 }
 
 impl Bootstrap {
@@ -228,7 +230,29 @@ impl Bootstrap {
             stream_control,
             route_registry: None,
             http_dial: http_dial.into(),
+            discovery_dialer: None,
+            discovery: None,
         }
+    }
+
+    /// Supply the Host admission handle used by production discovery.
+    pub fn with_discovery_dialer(
+        mut self,
+        dialer: crate::host::discovery::DiscoveryDialer,
+    ) -> Self {
+        self.discovery_dialer = Some(dialer);
+        self
+    }
+
+    /// Supply the explicit CLI discovery selection, which overrides
+    /// `WW_DISCOVER` only when an effective discovery component exists.
+    pub fn with_discovery(mut self, discovery: impl Into<String>) -> Self {
+        self.discovery = Some(discovery.into());
+        self
+    }
+
+    pub fn discovery(&self) -> Option<&str> {
+        self.discovery.as_deref()
     }
 
     pub fn with_route_registry(
@@ -546,6 +570,15 @@ impl Generation {
         // The Host retains its guard across generations. A standalone Kernel
         // invocation retains the first-initialization guard until this run ends.
         let _telemetry_guard = crate::config::init_tracing();
+        let discovery_activation = if bootstrap.discovery_dialer.is_some() {
+            crate::host::discovery::HostDiscoveryActivation::resolve(
+                &root.tree,
+                bootstrap.discovery(),
+            )
+            .await?
+        } else {
+            crate::host::discovery::HostDiscoveryActivation::Absent
+        };
 
         anyhow::ensure!(
             prepared.effective_root() == root.cid,
@@ -559,7 +592,10 @@ impl Generation {
             bytes = identity.size,
             "Loaded selected kernel artifact"
         );
-        let guest_env = prepare_guest_env(&root.path, &prepared.runtime_cid())?;
+        let mut guest_env = prepare_guest_env(&root.path, &prepared.runtime_cid())?;
+        if let Some(value) = discovery_activation.discovery_env() {
+            guest_env.push(format!("WW_DISCOVER={value}"));
+        }
         let readiness_gate =
             Arc::new(readiness_gate.for_generation(guard.issued_seq, prepared.auth_required()));
         let stdin = kernel_stdin(stdio);
@@ -646,27 +682,65 @@ impl Generation {
         };
 
         let registration_scope = RegistrationScope::new();
-        // Reserve the Host protocol before PID0 can initialize. The listener
-        // admits no streams until the same generation commits readiness.
-        let (extras, user_terminal) = if prepared.auth_required() {
-            let policy = std::rc::Rc::new(std::cell::OnceCell::new());
-            let extras = registration::root_export(
+        let policy = prepared
+            .auth_required()
+            .then(|| std::rc::Rc::new(std::cell::OnceCell::new()));
+        let mut extras = if let Some(policy) = &policy {
+            registration::root_export(
                 readiness_gate.clone(),
                 policy.clone(),
                 effects.origin(),
                 guard.clone(),
                 runtime_inputs.clone(),
                 outbound_registry.clone(),
+            )?
+        } else {
+            rpc::NamedCapabilities::default()
+        };
+        let mut discovery = None;
+        if let Some(config) = discovery_activation.config() {
+            let dialer = bootstrap
+                .discovery_dialer
+                .clone()
+                .expect("discovery config requires a Host dialer");
+            let runtime = crate::host::discovery::HostDiscovery::start(
+                guard.clone(),
+                bootstrap.network_state.clone(),
+                dialer,
+                config,
             )?;
-            let listener = bootstrap.network_state.bind_user_terminal(
+            let previous = extras;
+            let combined = runtime
+                .named_capabilities()
+                .and_then(|caps| merge_named_capabilities(previous, caps));
+            extras = match combined {
+                Ok(combined) => combined,
+                Err(error) => {
+                    runtime.shutdown().await;
+                    return Err(error.into());
+                }
+            };
+            discovery = Some(runtime);
+        }
+        // Reserve the Host protocol before PID0 can initialize. The listener
+        // admits no streams until the same generation commits readiness.
+        let user_terminal = if let Some(policy) = policy {
+            match bootstrap.network_state.bind_user_terminal(
                 bootstrap.stream_control.clone(),
                 guard.clone(),
                 readiness_gate.clone(),
                 policy,
-            )?;
-            (extras, Some(listener))
+            ) {
+                Ok(listener) => Some(listener),
+                Err(error) => {
+                    if let Some(discovery) = discovery.take() {
+                        discovery.shutdown().await;
+                    }
+                    return Err(error.into());
+                }
+            }
         } else {
-            (rpc::NamedCapabilities::default(), None)
+            None
         };
         let runtime_client = crate::launcher::create_runtime_client_with_outbound_registry(
             runtime_inputs.wasm_debug,
@@ -727,6 +801,9 @@ impl Generation {
         readiness_gate.clear();
         drop(registration_scope);
         cleanup.rpc.shutdown();
+        if let Some(discovery) = discovery.take() {
+            discovery.shutdown().await;
+        }
         let (filesystem_result, rpc_result, effects_result) = tokio::join!(
             filesystem_completion.wait(),
             rpc_completion.wait(),
@@ -748,6 +825,18 @@ impl Generation {
         tracing::debug!(?outcome, "Kernel generation exited");
         Ok(outcome)
     }
+}
+
+fn merge_named_capabilities(
+    first: rpc::NamedCapabilities,
+    second: rpc::NamedCapabilities,
+) -> capnp::Result<rpc::NamedCapabilities> {
+    let entries = first
+        .iter()
+        .chain(second.iter())
+        .map(|entry| (entry.name().to_owned(), entry.capability().clone()))
+        .collect::<Vec<_>>();
+    rpc::NamedCapabilities::try_from_pairs(entries)
 }
 
 fn generation_is_current(
@@ -822,13 +911,6 @@ fn kernel_stdin(policy: Stdio) -> Box<dyn tokio::io::AsyncRead + Send + Sync + U
 }
 
 fn prepare_guest_env(root: &str, artifact_cid: &Cid) -> Result<Vec<String>> {
-    for name in ["WW_COMMAND_RECIPIENT", "WW_COMMAND_IMAGE"] {
-        if std::env::var_os(name).is_some() {
-            anyhow::bail!(
-                "{name} is obsolete and was removed; unset it. Host command admission uses /boot/auth.wasm and the authenticated user Terminal."
-            );
-        }
-    }
     let mut env = vec!["PATH=/bin".to_string(), format!("WW_ROOT={root}")];
     if is_interactive() {
         env.push("WW_TTY=1".to_string());
@@ -873,6 +955,32 @@ mod tests {
         _dropped: tokio::sync::oneshot::Sender<()>,
     }
     impl authority::system_capnp::membrane::Server for KernelBootstrap {}
+
+    #[test]
+    fn discovery_extras_merge_with_auth_and_reject_duplicates() {
+        struct ExtraStub;
+        impl authority::system_capnp::stat::Server for ExtraStub {}
+        let client: authority::system_capnp::stat::Client = capnp_rpc::new_client(ExtraStub);
+        let auth =
+            rpc::NamedCapabilities::try_from_pairs([("auth.register", client.client.clone())])
+                .unwrap();
+        let discovery = rpc::NamedCapabilities::try_from_pairs([
+            ("discovery.interfaces", client.client.clone()),
+            ("discovery.connectivity", client.client.clone()),
+        ])
+        .unwrap();
+        let merged = merge_named_capabilities(auth.clone(), discovery).unwrap();
+        let names: Vec<_> = merged.iter().map(|entry| entry.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "auth.register",
+                "discovery.interfaces",
+                "discovery.connectivity"
+            ]
+        );
+        assert!(merge_named_capabilities(auth.clone(), auth).is_err());
+    }
 
     #[test]
     fn root_rpc_completion_distinguishes_unstarted_from_lost_worker() {

@@ -2,6 +2,7 @@
 """The public producer emits data receipts, never an assembled release."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -56,9 +57,11 @@ class WorkflowPackaging(unittest.TestCase):
         root = Path(temporary.name)
         sources = {'boot/kernel.wasm': 'std/kernel/bin/main.wasm',
                    'boot/auth.wasm': 'target/owner-policy.wasm',
+                   'boot/discovery.wasm': 'std/discovery/bin/discovery.wasm',
                    'bin/status.wasm': 'std/status/bin/status.wasm',
                    'bin/welcome.wasm': 'examples/welcome/bin/welcome.wasm', 'etc/config': 'config'}
         payloads = {'boot/kernel.wasm': b'kernel', 'boot/auth.wasm': b'auth',
+                    'boot/discovery.wasm': b'discovery',
                     'bin/status.wasm': b'status',
                     'bin/welcome.wasm': b'welcome', 'etc/config': b'preserve the complete FHS'}
 
@@ -112,6 +115,7 @@ class WorkflowPackaging(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 for name, data in {'ww': b'fixture host', 'fhs/boot/kernel.wasm': b'kernel',
                                    'fhs/boot/auth.wasm': b'auth',
+                                   'fhs/boot/discovery.wasm': b'discovery',
                                    'fhs/bin/status.wasm': b'status',
                                    'fhs/bin/welcome.wasm': b'welcome',
                                    'fhs/etc/config': b'preserve the complete FHS'}.items():
@@ -122,7 +126,8 @@ class WorkflowPackaging(unittest.TestCase):
                     'builder': 'github-actions:123:2:x86_64-unknown-linux-musl'})
 
     def test_invalid_wasm_refuses_packaging(self):
-        for name in ('boot/kernel.wasm', 'boot/auth.wasm', 'bin/status.wasm', 'bin/welcome.wasm'):
+        for name in ('boot/kernel.wasm', 'boot/auth.wasm', 'boot/discovery.wasm',
+                     'bin/status.wasm', 'bin/welcome.wasm'):
             for damage in ('missing', 'empty', 'mismatch'):
                 with self.subTest(name=name, damage=damage):
                     result, package = self.package('partial', (name, damage))
@@ -154,6 +159,43 @@ class ProducerArtifacts(unittest.TestCase):
 
     def test_complete_current_producer_set(self):
         self.validate()
+
+    def test_stock_source_manifest_selects_discovery(self):
+        repository = Path(__file__).resolve().parents[1]
+        manifest = json.loads((repository / 'fhs-sources.json').read_text())
+        entries = {entry['path']: entry for entry in manifest['files']}
+        self.assertIn('boot/discovery.wasm', entries)
+        self.assertEqual(entries['boot/discovery.wasm'], {
+            'path': 'boot/discovery.wasm', 'build': 'discovery-cell',
+            'source': 'std/discovery/bin/discovery.wasm'})
+        root = self.root / 'ww-linux-x86_64'
+        discovery = root / 'fhs/boot/discovery.wasm'
+        discovery.write_bytes(b'discovery')
+        write_inventory(root)
+        producer.checksums(root)
+        sources = {
+            'bin/status.wasm': 'std/status/bin/status.wasm',
+            'bin/welcome.wasm': 'examples/welcome/bin/welcome.wasm',
+            'boot/auth.wasm': 'target/owner-policy.wasm',
+            'boot/discovery.wasm': 'std/discovery/bin/discovery.wasm',
+            'boot/kernel.wasm': 'std/kernel/bin/main.wasm',
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            for destination, source in sources.items():
+                path = work / source
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes((root / 'fhs' / destination).read_bytes())
+            manifest = {'version': 1, 'files': [
+                {'path': path, 'source': source} for path, source in sorted(sources.items())
+            ]}
+            (work / 'fhs-sources.json').write_text(json.dumps(manifest))
+            previous = Path.cwd()
+            os.chdir(work)
+            try:
+                producer.validate_fhs(root, Path('fhs-sources.json'))
+            finally:
+                os.chdir(previous)
 
     def test_all_targets_must_include_welcome_even_with_matching_receipts(self):
         for name in producer.TARGETS:

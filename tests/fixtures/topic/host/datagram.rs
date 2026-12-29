@@ -250,33 +250,44 @@ impl candidate_sink::Server for Sink {
         // checking the generation, charging the budget and recording a hint.
         recorder.charge()?;
         let proposal = params.get()?;
-        let transport = proposal.require_transport()?;
-        let destination = proposal.get_destination()?;
-        let ip = destination.require_ipv4()?;
-        let port = destination.get_port();
         let peer = proposal.get_peer_id()?;
-        let loopback = scope.interface.local.is_loopback() && ip == scope.interface.local;
-        if !(scope.interface.eligible(ip) || loopback)
-            || !matches!(port, 43144 | 43145)
-            || peer.len() > 64
-        {
+        if peer.len() > 64 {
             return Err(invalid());
         }
         let peer = PeerId::from_bytes(peer).map_err(|_| invalid())?;
         if peer == recorder.local_peer {
             return Err(invalid());
         }
+        let candidates = proposal.get_candidates()?;
+        let count = candidates.len() as usize;
+        if count == 0 || count > authority::discovery_types::MAX_CANDIDATES {
+            return Err(invalid());
+        }
+        let mut parsed = Vec::with_capacity(count);
+        for candidate in candidates.iter() {
+            let transport = candidate.require_transport()?;
+            let destination = candidate.get_destination()?;
+            let ip = destination.require_ipv4()?;
+            let port = destination.get_port();
+            let loopback = scope.interface.local.is_loopback() && ip == scope.interface.local;
+            if !(scope.interface.eligible(ip) || loopback) || !matches!(port, 43144 | 43145) {
+                return Err(invalid());
+            }
+            parsed.push((transport, ip, port));
+        }
         {
             let mut records = recorder.records.borrow_mut();
-            if records.len() >= recorder.record_limit {
+            if records.len() + parsed.len() > recorder.record_limit {
                 return Err(Error::overloaded("recording capacity".into()));
             }
-            records.push(Candidate {
-                interface: scope.interface.clone(),
-                transport,
-                address: SocketAddrV4::new(ip, port),
-                peer,
-            });
+            for (transport, ip, port) in parsed {
+                records.push(Candidate {
+                    interface: scope.interface.clone(),
+                    transport,
+                    address: SocketAddrV4::new(ip, port),
+                    peer,
+                });
+            }
         }
         recorder.accepted_times.borrow_mut().push(Instant::now());
         recorder.notify.notify_one();

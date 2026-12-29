@@ -265,7 +265,7 @@ async fn missing_address_and_withdrawn_hop_support_are_ineligible() {
     assert!(relays.ready().is_none());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failed_relay_dial_closes_the_pending_listener() {
     use futures::StreamExt;
 
@@ -274,9 +274,11 @@ async fn failed_relay_dial_closes_the_pending_listener() {
     let peer = PeerId::random();
     // The real relay transport accepts the request, but the Host has no
     // memory transport for the underlying dial. No sockets are involved.
+    // SmartDial staggers non-IP ("other") candidates by 100ms (futures-timer),
+    // so observe this in real time rather than paused tokio time.
     relays.discover(peer, &info(vec![Protocol::Memory(1).into()]));
     let id = relays.request(&mut net, peer);
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         while relays.peers[0].state == State::Pending(id) {
             let event = net.swarm.select_next_some().await;
             relays.on_event(&event);

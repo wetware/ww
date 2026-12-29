@@ -555,9 +555,12 @@ exit 0
         extra = self.release / 'fhs/share/example.txt'
         extra.parent.mkdir()
         extra.write_bytes(b'additional signed payload')
+        discovery = self.release / 'fhs/boot/discovery.wasm'
+        discovery.write_bytes(b'discovery signed payload')
         installer = self.automatic_fixture(inventory=[
             'fhs/bin/status.wasm', 'fhs/boot/auth.wasm',
-            'fhs/boot/kernel.wasm', 'fhs/share/example.txt'])
+            'fhs/boot/discovery.wasm', 'fhs/boot/kernel.wasm',
+            'fhs/share/example.txt'])
         # A missing pin must never select the legacy verifier.
         installer.write_text(re.sub(r'^INVENTORY_VERIFIER_CID=.*$', 'INVENTORY_VERIFIER_CID=',
                                     installer.read_text(), flags=re.MULTILINE))
@@ -579,6 +582,7 @@ exit 0
                 self.auto_install(installer, success=True)
                 self.assertIn(f'cat /ipfs/{root}/bin/ww/{path}/ww ', self.transport.read_text())
                 self.assertIn(f'cat /ipfs/{self.release_cid}/fhs/share/example.txt ', self.transport.read_text())
+                self.assertIn(f'cat /ipfs/{self.release_cid}/fhs/boot/discovery.wasm ', self.transport.read_text())
 
     def test_inventory_rejects_duplicate_missing_and_unlisted_files(self):
         files = ['fhs/bin/status.wasm', 'fhs/boot/auth.wasm',

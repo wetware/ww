@@ -835,7 +835,7 @@ fn worker_loop(
 // SwarmService
 // ---------------------------------------------------------------------------
 
-use crate::host::{KuboBootstrapInfo, SwarmCommand};
+use crate::host::{discovery::DiscoveryDialer, KuboBootstrapInfo, SwarmCommand};
 use rpc::NetworkState;
 
 // Re-export WagiService so cli/main.rs can use `ww::services::WagiService`.
@@ -871,6 +871,7 @@ pub struct SwarmService {
 pub struct SwarmReady {
     pub stream_control: libp2p_stream::Control,
     pub network_state: NetworkState,
+    pub discovery_dialer: DiscoveryDialer,
 }
 
 impl Service for SwarmService {
@@ -905,11 +906,13 @@ impl Service for SwarmService {
                 };
             let network_state = self.network_state;
             let stream_control = host.stream_control();
+            let discovery_dialer = host.discovery_dialer();
 
             // Send construction results back to the main thread.
             let _ = self.ready_tx.send(Ok(SwarmReady {
                 stream_control,
                 network_state: network_state.clone(),
+                discovery_dialer,
             }));
 
             tokio::select! {

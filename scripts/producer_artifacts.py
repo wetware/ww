@@ -129,9 +129,11 @@ def main():
             command.add_argument('--attempt', required=True)
         if operation == 'record':
             command.add_argument('--target', choices=(*TARGETS.values(), 'release-source'), required=True)
+        if operation == 'validate-fhs':
+            command.add_argument('--sources', type=Path, default=Path('fhs-sources.json'))
     args = parser.parse_args()
     if args.operation == 'validate-fhs':
-        validate_fhs(args.root, Path('fhs-sources.json'))
+        validate_fhs(args.root, args.sources)
     elif args.operation == 'record':
         record(args.root, args.revision, args.run, args.attempt, args.target)
     else:

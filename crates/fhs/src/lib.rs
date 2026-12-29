@@ -5,6 +5,7 @@ use anyhow::{ensure, Result};
 
 pub const KERNEL_PATH: &str = "boot/kernel.wasm";
 pub const AUTH_PATH: &str = "boot/auth.wasm";
+pub const DISCOVERY_PATH: &str = "boot/discovery.wasm";
 pub const STATUS_PATH: &str = "bin/status.wasm";
 pub const MAX_FILES: usize = 128;
 pub const MAX_FILE_SIZE: u64 = 256 << 20;
@@ -52,7 +53,13 @@ mod tests {
 
     #[test]
     fn canonical_paths_are_portable_and_disjoint() {
-        let valid = [STATUS_PATH, KERNEL_PATH, "etc/nested/config-1.txt"];
+        let valid = [
+            STATUS_PATH,
+            AUTH_PATH,
+            DISCOVERY_PATH,
+            KERNEL_PATH,
+            "etc/nested/config-1.txt",
+        ];
         validate_paths(&valid).unwrap();
         assert!(validate_paths(&[STATUS_PATH]).is_err());
         assert!(validate_paths(&[KERNEL_PATH]).is_err());

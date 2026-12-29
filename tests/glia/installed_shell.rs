@@ -875,8 +875,8 @@ async fn interactive() -> Result<()> {
     let eight = &shell.descriptor;
     ensure!(
         six.hosts == eight.hosts
-            && six.deployment.files.len() == 7
-            && eight.deployment.files.len() == 8
+            && six.deployment.files.len() == 8
+            && eight.deployment.files.len() == 9
     );
     for file in six.deployment.artifacts() {
         // The shell image pins the source policy at boot/auth.wasm; the
