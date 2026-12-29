@@ -11,7 +11,7 @@ pub mod diagnostic;
 mod faults;
 pub mod lookup;
 pub mod source;
-pub use ir::command;
+pub use ir::{command, specialize::phrase};
 #[cfg_attr(not(test), allow(dead_code))]
 mod ir;
 use glia_lex as lexer;
