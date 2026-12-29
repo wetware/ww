@@ -181,7 +181,8 @@ pub(super) fn instrument(text: &str, events: &[Event]) -> String {
                     j += 1;
                     break;
                 }
-                out.push_str(lines[j]);
+                // Retain the caller in the trace copy for its return probe.
+                out.push_str(&lines[j].replace("return_call ", "call "));
                 out.push('\n');
                 j += 1;
             }

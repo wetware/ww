@@ -337,3 +337,113 @@ fn repeated_calls_preserve_distinct_evidence_when_their_rows_are_equal() {
         }
     }
 }
+
+#[test]
+fn recursion_is_monomorphic_until_the_whole_group_is_checked() {
+    for planning in [Planning::Full, Planning::Guarded] {
+        let src = "let rec keep x n = if n == 0 then x else next x (n - 1)
+                   and next y n = keep y n
+                   let main () = if next true 1 then let _ = keep 7 2 + 1 in () else ()";
+        let a = run(src, planning).unwrap();
+        let ids: Vec<_> = a.definitions().map(|(_, b)| b.id).collect();
+        assert_eq!(
+            a.recursive_group(ids[1]).unwrap().collect::<Vec<_>>(),
+            ids[..2]
+        );
+        assert!(a.recursive_group(ids[2]).is_none());
+        for (src, kind) in [
+            ("let f n = f n", "unresolved"),
+            ("let rec f = 1", "value"),
+            ("let rec f n = n and f x = x", "duplicate"),
+            ("let rec f n = f (n, n)", "infinite"),
+            ("let rec f n = if n == 0 then 1 else f true", "mismatch"),
+            (
+                "let rec f x = g x and g x = if f true then f 1 else false",
+                "mismatch",
+            ),
+            ("let f x = x and g x = x", "parse"),
+        ] {
+            let input = format!("{src} let main () = ()");
+            let err = run(&input, planning).err().unwrap();
+            assert!(
+                matches!(
+                    (kind, &err),
+                    ("unresolved", Failure::Unresolved(_))
+                        | ("value", Failure::Unsupported(_))
+                        | ("duplicate", Failure::DuplicateBinder(_))
+                        | ("infinite", Failure::InfiniteType(_))
+                        | ("mismatch", Failure::Mismatch { .. })
+                        | ("parse", Failure::Parse { .. })
+                ),
+                "{src}: {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn recursive_rows_preserve_stage_and_callback_effects() {
+    for planning in [Planning::Full, Planning::Guarded] {
+        let visit = "let rec visit f n = if n == 0 then f n else step f (n - 1)
+                     and step f n = visit f n
+                     let emit n = perform Test::write n";
+        for main in [
+            "let main () !pure = let _ = visit emit in ()",
+            "let main () !pure = let _ = step (func n -> n) 5 in ()",
+            "let main () = let _ = visit emit 2 in ()",
+        ] {
+            run(&format!("{visit} {main}"), planning).unwrap();
+        }
+        let bad = format!("{visit} let main () !pure = let _ = step emit 1 in ()");
+        assert!(matches!(run(&bad, planning), Err(Failure::Conflict(_))));
+        let separate =
+            "let rec spin n !pure = spin n and write n = perform Test::write n let main () = ()";
+        run(separate, planning).unwrap();
+        let linked = "let rec f n !pure = g n and g n = if n == 0 then perform Test::write n else f (n - 1) let main () = ()";
+        assert!(matches!(run(linked, planning), Err(Failure::Conflict(_))));
+    }
+}
+
+#[test]
+fn recursive_rows_cannot_gain_labels_from_a_later_arrow_equality() {
+    // E = E alone could satisfy the branch equality by inventing output.
+    for body in ["spin x", "apply spin x", "apply (func y -> spin y) x"] {
+        let src = format!(
+            "let apply f x = f x
+               let rec spin x = {body}
+               let emit n = perform Test::write n
+               let choose flag = if flag then spin else emit
+               let main () = ()"
+        );
+        for planning in [Planning::Full, Planning::Guarded] {
+            assert!(
+                matches!(run(&src, planning), Err(Failure::Conflict(_))),
+                "{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn monomorphic_edges_do_not_replay_the_enclosing_scheme() {
+    let source = "let rec f n = if n == 0 then n else f (n - 1) let main () = let _ = f 1 in ()";
+    let analysis = run(source, Planning::Guarded).unwrap();
+    let (definition, binding) = analysis.definitions().next().unwrap();
+    let Expression::If(_, _, call) = definition.body.kind() else {
+        panic!()
+    };
+    let Expression::Apply(name, _) = call.kind() else {
+        panic!()
+    };
+    let usage = analysis.fact(name).unwrap().reference.unwrap();
+    let mut work = 4096;
+    let mut view = analysis.graph().correspondence(usage, &mut work).unwrap();
+    assert_eq!(view.declaration(), binding.id);
+    assert_eq!(view.root(), None);
+    view.visit(|_| panic!("fresh mapping inside group"))
+        .unwrap();
+    view.nested(|_, _| panic!("self-referential replay"))
+        .unwrap();
+    view.joins(|_, _, _| panic!("unreplayed join")).unwrap();
+    assert!(!view.trace(0, |_| panic!("unreplayed equality")).unwrap());
+}

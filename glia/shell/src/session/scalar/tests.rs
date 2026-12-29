@@ -31,6 +31,7 @@ fn bind(editor: &mut Session, state: &mut Scalars<Token>, text: &str) -> Handle 
         .unwrap();
     editor.finish(input, Outcome::Consumed).unwrap();
     Handle {
+        member: 0,
         index: state.store.revisions.len() - 1,
         id,
     }
@@ -141,6 +142,7 @@ fn owns_original_formal_body_and_both_call_joins_across_rejection() {
             latent,
             evaluated,
             invoked,
+            ..
         } = &call.op
         else {
             panic!()
@@ -159,7 +161,7 @@ fn owns_original_formal_body_and_both_call_joins_across_rejection() {
         );
         assert_eq!(call.judgment, running.body.judgment);
         assert_eq!(call.effect, running.body.effect);
-        assert_eq!(running.store().lookup(x).unwrap().1, &Token(1));
+        assert_eq!(running.store().lookup(x).unwrap().1, Some(&Token(1)));
         assert_eq!(running.publish(&e, Token(999)), Err(Token(999)));
         e.finish(input, Outcome::Consumed).unwrap();
     }
@@ -210,7 +212,7 @@ fn aliases_and_captures_keep_original_slots_after_shadow_and_history_eviction() 
         Initializer::Alias(id) if id == f.id)
     );
     assert_eq!(s.source(1), Some("let x = 21"));
-    assert_eq!(s.store.lookup(x).unwrap().1, &Token(1));
+    assert_eq!(s.store.lookup(x).unwrap().1, Some(&Token(1)));
 }
 
 #[test]
@@ -241,6 +243,7 @@ fn cancellation_before_start_and_abandonment_after_start_release_source() {
     assert!(s
         .store
         .lookup(Handle {
+            member: 0,
             index: 1,
             id: abandoned
         })
@@ -472,7 +475,7 @@ fn allocation_and_work_cutoffs_do_not_publish_or_damage_earlier_handles() {
             }
         );
         assert_eq!(s.store.revisions.len(), 2);
-        assert_eq!(s.store.lookup(x).unwrap().1, &Token(1));
+        assert_eq!(s.store.lookup(x).unwrap().1, Some(&Token(1)));
         e.finish(input, Outcome::Rejected).unwrap();
         let retry = e.submit().unwrap().unwrap();
         assert_eq!(retry.ticket().revision(), 4);

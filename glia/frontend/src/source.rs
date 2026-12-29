@@ -812,6 +812,10 @@ fn collect_expr(expr: crate::Expr<'_>, names: &mut BTreeSet<String>) {
                 stack.push(left);
                 stack.push(right);
             }
+            crate::Expression::LetGroup(group, tail) => {
+                stack.extend(group.definitions().map(|def| def.body));
+                stack.push(tail);
+            }
             crate::Expression::Let(binding, tail) => {
                 stack.push(binding.body);
                 stack.push(tail);

@@ -44,6 +44,7 @@ struct Entry {
 pub(super) struct History<'a> {
     entries: &'a [Entry],
     slots: &'a [u32],
+    planned: &'a [Pending],
 }
 
 impl History<'_> {
@@ -232,15 +233,19 @@ pub struct Checked<'a, V> {
     pub graph: &'a Graph,
     pub judgment: Judgment,
     pub effect: JoinOperand,
-    /// Only a named top-level definition can publish a value.
+    /// First named top-level target. See `target_at` for additional members.
     pub target: Option<BindingId>,
     tables: &'a Tables,
     directory: &'a Directory<V>,
+    pending: &'a [Pending],
 }
 
 impl Tables {
     fn definition(&self) -> Option<&Binding> {
-        self.bindings.last().filter(|b| b.top_level)
+        self.bindings
+            .first()
+            .filter(|b| b.recursive && b.top_level)
+            .or_else(|| self.bindings.last().filter(|b| b.top_level))
     }
 }
 
@@ -256,9 +261,21 @@ impl<V> Checked<'_, V> {
         self.tables.pattern(&self.parsed.arena, pattern)
     }
 
-    /// Includes a discarded top-level definition even when target is absent.
+    /// The first definition, including a discard when the target is absent.
     pub fn definition(&self) -> Option<&Binding> {
         self.tables.definition()
+    }
+
+    /// Named publication targets, in source order. The first is also `target`.
+    pub fn target_at(&self, ordinal: usize) -> Option<BindingId> {
+        self.pending.get(ordinal).map(|p| p.entry.id)
+    }
+
+    /// Recursive members have consecutive graph slots reserved before any
+    /// formals. Validate the complete identity before returning a position.
+    pub fn target_position(&self, id: BindingId) -> Option<usize> {
+        let ordinal = id.index.checked_sub(self.target?.index)? as usize;
+        (self.target_at(ordinal)? == id).then_some(ordinal)
     }
 
     pub fn effect(&self, expr: Expr<'_>) -> Option<JoinOperand> {
@@ -370,28 +387,30 @@ impl<V> Directory<V> {
     fn history(&self) -> History<'_> {
         History {
             entries: &self.entries,
+            planned: &[],
             slots: self.current.as_ref().map_or(&[], names::Index::slots),
         }
     }
+}
 
+impl Pending {
     fn reserve(
-        &mut self,
         work: &mut u32,
         name: &str,
         binding: &Binding,
         tables: &Tables,
+        history: &History<'_>,
+        available: usize,
     ) -> Result<Pending, Error> {
         let parameters = match binding.kind {
             BindingKind::Function { parameters } => Some(&tables.parameters[parameters.range()]),
             _ => None,
         };
         types::charge(work, 1 + name.len() + parameters.map_or(0, <[_]>::len))?;
-        if name.len() > MAX_NAME_BYTES - self.bytes {
+        if name.len() > available {
             return Err(Error::SchemeLimit);
         }
-        let position = self.history().plan(name, work)?;
-        self.entries.try_reserve(1).map_err(|_| Error::Allocation)?;
-        self.values.try_reserve(1).map_err(|_| Error::Allocation)?;
+        let position = history.plan(name, work)?;
         let mut owned = String::new();
         owned
             .try_reserve_exact(name.len())
@@ -443,30 +462,46 @@ impl<'a, V, A> Prepared<'a, V, A> {
 /// Already committed refinements remain in the graph.
 pub struct Evaluation<'a, V> {
     directory: &'a mut Directory<V>,
-    pending: Option<Pending>,
+    pending: Vec<Pending>,
     _active: Active<'a>,
 }
 
 impl<V> Evaluation<'_, V> {
     pub fn target(&self) -> Option<BindingId> {
-        self.pending.as_ref().map(|b| b.entry.id)
+        self.pending.first().map(|b| b.entry.id)
     }
 
     /// Publish once after successful evaluation. Return the value unchanged
-    /// for an expression or discard. No allocation or user callback intervenes.
+    /// for an expression, discard or multi-member group. No allocation or
+    /// user callback intervenes. Use `publish_group` for multiple members.
     pub fn publish(self, value: V) -> Result<BindingId, V> {
-        let Some(Pending { entry, position }) = self.pending else {
-            return Err(value);
+        self.publish_group(value, Vec::new())
+            .map_err(|(value, _)| value)
+    }
+
+    /// Publish all targets in source order under the same exclusive guard.
+    /// A count mismatch returns every value without modifying the directory.
+    pub fn publish_group(self, first: V, rest: Vec<V>) -> Result<BindingId, (V, Vec<V>)> {
+        let Some(id) = self.target() else {
+            return Err((first, rest));
         };
-        let id = entry.id;
-        names::Index::publish(
-            &mut self.directory.current,
-            position,
-            self.directory.entries.len(),
-        );
-        self.directory.bytes += entry.name.len();
-        self.directory.entries.push(entry);
-        self.directory.values.push(value);
+        if rest.len() != self.pending.len() - 1 {
+            return Err((first, rest));
+        }
+        for (Pending { entry, position }, value) in self
+            .pending
+            .into_iter()
+            .zip(std::iter::once(first).chain(rest))
+        {
+            names::Index::publish(
+                &mut self.directory.current,
+                position,
+                self.directory.entries.len(),
+            );
+            self.directory.bytes += entry.name.len();
+            self.directory.entries.push(entry);
+            self.directory.values.push(value);
+        }
         Ok(id)
     }
 }
@@ -505,7 +540,7 @@ impl<V> Session<V> {
                 span,
             }))
         })?;
-        let mut pending = None;
+        let mut pending = Vec::new();
         let tx = tx.prepare(|graph, work| {
             let (judgment, effect) = match parsed.root() {
                 Phrase::Expression(expr) => {
@@ -515,7 +550,17 @@ impl<V> Session<V> {
                 Phrase::Definition(def) => {
                     let binding = tables.definition().ok_or(Error::InvalidHandle)?;
                     if let Some(name) = &def.binder.value {
-                        pending = Some(self.directory.reserve(work, name, binding, &tables)?);
+                        pending
+                            .try_reserve_exact(1)
+                            .map_err(|_| Error::Allocation)?;
+                        pending.push(Pending::reserve(
+                            work,
+                            name,
+                            binding,
+                            &tables,
+                            &self.directory.history(),
+                            MAX_NAME_BYTES - self.directory.bytes,
+                        )?);
                     }
                     let judgment = graph.initializer(binding.id)?.0;
                     let effect = match binding.kind {
@@ -528,14 +573,64 @@ impl<V> Session<V> {
                     };
                     (judgment, effect)
                 }
+                Phrase::Group(group) => {
+                    let mut index = self
+                        .directory
+                        .current
+                        .as_ref()
+                        .map(|i| i.snapshot(work))
+                        .transpose()?;
+                    let mut available = MAX_NAME_BYTES - self.directory.bytes;
+                    types::charge(work, group.len())?;
+                    pending
+                        .try_reserve_exact(group.len())
+                        .map_err(|_| Error::Allocation)?;
+                    // Plan against a private index so later names see earlier
+                    // insertions and shadows. Dropping preparation discards all.
+                    for (n, def) in group.definitions().enumerate() {
+                        let name = def.binder.value.as_deref().ok_or(Error::InvalidHandle)?;
+                        let binding = tables
+                            .bindings
+                            .get(n)
+                            .filter(|b| b.top_level && b.recursive)
+                            .ok_or(Error::InvalidHandle)?;
+                        let history = History {
+                            entries: &self.directory.entries,
+                            slots: index.as_ref().map_or(&[], names::Index::slots),
+                            planned: &pending,
+                        };
+                        let item =
+                            Pending::reserve(work, name, binding, &tables, &history, available)?;
+                        // Charge both the staged write and the eventual publication.
+                        history.charge_write(item.position, work)?;
+                        names::Index::publish(
+                            &mut index,
+                            item.position,
+                            self.directory.entries.len() + n,
+                        );
+                        available -= name.len();
+                        pending.push(item);
+                    }
+                    let judgment = graph.initializer(pending[0].entry.id)?.0;
+                    (judgment, judgment.evaluation.into())
+                }
             };
+            self.directory
+                .entries
+                .try_reserve(pending.len())
+                .map_err(|_| Error::Allocation)?;
+            self.directory
+                .values
+                .try_reserve(pending.len())
+                .map_err(|_| Error::Allocation)?;
             let view = Checked {
                 parsed,
                 revision,
                 graph,
                 judgment,
                 effect,
-                target: pending.as_ref().map(|b| b.entry.id),
+                target: pending.first().map(|b| b.entry.id),
+                pending: &pending,
                 tables: &tables,
                 directory: &self.directory,
             };

@@ -621,7 +621,12 @@ impl<'p, 'w> Emitter<'p, 'w> {
         Ok(())
     }
 
-    fn invoke_target(&mut self, ctx: &mut FunctionCtx, target: usize) -> EmitResult<ValueKind> {
+    fn invoke_target(
+        &mut self,
+        ctx: &mut FunctionCtx,
+        target: usize,
+        tail: bool,
+    ) -> EmitResult<ValueKind> {
         let body = self
             .plan
             .bodies
@@ -631,6 +636,15 @@ impl<'p, 'w> Emitter<'p, 'w> {
         let fallible = body.fallible;
         self.load_target_captures(ctx, target)?;
         let index = target + self.function_offset();
+        if tail {
+            if ctx.wrapper || ctx.result != result || !ctx.stack.is_empty() {
+                return Err(self.invalid(ctx));
+            }
+            // The callee already returns the same default value on failure.
+            // Leave $failed set for the nearest non-tail caller or wrapper.
+            self.instr(ctx, format_args!("return_call {index}"))?;
+            return Ok(result);
+        }
         self.instr(ctx, format_args!("call {index}"))?;
         if fallible {
             let temp = self.alloc_storage(ctx, result)?;

@@ -201,6 +201,134 @@ fn named_and_callback_bodies_are_shared_by_specialized_key() {
 }
 
 #[test]
+fn recursive_calls_reuse_checked_declarations_and_reserved_bodies() {
+    let source = "let rec sum n = if n == 0 then 0 else n + sum (n - 1) \
+        let rec even n = if n == 0 then true else odd (n - 1) \
+        and odd n = if n == 0 then false else even (n - 1) \
+        let main () = let _ = even (sum 4) in ()";
+    let analysis = analyze(source, Profile::Plain, Planning::Guarded);
+    let mut work = 1_000_000;
+    let program = Program::build(&analysis, &mut work).unwrap();
+    let [sum, even, odd, main] = program.roots() else {
+        panic!("expected four top-level definitions");
+    };
+    assert!(sum.recursive && even.recursive && odd.recursive && !main.recursive);
+    let targets: Vec<_> = program
+        .nodes()
+        .iter()
+        .filter_map(|node| match node.op {
+            Op::Reference(instance) if program.definition(instance.binding).is_some() => {
+                Some(instance.binding)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            sum.binding,
+            odd.binding,
+            even.binding,
+            even.binding,
+            sum.binding
+        ]
+    );
+
+    let exact = PlanLimits {
+        bodies: 4,
+        calls: 5,
+        ..PLAN
+    };
+    let plan = Plan::build(&program, &mut work, exact).unwrap();
+    assert_eq!(plan.bodies.len(), 4);
+    let mut recursive_calls = 0;
+    for (caller, body) in plan.bodies.iter().enumerate() {
+        if caller == plan.entry {
+            continue;
+        }
+        for action in &body.actions {
+            if let Action::Call { target, tail, .. } = action {
+                assert_eq!(*tail, caller != *target);
+                recursive_calls += 1;
+            }
+        }
+    }
+    assert_eq!(recursive_calls, 3);
+    assert_eq!(
+        Plan::build(&program, &mut work, PlanLimits { bodies: 3, ..exact }).err(),
+        Some(specialize::Failure::BodyLimit)
+    );
+    assert_eq!(
+        Plan::build(&program, &mut work, PlanLimits { calls: 4, ..exact }).err(),
+        Some(specialize::Failure::CallLimit)
+    );
+}
+
+#[test]
+fn recursive_callback_literal_converges_only_when_closed() {
+    let source = "let id x = x \
+        let rec run f n = if n == 0 then f n else run (func x -> x) (n - 1) \
+        let main () = let _ = run id 1 in ()";
+    let analysis = analyze(source, Profile::Plain, Planning::Guarded);
+    let mut work = 1_000_000;
+    let program = Program::build(&analysis, &mut work).unwrap();
+    // main, id, the literal, and one run body per distinct callback.
+    let limits = PlanLimits { bodies: 5, ..PLAN };
+    let plan = Plan::build(&program, &mut work, limits).unwrap();
+    assert_eq!(plan.bodies.len(), 5);
+    assert!(plan.bodies.iter().enumerate().any(|(index, body)| {
+        body.actions.iter().any(
+            |action| matches!(action, Action::Call { target, tail: true, .. } if *target == index),
+        )
+    }));
+    emit_unlimited(&plan, EMIT).unwrap();
+
+    // The literal needs both the static callback f and the runtime value n.
+    let source = "let id x = x \
+        let rec run f n = if n == 0 then f n else run f (n - 1) \
+        let rec relay f n = run (func x -> f (n + x)) n \
+        let main () = let _ = relay id 1 in ()";
+    let analysis = analyze(source, Profile::Plain, Planning::Guarded);
+    let program = Program::build(&analysis, &mut work).unwrap();
+    let plan = Plan::build(&program, &mut work, limits).unwrap();
+    assert_eq!(plan.bodies.len(), 5);
+    let captures: Vec<_> = plan.bodies.iter().flat_map(|b| &b.captures).collect();
+    assert_eq!(captures.len(), 2);
+    assert_eq!(captures[0].binding, captures[1].binding);
+    emit_unlimited(&plan, EMIT).unwrap();
+}
+
+#[test]
+fn local_mutual_group_forwards_a_capture_across_the_cycle() {
+    let source = "let main () = let base = 41 in \
+        let rec first n = second (n - 1) \
+        and second n = if n == 0 then base else first n in \
+        let base = false in let _ = first 3 in ()";
+    let analysis = analyze(source, Profile::Plain, Planning::Guarded);
+    let mut work = 1_000_000;
+    let program = Program::build(&analysis, &mut work).unwrap();
+    let Op::Let(outer, tail) = program.node(program.roots()[0].body).op else {
+        panic!("expected the outer binding");
+    };
+    let Op::Let(group, _) = program.node(tail).op else {
+        panic!("expected the local group");
+    };
+    let members = program.locals(group);
+    assert_eq!(members.len(), 2);
+    assert!(members.iter().all(|member| member.recursive));
+    let plan = Plan::build(&program, &mut work, PLAN).unwrap();
+    assert_eq!(plan.bodies.len(), 3);
+    for (index, body) in plan.bodies.iter().enumerate() {
+        if index != plan.entry {
+            assert_eq!(body.captures.len(), 1);
+            assert_eq!(body.captures[0].binding, program.local(outer).binding);
+            assert_eq!(body.captures[0].kind, ValueKind::Scalar(Scalar::I32));
+        }
+    }
+    emit_unlimited(&plan, EMIT).unwrap();
+}
+
+#[test]
 fn captures_propagate_and_closed_callback_checks_are_exact() {
     let option_fold = "let main () = let k = 1 in \
         let r = Option::fold 0 (func x -> x + k) (Some 2) in ()";
@@ -640,7 +768,7 @@ fn emitter_scratch_and_output_have_independent_boundaries() {
     let captures = "let main () = let a = 1 in let f1 x = x + a in \
         let f2 x = f1 x in let f3 x = f2 x in let f4 x = f3 x in \
         let _ = f4 0 in ()";
-    assert_emitter_boundaries("captures", captures, Profile::Plain, 96, 531);
+    assert_emitter_boundaries("captures", captures, Profile::Plain, 96, 552);
 
     let analysis = analyze(inc, Profile::Plain, Planning::Guarded);
     let mut work = 1_000_000;
@@ -1285,7 +1413,7 @@ fn unused_ordinary_declarations_keep_fixed_costs() {
                 let fixed = if source == "let main () = ()" {
                     (7, 24, 215, 2224, 1, 16, 98)
                 } else {
-                    (47, 132, 514, 5044, 3, 48, 211)
+                    (47, 132, 535, 5044, 3, 48, 218)
                 };
                 assert_eq!(cost, fixed, "{planner:?} count={count} {source}");
             }

@@ -127,6 +127,9 @@ struct Use {
     bases: Bases,
     instance: Instance,
     equalities: Range<usize>,
+    /// Created before the target binding had a replay plan. A recursive
+    /// self or sibling use remains monomorphic after the group is generalized.
+    monomorphic: bool,
 }
 
 #[derive(Default)]
@@ -444,6 +447,63 @@ impl Transaction<'_> {
         })
     }
 
+    /// Reserve a monomorphic recursive binding before its body is checked.
+    /// The binding keeps this identity and is completed by `freeze_group`.
+    pub(crate) fn declare_recursive(
+        &mut self,
+        ty: Ty,
+        evaluation: Row,
+        origin: impl Into<Origin>,
+    ) -> Result<BindingId, Error> {
+        self.attempt(|tx| {
+            tx.step()?;
+            tx.node(ty)?;
+            tx.row(evaluation)?;
+            tx.bind(Judgment { ty, evaluation }, origin.into(), None, None, 0..0)
+        })
+    }
+
+    /// Complete one recursive group against a shared declaration boundary.
+    /// Every member retains its reserved identity and receives its own frozen
+    /// plan from the same group-local type and row variables.
+    pub(crate) fn freeze_group(
+        &mut self,
+        start: Declaration,
+        entries: impl IntoIterator<Item = (BindingId, Initializer, Judgment, Origin)>,
+    ) -> Result<(), Error> {
+        self.attempt(|tx| {
+            tx.step()?;
+            if start.birth != tx.birth || start.depth != tx.depth {
+                return Err(Error::InvalidHandle);
+            }
+            tx.depth -= 1;
+            for (id, kind, rhs, origin) in entries {
+                if !matches!(kind, Initializer::Function) {
+                    return Err(Error::InvalidHandle);
+                }
+                tx.node(rhs.ty)?;
+                tx.row(rhs.evaluation)?;
+                let joins = start.joins..tx.graph.schemes.joins.len() as u32;
+                let plan = tx.plan(&start, rhs)?;
+                let binding = tx
+                    .graph
+                    .schemes
+                    .bindings
+                    .get_mut(id.index as usize)
+                    .filter(|binding| binding.id == id)
+                    .ok_or(Error::InvalidHandle)?;
+                if binding.alias_of.is_some() || binding.original != id {
+                    return Err(Error::InvalidHandle);
+                }
+                binding.joins = joins;
+                binding.judgment = rhs;
+                binding.origin = origin;
+                binding.plan = Some(plan);
+            }
+            Ok(())
+        })
+    }
+
     /// A direct reference inherits the original plan or shared weak type.
     pub fn alias(
         &mut self,
@@ -755,6 +815,7 @@ impl Transaction<'_> {
                 birth: tx.birth,
             };
             let original = store.binding(store.binding(binding)?.original)?;
+            let monomorphic = original.plan.is_none();
             let eq = tx.graph.constraints.len();
             let bases = Bases::new(tx.graph);
             let ty = match original.plan.clone() {
@@ -785,6 +846,7 @@ impl Transaction<'_> {
                     bases,
                     instance: instance.clone(),
                     equalities: eq..tx.graph.constraints.len(),
+                    monomorphic,
                 },
             )?;
             tx.stats.uses += 1;

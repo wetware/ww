@@ -1257,6 +1257,18 @@ pub(super) async fn test(p: &Pipeline<'_>) {
     verify(p, &text, &component).await;
     component_suspension(p, &component, b"wait", b"Z", b"waitZ").await;
 
+    let recursive_suspend = r#"let rec hold n =
+      let xs = [n, 1] in
+      let v = if n == 0 then
+        let _ = perform IO::write_string "ready" in
+        match perform IO::read_byte () { case None -> 0 case Some b -> 1 }
+      else hold (n - 1) in
+      match xs { case [a, b] -> a + b + v case _ -> 0 }
+    let main () = if hold 31 == 529 then perform IO::write_string "Y" else ()"#;
+    let (text, component) = build_source(p, recursive_suspend).await;
+    verify(p, &text, &component).await;
+    component_suspension(p, &component, b"ready", b"Z", b"readyY").await;
+
     let callback_suspend = r#"let main () =
   let xs = List::map (func n ->
     let _ = perform IO::write_string "c" in

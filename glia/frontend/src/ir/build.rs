@@ -338,15 +338,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
 
         let analysis = self.analysis;
         for (def, binding) in analysis.definitions() {
-            let binding = binding.id;
-            let Some(info) = analysis.binding(binding) else {
-                return Err(Failure::InconsistentAnalysis(Origin {
-                    source: revision,
-                    span: def.span.clone(),
-                }));
-            };
-            let kind = info.kind;
-            let definition = self.definition(def, binding, kind)?;
+            let definition = self.definition(def, binding.id, binding.group)?;
             push(self.work, &mut self.definitions, definition)?;
         }
         let top_level = self.definitions.len();
@@ -769,15 +761,35 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     if tail.index() >= expr.index() {
                         return Err(inconsistent());
                     }
-                    let binding = fact
-                        .binding
-                        .and_then(|id| analysis.binding(id))
-                        .ok_or_else(inconsistent)?;
-                    let binding_id = binding.id;
-                    let binding_kind = binding.kind;
-                    let local = Local(self.definitions.len());
-                    let definition = self.definition(def, binding_id, binding_kind)?;
+                    let binding = fact.binding.ok_or_else(inconsistent)?;
+                    let local = Local {
+                        start: self.definitions.len(),
+                        len: 1,
+                    };
+                    let group = def.recursive.then_some(binding);
+                    let definition = self.definition(def, binding, group)?;
                     push(self.work, &mut self.definitions, definition)?;
+                    Op::Let(local, Id(tail.index()))
+                }
+                Expression::LetGroup(group, tail) => {
+                    let ids = analysis.let_group_bindings(expr).ok_or_else(inconsistent)?;
+                    if tail.index() >= expr.index()
+                        || !group.recursive()
+                        || group.len() != ids.len()
+                    {
+                        return Err(inconsistent());
+                    }
+                    let local = Local {
+                        start: self.definitions.len(),
+                        len: ids.len(),
+                    };
+                    for (def, &id) in group.definitions().zip(ids) {
+                        if def.body.index() >= expr.index() {
+                            return Err(inconsistent());
+                        }
+                        let definition = self.definition(def, id, ids.first().copied())?;
+                        push(self.work, &mut self.definitions, definition)?;
+                    }
                     Op::Let(local, Id(tail.index()))
                 }
                 Expression::Pipe(first, links) => self.pipe(expr, first, links, fact.judgment)?,
@@ -969,7 +981,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
         &mut self,
         def: crate::Definition<'a>,
         binding: BindingId,
-        kind: BindingKind,
+        group: Option<BindingId>,
     ) -> Result<Definition, Failure> {
         let analysis = self.analysis;
         let revision = self.revision;
@@ -981,7 +993,15 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                 span: def.span.clone(),
             })
         };
-        let (definition_kind, body) = match kind {
+        let info = analysis.binding(binding).ok_or_else(inconsistent)?;
+        if (def.recursive && def.binder.span != info.span)
+            || def.recursive != group.is_some()
+            || info.group != group
+            || (def.recursive && (discard || !matches!(info.kind, BindingKind::Function { .. })))
+        {
+            return Err(inconsistent());
+        }
+        let (definition_kind, body) = match info.kind {
             BindingKind::Parameter => return Err(inconsistent()),
             BindingKind::Alias(target) => {
                 if !matches!(
@@ -1040,6 +1060,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
             binding,
             span,
             discard,
+            recursive: def.recursive,
             kind: definition_kind,
             body,
         })

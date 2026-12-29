@@ -68,6 +68,7 @@ fn reserve<T>(items: &mut Vec<T>, work: &mut u32) -> Result<(), Failure> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Handle {
     index: usize,
+    member: usize,
     id: BindingId,
 }
 
@@ -75,6 +76,7 @@ struct Revision<V> {
     ticket: Ticket,
     source: String,
     binding: Option<(Body, V)>,
+    siblings: Vec<Body>,
 }
 
 struct Store<V> {
@@ -84,8 +86,16 @@ struct Store<V> {
 }
 
 impl<V> Store<V> {
-    fn lookup(&self, handle: Handle) -> Option<(&Body, &V)> {
-        let (body, value) = self.revisions.get(handle.index)?.binding.as_ref()?;
+    // Only the first member can initialize an arbitrary value. Every
+    // sibling is a delayed function represented by its own exact handle.
+    fn lookup(&self, handle: Handle) -> Option<(&Body, Option<&V>)> {
+        let revision = self.revisions.get(handle.index)?;
+        let (first, value) = revision.binding.as_ref()?;
+        let (body, value) = if handle.member == 0 {
+            (first, Some(value))
+        } else {
+            (revision.siblings.get(handle.member - 1)?, None)
+        };
         (body.target == Some(handle.id)).then_some((body, value))
     }
 
@@ -178,8 +188,45 @@ impl<V> Scalars<V> {
                         .try_reserve_exact(text.len())
                         .map_err(|_| Error::Allocation)?;
                     source.push_str(text);
-                    let body = Body::admit(view, store, work)?;
-                    Ok((source, body))
+                    let mut siblings = Vec::new();
+                    let mut handles = Vec::new();
+                    let mut records = store.records;
+                    let body = if let glia_frontend::Phrase::Group(group) = view.parsed.root() {
+                        if group.len() > MAX_RECORDS - records {
+                            return Err(Failure::Limit);
+                        }
+                        charge(work, group.len())?;
+                        siblings
+                            .try_reserve_exact(group.len() - 1)
+                            .map_err(|_| Error::Allocation)?;
+                        handles
+                            .try_reserve_exact(group.len() - 1)
+                            .map_err(|_| Error::Allocation)?;
+                        let mut members = group.definitions();
+                        let first = Body::admit(view, store, work, members.next(), 0, records)?;
+                        records += first.code.capacity();
+                        for (i, def) in members.enumerate() {
+                            let member = i + 1;
+                            let body = Body::admit(view, store, work, Some(def), member, records)?;
+                            let id = body.target.ok_or(Error::InvalidHandle)?;
+                            records += body.code.capacity();
+                            siblings.push(body);
+                            handles.push(Handle {
+                                index: store.revisions.len(),
+                                member,
+                                id,
+                            });
+                        }
+                        first
+                    } else {
+                        Body::admit(view, store, work, None, 0, records)?
+                    };
+                    Ok(Admission {
+                        source,
+                        body,
+                        siblings,
+                        handles,
+                    })
                 })?;
         Ok(Prepared {
             checked,
@@ -189,11 +236,18 @@ impl<V> Scalars<V> {
     }
 }
 
+struct Admission {
+    source: String,
+    body: Body,
+    siblings: Vec<Body>,
+    handles: Vec<Handle>,
+}
+
 /// Admission output stays sealed inside the frontend transaction. The caller
 /// can still service control input while this exclusive guard exists.
 #[must_use]
 pub(crate) struct Prepared<'a, V> {
-    checked: session::Prepared<'a, Handle, (String, Body)>,
+    checked: session::Prepared<'a, Handle, Admission>,
     store: &'a mut Store<V>,
     input: &'a Submission,
 }
@@ -206,7 +260,15 @@ impl<'a, V> Prepared<'a, V> {
         }
         // Infallible from here. Commit shared refinements and diagnostic
         // source together. Dropping Running cannot undo either of them.
-        let ((source, body), evaluation) = self.checked.begin_evaluation();
+        let (
+            Admission {
+                source,
+                body,
+                siblings,
+                handles,
+            },
+            evaluation,
+        ) = self.checked.begin_evaluation();
         let store = self.store;
         let revision = if body.target.is_some() {
             let index = store.revisions.len();
@@ -215,6 +277,7 @@ impl<'a, V> Prepared<'a, V> {
                 ticket,
                 source,
                 binding: None,
+                siblings,
             });
             Some(index)
         } else {
@@ -222,6 +285,7 @@ impl<'a, V> Prepared<'a, V> {
         };
         Some(Running {
             body,
+            handles,
             evaluation,
             provisional: Provisional {
                 store,
@@ -247,7 +311,12 @@ impl<V> Provisional<'_, V> {
         };
         debug_assert_eq!(body.target, Some(id));
         // No allocation, callback or suspension between these two writes.
-        self.store.records += body.code.capacity();
+        self.store.records += body.code.capacity()
+            + self.store.revisions[index]
+                .siblings
+                .iter()
+                .map(|b| b.code.capacity())
+                .sum::<usize>();
         self.store.revisions[index].binding = Some((body, value));
         self.committed = true;
     }
@@ -270,6 +339,7 @@ impl<V> Drop for Provisional<'_, V> {
 #[must_use]
 pub(crate) struct Running<'a, V> {
     body: Body,
+    handles: Vec<Handle>,
     evaluation: session::Evaluation<'a, Handle>,
     provisional: Provisional<'a, V>,
 }
@@ -288,6 +358,7 @@ impl<V> Running<'_, V> {
     pub(crate) fn publish(self, editor: &Session, value: V) -> Result<BindingId, V> {
         let Running {
             body,
+            handles,
             evaluation,
             mut provisional,
         } = self;
@@ -302,7 +373,14 @@ impl<V> Running<'_, V> {
         }
         provisional.commit(body, value, id);
         Ok(evaluation
-            .publish(Handle { index, id })
+            .publish_group(
+                Handle {
+                    index,
+                    member: 0,
+                    id,
+                },
+                handles,
+            )
             .expect("named target"))
     }
 }

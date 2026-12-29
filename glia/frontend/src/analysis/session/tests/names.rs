@@ -240,3 +240,47 @@ fn exact_cost_includes_initialization_shifts_and_failed_searches() {
         assert_eq!(work, 0);
     }
 }
+
+#[test]
+fn recursive_group_stages_all_names_and_publishes_without_allocation() {
+    for count in [0, 62, 63, 64, 65] {
+        let mut s = State::default();
+        bind(&mut s, "let az = 42");
+        for i in 0..count {
+            bind(&mut s, &format!("let item{i} = 1"));
+        }
+        let parsed = parse_phrase("let rec aa x = az x and az x = ab x and ab x = x + 1").unwrap();
+        let before = s.directory.history().slots.to_owned();
+        let revision = s.revision.unwrap() + 1;
+        let mut work = 100_000;
+        let guard = s
+            .prepare(&parsed, revision, &mut work, |view, _| {
+                assert_eq!(view.target, view.target_at(0));
+                for i in 0..3 {
+                    assert_eq!(view.target_position(view.target_at(i).unwrap()), Some(i));
+                }
+                assert_eq!(view.target_at(3), None);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        // A legacy caller cannot accidentally publish a partial group.
+        assert_eq!(guard.begin_evaluation().1.publish(1), Err(1));
+        assert_eq!(s.directory.history().slots, before);
+        assert_eq!(s.directory.entries.len(), count + 1);
+        let guard = s
+            .prepare(&parsed, revision + 1, &mut work, |view, _| {
+                Ok::<_, ()>(view.target.unwrap())
+            })
+            .unwrap();
+        let rest = vec![2, 3];
+        TRIAL.set(Some((0, 0)));
+        let (first, started) = guard.begin_evaluation();
+        let result = started.publish_group(1, rest);
+        assert_eq!(TRIAL.take().unwrap().0, 0);
+        assert_eq!(result, Ok(first));
+        check_history(&mut s, &["aa".into(), "az".into(), "ab".into()]);
+        let answer = s.completion("a", 1, CompletionLimits::default());
+        assert_eq!(answer.candidates.len(), 3);
+        assert!(answer.candidates.iter().all(|c| c.function && c.arity == 1));
+    }
+}
