@@ -547,9 +547,9 @@ async fn boot_owner(case: Case) -> Result<()> {
     .context("owner Terminal timeout")
     .and_then(|r| r)
     .with_context(|| node.logs())?;
-    node.close_stdin();
-    let status = node.wait(EXIT_TIMEOUT).await;
-    ensure!(status.success(), "{}", node.logs());
+    // A healthy generation no longer ends when stdin closes; stop the node
+    // the same way the harness teardown does.
+    stop_node(node).await;
     Ok(())
 }
 
@@ -589,13 +589,10 @@ impl PolicyHost {
             .expect("loopback listener address")
     }
 
-    async fn finish(mut self) -> Result<()> {
-        self.node.close_stdin();
-        ensure!(
-            self.node.wait(EXIT_TIMEOUT).await.success(),
-            "{}",
-            self.node.logs()
-        );
+    async fn finish(self) -> Result<()> {
+        // A healthy generation no longer ends when stdin closes; stop the
+        // node the same way the harness teardown does.
+        stop_node(self.node).await;
         Ok(())
     }
 }

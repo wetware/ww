@@ -7,11 +7,13 @@ use std::cmp::Ordering;
 
 const CAPACITY: usize = 64;
 
+#[derive(Clone)]
 pub(super) struct Index {
     slots: [u32; CAPACITY],
     len: usize,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Position {
     Occupied(usize),
     Vacant(usize),
@@ -19,6 +21,11 @@ pub(super) enum Position {
 }
 
 impl Index {
+    pub(super) fn snapshot(&self, work: &mut u32) -> Result<Self, Error> {
+        types::charge(work, CAPACITY)?;
+        Ok(self.clone())
+    }
+
     pub(super) fn slots(&self) -> &[u32] {
         &self.slots[..self.len]
     }
@@ -56,7 +63,12 @@ impl History<'_> {
         while lo < hi {
             let mid = (lo + hi) / 2;
             charge(1)?;
-            let candidate = &self.entries[self.slots[mid] as usize].name;
+            let slot = self.slots[mid] as usize;
+            let candidate = if let Some(entry) = self.entries.get(slot) {
+                &entry.name
+            } else {
+                &self.planned[slot - self.entries.len()].entry.name
+            };
             let order = match candidate.len().cmp(&name.len()) {
                 Ordering::Equal => {
                     charge(name.len())?;
@@ -79,6 +91,11 @@ impl History<'_> {
 
     pub(super) fn plan(&self, name: &str, work: &mut u32) -> Result<Position, Error> {
         let position = self.search(name, |cost| types::charge(work, cost))?;
+        self.charge_write(position, work)?;
+        Ok(position)
+    }
+
+    pub(super) fn charge_write(&self, position: Position, work: &mut u32) -> Result<(), Error> {
         let cost = match position {
             Position::Occupied(_) => 1,
             Position::Vacant(at) => 1 + self.slots.len() - at,
@@ -87,8 +104,7 @@ impl History<'_> {
         if self.slots.is_empty() {
             types::charge(work, CAPACITY)?;
         }
-        types::charge(work, cost)?;
-        Ok(position)
+        types::charge(work, cost)
     }
 
     pub(in crate::analysis) fn lookup(

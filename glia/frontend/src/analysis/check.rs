@@ -13,6 +13,7 @@ use crate::types::{
 use crate::{Definition, Expr, Expression, File, Parameter, Span};
 
 mod patterns;
+mod recursion;
 
 type Scope = Option<BindingId>;
 type Result<T> = std::result::Result<T, Problem>;
@@ -92,6 +93,8 @@ enum Task<'f> {
     Perform(Expr<'f>, Expr<'f>, OperationId),
     Func(Expr<'f>, Scope, Parameters, Position),
     Let(Expr<'f>, Expr<'f>, BindingId, JoinOperand),
+    LetGroup(Expr<'f>, Expr<'f>, usize, usize),
+    BindGroup(recursion::Group<'f>),
     Bind {
         def: Definition<'f>,
         scope: Scope,
@@ -109,6 +112,7 @@ enum Context<'a, 'f> {
     },
     Phrase {
         previous: super::session::History<'a>,
+        linked: LinkedModules,
         // Borrow spellings from the parsed binders. Never slice a different revision.
         names: Vec<&'f str>,
     },
@@ -121,7 +125,9 @@ enum Context<'a, 'f> {
 impl Context<'_, '_> {
     fn linked(&self) -> Option<&[LinkedModule]> {
         match self {
-            Self::CommandLinked { linked, .. } | Self::Module { linked, .. } => linked.as_deref(),
+            Self::CommandLinked { linked, .. }
+            | Self::Phrase { linked, .. }
+            | Self::Module { linked, .. } => linked.as_deref(),
             _ => None,
         }
     }
@@ -183,17 +189,7 @@ pub(super) fn command(
     )?;
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
-    for (index, def) in file.definitions().enumerate() {
-        checker.joins = if !file.arena.has_pure {
-            Joins::Ordinary
-        } else if def.pure.is_none() && closed.get(index) == Some(&true) {
-            Joins::SharedEmpty
-        } else {
-            Joins::Binary
-        };
-        checker.define(def, checker.top, None)?;
-        checker.drain()?;
-    }
+    checker.check_file(file, &closed)?;
     let entry = checker.entry.ok_or(Problem::Entry)?;
     if let Some(anchor) = file.expressions().next() {
         checker
@@ -241,17 +237,7 @@ pub(super) fn command_with_links(
     )?;
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
-    for (index, def) in file.definitions().enumerate() {
-        checker.joins = if !file.arena.has_pure {
-            Joins::Ordinary
-        } else if def.pure.is_none() && closed.get(index) == Some(&true) {
-            Joins::SharedEmpty
-        } else {
-            Joins::Binary
-        };
-        checker.define(def, checker.top, None)?;
-        checker.drain()?;
-    }
+    checker.check_file(file, &closed)?;
     let entry = checker.entry.ok_or(Problem::Entry)?;
     if let Some(anchor) = file.expressions().next() {
         checker
@@ -304,17 +290,7 @@ pub(super) fn module_at(
     )?;
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
-    for (index, def) in file.definitions().enumerate() {
-        checker.joins = if !file.arena.has_pure {
-            Joins::Ordinary
-        } else if def.pure.is_none() && closed.get(index) == Some(&true) {
-            Joins::SharedEmpty
-        } else {
-            Joins::Binary
-        };
-        checker.define(def, checker.top, None)?;
-        checker.drain()?;
-    }
+    checker.check_file(file, &closed)?;
     let entry = checker.entry.ok_or(Problem::Entry)?;
     if let Some(anchor) = file.expressions().next() {
         checker
@@ -393,7 +369,9 @@ fn start_impl<'a, 'f, 'g>(
     if let Some(links) = links {
         let linked = install_links(tx, links)?;
         match &mut context {
-            Context::CommandLinked { linked: slot, .. } | Context::Module { linked: slot, .. } => {
+            Context::CommandLinked { linked: slot, .. }
+            | Context::Phrase { linked: slot, .. }
+            | Context::Module { linked: slot, .. } => {
                 *slot = linked;
             }
             _ => {}
@@ -425,41 +403,36 @@ fn start_impl<'a, 'f, 'g>(
     })
 }
 
-pub(super) fn phrase(
-    tx: &mut Transaction<'_>,
-    parsed: &crate::ParsedPhrase,
-    revision: u32,
-    span: &mut Span,
-    previous: super::session::History<'_>,
-) -> Result<Tables> {
-    phrase_at(tx, parsed, revision, revision, span, previous)
-}
-
 pub(super) fn phrase_at(
     tx: &mut Transaction<'_>,
     parsed: &crate::ParsedPhrase,
-    origin_source: u32,
     revision: u32,
     span: &mut Span,
     previous: super::session::History<'_>,
-) -> Result<Tables> {
+    links: &[LinkedModuleSpec<'_>],
+) -> Result<(Tables, LinkedModules)> {
     // A later submission can introduce a pin. Keep binary joins from the start.
-    let mut checker = start(
+    let mut checker = start_with_links(
         tx,
         Context::Phrase {
             previous,
+            linked: None,
             names: Vec::new(),
         },
         (
             parsed.expression_count(),
             parsed.arena.pattern_count as usize,
         ),
-        origin_source,
+        revision,
         span,
         super::Selection::Empty,
+        links,
     )?;
     match parsed.root() {
         crate::Phrase::Definition(def) => checker.define(def, checker.top, None)?,
+        crate::Phrase::Group(group) => {
+            checker.define_recursive_members(group.definitions(), checker.top, None)?
+        }
         crate::Phrase::Expression(expr) => push(
             &mut checker.tasks,
             Task::Eval(expr, checker.top, Position::Ordinary),
@@ -469,12 +442,19 @@ pub(super) fn phrase_at(
     let anchor = match parsed.root() {
         crate::Phrase::Expression(expr) => expr,
         crate::Phrase::Definition(def) => def.body,
+        crate::Phrase::Group(group) => group
+            .definitions()
+            .last()
+            .map(|def| def.body)
+            .ok_or(Problem::Unsupported)?,
     };
     checker
         .tables
-        .finish_collection_sites(checker.tx, anchor, origin_source)?;
-    let _ = revision;
-    Ok(checker.tables)
+        .finish_collection_sites(checker.tx, anchor, revision)?;
+    let Context::Phrase { linked, .. } = checker.context else {
+        unreachable!()
+    };
+    Ok((checker.tables, linked))
 }
 
 fn install_links(
@@ -499,14 +479,30 @@ fn install_links(
             .try_reserve_exact(link.exports.len())
             .map_err(|_| Error::Allocation)?;
         for export in &link.exports {
-            requests.push((export.binding, export.origin.clone()));
+            let origin = match link.session_sites {
+                Some((source, sites)) => {
+                    let probes = 1 + (usize::BITS - sites.len().leading_zeros()) as usize;
+                    tx.charge(probes.saturating_mul(1 + export.name.len()))?;
+                    sites.get(&export.name).map(|span| Origin {
+                        source,
+                        span: span.clone(),
+                    })
+                }
+                None => Some(export.origin.clone()),
+            };
+            requests.push((export.binding, origin));
         }
-        let bindings = tx.import_schemes(link.source, &requests)?;
+        let bindings = tx.import_schemes(link.source, &requests, link.session_sites.is_some())?;
+        let selected = link
+            .exports
+            .iter()
+            .zip(requests)
+            .filter_map(|(export, (_, site))| site.map(|_| export));
         let mut exports = Vec::new();
         exports
-            .try_reserve_exact(link.exports.len())
+            .try_reserve_exact(bindings.len())
             .map_err(|_| Error::Allocation)?;
-        for (export, binding) in link.exports.iter().zip(bindings) {
+        for (export, binding) in selected.zip(bindings) {
             tx.charge(1 + export.name.len())?;
             let mut export_name = String::new();
             export_name
@@ -514,6 +510,7 @@ fn install_links(
                 .map_err(|_| Error::Allocation)?;
             export_name.push_str(&export.name);
             exports.push(LinkedExport {
+                producer: export.binding,
                 name: export_name,
                 binding,
                 origin: export.origin.clone(),
@@ -566,10 +563,51 @@ impl Fact {
 }
 
 impl<'f> Checker<'_, 'f, '_> {
+    fn check_file(&mut self, file: &'f File, closed: &[bool]) -> Result<()> {
+        let mut index = 0;
+        for group in file.groups() {
+            let first = group.definitions().next().ok_or(Problem::Unsupported)?;
+            self.joins = if !file.arena.has_pure {
+                Joins::Ordinary
+            } else if !first.recursive && first.pure.is_none() && closed.get(index) == Some(&true) {
+                Joins::SharedEmpty
+            } else {
+                Joins::Binary
+            };
+            if first.recursive {
+                self.define_recursive_members(group.definitions(), self.top, None)?;
+            } else {
+                self.define(first, self.top, None)?;
+            }
+            self.drain()?;
+            index += group.len();
+        }
+        Ok(())
+    }
+
     fn drain(&mut self) -> Result<()> {
         while let Some(task) = self.tasks.pop() {
             self.tx.charge(1)?;
-            self.step(task)?;
+            // Dispatch evaluation and continuations as siblings. In debug
+            // builds their match temporaries otherwise share the native stack.
+            match task {
+                Task::Eval(expr, scope, position) => {
+                    if let Some((expr, fact)) = self.eval_step(expr, scope, position)? {
+                        self.tables.facts[expr.index()] = Some(fact);
+                    }
+                }
+                Task::Bind {
+                    def,
+                    scope,
+                    start,
+                    rhs,
+                    local,
+                } => {
+                    self.bind(def, scope, start, rhs, local)?;
+                }
+                Task::BindGroup(group) => self.bind_group(group)?,
+                other => self.step(other)?,
+            }
         }
         Ok(())
     }
@@ -620,6 +658,8 @@ impl<'f> Checker<'_, 'f, '_> {
                 kind,
                 top_level,
                 allocation,
+                recursive: false,
+                group: None,
             },
         )?;
         Ok(())
@@ -721,6 +761,9 @@ impl<'f> Checker<'_, 'f, '_> {
         scope: Scope,
         local: Option<(Expr<'f>, Expr<'f>)>,
     ) -> Result<()> {
+        if def.recursive {
+            return self.define_recursive_members(std::iter::once(def), scope, local);
+        }
         *self.span = def.binder.span.clone();
         let start = self.allocated();
         if self.context.is_command()
@@ -1025,6 +1068,10 @@ impl<'f> Checker<'_, 'f, '_> {
                 self.start_pipe(expr, scope, first, links.len())?;
                 return Ok(None);
             }
+            Expression::LetGroup(group, tail) => {
+                self.define_recursive_members(group.definitions(), scope, Some((expr, tail)))?;
+                return Ok(None);
+            }
             Expression::Let(def, tail) => {
                 self.define(def, scope, Some((expr, tail)))?;
                 return Ok(None);
@@ -1044,23 +1091,8 @@ impl<'f> Checker<'_, 'f, '_> {
     }
 
     fn step(&mut self, task: Task<'f>) -> Result<()> {
-        if let Task::Eval(expr, scope, position) = task {
-            if let Some((expr, fact)) = self.eval_step(expr, scope, position)? {
-                self.tables.facts[expr.index()] = Some(fact);
-            }
-            return Ok(());
-        }
         let (expr, fact) = match task {
-            Task::Bind {
-                def,
-                scope,
-                start,
-                rhs,
-                local,
-            } => {
-                return self.bind(def, scope, start, rhs, local);
-            }
-            Task::Eval(..) => unreachable!(),
+            Task::Eval(..) | Task::Bind { .. } | Task::BindGroup(_) => unreachable!(),
             Task::List {
                 expr,
                 index,
@@ -1282,6 +1314,18 @@ impl<'f> Checker<'_, 'f, '_> {
                 if left.nonexpansive() && right.nonexpansive() {
                     fact.detail = Detail::NonexpansiveProduct;
                 }
+                (expr, fact)
+            }
+            Task::LetGroup(expr, tail, start, len) => {
+                let id = self.tables.group_bindings[start];
+                let tail = self.fact(tail);
+                let effect = self.join(self.empty.into(), tail.effect, self.origin(expr.span()))?;
+                let mut fact = Fact::new(
+                    self.tables.binding(id).ok_or(Error::InvalidHandle)?.parent,
+                    tail.judgment.ty,
+                    effect,
+                );
+                fact.detail = Detail::LetGroup { start, len };
                 (expr, fact)
             }
             Task::Let(expr, tail, id, initializer) => {

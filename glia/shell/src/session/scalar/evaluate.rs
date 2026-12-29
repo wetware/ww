@@ -6,7 +6,7 @@ use crate::transport::Endpoint;
 use crate::{State, Ticket};
 use glia_frontend::analysis::ArithmeticOperator;
 use glia_frontend::types::{BindingId, Error, Origin};
-use glia_frontend::Operator;
+use glia_frontend::{Comparison, Operator};
 use std::ops::AsyncFnMut;
 
 const CALLS: usize = 128;
@@ -40,9 +40,10 @@ impl Running<'_, Stored> {
     fn load(&self, handle: Handle) -> Result<Value, EvalError> {
         Ok(
             match self.store().lookup(handle).ok_or(EvalError::InvalidBody)?.1 {
-                Stored::Unit => Value::Unit,
-                Stored::Function(target) => Value::Function(Some(*target)),
-                Stored::Integer(root) => {
+                None => Value::Function(Some(handle)),
+                Some(Stored::Unit) => Value::Unit,
+                Some(Stored::Function(target)) => Value::Function(Some(*target)),
+                Some(Stored::Integer(root)) => {
                     Value::I32(root.read().ok_or(EvalError::InvalidBody)?, Some(handle))
                 }
             },
@@ -65,7 +66,7 @@ impl Running<'_, Stored> {
                 let source = match prior {
                     None => None,
                     Some(handle) => match self.store().lookup(handle) {
-                        Some((_, Stored::Integer(src))) => Some(src),
+                        Some((_, Some(Stored::Integer(src)))) => Some(src),
                         _ => return Err(EvalError::InvalidBody),
                     },
                 };
@@ -140,11 +141,28 @@ impl<'a> Stack<'a> {
         if let Some(def) = &running.body.definition {
             if matches!(def.initializer, Initializer::Function { .. }) {
                 self.charge(1, &def.binder)?;
+                for (n, handle) in running.handles.iter().enumerate() {
+                    if (n + 1) % QUANTUM == 0 {
+                        service(endpoint).await;
+                        if endpoint.editor().map(|e| e.state()) != Some(State::Pending(ticket)) {
+                            return Err(EvalError::Cancelled);
+                        }
+                    }
+                    let sibling = &running.store().revisions[handle.index].siblings[n];
+                    let site = &sibling
+                        .definition
+                        .as_ref()
+                        .ok_or(EvalError::InvalidBody)?
+                        .binder;
+                    self.charge(1, site)?;
+                }
                 // Publication fills the provisional slot for a named function.
                 // A discarded function has no slot or handle and is display-only.
-                return Ok(Value::Function(
-                    running.revision().map(|index| Handle { index, id: def.id }),
-                ));
+                return Ok(Value::Function(running.revision().map(|index| Handle {
+                    index,
+                    member: 0,
+                    id: def.id,
+                })));
             }
         }
 
@@ -199,6 +217,29 @@ impl<'a> Stack<'a> {
                         _ => return Err(EvalError::InvalidBody),
                     }
                 }
+                Op::Compare(operator) => {
+                    let right = self.integer(frame.base)?;
+                    let left = self.integer(frame.base)?;
+                    let test = match operator {
+                        Comparison::Equal => left == right,
+                        Comparison::NotEqual => left != right,
+                        Comparison::Less => left < right,
+                        Comparison::LessEqual => left <= right,
+                        Comparison::Greater => left > right,
+                        Comparison::GreaterEqual => left >= right,
+                    };
+                    Value::I32(i32::from(test), None)
+                }
+                Op::BranchFalse(skip) => {
+                    if self.integer(frame.base)? == 0 {
+                        frame.remaining = rest.get(*skip..).ok_or(EvalError::InvalidBody)?;
+                    }
+                    continue;
+                }
+                Op::Jump(skip) => {
+                    frame.remaining = rest.get(*skip..).ok_or(EvalError::InvalidBody)?;
+                    continue;
+                }
                 Op::Arithmetic { operator, .. } => {
                     let right = self.integer(frame.base)?;
                     Value::I32(
@@ -216,9 +257,9 @@ impl<'a> Stack<'a> {
                         None,
                     )
                 }
-                Op::Apply { .. } => {
+                Op::Apply { tail, .. } => {
                     self.charge(2, site)?;
-                    if self.callers.len() == CALLS {
+                    if !tail && self.callers.len() == CALLS {
                         return Err(EvalError::CallLimit(site.clone()));
                     }
                     let arg = self.integer(frame.base)?;
@@ -234,7 +275,13 @@ impl<'a> Stack<'a> {
                         return Err(EvalError::InvalidBody);
                     };
                     let id = formal.binding.ok_or(EvalError::InvalidBody)?;
-                    self.callers.push(frame);
+                    if *tail {
+                        if self.values.len() != frame.base {
+                            return Err(EvalError::InvalidBody);
+                        }
+                    } else {
+                        self.callers.push(frame);
+                    }
                     frame = Frame {
                         remaining: &body.code,
                         parameter: Some((id, arg)),

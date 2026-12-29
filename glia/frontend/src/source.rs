@@ -531,6 +531,10 @@ impl ModuleGraph {
         self.roots.get(&slot).map(Vec::as_slice)
     }
 
+    pub(crate) fn multiple_roots(&self) -> bool {
+        self.roots.len() > 1
+    }
+
     pub(crate) fn belongs_to(&self, sources: &SourceTable) -> bool {
         sources.belongs_to_graph(self)
     }
@@ -621,6 +625,57 @@ pub fn resolve_modules<E>(
         state.roots.insert(slot, root_dependencies);
     }
     commit_state(state)
+}
+
+/// A phrase and its resolved source dependencies. The borrowed syntax keeps
+/// the import sites tied to the exact submission used during discovery.
+pub struct ResolvedPhrase<'p> {
+    pub(crate) parsed: &'p crate::ParsedPhrase,
+    pub(crate) graph: ModuleGraph,
+    pub(crate) direct: BTreeMap<String, BTreeMap<String, Span>>,
+}
+
+/// Discover dependencies of a parsed submission through the ordinary resolver.
+/// Missing names remain available to the checker's namespace diagnostics.
+pub fn resolve_phrase<'p, E>(
+    table: &mut SourceTable,
+    parsed: &'p crate::ParsedPhrase,
+    mut load: impl FnMut(&str, usize) -> Result<Option<Module>, E>,
+) -> Result<ResolvedPhrase<'p>, ResolveError<E>> {
+    let mut names = BTreeMap::<String, BTreeMap<String, Span>>::new();
+    let mut record = |name: &crate::Name| {
+        if let Some(module) = &name.module {
+            let site = module.span.start..name.member.span.end;
+            let members = names.entry(module.value.clone()).or_default();
+            let first = members
+                .entry(name.member.value.clone())
+                .or_insert_with(|| site.clone());
+            if site.start < first.start {
+                *first = site;
+            }
+        }
+    };
+    match parsed.root() {
+        crate::Phrase::Expression(expr) => collect_expr(expr, &mut record),
+        crate::Phrase::Definition(def) => collect_expr(def.body, &mut record),
+        crate::Phrase::Group(group) => {
+            for def in group.definitions() {
+                collect_expr(def.body, &mut record);
+            }
+        }
+    }
+    let mut state = ResolveState::new(table);
+    let mut direct = BTreeMap::new();
+    for (name, site) in names {
+        if visit_module(&name, &mut load, &mut state)? {
+            direct.insert(name, site);
+        }
+    }
+    Ok(ResolvedPhrase {
+        parsed,
+        graph: commit_state(state)?,
+        direct,
+    })
 }
 
 /// Load one named source module and its transitive dependencies.
@@ -774,22 +829,20 @@ fn collect_qualified_names(text: &str) -> Result<BTreeSet<String>, crate::Diagno
     let parsed = crate::parse_file(text)?;
     let mut names = BTreeSet::new();
     for definition in parsed.definitions() {
-        collect_expr(definition.body, &mut names);
+        collect_expr(definition.body, &mut |name| {
+            if let Some(module) = &name.module {
+                names.insert(module.value.clone());
+            }
+        });
     }
     Ok(names)
 }
 
-fn collect_name(name: &crate::Name, names: &mut BTreeSet<String>) {
-    if let Some(module) = &name.module {
-        names.insert(module.value.clone());
-    }
-}
-
-fn collect_expr(expr: crate::Expr<'_>, names: &mut BTreeSet<String>) {
+fn collect_expr(expr: crate::Expr<'_>, record: &mut impl FnMut(&crate::Name)) {
     let mut stack = vec![expr];
     while let Some(expr) = stack.pop() {
         match expr.kind() {
-            crate::Expression::Name(name) => collect_name(name, names),
+            crate::Expression::Name(name) => record(name),
             crate::Expression::Perform(_, argument) => {
                 // Operation names resolve only through the operation prelude;
                 // they never introduce a source-module dependency.
@@ -811,6 +864,10 @@ fn collect_expr(expr: crate::Expr<'_>, names: &mut BTreeSet<String>) {
             crate::Expression::Pair(left, right) => {
                 stack.push(left);
                 stack.push(right);
+            }
+            crate::Expression::LetGroup(group, tail) => {
+                stack.extend(group.definitions().map(|def| def.body));
+                stack.push(tail);
             }
             crate::Expression::Let(binding, tail) => {
                 stack.push(binding.body);
@@ -859,8 +916,7 @@ fn collect_expr(expr: crate::Expr<'_>, names: &mut BTreeSet<String>) {
 /// Read-only source-module loader for an ordinary FHS standard-library
 /// directory exposed at a known-CID path, conventionally `/ipfs/<dir-cid>`.
 ///
-/// The directory is read lazily by validated module file name. No directory
-/// enumeration, network, mutation or independent authentication policy exists.
+/// Listing reads entry names and types. Loading reads one validated file name.
 /// The Host verifies directory selection. The ordinary Cell treats the
 /// known-CID path as read-only; its shared cache materializes subpaths through
 /// the configured pinner. The Host's `RetainedPinner` reads them through
@@ -912,10 +968,55 @@ impl FhsLibrary {
         self.load_within(name, crate::SOURCE_BYTES)
     }
 
+    /// Return sorted validated module names available as `<Name>.glia` regular
+    /// files in this directory. Other files, invalid module names and
+    /// directories are ignored. Reads only directory entries; module source is
+    /// not opened or parsed. The returned list is never prefix-truncated:
+    /// callers must filter their completion prefix before applying response
+    /// bounds so matches anywhere in the directory remain eligible.
+    pub fn module_names(&self) -> Result<Vec<String>, String> {
+        let directory =
+            std::fs::read_dir(&self.root).map_err(|error| format!("{}: {error}", self.root))?;
+        let mut names = Vec::new();
+        for entry in directory {
+            let entry = entry.map_err(|error| format!("{}: {error}", self.root))?;
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            let Some(name) = file_name.strip_suffix(".glia") else {
+                continue;
+            };
+            if validate_module_name(name).is_err() {
+                continue;
+            }
+            let file_type = entry
+                .file_type()
+                .map_err(|error| format!("{}/{file_name}: {error}", self.root))?;
+            if !file_type.is_file() {
+                continue;
+            }
+            names.push(name.to_owned());
+        }
+        names.sort_unstable();
+        Ok(names)
+    }
+
     /// Read one module file while allocating at most `max_bytes + 1` bytes of
     /// source text. A file larger than `max_bytes` is rejected before parsing or
     /// inserting into a source table.
     pub fn load_within(&self, name: &str, max_bytes: usize) -> Result<Option<Module>, String> {
+        self.load_for_lookup(name, max_bytes, &mut None)
+    }
+
+    // Keep the existing provider diagnostic for compiler callers. Lookup also
+    // needs to distinguish an exhausted allowance from an ordinary I/O error.
+    pub(crate) fn load_for_lookup(
+        &self,
+        name: &str,
+        max_bytes: usize,
+        resource: &mut Option<SourceError>,
+    ) -> Result<Option<Module>, String> {
         use std::io::Read as _;
 
         let filename = module_filename(name).map_err(|error| error.to_string())?;
@@ -927,13 +1028,21 @@ impl FhsLibrary {
         };
         let read_limit = max_bytes.saturating_add(1);
         let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(read_limit)
-            .map_err(|_| format!("{path}: allocation failed"))?;
+        bytes.try_reserve_exact(read_limit).map_err(|_| {
+            *resource = Some(SourceError::AllocationFailed {
+                field: "module bytes",
+            });
+            format!("{path}: allocation failed")
+        })?;
         file.take(u64::try_from(read_limit).unwrap_or(u64::MAX))
             .read_to_end(&mut bytes)
             .map_err(|error| format!("{path}: {error}"))?;
         if bytes.len() > max_bytes {
+            *resource = Some(SourceError::LimitExceeded {
+                field: "module bytes",
+                limit: max_bytes,
+                observed: bytes.len(),
+            });
             return Err(format!(
                 "{path}: module source exceeds remaining allowance of {max_bytes} bytes"
             ));

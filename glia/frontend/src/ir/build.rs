@@ -338,15 +338,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
 
         let analysis = self.analysis;
         for (def, binding) in analysis.definitions() {
-            let binding = binding.id;
-            let Some(info) = analysis.binding(binding) else {
-                return Err(Failure::InconsistentAnalysis(Origin {
-                    source: revision,
-                    span: def.span.clone(),
-                }));
-            };
-            let kind = info.kind;
-            let definition = self.definition(def, binding, kind)?;
+            let definition = self.definition(def, binding.id, binding.group)?;
             push(self.work, &mut self.definitions, definition)?;
         }
         let top_level = self.definitions.len();
@@ -769,15 +761,35 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     if tail.index() >= expr.index() {
                         return Err(inconsistent());
                     }
-                    let binding = fact
-                        .binding
-                        .and_then(|id| analysis.binding(id))
-                        .ok_or_else(inconsistent)?;
-                    let binding_id = binding.id;
-                    let binding_kind = binding.kind;
-                    let local = Local(self.definitions.len());
-                    let definition = self.definition(def, binding_id, binding_kind)?;
+                    let binding = fact.binding.ok_or_else(inconsistent)?;
+                    let local = Local {
+                        start: self.definitions.len(),
+                        len: 1,
+                    };
+                    let group = def.recursive.then_some(binding);
+                    let definition = self.definition(def, binding, group)?;
                     push(self.work, &mut self.definitions, definition)?;
+                    Op::Let(local, Id(tail.index()))
+                }
+                Expression::LetGroup(group, tail) => {
+                    let ids = analysis.let_group_bindings(expr).ok_or_else(inconsistent)?;
+                    if tail.index() >= expr.index()
+                        || !group.recursive()
+                        || group.len() != ids.len()
+                    {
+                        return Err(inconsistent());
+                    }
+                    let local = Local {
+                        start: self.definitions.len(),
+                        len: ids.len(),
+                    };
+                    for (def, &id) in group.definitions().zip(ids) {
+                        if def.body.index() >= expr.index() {
+                            return Err(inconsistent());
+                        }
+                        let definition = self.definition(def, id, ids.first().copied())?;
+                        push(self.work, &mut self.definitions, definition)?;
+                    }
                     Op::Let(local, Id(tail.index()))
                 }
                 Expression::Pipe(first, links) => self.pipe(expr, first, links, fact.judgment)?,
@@ -947,7 +959,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
             source: analysis.source(),
             revision: self.revision,
             graph: analysis.graph(),
-            entry: analysis.entry(),
+            entry: Some(analysis.entry()),
             definitions: self.definitions,
             top_level,
             nodes: self.nodes,
@@ -969,7 +981,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
         &mut self,
         def: crate::Definition<'a>,
         binding: BindingId,
-        kind: BindingKind,
+        group: Option<BindingId>,
     ) -> Result<Definition, Failure> {
         let analysis = self.analysis;
         let revision = self.revision;
@@ -981,7 +993,15 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                 span: def.span.clone(),
             })
         };
-        let (definition_kind, body) = match kind {
+        let info = analysis.binding(binding).ok_or_else(inconsistent)?;
+        if (def.recursive && def.binder.span != info.span)
+            || def.recursive != group.is_some()
+            || info.group != group
+            || (def.recursive && (discard || !matches!(info.kind, BindingKind::Function { .. })))
+        {
+            return Err(inconsistent());
+        }
+        let (definition_kind, body) = match info.kind {
             BindingKind::Parameter => return Err(inconsistent()),
             BindingKind::Alias(target) => {
                 if !matches!(
@@ -1040,6 +1060,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
             binding,
             span,
             discard,
+            recursive: def.recursive,
             kind: definition_kind,
             body,
         })
@@ -1491,37 +1512,10 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
         self.steps
             .try_reserve(count)
             .map_err(|_| Failure::Allocation)?;
-        let child = |x: Expr<'_>| analysis.file().owns(x) && x.index() < expr.index();
-        for (i, step) in observed.enumerate() {
-            match step.operand {
-                ArithmeticOperand::Expression(x)
-                    if i == 0 && child(x) && x.index() == first.index() => {}
-                ArithmeticOperand::Previous(j) if i.checked_sub(1) == Some(j) => {}
-                _ => return Err(inconsistent()),
-            }
-            match (step.operator, step.right) {
-                (ArithmeticOperator::Negate, None) => {}
-                (ArithmeticOperator::Infix(_), Some(rhs)) if child(rhs) => {}
-                _ => return Err(inconsistent()),
-            }
-            if step.result.ty != judgment.ty || step.result.evaluation != step.effect.row() {
-                return Err(inconsistent());
-            }
-            self.steps.push(Step {
-                owner: Id(expr.index()),
-                operator: step.operator,
-                operator_span: step.operator_span,
-                span: step.span,
-                right: step.right.map(|right| Id(right.index())),
-                result: step.result,
-                effect: step.effect,
-            });
+        for step in checked_steps(expr, first, judgment, observed, |x| analysis.file().owns(x)) {
+            self.steps.push(step.ok_or_else(inconsistent)?);
         }
         if count == 0 || self.steps.len() != end as usize {
-            return Err(inconsistent());
-        }
-        let last = self.steps.last().ok_or_else(inconsistent)?;
-        if last.result != judgment {
             return Err(inconsistent());
         }
         Ok(Op::Arithmetic {
@@ -1532,7 +1526,47 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
     }
 }
 
-fn checked_join<'a>(
+/// Validate the same occurrence chain for a file or a prepared phrase.
+pub(super) fn checked_steps<'a>(
+    expr: Expr<'a>,
+    first: Expr<'a>,
+    judgment: Judgment,
+    observed: crate::analysis::ArithmeticSteps<'a>,
+    owns: impl Fn(Expr<'a>) -> bool + 'a,
+) -> impl Iterator<Item = Option<Step>> + 'a {
+    let count = observed.len();
+    let child = move |x: Expr<'a>| owns(x) && x.index() < expr.index();
+    observed.enumerate().map(move |(i, step)| {
+        if i + 1 == count && step.result != judgment {
+            return None;
+        }
+        match step.operand {
+            ArithmeticOperand::Expression(x)
+                if i == 0 && child(x) && x.index() == first.index() => {}
+            ArithmeticOperand::Previous(j) if i.checked_sub(1) == Some(j) => {}
+            _ => return None,
+        }
+        match (step.operator, step.right) {
+            (ArithmeticOperator::Negate, None) => {}
+            (ArithmeticOperator::Infix(_), Some(rhs)) if child(rhs) => {}
+            _ => return None,
+        }
+        if step.result.ty != judgment.ty || step.result.evaluation != step.effect.row() {
+            return None;
+        }
+        Some(Step {
+            owner: Id(expr.index()),
+            operator: step.operator,
+            operator_span: step.operator_span,
+            span: step.span,
+            right: step.right.map(|right| Id(right.index())),
+            result: step.result,
+            effect: step.effect,
+        })
+    })
+}
+
+pub(super) fn checked_join<'a>(
     graph: &'a Graph,
     effect: JoinOperand,
     site: &Origin,

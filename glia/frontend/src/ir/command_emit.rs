@@ -41,6 +41,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
 
     fn emit_action(&mut self, ctx: &mut FunctionCtx, action: &Action<'p>) -> EmitResult<()> {
         match action {
+            Action::Session { .. } => Err(self.invalid(ctx)),
             Action::Value(node, kind) => self.emit_value(ctx, node, *kind),
             Action::Reference { binding, kind } => {
                 let storage = self.lookup_binding_storage(ctx, *binding)?;
@@ -267,6 +268,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
             }
             Action::PipeCall {
                 target,
+                tail,
                 input,
                 result,
             } => {
@@ -283,7 +285,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 {
                     return Err(self.invalid(ctx));
                 }
-                let produced = self.invoke_target(ctx, *target)?;
+                let produced = self.invoke_target(ctx, *target, *tail)?;
                 if produced != *result {
                     return Err(self.invalid(ctx));
                 }
@@ -323,7 +325,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 call,
                 result,
             } => self.emit_list_fold(ctx, *target, *acc, *cur, *call, *result),
-            Action::Call { target, args } => self.emit_call(ctx, *target, *args),
+            Action::Call { target, args, tail } => self.emit_call(ctx, *target, *args, *tail),
         }
     }
 
@@ -877,6 +879,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
         ctx: &mut FunctionCtx,
         target: usize,
         args: CallArgs,
+        tail: bool,
     ) -> EmitResult<()> {
         let params_len = self
             .plan
@@ -917,7 +920,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 }
             }
         }
-        let result = self.invoke_target(ctx, target)?;
+        let result = self.invoke_target(ctx, target, tail)?;
         ctx.push_stack(result)?;
         Ok(())
     }
@@ -976,7 +979,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
             }
             _ => return Err(self.invalid(ctx)),
         }
-        let produced = self.invoke_target(ctx, target)?;
+        let produced = self.invoke_target(ctx, target, false)?;
         if produced != result_kind {
             return Err(self.invalid(ctx));
         }
@@ -1067,7 +1070,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 format_args!("struct.get $t{} {}", input_id.0, index),
             )?;
         }
-        let produced = self.invoke_target(ctx, target)?;
+        let produced = self.invoke_target(ctx, target, false)?;
         if produced != target_result {
             return Err(self.invalid(ctx));
         }
@@ -1177,7 +1180,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 format_args!("struct.get $t{} {}", input_id.0, index),
             )?;
         }
-        let produced = self.invoke_target(ctx, target)?;
+        let produced = self.invoke_target(ctx, target, false)?;
         if produced != result {
             return Err(self.invalid(ctx));
         }

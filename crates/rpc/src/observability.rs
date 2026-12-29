@@ -1,9 +1,10 @@
 //! Stable operational event vocabulary shared by the Host and RPC boundaries.
 //!
-//! Codes 1–6 remain owned by [`crate::graft::KernelEventCode`]. Values are an
-//! external log contract: add codes, but never renumber or reuse existing ones.
-//! The subscriber supplies these literal fields from the code, so guest text
-//! cannot replace a category, reason, or human-readable message.
+//! Codes 1–4 and 6 remain owned by [`crate::graft::KernelEventCode`]. Code 5
+//! (`interactive_replaced`) is retired. Values are an external log contract:
+//! add codes, but never renumber or reuse existing ones. The subscriber
+//! supplies these literal fields from the code, so guest text cannot replace
+//! a category, reason, or human-readable message.
 
 pub const CONTRACT_VERSION: u64 = 1;
 
@@ -101,13 +102,6 @@ pub fn contract(code: u64) -> Option<Contract> {
             "superseded",
             "epoch_advanced",
             "Kernel result superseded by newer generation",
-        ),
-        5 => (
-            "kernel",
-            "replace",
-            "completed",
-            "interactive_replaced",
-            "Interactive PID0 generation was replaced; restart ww boot",
         ),
         6 => (
             "kernel",

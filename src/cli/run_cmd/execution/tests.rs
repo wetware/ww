@@ -883,7 +883,7 @@ async fn owner_terminal_duplex_command() -> Result<()> {
     let input = vec![0xab; 300_000];
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let command = RunArgs {
-        host,
+        host: host.clone(),
         argv: ["hello.glia", "--flag", "two words", "hello.glia"]
             .map(String::from)
             .into(),
@@ -924,7 +924,7 @@ fn owner_terminal_local_files(matches: clap::ArgMatches) -> Result<()> {
     let wasm = dir.path().join("hello.wasm");
     let host = LocalHost::from_arg_matches(&matches)?;
     let command = |path: &Path| RunArgs {
-        host,
+        host: host.clone(),
         argv: vec![path.to_str().unwrap().into()],
     };
 

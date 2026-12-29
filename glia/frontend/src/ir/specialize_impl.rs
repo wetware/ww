@@ -16,6 +16,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             temps: Vec::new(),
             bodies: Vec::new(),
             body_cache: std::collections::HashMap::new(),
+            callbacks: std::collections::HashMap::new(),
             definition_map: std::collections::HashMap::new(),
             contexts: Vec::new(),
             call_args: Vec::new(),
@@ -640,15 +641,18 @@ impl<'p, 'w> Planner<'p, 'w> {
     }
 
     fn lookup_function_parent(
-        &self,
+        &mut self,
         binding: BindingId,
         context: u32,
-    ) -> Option<Option<u32>> {
+        span: &Span,
+    ) -> Result<Option<u32>> {
         let mut current = Some(context);
         while let Some(ctx_id) = current {
             let ctx = &self.contexts[ctx_id as usize];
+            // A local mutually recursive group can have many siblings.
+            self.budget.charge(ctx.functions.len())?;
             if ctx.functions.contains(&binding) {
-                return Some(Some(ctx_id));
+                return Ok(Some(ctx_id));
             }
             current = ctx.parent;
         }
@@ -656,20 +660,24 @@ impl<'p, 'w> Planner<'p, 'w> {
             if index < self.program.roots().len()
                 && matches!(self.program.definitions[index].kind, DefinitionKind::Function(_))
             {
-                return Some(None);
+                return Ok(None);
             }
         }
-        None
+        Err(self.unsupported(span))
     }
 
-    fn build(mut self) -> Result<Plan<'p>> {
-        self.index_definitions()?;
-        let program = self.program;
+    fn root_draft(&mut self) -> Result<Draft<'p>> {
         let wrapper_ctx = self.contexts.len() as u32;
-        self.storage(size_of::<Context>() + 128)?;
-        self.contexts
-            .try_reserve(1)
-            .map_err(|_| Failure::Allocation)?;
+        // Commands reserve room for subsequent body contexts. Standalone
+        // admission needs only the root and accounts for its exact capacity.
+        if self.program.entry.is_some() {
+            self.storage(size_of::<Context>() + 128)?;
+            self.contexts.try_reserve(1)
+        } else {
+            self.storage(size_of::<Context>())?;
+            self.contexts.try_reserve_exact(1)
+        }
+        .map_err(|_| Failure::Allocation)?;
         self.contexts.push(Context {
             parent: None,
             bindings: Vec::new(),
@@ -679,18 +687,25 @@ impl<'p, 'w> Planner<'p, 'w> {
             subst: Vec::new(),
             wrapper: true,
         });
-        let mut wrapper = Draft {
+        Ok(Draft {
             context: wrapper_ctx,
             body: None,
             subst: Vec::new(),
             actions: Vec::new(),
             captures: Vec::new(),
-        };
+        })
+    }
+
+    fn build(mut self) -> Result<Plan<'p>> {
+        self.index_definitions()?;
+        let program = self.program;
+        let mut wrapper = self.root_draft()?;
+        let wrapper_ctx = wrapper.context;
         let mut wrapper_tasks = std::mem::take(&mut self.tasks);
         self.active_tasks = 0;
         let root_count = program.roots().len();
         for index in 0..root_count {
-            let def = program.local(Local(index));
+            let def = &program.roots()[index];
             match def.kind {
                 DefinitionKind::Function(_) | DefinitionKind::Alias(_) => continue,
                 DefinitionKind::Value => {
@@ -712,15 +727,16 @@ impl<'p, 'w> Planner<'p, 'w> {
                     }
                     let kind = self.kind_of_ty(body.judgment.ty, &wrapper.subst, &def.span)?;
                     self.schedule(&mut wrapper_tasks, Task::BindDef(def, kind))?;
-                    self.schedule(&mut wrapper_tasks, Task::Eval(def.body))?;
+                    self.schedule(&mut wrapper_tasks, Task::Eval(def.body, false))?;
                     self.drain(&mut wrapper, &mut wrapper_tasks)?;
                 }
             }
         }
         self.tasks = wrapper_tasks;
         let empty_span = program.source.len()..program.source.len();
+        let binding = program.entry.ok_or(Failure::InconsistentAnalysis)?;
         let entry_def = program
-            .definition(program.entry)
+            .definition(binding)
             .ok_or_else(|| self.unsupported(&empty_span))?;
         let DefinitionKind::Function(range) = entry_def.kind else {
             return Err(self.unsupported(&empty_span));
@@ -730,8 +746,8 @@ impl<'p, 'w> Planner<'p, 'w> {
             return Err(self.unsupported(&empty_span));
         }
         let entry = self.intern_named_body_in(
-            program.entry,
-            &[ValueKind::UNIT],
+            binding,
+            &[Argument::Value(ValueKind::UNIT)],
             ValueKind::UNIT,
             wrapper_ctx,
             &empty_span,
@@ -780,15 +796,27 @@ impl<'p, 'w> Planner<'p, 'w> {
     fn intern_named_body_in(
         &mut self,
         binding: BindingId,
-        actual_params: &[ValueKind],
+        actual_params: &[Argument],
         actual_result: ValueKind,
         context: u32,
         span: &Span,
     ) -> Result<usize> {
         let program = self.program;
-        let def = self
-            .definition(binding)
-            .ok_or_else(|| self.unsupported(span))?;
+        let Some(def) = self.definition(binding) else {
+            let target = self
+                .callback_parameter(context, binding)?
+                .ok_or_else(|| self.unsupported(span))?;
+            let body = &self.bodies[target];
+            if body.result != actual_result
+                || !actual_params
+                    .iter()
+                    .copied()
+                    .eq(body.params.iter().map(|p| Argument::Value(p.kind)))
+            {
+                return Err(self.unsupported(span));
+            }
+            return Ok(target);
+        };
         let DefinitionKind::Function(range) = def.kind else {
             return Err(self.unsupported(span));
         };
@@ -796,9 +824,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         if facts.len() != actual_params.len() {
             return Err(self.unsupported(span));
         }
-        let parent = self
-            .lookup_function_parent(binding, context)
-            .ok_or_else(|| self.unsupported(span))?;
+        let parent = self.lookup_function_parent(binding, context, span)?;
         let declared_result = program.node(def.body).judgment.ty;
         let mut params: Vec<ParamSpec> = Vec::new();
         params
@@ -826,9 +852,9 @@ impl<'p, 'w> Planner<'p, 'w> {
         &mut self,
         origin_node: Id,
         callback_index: u32,
-        actual_params: &[ValueKind],
+        actual_params: &[Argument],
         actual_result: ValueKind,
-        context: u32,
+        lexical_parent: Option<u32>,
         span: &Span,
     ) -> Result<usize> {
         let program = self.program;
@@ -857,7 +883,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             declared_result,
             actual_result,
             body,
-            Some(context),
+            lexical_parent,
             span,
         )
     }
@@ -891,7 +917,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         lexical_parent: Option<u32>,
         span: &Span,
     ) -> Result<usize> {
-        let mut actual_params: Vec<ValueKind> = Vec::new();
+        let mut actual_params: Vec<Argument> = Vec::new();
         actual_params
             .try_reserve_exact(params.len())
             .map_err(|_| Failure::Allocation)?;
@@ -918,10 +944,12 @@ impl<'p, 'w> Planner<'p, 'w> {
             .try_reserve_exact(params.len())
             .map_err(|_| Failure::Allocation)?;
         for param in &params {
-            param_plan.push(Param {
-                binding: param.binding,
-                kind: param.actual,
-            });
+            if let Argument::Value(kind) = param.actual {
+                param_plan.push(Param {
+                    binding: param.binding,
+                    kind,
+                });
+            }
         }
         self.storage(size_of::<Body<'p>>() + 64)?;
         self.budget.push(
@@ -975,7 +1003,12 @@ impl<'p, 'w> Planner<'p, 'w> {
             subst.extend_from_slice(inherited);
         }
         for param in &job.params {
-            self.unify(param.declared, param.actual, &mut subst, &job.span)?;
+            match param.actual {
+                Argument::Value(kind) => self.unify(param.declared, kind, &mut subst, &job.span)?,
+                Argument::Callback(target) => {
+                    self.unify_callback(param.declared, target as usize, &mut subst, &job.span)?;
+                }
+            }
         }
         self.unify(job.declared_result, job.actual_result, &mut subst, &job.span)?;
         let context = self.contexts.len() as u32;
@@ -1006,7 +1039,16 @@ impl<'p, 'w> Planner<'p, 'w> {
         self.bodies[index].context = context;
         for param in &job.params {
             if let Some(binding) = param.binding {
-                self.bind_context(context, binding, param.actual)?;
+                match param.actual {
+                    Argument::Value(kind) => self.bind_context(context, binding, kind)?,
+                    Argument::Callback(target) => {
+                        self.storage(size_of::<((u32, BindingId), usize)>() + 32)?;
+                        self.callbacks
+                            .try_reserve(1)
+                            .map_err(|_| Failure::Allocation)?;
+                        self.callbacks.insert((context, binding), target as usize);
+                    }
+                }
             }
         }
         let mut draft = Draft {
@@ -1018,7 +1060,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         };
         let mut tasks = std::mem::take(&mut self.tasks);
         self.active_tasks = 0;
-        self.schedule(&mut tasks, Task::Eval(job.body))?;
+        self.schedule(&mut tasks, Task::Eval(job.body, true))?;
         self.drain(&mut draft, &mut tasks)?;
         self.tasks = tasks;
         let body_node = self.program.node(job.body);
@@ -1039,10 +1081,10 @@ impl<'p, 'w> Planner<'p, 'w> {
             self.active_tasks = tasks.len();
             self.charge(1)?;
             match task {
-                Task::Eval(id) => self.plan_eval(draft, tasks, id)?,
+                Task::Eval(id, tail) => self.plan_eval(draft, tasks, id, tail)?,
                 Task::Emit(action) => self.push_action(draft, action)?,
-                Task::Apply(node, callable, args) => {
-                    self.finish_apply(draft, node, callable, args)?
+                Task::Apply(node, callable, args, tail) => {
+                    self.finish_apply(draft, node, callable, args, tail)?
                 }
                 Task::BindDef(def, kind) => {
                     self.push_action(draft, Action::Bind(def, kind))?;
@@ -1052,10 +1094,12 @@ impl<'p, 'w> Planner<'p, 'w> {
                 }
                 Task::Step(steps) => self.plan_step(draft, tasks, steps)?,
                 Task::Combine(step) => self.push_action(draft, Action::Arithmetic(step))?,
-                Task::PipeStage(node, index) => self.plan_pipe_stage(draft, tasks, node, index)?,
+                Task::PipeStage(node, index, tail) => {
+                    self.plan_pipe_stage(draft, tasks, node, index, tail)?
+                }
                 Task::PipeConstruct(id) => self.plan_pipe_construct(draft, tasks, id)?,
-                Task::PipeInvoke(node, index) => {
-                    self.plan_pipe_invoke(draft, tasks, node, index)?
+                Task::PipeInvoke(node, index, tail) => {
+                    self.plan_pipe_invoke(draft, tasks, node, index, tail)?
                 }
             }
         }

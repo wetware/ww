@@ -1,0 +1,448 @@
+#![allow(
+    clippy::result_large_err,
+    reason = "exercise Session::prepare with inline rejection evidence"
+)]
+use super::*;
+use crate::{analysis::session::Session, parse_phrase, Operator};
+
+#[test]
+fn owns_postfix_operands_after_admission() {
+    let mut session = Session::<()>::default();
+    let plan = {
+        let text = String::from("21 * 2");
+        let parsed = parse_phrase(&text).unwrap();
+        let mut budget = 10000;
+        let prepared = session
+            .prepare(&parsed, 17, &mut budget, |checked, work| {
+                plan(checked, work, Limits::default())
+            })
+            .unwrap();
+        let (owned, _) = prepared.begin_evaluation();
+        owned
+    };
+    let [left, right, multiply] = plan.operations() else {
+        panic!()
+    };
+    let (
+        Kind::I32(x),
+        Kind::I32(y),
+        Kind::Arithmetic(ArithmeticOperator::Infix(Operator::Multiply)),
+    ) = (left.kind, right.kind, multiply.kind)
+    else {
+        panic!()
+    };
+    assert_eq!((x, y, x.wrapping_mul(y)), (21, 2, 42));
+    assert_eq!(
+        multiply.origin,
+        Origin {
+            source: 17,
+            span: 0..6
+        }
+    );
+    assert_eq!(multiply.arithmetic, Some((plan.effect(), 3..4)));
+    assert_eq!(multiply.result, plan.judgment());
+    assert!(plan.retained_bytes() >= size_of_val(plan.operations()));
+    assert!(plan.retained_bytes() < plan.requested_bytes());
+}
+
+#[test]
+fn exact_costs_and_allocation_failures_leave_the_same_checked_input_reusable() {
+    let mut session = Session::<()>::default();
+    exact(&mut session, 1, "21 * 2");
+    exact(&mut session, 2, "21 * (2 - -3)");
+    exact(&mut session, 3, "()");
+    submit(&mut session, 4, "let x = 21");
+    exact(&mut session, 5, "let double n = n * 2");
+    submit(&mut session, 6, "let add n = x + n");
+    submit(&mut session, 7, "let alias = add");
+    exact(&mut session, 8, "alias (add x)");
+    exact(&mut session, 9, "let nested n = alias n + add n");
+}
+
+fn exact(session: &mut Session<()>, revision: u32, text: &str) {
+    use crate::faults::{REQUESTED, TRIAL};
+    let parsed = parse_phrase(text).unwrap();
+    let mut allowance = 100000;
+    let _cancel = session
+        .prepare(&parsed, revision, &mut allowance, |checked, work| {
+            let limits = Limits::default();
+            let initial = *work;
+            REQUESTED.set(0);
+            TRIAL.set(Some((0, usize::MAX)));
+            let good = plan(checked, work, limits);
+            let requests = TRIAL.take().unwrap().0;
+            let good = good?;
+            let cost = initial - *work;
+            let bytes = good.requested_bytes();
+            assert_eq!(REQUESTED.get(), bytes);
+            eprintln!(
+                "{text}: work={cost} requested={bytes} retained={} allocations={requests}",
+                good.retained_bytes()
+            );
+            assert_ne!(requests, 0);
+            let attempt = |allowed, limits| plan(checked, &mut { allowed }, limits);
+            assert_eq!(attempt(cost - 1, limits).unwrap_err(), Failure::WorkLimit);
+            for (limit, reason) in [
+                (
+                    Limits {
+                        bytes: bytes - 1,
+                        ..limits
+                    },
+                    Failure::StorageLimit,
+                ),
+                (
+                    Limits {
+                        pending: 0,
+                        ..limits
+                    },
+                    Failure::PendingLimit,
+                ),
+                (
+                    Limits {
+                        operations: 0,
+                        ..limits
+                    },
+                    Failure::OperationLimit,
+                ),
+            ] {
+                assert_eq!(attempt(cost, limit).unwrap_err(), reason);
+            }
+            let exact = Limits { bytes, ..limits };
+            for request in 1..=requests {
+                TRIAL.set(Some((0, request)));
+                let failed = attempt(cost, exact);
+                TRIAL.set(None);
+                assert_eq!(failed.unwrap_err(), Failure::Allocation);
+                let retry = attempt(cost, exact)?;
+                assert_eq!(retry.operations(), good.operations());
+                assert_eq!(retry.calls(), good.calls());
+                assert_eq!(retry.dependencies(), good.dependencies());
+            }
+            Ok::<_, Failure>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn unsupported_evidence_survives_rejection() {
+    use crate::analysis::session::Rejected;
+    let mut session = Session::<()>::default();
+    let parsed = parse_phrase("true").unwrap();
+    assert!(
+        matches!(session.prepare(&parsed, 3, &mut 10000, |checked, work| plan(checked, work, Limits::default())),
+        Err(Rejected::Admission(Failure::Unsupported(Origin {source:3, span}))) if span == (0..4))
+    );
+}
+
+fn submit(session: &mut Session<()>, revision: u32, text: &str) -> Plan {
+    let parsed = parse_phrase(text).unwrap();
+    let mut budget = 100000;
+    let prepared = session
+        .prepare(&parsed, revision, &mut budget, |v, w| {
+            plan(v, w, Limits::default())
+        })
+        .unwrap();
+    let (owned, evaluation) = prepared.begin_evaluation();
+    let target = evaluation.target();
+    if text.starts_with("let _ =") {
+        assert_eq!(target, None);
+        assert_eq!(evaluation.publish(()), Err(()));
+    } else {
+        assert_eq!(evaluation.publish(()).ok(), target);
+    }
+    owned
+}
+
+#[test]
+fn retained_operands_distinguish_formal_from_earlier_value() {
+    let mut s = Session::default();
+    let x = submit(&mut s, 1, "let x = 21");
+    let double = submit(&mut s, 2, "let double x = x * 2");
+    let answer = submit(&mut s, 3, "double x");
+    let x_id = x.definition().unwrap().binding;
+    let function = double.definition().unwrap();
+    assert_ne!(function.parameter, Some(x_id));
+    assert!(double.dependencies().is_empty());
+    let [load, two, mul] = double.operations() else {
+        panic!()
+    };
+    let Kind::Load(formal) = load.kind else {
+        panic!()
+    };
+    assert_eq!(Some(formal.binding), function.parameter);
+    let [arg, apply] = answer.operations() else {
+        panic!()
+    };
+    let (Kind::Load(value), Kind::Call(call)) = (arg.kind, apply.kind) else {
+        panic!()
+    };
+    assert_eq!(value.binding, x_id);
+    assert_eq!(call.original, function.binding);
+    assert_eq!(answer.dependencies().len(), 2);
+    let site = &answer.calls()[0];
+    assert_eq!(site.operation, 1);
+    assert_eq!(site.effect, answer.effect());
+    assert_eq!(
+        site.reference_origin,
+        Origin {
+            source: 3,
+            span: 0..6
+        }
+    );
+    assert_eq!(
+        site.latent.source(),
+        crate::types::JoinSource::Call(call.instance)
+    );
+    let (
+        Kind::I32(n),
+        Kind::I32(k),
+        Kind::Arithmetic(ArithmeticOperator::Infix(Operator::Multiply)),
+    ) = (x.operations()[0].kind, two.kind, mul.kind)
+    else {
+        panic!()
+    };
+    assert_eq!(n.wrapping_mul(k), 42);
+}
+
+#[test]
+fn closure_and_alias_keep_original_capture_through_shadowing() {
+    let mut s = Session::default();
+    let old = submit(&mut s, 1, "let x = 21");
+    let add = submit(&mut s, 2, "let add n = x + n");
+    let alias = submit(&mut s, 3, "let alias = add");
+    let again = submit(&mut s, 4, "let again = alias");
+    let new = submit(&mut s, 5, "let x = 99");
+    let answer = submit(&mut s, 6, "add 21");
+    let via_alias = submit(&mut s, 7, "again 21");
+    let [dep] = add.dependencies() else { panic!() };
+    assert_eq!(dep.binding, old.definition().unwrap().binding);
+    assert_eq!(dep.origin, old.definition().unwrap().origin);
+    assert_ne!(dep.binding, new.definition().unwrap().binding);
+    let [capture, formal, plus] = add.operations() else {
+        panic!()
+    };
+    assert!(matches!(capture.kind,Kind::Load(r) if r.binding == dep.binding));
+    assert!(
+        matches!(formal.kind,Kind::Load(r) if Some(r.binding) == add.definition().unwrap().parameter)
+    );
+    let decl = add.definition().unwrap().binding;
+    assert_eq!(alias.definition().unwrap().alias, Some(decl));
+    assert_eq!(
+        again.definition().unwrap().alias,
+        Some(alias.definition().unwrap().binding)
+    );
+    assert_eq!(via_alias.dependencies().len(), 3);
+    for result in [&answer, &via_alias] {
+        let [arg, apply] = result.operations() else {
+            panic!()
+        };
+        assert!(matches!(apply.kind,Kind::Call(r) if r.original == decl));
+        let (
+            Kind::I32(x),
+            Kind::I32(n),
+            Kind::Arithmetic(ArithmeticOperator::Infix(Operator::Add)),
+        ) = (old.operations()[0].kind, arg.kind, plus.kind)
+        else {
+            panic!()
+        };
+        assert_eq!(x.wrapping_add(n), 42);
+    }
+}
+
+#[test]
+fn unit_values_keep_load_identity_and_discards_do_not_publish() {
+    let mut s = Session::default();
+    assert_eq!(submit(&mut s, 1, "()").operations()[0].kind, Kind::Unit);
+    let value = submit(&mut s, 2, "let x = ()");
+    let id = value.definition().unwrap().binding;
+    assert_eq!(value.operations()[0].kind, Kind::Unit);
+    let saved = submit(&mut s, 3, "let saved = x");
+    assert_eq!(saved.definition().unwrap().alias, Some(id));
+    let use_site = submit(&mut s, 4, "saved");
+    assert!(
+        matches!(use_site.operations()[0].kind, Kind::Load(r) if r.binding == saved.definition().unwrap().binding && r.original == id)
+    );
+    let discard = submit(&mut s, 5, "let _ = saved");
+    assert_eq!(discard.dependencies(), use_site.dependencies());
+    assert_eq!(
+        submit(&mut s, 6, "let _ = ()").operations()[0].kind,
+        Kind::Unit
+    );
+}
+
+#[test]
+fn failed_shadow_and_cancelled_preparation_preserve_the_published_value() {
+    use crate::analysis::session::Rejected;
+    let mut s = Session::default();
+    let x = submit(&mut s, 1, "let x = 21")
+        .definition()
+        .unwrap()
+        .binding;
+    let parsed = parse_phrase("let x = 99").unwrap();
+    let prepare = |v: &Checked<'_, ()>, w: &mut u32| plan(v, w, Limits::default());
+    let mut allowance = 100000;
+    let mut tentative = None;
+    drop(
+        s.prepare(&parsed, 2, &mut allowance, |v, w| {
+            tentative = v.target;
+            prepare(v, w)
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        s.prepare(&parsed, 3, &mut allowance, |v, w| {
+            assert!(v.graph.initializer(tentative.unwrap()).is_err());
+            assert_ne!(tentative, v.target);
+            plan(
+                v,
+                w,
+                Limits {
+                    bytes: 0,
+                    ..Limits::default()
+                },
+            )
+        }),
+        Err(Rejected::Admission(Failure::StorageLimit))
+    ));
+    let (plan, evaluation) = s
+        .prepare(&parsed, 4, &mut allowance, prepare)
+        .unwrap()
+        .begin_evaluation();
+    let failed = plan.definition().unwrap().binding;
+    assert_eq!(evaluation.target(), Some(failed));
+    drop(evaluation);
+    let parsed = parse_phrase("x").unwrap();
+    let ready = s
+        .prepare(&parsed, 5, &mut allowance, |v, w| {
+            assert!(v.graph.initializer(failed).is_ok());
+            assert!(v.published(failed, w).unwrap().is_none());
+            prepare(v, w)
+        })
+        .unwrap();
+    let (plan, _) = ready.begin_evaluation();
+    assert!(matches!(plan.operations()[0].kind,Kind::Load(r) if r.binding == x));
+}
+
+#[test]
+fn call_and_deferred_body_limits_are_independent() {
+    use crate::analysis::session::Rejected;
+    let mut s = Session::default();
+    let f = parse_phrase("let f n = n + 1").unwrap();
+    assert!(matches!(
+        s.prepare(&f, 1, &mut 100000, |v, w| plan(
+            v,
+            w,
+            Limits {
+                bodies: 0,
+                ..Limits::default()
+            }
+        )),
+        Err(Rejected::Admission(Failure::BodyLimit))
+    ));
+    submit(&mut s, 2, "let f n = n + 1");
+    let nested = parse_phrase("f (f 40)").unwrap();
+    assert!(matches!(
+        s.prepare(&nested, 3, &mut 100000, |v, w| plan(
+            v,
+            w,
+            Limits {
+                calls: 1,
+                ..Limits::default()
+            }
+        )),
+        Err(Rejected::Admission(Failure::CallLimit))
+    ));
+    let mut work = 100000;
+    let (ready, _) = s
+        .prepare(&nested, 4, &mut work, |v, w| {
+            plan(
+                v,
+                w,
+                Limits {
+                    calls: 2,
+                    bodies: 0,
+                    ..Limits::default()
+                },
+            )
+        })
+        .unwrap()
+        .begin_evaluation();
+    let [inner, outer] = ready.calls() else {
+        panic!()
+    };
+    assert_eq!((inner.operation, outer.operation), (1, 2));
+    assert_ne!(inner.latent, outer.latent);
+    assert_eq!(outer.effect, ready.effect());
+}
+
+#[test]
+fn repeated_uses_retain_each_alias_edge_once() {
+    let mut session = Session::default();
+    submit(&mut session, 1, "let x = 21");
+    for revision in 2..=64 {
+        submit(&mut session, revision, "let x = x");
+    }
+    let text = vec!["x"; 64].join(" + ");
+    let parsed = parse_phrase(&text).unwrap();
+    let mut work = 1_000_000;
+    let (result, _) = session
+        .prepare(&parsed, 65, &mut work, |v, w| {
+            let start = *w;
+            let result = plan(v, w, Limits::default())?;
+            eprintln!(
+                "work={} requested={} retained={} slots={}",
+                start - *w,
+                result.requested_bytes(),
+                result.retained_bytes(),
+                result.dependencies.capacity()
+            );
+            Ok::<_, Failure>(result)
+        })
+        .unwrap()
+        .begin_evaluation();
+    assert_eq!(result.dependencies().len(), 64);
+    assert_eq!(result.dependencies.capacity(), 64);
+}
+
+#[test]
+fn recursive_group_is_rejected_as_one_submission() {
+    use crate::analysis::session::Rejected;
+    let mut session = Session::<()>::default();
+    let text = "let rec f x = g x and g x = x + 1";
+    let parsed = parse_phrase(text).unwrap();
+    let Phrase::Group(group) = parsed.root() else {
+        panic!()
+    };
+    assert!(matches!(
+        session.prepare(&parsed, 1, &mut 100000, |v,w| plan(v,w,Limits::default())),
+        Err(Rejected::Admission(Failure::Unsupported(Origin { source:1, span }))) if span == group.span()
+    ));
+    for (revision, name) in [(2, "f"), (3, "g")] {
+        assert!(matches!(
+            session.prepare(
+                &parse_phrase(name).unwrap(),
+                revision,
+                &mut 100000,
+                |v, w| plan(v, w, Limits::default())
+            ),
+            Err(Rejected::Check(_))
+        ));
+    }
+}
+
+#[test]
+fn only_the_returned_call_is_in_tail_position() {
+    let mut session = Session::default();
+    submit(&mut session, 1, "let next n = n + 1");
+    let body = submit(&mut session, 2, "let twice n = next (next n)");
+    assert_eq!(
+        body.calls()
+            .iter()
+            .map(|call| call.tail)
+            .collect::<Vec<_>>(),
+        [false, true]
+    );
+    let value = submit(&mut session, 3, "let answer = twice 40");
+    assert!(!value.calls()[0].tail);
+    assert!(!submit(&mut session, 4, "twice 40").calls()[0].tail);
+}

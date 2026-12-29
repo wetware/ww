@@ -20,6 +20,7 @@ use crate::transport::{Candidate, CompletionReply};
 use body::Body;
 use glia_frontend::analysis::session::CompletionLimits;
 use glia_frontend::analysis::session::{self, Rejected};
+use glia_frontend::source::FhsLibrary;
 use glia_frontend::types::{BindingId, Error, Origin};
 use glia_frontend::SOURCE_BYTES;
 
@@ -68,6 +69,7 @@ fn reserve<T>(items: &mut Vec<T>, work: &mut u32) -> Result<(), Failure> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Handle {
     index: usize,
+    member: usize,
     id: BindingId,
 }
 
@@ -75,11 +77,13 @@ struct Revision<V> {
     ticket: Ticket,
     source: String,
     binding: Option<(Body, V)>,
-    // One visible name plus incoming edges from retained definitions.
+    // One owner per visible member, plus incoming edges from other
+    // revisions. Recursive peers share this owner without counting cycles.
     owners: usize,
     alias: Option<Handle>,
     // Intrusive work list for allocation-free, nonrecursive destruction.
     next: Option<usize>,
+    siblings: Vec<Body>,
 }
 
 struct Store<V> {
@@ -89,8 +93,16 @@ struct Store<V> {
 }
 
 impl<V> Store<V> {
-    fn lookup(&self, handle: Handle) -> Option<(&Body, &V)> {
-        let (body, value) = self.revisions.get(handle.index)?.binding.as_ref()?;
+    // Only the first member can initialize an arbitrary value. Every
+    // sibling is a delayed function represented by its own exact handle.
+    fn lookup(&self, handle: Handle) -> Option<(&Body, Option<&V>)> {
+        let revision = self.revisions.get(handle.index)?;
+        let (first, value) = revision.binding.as_ref()?;
+        let (body, value) = if handle.member == 0 {
+            (first, Some(value))
+        } else {
+            (revision.siblings.get(handle.member - 1)?, None)
+        };
         (body.target == Some(handle.id)).then_some((body, value))
     }
 
@@ -109,7 +121,14 @@ impl<V> Store<V> {
         let mut pending = None;
         let decrement = |revisions: &mut [Revision<V>], h: Handle, pending: &mut Option<usize>| {
             let rev = &mut revisions[h.index];
-            debug_assert_eq!(rev.binding.as_ref().unwrap().0.target, Some(h.id));
+            debug_assert_eq!(
+                if h.member == 0 {
+                    rev.binding.as_ref().unwrap().0.target
+                } else {
+                    rev.siblings[h.member - 1].target
+                },
+                Some(h.id)
+            );
             rev.owners -= 1;
             if rev.owners == 0 {
                 rev.next = pending.replace(h.index);
@@ -120,11 +139,18 @@ impl<V> Store<V> {
             let rev = &mut self.revisions[index];
             pending = rev.next.take();
             let (body, _value) = rev.binding.take().expect("live dependency");
-            self.records -= body.code.capacity();
+            let siblings = std::mem::take(&mut rev.siblings);
             self.bytes -= rev.source.len();
             rev.source = String::new();
-            for dependency in body.captures().chain(rev.alias.take()) {
-                decrement(&mut self.revisions, dependency, &mut pending);
+            let alias = rev.alias.take();
+            for member in std::iter::once(&body).chain(&siblings) {
+                self.records -= member.code.capacity();
+                for dependency in member.captures().filter(|h| h.index != index) {
+                    decrement(&mut self.revisions, dependency, &mut pending);
+                }
+            }
+            if let Some(alias) = alias {
+                decrement(&mut self.revisions, alias, &mut pending);
             }
         }
     }
@@ -135,6 +161,8 @@ pub(crate) struct Scalars<V> {
     owner: u32,
     checker: session::Session<Handle>,
     store: Store<V>,
+    /// Host-supplied effective standard-library directory, when present.
+    library: Option<FhsLibrary>,
 }
 
 impl<V> Scalars<V> {
@@ -147,6 +175,7 @@ impl<V> Scalars<V> {
                 bytes: 0,
                 records: 0,
             },
+            library: FhsLibrary::from_env().ok().flatten(),
         }
     }
 
@@ -155,12 +184,16 @@ impl<V> Scalars<V> {
     }
 
     /// Answer one read-only completion query from the authoritative frontend
-    /// directory. It never prepares, evaluates, publishes or advances an
+    /// directory and effective standard-library lookup. It never prepares,
+    /// evaluates, publishes, runs a module initializer or advances an
     /// evaluation revision.
     pub(crate) fn completion(&self, editor: &Session, at: usize) -> CompletionReply {
-        let result = self
-            .checker
-            .completion(editor.draft(), at, CompletionLimits::default());
+        let result = self.checker.completion(
+            editor.draft(),
+            at,
+            CompletionLimits::default(),
+            self.library.as_ref(),
+        );
         let mut truncated = result.truncated;
         let mut candidates = Vec::with_capacity(result.candidates.len());
         for candidate in result.candidates {
@@ -210,19 +243,54 @@ impl<V> Scalars<V> {
                         .try_reserve_exact(text.len())
                         .map_err(|_| Error::Allocation)?;
                     source.push_str(text);
-                    let body = Body::admit(view, store, work)?;
-                    let displaced = if let Some(id) = view.shadowed(work)? {
-                        // Worst case: dropping the last name releases every
-                        // retained definition and every capture edge.
-                        charge(work, store.records + store.revisions.len())?;
-                        let handle = *view.published(id, work)?.ok_or(Error::InvalidHandle)?.value;
-                        if handle.id != id || store.lookup(handle).is_none() {
-                            return Err(Error::InvalidHandle.into());
+                    let mut siblings = Vec::new();
+                    let mut handles = Vec::new();
+                    let mut records = store.records;
+                    let body = if let glia_frontend::Phrase::Group(group) = view.parsed.root() {
+                        if group.len() > MAX_RECORDS - records {
+                            return Err(Failure::Limit);
                         }
-                        Some(handle)
+                        charge(work, group.len())?;
+                        siblings
+                            .try_reserve_exact(group.len() - 1)
+                            .map_err(|_| Error::Allocation)?;
+                        handles
+                            .try_reserve_exact(group.len() - 1)
+                            .map_err(|_| Error::Allocation)?;
+                        let mut members = group.definitions();
+                        let first = Body::admit(view, store, work, members.next(), 0, records)?;
+                        records += first.code.capacity();
+                        for (i, def) in members.enumerate() {
+                            let member = i + 1;
+                            let body = Body::admit(view, store, work, Some(def), member, records)?;
+                            let id = body.target.ok_or(Error::InvalidHandle)?;
+                            records += body.code.capacity();
+                            siblings.push(body);
+                            handles.push(Handle {
+                                index: store.revisions.len(),
+                                member,
+                                id,
+                            });
+                        }
+                        first
                     } else {
-                        None
+                        Body::admit(view, store, work, None, 0, records)?
                     };
+                    let mut displaced = Vec::new();
+                    for ordinal in 0..=siblings.len() {
+                        if let Some(id) = view.shadowed(ordinal, work)? {
+                            let old = *view.published(id, work)?.ok_or(Error::InvalidHandle)?.value;
+                            if old.id != id || store.lookup(old).is_none() {
+                                return Err(Error::InvalidHandle.into());
+                            }
+                            reserve(&mut displaced, work)?;
+                            displaced.push(old);
+                        }
+                    }
+                    if !displaced.is_empty() {
+                        // Each obsolete group can be released at most once.
+                        charge(work, store.records + store.revisions.len())?;
+                    }
                     let root = if body.target.is_some()
                         && body.shape == glia_frontend::types::Shape::I32
                     {
@@ -235,6 +303,8 @@ impl<V> Scalars<V> {
                         body,
                         displaced,
                         root,
+                        siblings,
+                        handles,
                     })
                 })?;
         Ok(Prepared {
@@ -248,8 +318,10 @@ impl<V> Scalars<V> {
 struct Admission {
     source: String,
     body: Body,
-    displaced: Option<Handle>,
+    displaced: Vec<Handle>,
     root: Option<heap::Root>,
+    siblings: Vec<Body>,
+    handles: Vec<Handle>,
 }
 
 /// Admission output stays sealed inside the frontend transaction. The caller
@@ -275,6 +347,8 @@ impl<'a, V> Prepared<'a, V> {
                 body,
                 displaced,
                 root,
+                siblings,
+                handles,
             },
             evaluation,
         ) = self.checked.begin_evaluation();
@@ -286,9 +360,10 @@ impl<'a, V> Prepared<'a, V> {
                 ticket,
                 source,
                 binding: None,
-                owners: 1,
+                owners: 1 + siblings.len(),
                 alias: None,
                 next: None,
+                siblings,
             });
             Some(index)
         } else {
@@ -296,6 +371,7 @@ impl<'a, V> Prepared<'a, V> {
         };
         Some(Running {
             body,
+            handles,
             evaluation,
             root,
             provisional: Provisional {
@@ -314,7 +390,7 @@ struct Provisional<'a, V> {
     store: &'a mut Store<V>,
     revision: Option<usize>,
     committed: bool,
-    displaced: Option<Handle>,
+    displaced: Vec<Handle>,
 }
 
 impl<V> Provisional<'_, V> {
@@ -323,12 +399,17 @@ impl<V> Provisional<'_, V> {
             return;
         };
         debug_assert_eq!(body.target, Some(id));
-        let alias = self.store.revisions[index].alias;
-        for dependency in body.captures().chain(alias) {
-            debug_assert!(dependency.index < index && self.store.lookup(dependency).is_some());
-            self.store.revisions[dependency.index].owners += 1;
+        let (prior, current) = self.store.revisions.split_at_mut(index);
+        let rev = &mut current[0];
+        for member in std::iter::once(&body).chain(&rev.siblings) {
+            self.store.records += member.code.capacity();
+            for dependency in member.captures().filter(|h| h.index != index) {
+                prior[dependency.index].owners += 1;
+            }
         }
-        self.store.records += body.code.capacity();
+        if let Some(alias) = rev.alias {
+            prior[alias.index].owners += 1;
+        }
         self.store.revisions[index].binding = Some((body, value));
         self.committed = true;
     }
@@ -352,6 +433,7 @@ impl<V> Drop for Provisional<'_, V> {
 pub(crate) struct Running<'a, V> {
     body: Body,
     root: Option<heap::Root>,
+    handles: Vec<Handle>,
     evaluation: session::Evaluation<'a, Handle>,
     provisional: Provisional<'a, V>,
 }
@@ -370,6 +452,7 @@ impl<V> Running<'_, V> {
     pub(crate) fn publish(self, editor: &Session, value: V) -> Result<BindingId, V> {
         let Running {
             body,
+            handles,
             evaluation,
             mut provisional,
             ..
@@ -385,10 +468,16 @@ impl<V> Running<'_, V> {
         }
         provisional.commit(body, value, id);
         let published = evaluation
-            .publish(Handle { index, id })
+            .publish_group(
+                Handle {
+                    index,
+                    member: 0,
+                    id,
+                },
+                handles,
+            )
             .expect("named target");
-        // Release only after the new value and all its edges are visible.
-        if let Some(old) = provisional.displaced {
+        for old in provisional.displaced.drain(..) {
             provisional.store.release(old);
         }
         Ok(published)

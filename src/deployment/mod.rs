@@ -375,7 +375,6 @@ pub struct KernelLauncher<'a> {
     readiness_gate: Arc<authority::KernelReadyGate>,
     bootstrap: kernel::Bootstrap,
     runtime_inputs: kernel::RuntimeInputs,
-    stdio: kernel::Stdio,
 }
 
 impl<'a> KernelLauncher<'a> {
@@ -385,7 +384,6 @@ impl<'a> KernelLauncher<'a> {
         readiness_gate: Arc<authority::KernelReadyGate>,
         bootstrap: kernel::Bootstrap,
         runtime_inputs: kernel::RuntimeInputs,
-        stdio: kernel::Stdio,
     ) -> Self {
         Self {
             executor_pool,
@@ -393,7 +391,6 @@ impl<'a> KernelLauncher<'a> {
             readiness_gate,
             bootstrap,
             runtime_inputs,
-            stdio,
         }
     }
 
@@ -419,7 +416,6 @@ impl<'a> KernelLauncher<'a> {
             self.readiness_gate.clone(),
             self.bootstrap.clone(),
             self.runtime_inputs.clone(),
-            self.stdio,
             terminate_rx,
             kernel::LaunchAdmission {
                 constructed: constructed_tx,
