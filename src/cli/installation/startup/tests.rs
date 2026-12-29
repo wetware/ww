@@ -9,7 +9,7 @@ async fn only_the_guarded_managed_capture_can_supply_provenance() -> Result<()> 
     let home = dir.path().canonicalize()?;
     let root = home.join(".ww");
     fs::create_dir_all(root.join("bin"))?;
-    let release = upgrade_cmd::tests::signed_capture_fixture(&home).await?;
+    let mut release = upgrade_cmd::tests::signed_capture_fixture(&home).await?;
     let reference = durable::retain_release_proof(&home, release.native.generation())?;
     let binding = Baseline::Signed(reference.clone());
     binding.publish(&root)?;
@@ -28,7 +28,10 @@ async fn only_the_guarded_managed_capture_can_supply_provenance() -> Result<()> 
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(path, bytes)?;
     }
-    record_image(&mut receipt, &relative_files(release.fhs)?);
+    record_image(
+        &mut receipt,
+        &relative_files(std::mem::take(&mut release.fhs))?,
+    );
     durable::write_record(&root.join("installation.json"), &receipt.encode()?)?;
     let layer = |path: &Path| Mount {
         source: path.to_str().unwrap().to_owned(),
@@ -76,7 +79,7 @@ async fn only_the_guarded_managed_capture_can_supply_provenance() -> Result<()> 
         descriptor.to_string(),
         release.native.generation().record().descriptor
     );
-    assert_eq!(&signed, release.selection.deployment());
+    assert_eq!(&signed, release.selection().deployment());
     assert!(authenticate(&home, &original, &batch.sources()[1]).is_err());
 
     // Even an out-of-protocol writer cannot replace already sealed bytes.
@@ -112,7 +115,7 @@ async fn only_the_guarded_managed_capture_can_supply_provenance() -> Result<()> 
             .join(reference.root),
     )?;
     assert!(verify().is_err());
-    assert_eq!(signed, *release.selection.deployment());
+    assert_eq!(signed, *release.selection().deployment());
     drop(tx);
     drop(scope_owner);
     drop(finalizer);

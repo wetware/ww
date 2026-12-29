@@ -618,7 +618,10 @@ impl<'p, 'w> Emitter<'p, 'w> {
 
     fn emit_if(&mut self, ctx: &mut FunctionCtx, action: IfAction<'p>) -> EmitResult<()> {
         match action {
-            IfAction::Begin(node, kind) => {
+            IfAction::Begin(_, BranchResult::Function)
+            | IfAction::Else(_, BranchResult::Function)
+            | IfAction::End(_, BranchResult::Function) => Err(self.invalid(ctx)),
+            IfAction::Begin(node, BranchResult::Value(kind)) => {
                 if !matches!(node.op, Op::If { .. }) {
                     return Err(self.invalid(ctx));
                 }
@@ -635,7 +638,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 })?;
                 Ok(())
             }
-            IfAction::Else(node, kind) => {
+            IfAction::Else(node, BranchResult::Value(kind)) => {
                 let Some(Frame::If {
                     node: frame_node,
                     base,
@@ -661,7 +664,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 }
                 Ok(())
             }
-            IfAction::End(node, kind) => {
+            IfAction::End(node, BranchResult::Value(kind)) => {
                 let Some(Frame::If {
                     node: frame_node,
                     base,

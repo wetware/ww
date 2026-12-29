@@ -310,6 +310,12 @@ fn capture_sync(
 }
 
 fn valid_name(name: &str) -> Result<()> {
+    // Includes every ancestor of direct file mounts and every directory
+    // encountered during recursive capture, even for non-root overlays.
+    ensure!(
+        !name.eq_ignore_ascii_case(cache::PRIVATE_WASMTIME_DIRECTORY),
+        "cannot capture private Wasmtime cache"
+    );
     ensure!(
         !name.is_empty()
             && name != "."
@@ -406,6 +412,11 @@ fn open_source(
                 "source changed before open: {name:?}"
             );
         }
+    }
+    // Resolve the actual spelling on Darwin, and include the working
+    // directory when a caller supplies a relative path.
+    if cfg!(target_os = "macos") || !absolute {
+        cache::check_image_source(&fd)?;
     }
     Ok((fd, ancestors))
 }
@@ -764,6 +775,27 @@ pub(super) mod tests {
             .entries()
             .iter()
             .any(|e| e.path == "nested/Cargo.lock"));
+    }
+
+    #[test]
+    fn private_cache_cannot_enter_root_or_overlay_snapshots() {
+        let home = fixture();
+        let cache = home.path().join(cache::PRIVATE_WASMTIME_DIRECTORY);
+        let module = cache.join("modules/engine/key");
+        std::fs::create_dir_all(module.parent().unwrap()).unwrap();
+        std::fs::write(&module, b"private").unwrap();
+        for path in [home.path(), &cache, module.parent().unwrap(), &module] {
+            for root in [true, false] {
+                let error = capture(path, root).err().unwrap();
+                assert!(
+                    error.to_string().contains("private Wasmtime cache"),
+                    "{error}"
+                );
+            }
+        }
+        let public = home.path().join("fhs");
+        std::fs::create_dir(&public).unwrap();
+        capture(&public, true).unwrap();
     }
 
     #[test]
