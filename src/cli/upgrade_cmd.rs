@@ -128,9 +128,21 @@ pub(super) enum Scope {
 pub(super) struct SelectedRelease {
     pub root: cid::Cid,
     pub native: NewUpgradeCandidate,
-    pub selection: Selection,
-    pub host: Option<Vec<u8>>,
+    selection: Selection,
+    host: Option<Vec<u8>>,
     pub fhs: BTreeMap<String, Vec<u8>>,
+}
+
+impl SelectedRelease {
+    pub(super) fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    // Only artifact() supplies these bytes, after checking the size and SHA-256
+    // against this selection. Keep the buffer private until ownership transfers.
+    pub(super) fn take_verified_host(&mut self) -> Option<Vec<u8>> {
+        self.host.take()
+    }
 }
 
 pub(super) fn platform() -> Result<&'static str> {
@@ -1439,8 +1451,12 @@ pub(crate) mod tests {
             proof.authenticate(&keys).unwrap().descriptor(),
             &fixture.descriptor
         );
-        let selected = select_release(&args, Scope::Both).await.unwrap();
-        assert_eq!(selected.host.as_deref(), Some(&b"authenticated Host"[..]));
+        let mut selected = select_release(&args, Scope::Both).await.unwrap();
+        assert_eq!(
+            selected.take_verified_host().as_deref(),
+            Some(&b"authenticated Host"[..])
+        );
+        assert!(selected.take_verified_host().is_none());
         // Immutable selection creates no persistent consumer floor.
         assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 1);
     }
@@ -1497,6 +1513,23 @@ pub(crate) mod tests {
                 assert_eq!(server.requests.lock().unwrap().len(), 3);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn install_selection_rejects_substituted_host_and_metadata_carries_no_bytes() {
+        let mut fixture = Fixture::new(platform().unwrap());
+        let host = format!("cat:/ipfs/{}", fixture.descriptor.hosts[0].artifact.root);
+        fixture.routes.get_mut(&host).unwrap()[0] ^= 1;
+        let server = Server::start(fixture.routes.clone()).await;
+        let home = tempfile::tempdir().unwrap();
+        let args = args(&fixture, &server, home.path());
+        let mut metadata = select_release(&args, Scope::Metadata).await.unwrap();
+        assert!(metadata.take_verified_host().is_none());
+        assert!(metadata
+            .selection()
+            .verify_host(&fixture.routes[&host])
+            .is_err());
+        assert!(select_release(&args, Scope::Both).await.is_err());
     }
 
     #[tokio::test]

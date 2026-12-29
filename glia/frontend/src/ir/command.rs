@@ -4,7 +4,8 @@
 pub use super::specialize::Failure as SpecializationFailure;
 pub use super::specialize::Limits as SpecializationLimits;
 use super::specialize::{
-    Action, ByteAction, CallArgs, IfAction, PatternPlanKind, Plan, ShortCircuitAction, TempId,
+    Action, BranchResult, ByteAction, CallArgs, IfAction, PatternPlanKind, Plan,
+    ShortCircuitAction, TempId,
 };
 pub use super::Failure as IrFailure;
 use super::Symbol;
@@ -69,6 +70,11 @@ pub fn core_wat(
     limits: Limits,
 ) -> std::result::Result<String, Failure> {
     let ir = Program::build(analysis, work).map_err(Failure::Ir)?;
+    // Retain the command diagnostic phase until these checked forms have
+    // executable operations. Their slots refer to the defining source.
+    if let Some(origin) = ir.algebraic.first_site {
+        return Err(Failure::Ir(IrFailure::Unsupported(origin)));
+    }
     let plan = Plan::build(&ir, work, specialization).map_err(Failure::Specialization)?;
     emit(&plan, work, limits).map_err(Failure::Emission)
 }

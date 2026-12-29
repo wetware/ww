@@ -497,7 +497,8 @@ RPC listener and does not serve this path. Wetware does not fall back to Kubo's
 | `WW_HTTP_ADMIN` | user | Admin listener address, or `off` to disable it |
 | `WW_DISCOVER` | user | IPv4 multicast discovery endpoint, or `off` to disable stock discovery. `--discover` overrides this value. The effective endpoint is forwarded to the discovery Cell. |
 | `WW_COMPILE_WORKERS` | operator | Positive compiler worker count. Missing or invalid values use half the available CPUs, clamped to 1–4 workers. |
-| `WW_CWASM_DIR` | operator | Optional directory for Wasmtime's native compilation cache. Wasmtime owns artifact compatibility; an unavailable directory falls back to uncached compilation. |
+| `WW_CWASM_DIR` | operator | Override the [installed compilation cache](#installed-compilation-cache) with a trusted directory. |
+| `WW_CWASM_DISABLE` | operator | Set to `1` to disable both automatic and explicit caching. Unset or `0` uses normal selection. |
 | `WW_CWASM_CACHE_MAX_BYTES` | operator | Wasmtime cache cleanup threshold in bytes (default: `335544320`). This is a soft limit, so leave filesystem headroom. |
 | `WW_OCI_IMAGE_ID` | operator | Optional operator-supplied OCI image identity reported by `/version`; the Host does not independently determine the container runtime digest. |
 | `RUST_LOG` | user | Host-side tracing verbosity |
@@ -506,6 +507,38 @@ RPC listener and does not serve this path. Wetware does not fall back to Kubo's
 | `WW_TRACE_SAMPLE_RATIO` | user | Eligible Cell root sampling probability, `0` through `1`; enabled default `0.01` |
 | `WW_TRACE_MAX_SPANS_PER_SECOND` | user | Sampled span admission cap, `1` through `10000`; default `100` |
 | `NO_COLOR` | user | A nonempty value disables ANSI color in Host logs |
+
+### Installed compilation cache
+
+On macOS and Linux, `$HOME/.ww/bin/ww` reuses compiled components across
+`boot`, `image check` and `image upgrade`. This includes the per-user daemon.
+The default directory is `$HOME/.ww/.ww-wasmtime-v1`, outside the FHS.
+Wasmtime manages compatibility and asynchronous cleanup. A change to the
+Host, compiler, target, configuration or component can cause a cold start.
+A rollback can reuse compatible entries. Authentication and admission still
+apply to the original inputs.
+
+Treat cache files as executable code. Wasmtime checks compatibility but
+does not authenticate cached code. Use a trusted local filesystem. All native
+software with the account's filesystem authority shares that trust. Give
+separate services separate accounts and homes. Never share a cache with an
+untrusted writer or restore one from an untrusted backup.
+
+Both `$HOME/.ww` and the automatic directory must belong to the account
+and have mode `0700`. The parent keeps files private if Wasmtime recreates
+a missing directory with the process umask. Stop the Host before removing
+the cache. The Host rejects symlinks, foreign or writable-by-others ancestors, and
+macOS ACLs that grant extra access. Root-owned ancestors are allowed.
+Local mounts and image uploads reject files under the reserved name
+`.ww-wasmtime-v1` even with caching disabled. Keep this directory out of
+uploads made with older tools. Cells receive no cache preopen.
+
+Privileged processes, independent installation verifiers, release tools and
+other binaries do not select an automatic directory. `WW_CWASM_DIR` keeps
+the existing explicit behavior. The operator must protect that directory
+and exclude it from image inputs. If cache setup fails, compilation continues
+without persistence. See [cache metrics](observability.md) for the startup
+state, successful hits and stores, and possible persistence failures.
 
 ### Host logging
 

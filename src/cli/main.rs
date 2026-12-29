@@ -11,6 +11,7 @@ use libp2p::Multiaddr;
 
 mod auth_cmd;
 mod client_transport;
+mod compilation_cache;
 mod daemon_cmd;
 mod doctor_cmd;
 mod glia_cmd;
@@ -1544,6 +1545,7 @@ system::export!({iface_name}Guest);
         deployment_lifecycle_slot = Some(lifecycle);
 
         telemetry_guard = ww::config::init_tracing();
+        ww::cell::engine::init_installed_cache(compilation_cache::installed_directory);
 
         let ipfs_client = ipfs::HttpClient::new(ipfs_url);
 
