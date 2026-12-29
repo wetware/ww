@@ -1111,6 +1111,9 @@ fn mapped<T: Copy>(map: &[Option<T>], first: usize, index: u32, original: T) -> 
 const MAX_IMPORT_DEPTH: usize = 256;
 
 struct ImportMaps {
+    // A session owns revision numbers, not producer source slots. All evidence
+    // copied into a session must remain meaningful after the producer drops.
+    site: Option<Origin>,
     types: Vec<Option<(u32, Ty)>>,
     rows: Vec<Option<(u32, Row)>>,
     seen_types: Vec<bool>,
@@ -1118,6 +1121,10 @@ struct ImportMaps {
 }
 
 impl ImportMaps {
+    fn origin(&self, source: &Origin) -> Origin {
+        self.site.as_ref().unwrap_or(source).clone()
+    }
+
     fn new(
         tx: &mut Transaction<'_>,
         type_count: usize,
@@ -1147,6 +1154,7 @@ impl ImportMaps {
             seen_rows.resize(row_count, false);
         }
         Ok(Self {
+            site: None,
             types,
             rows,
             seen_types,
@@ -1180,7 +1188,7 @@ impl ImportMaps {
 }
 
 struct ImportRequestMeta {
-    origin: Origin,
+    origin: Option<Origin>,
     judgment: Judgment,
     generalized: bool,
     local_types: Range<usize>,
@@ -1388,11 +1396,11 @@ fn import_shared_row(
     let dst = match expression {
         RowExpr::Unknown => tx.unknown()?,
         RowExpr::Fixed(labels, origin) => {
-            let origin = origin.clone();
+            let origin = shared.origin(origin);
             tx.concrete(labels.map(|label| (label.name(), label.argument())), origin)?
         }
         RowExpr::Union(left, right, origin) => {
-            let origin = origin.clone();
+            let origin = shared.origin(origin);
             let left = import_shared_row(tx, source, shared, left, depth + 1)?;
             let right = import_shared_row(tx, source, shared, right, depth + 1)?;
             let derived = source.row_derived_flag(row);
@@ -1563,11 +1571,11 @@ fn import_local_row(
     let dst = match expression {
         RowExpr::Unknown => tx.unknown()?,
         RowExpr::Fixed(labels, origin) => {
-            let origin = origin.clone();
+            let origin = shared.origin(origin);
             tx.concrete(labels.map(|label| (label.name(), label.argument())), origin)?
         }
         RowExpr::Union(left, right, origin) => {
-            let origin = origin.clone();
+            let origin = shared.origin(origin);
             let left = import_local_row(tx, source, shared, local, local_rows, left, depth + 1)?;
             let right = import_local_row(tx, source, shared, local, local_rows, right, depth + 1)?;
             let derived = source.row_derived_flag(row);
@@ -1595,19 +1603,22 @@ fn import_export_row(
 }
 
 impl Transaction<'_> {
-    /// Transfer all exports of one validated producer module into this graph
-    /// under the supplied origins. Shared weak/captured nodes and transitive
+    /// Transfer selected exports of one validated producer module into this graph
+    /// under the supplied origins. An absent origin skips the scheme but
+    /// keeps its local constraints out of the shared equality closure.
+    /// Shared weak/captured nodes and transitive
     /// equalities are copied once; generalized declarations rebuild local plans.
     pub(crate) fn import_schemes(
         &mut self,
         source: &Graph,
-        requests: &[(BindingId, Origin)],
+        requests: &[(BindingId, Option<Origin>)],
+        session: bool,
     ) -> Result<Vec<BindingId>, Error> {
         self.attempt(|tx| {
-            if requests.is_empty() {
-                return Ok(Vec::new());
-            }
             tx.charge(requests.len())?;
+            let Some(first) = requests.iter().find_map(|(_, site)| site.as_ref()) else {
+                return Ok(Vec::new());
+            };
             let mut metas = Vec::new();
             metas
                 .try_reserve_exact(requests.len())
@@ -1629,6 +1640,8 @@ impl Transaction<'_> {
             let row_count = source.row_table_len();
             let mut shared = ImportMaps::new(tx, type_count, row_count, true)?;
             for meta in &metas {
+                let Some(origin) = &meta.origin else { continue };
+                shared.site = session.then(|| origin.clone());
                 if meta.generalized {
                     precopy_ty(
                         tx,
@@ -1663,6 +1676,8 @@ impl Transaction<'_> {
 
             // Close shared equalities over every transferred shared row. Local
             // generalized declaration constraints are copied under their mark.
+            // Evidence shared by multiple requests has no unique member.
+            shared.site = session.then(|| first.clone());
             let constraint_count = source.constraints().len();
             tx.charge(constraint_count)?;
             let mut included = Vec::new();
@@ -1714,7 +1729,7 @@ impl Transaction<'_> {
                 tx.record_equality(
                     left,
                     right,
-                    equality.origin.clone(),
+                    shared.origin(&equality.origin),
                     source.pinned_equality(index),
                 )?;
             }
@@ -1724,6 +1739,8 @@ impl Transaction<'_> {
                 .try_reserve_exact(metas.len())
                 .map_err(|_| Error::Allocation)?;
             for meta in &metas {
+                let Some(origin) = &meta.origin else { continue };
+                shared.site = session.then(|| origin.clone());
                 if meta.generalized {
                     let mut local = ImportMaps::new(tx, type_count, row_count, false)?;
                     let mark = tx.declaration()?;
@@ -1772,7 +1789,7 @@ impl Transaction<'_> {
                         tx.record_equality(
                             left,
                             right,
-                            equality.origin.clone(),
+                            shared.origin(&equality.origin),
                             source.pinned_equality(index),
                         )?;
                     }
@@ -1780,7 +1797,7 @@ impl Transaction<'_> {
                         mark,
                         Initializer::Function,
                         Judgment { ty, evaluation },
-                        meta.origin.clone(),
+                        origin.clone(),
                     )?;
                     results.push(id);
                 } else {
@@ -1793,7 +1810,7 @@ impl Transaction<'_> {
                         mark,
                         Initializer::Other,
                         Judgment { ty, evaluation },
-                        meta.origin.clone(),
+                        origin.clone(),
                     )?;
                     results.push(id);
                 }

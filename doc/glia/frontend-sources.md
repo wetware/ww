@@ -139,7 +139,9 @@ errors and provider I/O failures remain distinct from resource exhaustion.
 
 Use the repository's P3 toolchain and Kubo 0.33.0. The signed test frontend
 reports the Host-supplied path, names, replacement export and masked file
-availability. It deliberately stops compilation after the observation.
+availability. It also checks that command resolution retains the effective
+producer and excludes the masked module. It stops compilation after the
+observation.
 The test compares each directory CID with the running Host's effective root.
 
 ```sh
@@ -189,6 +191,53 @@ the type alone. A public value or function cannot expose a private type in
 its inferred signature. Compiler-supplied bootstrap declarations have no
 ordinary module source. The checker uses their selected identities only
 when no source module owns the namespace.
+
+## Checked imports
+
+`analyze_sources_with_graph_with_contracts` and its contract-free wrapper
+retain the selected command's checked producers. `Analysis::dependencies()`
+borrows each producer once in dependency-first order. A diamond shares its
+common producer. If the graph has multiple command roots, each result
+excludes initializers unique to other roots. Traverse `definitions()` in
+source order, including discard binders. Use `ModuleInterface` for visibility.
+The producer retains all bodies and initializer judgments.
+
+Call `root.resolve_import(consumer, binding, work)` with the analysis that
+issued the binding. For a direct command import, use the command as both
+root and consumer. A hit returns `ResolvedImport { analysis, binding }`
+for the immediate exported binding, including aliases. Follow subsequent
+edges with the same root. The consumer owns the reference instance, type
+and effect occurrence. The producer owns its definition, graph and source
+origins. Keep each ID with its owner.
+
+A valid local binding returns `Ok(None)`. Foreign consumers, stale handles
+and links without a retained producer return `Failure::InvalidHandle`.
+Interface-only analysis does not retain providers. Hits and misses charge
+the caller's work allowance.
+
+For shell admission, `lookup::library_sources()` pairs a fresh source table
+with the same prelude used by export lookup. Call `source::resolve_phrase`
+with the parsed submission and the ordinary library loader. Pass the table,
+resolved phrase, `prelude.config(revision)` and `prelude.contracts()` to
+`Session::prepare_with_imports`. Use a fresh increasing revision on retry.
+`Checked::dependencies`, `resolve_import` and `resolve_dependency` borrow
+the checked closure only during admission. The caller must own any plan
+needed after admission. The frontend does not execute initializers.
+
+All producer definitions pass the existing interface and purity checks.
+Only referenced export schemes enter the session graph. A module type ID
+includes its source table identity, slot and declaration ordinal. A new
+table defines a distinct owner even if the module path and slot recur.
+The session retains shared declaration groups for imported nominal types
+when evaluation starts. Later comparisons use their public equality
+requirements. Retention does not make constructor names visible. Imported bindings
+do not enter the session directory or shift recursive publication targets.
+Dropping preparation before evaluation rolls back the transaction.
+`ImportRejected::Module` uses the supplied source table.
+`ImportRejected::Submission` uses session revisions. Copied evidence uses
+the first qualified reference to each member. Shared constraints without
+a unique site use the first requested export in declaration order.
+Keep the submission source while reachable schemes reference its revision.
 
 ## Shell source retention
 

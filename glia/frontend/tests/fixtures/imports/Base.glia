@@ -1,0 +1,3 @@
+let offset = 1
+let helper x = x + offset
+pub let add x = helper x

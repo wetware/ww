@@ -638,6 +638,15 @@ impl<'a> Transaction<'a> {
         })
     }
 
+    /// Imported nominal applications can survive the current submission,
+    /// including through refinements of older weak variables.
+    pub(crate) fn mentions_group(&mut self, group: DeclarationId) -> Result<bool, Error> {
+        self.charge(self.graph.nodes.len() - self.start)?;
+        Ok(self.graph.nodes[self.start..].iter().any(|node| {
+            matches!(node.shape, Shape::Nominal { declaration, .. } if declaration.same_group(group))
+        }))
+    }
+
     /// Enqueue one comparison. Concrete refinements of constrained variables
     /// enqueue the same obligation in solve, including on imported instances.
     pub(crate) fn require_equality(&mut self, ty: Ty) -> Result<(), Error> {

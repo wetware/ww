@@ -43,12 +43,17 @@ impl TypeDeclaration {
     pub(crate) fn resolve<'a>(
         tx: &mut Transaction<'_>,
         source: u32,
+        table: Option<&crate::source::SourceTable>,
         syntax: &[TypeSyntax],
         mut lookup: impl FnMut(&mut Transaction<'_>, &Name) -> Result<Option<&'a Self>, Error>,
     ) -> Result<Vec<Self>, Failure> {
         let origin = |span: &Span| Origin {
             source,
             span: span.clone(),
+        };
+        let identity = |ordinal| {
+            let id = DeclarationId::new(source, ordinal);
+            table.map_or(id, |owner| id.in_table(owner))
         };
         let mut headers = Index::new();
         let mut constructors = Index::new();
@@ -62,7 +67,7 @@ impl TypeDeclaration {
         let mut external = External::new();
         let mut group = Vec::new();
         for (i, item) in syntax.iter().enumerate() {
-            let id = DeclarationId::new(source, i as u32);
+            let id = identity(i as u32);
             let mut vars = Index::new();
             let mut parameters = Vec::new();
             for param in &item.parameters {
@@ -87,13 +92,13 @@ impl TypeDeclaration {
                         let (kind, expected, visibility) = if let Some(&j) = local {
                             let target = &syntax[j];
                             (
-                                K::Nominal(DeclarationId::new(source, j as u32)),
+                                K::Nominal(identity(j as u32)),
                                 target.parameters.len(),
                                 target.visibility,
                             )
                         } else if let Some(target) = lookup(tx, name).map_err(Resource)? {
                             // Only local headers may point into the tentative group.
-                            if target.id.source == source {
+                            if target.id.same_group(id) {
                                 return Err(Failure::InvalidHandle);
                             }
                             let qualified = name.module.is_some();
@@ -158,8 +163,8 @@ impl TypeDeclaration {
             .map_err(Resource)?;
         }
         let users = regular(tx, source, &group)?;
-        summarize(tx, source, &mut group, &users, &external, false).map_err(Resource)?;
-        summarize(tx, source, &mut group, &users, &external, true).map_err(Resource)?;
+        summarize(tx, &mut group, &users, &external, false).map_err(Resource)?;
+        summarize(tx, &mut group, &users, &external, true).map_err(Resource)?;
         Ok(group)
     }
 }
@@ -269,7 +274,7 @@ fn regular(
             for (span, kind, arguments) in field.nodes() {
                 tx.charge(1 + arguments.len()).map_err(Resource)?;
                 let K::Nominal(id) = kind else { continue };
-                if id.source != source {
+                if !id.same_group(item.id) {
                     continue;
                 }
                 let j = id.ordinal as usize;
@@ -346,7 +351,6 @@ fn components(
 // or excludes equality permanently. Revisit only the users of a changed type.
 fn summarize(
     tx: &mut Transaction<'_>,
-    source: u32,
     group: &mut [TypeDeclaration],
     users: &[Vec<usize>],
     external: &External<'_>,
@@ -366,7 +370,7 @@ fn summarize(
             EqualitySummary::ineligible()
         } else {
             requirements(tx, item, |id| {
-                if id.source != source {
+                if !id.same_group(item.id) {
                     return external[&id];
                 }
                 let target = &group[id.ordinal as usize];

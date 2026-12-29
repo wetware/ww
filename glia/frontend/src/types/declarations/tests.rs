@@ -6,7 +6,7 @@ fn resolve(input: &str) -> Result<Vec<TypeDeclaration>, Failure> {
     let mut graph = Graph::default();
     let mut work = 1_000_000;
     let mut tx = graph.begin(&mut work).unwrap();
-    TypeDeclaration::resolve(&mut tx, 17, file.types(), |_, _| Ok(None))
+    TypeDeclaration::resolve(&mut tx, 17, None, file.types(), |_, _| Ok(None))
 }
 
 #[test]
@@ -54,7 +54,7 @@ fn imported_opaque_fields_block_only_stored_comparisons() {
     let mut graph = Graph::default();
     let mut work = 100_000;
     let mut tx = graph.begin(&mut work).unwrap();
-    let group = TypeDeclaration::resolve(&mut tx, 19, file.types(), |_, name| {
+    let group = TypeDeclaration::resolve(&mut tx, 19, None, file.types(), |_, name| {
         Ok(owner.iter().find(|d| d.name == name.member.value))
     })
     .unwrap();
@@ -125,7 +125,7 @@ fn exact_work_budget_for_mutual_resolution() {
     let mut graph = Graph::default();
     let mut run = |work: &mut u32| {
         let mut tx = graph.begin(work).map_err(Failure::Resource)?;
-        TypeDeclaration::resolve(&mut tx, 3, file.types(), |_, _| Ok(None))
+        TypeDeclaration::resolve(&mut tx, 3, None, file.types(), |_, _| Ok(None))
     };
     let mut available = 100_000;
     let group = run(&mut available).unwrap();

@@ -470,3 +470,89 @@ fn retained_session_growth() {
         assert_eq!(DELTA.get(), 0);
     }
 }
+
+#[test]
+fn a_wide_import_retains_only_the_requested_scheme_and_the_published_alias() {
+    use crate::{
+        lookup::library_sources,
+        source::{resolve_phrase, Module},
+    };
+    let mut session = State::default();
+    let mut text = String::new();
+    for index in 0..256 {
+        text.push_str(&format!("pub let item{index} = {index}\n"));
+    }
+    let parsed = parse_phrase("let saved = Wide::item255").unwrap();
+    let (mut sources, prelude) = library_sources().unwrap();
+    let phrase = resolve_phrase(&mut sources, &parsed, |name, _| {
+        Ok::<_, ()>(Some(Module::new(name, "Wide.glia", text.clone()).unwrap()))
+    })
+    .unwrap();
+    let base = retained(&mut session);
+    let mut work = 1 << 25;
+    for revision in 1..=2 {
+        let prepared = session
+            .prepare_with_imports(
+                &sources,
+                &phrase,
+                prelude.config(revision),
+                prelude.contracts(),
+                &mut work,
+                |view, _| {
+                    assert_eq!(view.dependencies()[0].definitions().count(), 256);
+                    Ok::<_, ()>(())
+                },
+            )
+            .unwrap();
+        if revision == 1 {
+            drop(prepared);
+            assert_eq!(retained(&mut session), base);
+        } else {
+            prepared.begin_evaluation().1.publish(1).unwrap();
+            let after = retained(&mut session);
+            assert_eq!(after.bindings - base.bindings, 2);
+            assert_eq!(after.published, 1);
+        }
+    }
+}
+
+#[test]
+fn unused_generalized_constraints_do_not_enter_the_session() {
+    use crate::{
+        lookup::library_sources,
+        source::{resolve_phrase, Module},
+    };
+    let measure = |extra: &str| {
+        let mut session = State::default();
+        let parsed = parse_phrase("let saved = M::pick").unwrap();
+        let (mut sources, prelude) = library_sources().unwrap();
+        let phrase = resolve_phrase(&mut sources, &parsed, |n, _| {
+            Ok::<_, ()>(Some(
+                Module::new(
+                    n,
+                    "M.glia",
+                    format!("pub let pick = 1\npub let id x = x\npub let call f = f ()\n{extra}"),
+                )
+                .unwrap(),
+            ))
+        })
+        .unwrap();
+        let mut work = 1 << 20;
+        session
+            .prepare_with_imports(
+                &sources,
+                &phrase,
+                prelude.config(1),
+                prelude.contracts(),
+                &mut work,
+                |_, _| Ok::<_, ()>(()),
+            )
+            .unwrap()
+            .begin_evaluation()
+            .1
+            .publish(1)
+            .unwrap();
+        retained(&mut session)
+    };
+    assert_eq!(measure("pub let unused x = call id"), measure(""));
+}

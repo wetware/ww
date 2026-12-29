@@ -7,21 +7,33 @@ mod resolve;
 mod tests;
 use crate::Span;
 
-/// Nominal identity within one source table or session. Retained operations
-/// must keep the defining owner with the ID. Separate tables and sessions can
-/// use the same numbers. `source` is the owning source
-/// slot or shell revision; `ordinal` is the declaration's source order among
-/// type declarations in that source. A later source redefinition gets a new
-/// identity because its source revision is distinct.
+/// Nominal identity within one source table or session. Imported modules
+/// carry their source table identity so that a slot cannot alias another
+/// table's slot or a session revision. Keep the defining owner with the ID
+/// for access to checked definitions and spans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DeclarationId {
+    table: u64,
     source: u32,
     ordinal: u32,
 }
 
 impl DeclarationId {
     pub const fn new(source: u32, ordinal: u32) -> Self {
-        Self { source, ordinal }
+        Self {
+            table: 0,
+            source,
+            ordinal,
+        }
+    }
+
+    pub(crate) fn in_table(mut self, table: &crate::source::SourceTable) -> Self {
+        self.table = table.identity();
+        self
+    }
+
+    pub(super) fn same_group(self, other: Self) -> bool {
+        self.source == other.source && self.table == other.table
     }
 
     pub const fn source(self) -> u32 {

@@ -1,0 +1,2 @@
+pub let convert n = Byte::of_i32 n
+pub let emit text = perform IO::write_string text

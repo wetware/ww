@@ -507,7 +507,8 @@ exclusive guard keeps the plan valid. Only successful value publication
 applies it. The inline index needs no heap allocation.
 
 **Bounds.** The directory keeps shadowed entries for earlier uses. Its aggregate
-spelling limit is `MAX_NAME_BYTES` (one source buffer). Graph limits bound
+budget of `MAX_NAME_BYTES` (one source buffer) covers published spellings
+and the source spans of retained type declarations. Graph limits bound
 the number of definitions and formal parameters. The caller budgets
 runtime payloads, IR and source history separately. Graph allocations can
 grow after expression checks and failed evaluations. Rollback restores

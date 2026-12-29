@@ -5,34 +5,39 @@ use super::*;
 use crate::types::{ConstructorId, TypeDeclaration, TypeVisibility};
 
 impl Checker<'_, '_, '_> {
-    pub(super) fn declare_types(&mut self, syntax: &[crate::TypeSyntax]) -> Result<()> {
+    pub(super) fn declare_types(
+        &mut self,
+        syntax: &[crate::TypeSyntax],
+        table: Option<&crate::source::SourceTable>,
+    ) -> Result<()> {
         if syntax.is_empty() {
             return Ok(());
         }
         let context = &self.context;
-        let declarations = TypeDeclaration::resolve(self.tx, self.source, syntax, |tx, name| {
-            for group in context.groups(tx, name.module.as_ref().map(|m| m.value.as_str()))? {
-                for decl in group.iter() {
-                    tx.charge(1 + decl.name.len())?;
-                    if decl.name == name.member.value {
-                        return Ok(Some(decl));
+        let declarations =
+            TypeDeclaration::resolve(self.tx, self.source, table, syntax, |tx, name| {
+                for group in context.groups(tx, name.module.as_ref().map(|m| m.value.as_str()))? {
+                    for decl in group.iter() {
+                        tx.charge(1 + decl.name.len())?;
+                        if decl.name == name.member.value {
+                            return Ok(Some(decl));
+                        }
                     }
                 }
-            }
-            Ok(None)
-        })
-        .map_err(|error| {
-            use super::super::Failure;
-            let (origin, problem) = match error {
-                Failure::DuplicateBinder(origin) => (origin, Problem::DuplicateBinder),
-                Failure::Unresolved(origin) => (origin, Problem::Unresolved),
-                Failure::Unsupported(origin) => (origin, Problem::Unsupported),
-                Failure::Resource(e) => return Problem::Solver(e),
-                _ => return Problem::Solver(Error::InvalidHandle),
-            };
-            *self.span = origin.span;
-            problem
-        })?;
+                Ok(None)
+            })
+            .map_err(|error| {
+                use super::super::Failure;
+                let (origin, problem) = match error {
+                    Failure::DuplicateBinder(origin) => (origin, Problem::DuplicateBinder),
+                    Failure::Unresolved(origin) => (origin, Problem::Unresolved),
+                    Failure::Unsupported(origin) => (origin, Problem::Unsupported),
+                    Failure::Resource(e) => return Problem::Solver(e),
+                    _ => return Problem::Solver(Error::InvalidHandle),
+                };
+                *self.span = origin.span;
+                problem
+            })?;
         self.tables.types = declarations;
         Ok(())
     }
@@ -75,6 +80,14 @@ impl Checker<'_, '_, '_> {
                 crate::types::charge(work, 1)?;
                 if let Some(decl) = group.get(id.ordinal() as usize).filter(|d| d.id == id) {
                     return Ok(Some(&decl.equality));
+                }
+            }
+            if let Context::Phrase { previous, .. } = context {
+                for group in previous.imported {
+                    crate::types::charge(work, 1)?;
+                    if let Some(decl) = group.get(id.ordinal() as usize).filter(|d| d.id == id) {
+                        return Ok(Some(&decl.public_equality));
+                    }
                 }
             }
             let links = context.linked().unwrap_or_default();

@@ -4,17 +4,18 @@
 mod names;
 
 use super::{
-    check, Application, ArithmeticSteps, Binding, BindingKind, CollectionCall, Detail, ExportKind,
-    Fact, Failure, MapItems, PairConstruction, ParameterFact, PipeSteps, ShortCircuitSteps, Tables,
+    check, modules, Analysis, Application, ArithmeticSteps, Binding, BindingKind, CollectionCall,
+    Detail, ExportKind, Fact, Failure, MapItems, ModuleAnalysisConfig, OperationDeclaration,
+    PairConstruction, ParameterFact, PipeSteps, ResolvedImport, ShortCircuitSteps, Tables,
 };
 use crate::lookup::{ModuleLookupError, VisibleExport};
-use crate::source::{FhsLibrary, ResolveError};
+use crate::source::{FhsLibrary, ResolveError, ResolvedPhrase, SourceTable};
 use crate::types::{self, BindingId, Error, Graph, JoinOperand, Judgment, Origin, Planning};
 use crate::{Expr, ParsedPhrase, Phrase};
 use glia_lex::{lexical_observation, LexicalClass, LexicalToken};
 use std::ops::Range;
 
-/// Aggregate UTF-8 bytes retained for published names, including shadowed names.
+/// Aggregate bytes for published names and retained type declaration spans.
 pub const MAX_NAME_BYTES: usize = crate::SOURCE_BYTES;
 /// Bounded checking work for one read-only module export completion query.
 const MODULE_LOOKUP_WORK: u32 = 1 << 20;
@@ -24,6 +25,14 @@ const MODULE_LOOKUP_WORK: u32 = 1 << 20;
 pub enum Rejected<E> {
     Check(Failure),
     Admission(E),
+}
+
+/// Module diagnostics refer to the supplied source table. Submission
+/// diagnostics refer to session revisions, including copied scheme evidence.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImportRejected<E> {
+    Module(Failure),
+    Submission(Rejected<E>),
 }
 
 // Only transaction creation, validation and storage can reach this conversion.
@@ -47,6 +56,7 @@ struct Entry {
 
 pub(super) struct History<'a> {
     pub(super) types: &'a [Vec<types::TypeDeclaration>],
+    pub(super) imported: &'a [super::Families],
     entries: &'a [Entry],
     slots: &'a [u32],
     planned: &'a [Pending],
@@ -67,6 +77,7 @@ struct Pending {
 // Both slots are reserved before admission and filled under one exclusive borrow.
 struct Directory<V> {
     some_shadowed: bool,
+    imported: Vec<super::Families>,
     types: Vec<Vec<types::TypeDeclaration>>,
     entries: Vec<Entry>,
     current: Option<names::Index>,
@@ -89,6 +100,7 @@ impl<V> Default for Session<V> {
             graph: Graph::default(),
             directory: Directory {
                 some_shadowed: false,
+                imported: Vec::new(),
                 types: Vec::new(),
                 entries: Vec::new(),
                 current: None,
@@ -432,6 +444,8 @@ pub struct Checked<'a, V> {
     pub effect: JoinOperand,
     /// First named top-level target. See `target_at` for additional members.
     pub target: Option<BindingId>,
+    dependencies: &'a [Analysis<'a>],
+    linked: Option<&'a [modules::LinkedModule]>,
     tables: &'a Tables,
     directory: &'a Directory<V>,
     pending: &'a [Pending],
@@ -446,7 +460,7 @@ impl Tables {
     }
 }
 
-impl<V> Checked<'_, V> {
+impl<'s, V> Checked<'s, V> {
     pub fn type_declarations(&self) -> &[types::TypeDeclaration] {
         &self.tables.types
     }
@@ -460,6 +474,32 @@ impl<V> Checked<'_, V> {
         std::iter::once(&self.tables.types)
             .chain(i.map(|i| &self.directory.types[i]))
             .find_map(|g| g.get(id.ordinal() as usize).filter(|d| d.id == id))
+    }
+
+    /// Borrowed for admission only. Build owned plans before returning.
+    pub fn dependencies(&self) -> &'s [Analysis<'s>] {
+        self.dependencies
+    }
+
+    /// Resolve a current submission reference, keeping its instance in this graph.
+    #[allow(clippy::result_large_err)]
+    pub fn resolve_import(
+        &self,
+        binding: BindingId,
+        work: &mut u32,
+    ) -> Result<Option<ResolvedImport<'s, 's>>, Failure> {
+        modules::resolve_link(self.dependencies, self.graph, self.linked, binding, work)
+    }
+
+    /// Follow an edge within the same dependency closure.
+    #[allow(clippy::result_large_err)]
+    pub fn resolve_dependency(
+        &self,
+        consumer: &Analysis<'_>,
+        binding: BindingId,
+        work: &mut u32,
+    ) -> Result<Option<ResolvedImport<'s, 's>>, Failure> {
+        modules::resolve_dependency(self.dependencies, consumer, binding, work)
     }
 
     pub fn fact(&self, expr: Expr<'_>) -> Option<&Fact> {
@@ -599,6 +639,7 @@ impl<V> Directory<V> {
     fn history(&self) -> History<'_> {
         History {
             types: &self.types,
+            imported: &self.imported,
             entries: &self.entries,
             planned: &[],
             slots: self.current.as_ref().map_or(&[], names::Index::slots),
@@ -662,12 +703,19 @@ impl Drop for Active<'_> {
 pub struct Prepared<'a, V, A> {
     tx: types::Prepared<'a, A>,
     evaluation: Evaluation<'a, V>,
+    imported: Vec<super::Families>,
+    import_bytes: usize,
 }
 
 impl<'a, V, A> Prepared<'a, V, A> {
     /// Recheck the active ticket and cancellation immediately before start.
     pub fn begin_evaluation(self) -> (A, Evaluation<'a, V>) {
-        (self.tx.begin_evaluation(), self.evaluation)
+        let admitted = self.tx.begin_evaluation();
+        // Equality evidence follows the graph commit, even if execution
+        // subsequently fails. This never introduces a name into scope.
+        self.evaluation.directory.bytes += self.import_bytes;
+        self.evaluation.directory.imported.extend(self.imported);
+        (admitted, self.evaluation)
     }
 }
 
@@ -753,10 +801,62 @@ impl<V> Session<V> {
         work: &'a mut u32,
         admit: impl FnOnce(&Checked<'_, V>, &mut u32) -> Result<A, E>,
     ) -> Result<Prepared<'a, V, A>, Rejected<E>> {
+        self.start_revision(revision)?;
+        self.prepare_linked(parsed, revision, &[], &[], work, admit)
+    }
+
+    /// Check producers and expose them during the same transactional admission
+    /// as an ordinary submission. Use a fresh config.revision even on retry.
+    #[allow(clippy::result_large_err)]
+    pub fn prepare_with_imports<'a, A, E>(
+        &'a mut self,
+        sources: &SourceTable,
+        phrase: &ResolvedPhrase<'_>,
+        config: ModuleAnalysisConfig<'_>,
+        contracts: &[OperationDeclaration],
+        work: &'a mut u32,
+        admit: impl FnOnce(&Checked<'_, V>, &mut u32) -> Result<A, E>,
+    ) -> Result<Prepared<'a, V, A>, ImportRejected<E>> {
+        let revision = config.revision;
+        self.start_revision(revision)
+            .map_err(ImportRejected::Submission)?;
+        let dependencies =
+            modules::analyze_graph_modules(sources, &phrase.graph, config, contracts, work)
+                .map_err(ImportRejected::Module)?;
+        let interfaces = modules::interfaces(&dependencies, phrase.direct.keys(), work)
+            .map_err(ImportRejected::Module)?;
+        let mut links = modules::build_link_specs(sources, &interfaces, true, work)
+            .map_err(ImportRejected::Module)?;
+        for link in &mut links {
+            let sites = phrase
+                .direct
+                .get(&link.module)
+                .ok_or(ImportRejected::Module(Failure::InvalidHandle))?;
+            link.session_sites = Some((revision, sites));
+        }
+        self.prepare_linked(phrase.parsed, revision, &dependencies, &links, work, admit)
+            .map_err(ImportRejected::Submission)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn start_revision<E>(&mut self, revision: u32) -> Result<(), Rejected<E>> {
         if self.active || self.revision.is_some_and(|last| revision <= last) {
             return Err(Rejected::Check(Failure::InvalidHandle));
         }
         self.revision = Some(revision);
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn prepare_linked<'a, A, E>(
+        &'a mut self,
+        parsed: &ParsedPhrase,
+        revision: u32,
+        dependencies: &[Analysis<'_>],
+        links: &[modules::LinkedModuleSpec<'_>],
+        work: &'a mut u32,
+        admit: impl FnOnce(&Checked<'_, V>, &mut u32) -> Result<A, E>,
+    ) -> Result<Prepared<'a, V, A>, Rejected<E>> {
         let parsed = if self.directory.some_shadowed {
             parsed.ordinary.first().unwrap_or(parsed)
         } else {
@@ -764,12 +864,13 @@ impl<V> Session<V> {
         };
         let mut tx = self.graph.begin_with_planning(work, self.planning)?;
         let mut span = 0..0;
-        let tables = check::phrase(
+        let (tables, linked) = check::phrase_at(
             &mut tx,
             parsed,
             revision,
             &mut span,
             self.directory.history(),
+            links,
         )
         .map_err(|problem| {
             Rejected::Check(problem.at(Origin {
@@ -777,6 +878,40 @@ impl<V> Session<V> {
                 span,
             }))
         })?;
+        // A checked source table is borrowed only until admission. Keep the
+        // shared declarations used by this graph under the same byte budget
+        // as local declarations. Each producer occurs once in dependencies.
+        let mut imported = Vec::new();
+        let mut available = MAX_NAME_BYTES - self.directory.bytes;
+        for producer in dependencies {
+            tx.charge(1)?;
+            let Some(group) = producer.meta.as_ref().and_then(|m| m.module_types.as_ref()) else {
+                continue;
+            };
+            let id = group[0].id;
+            tx.charge(self.directory.imported.len())?;
+            if self
+                .directory
+                .imported
+                .iter()
+                .any(|prior| prior[0].id == id)
+                || (tables.types.is_empty() && !tx.mentions_group(id)?)
+            {
+                continue;
+            }
+            tx.charge(group.len())?;
+            for decl in group.iter() {
+                available = available
+                    .checked_sub(decl.span.len())
+                    .ok_or(Error::SchemeLimit)?;
+            }
+            types::push(&mut imported, group.clone())?;
+        }
+        let import_bytes = MAX_NAME_BYTES - self.directory.bytes - available;
+        self.directory
+            .imported
+            .try_reserve(imported.len())
+            .map_err(|_| Error::Allocation)?;
         let type_result = if !tables.types.is_empty() {
             let group = &tables.types;
             let mut bytes = 0;
@@ -786,7 +921,7 @@ impl<V> Session<V> {
                 bytes += decl.span.len();
                 shadows_some |= decl.constructor("Some").is_some();
             }
-            if bytes > MAX_NAME_BYTES - self.directory.bytes {
+            if bytes > available {
                 return Err(Error::SchemeLimit.into());
             }
             self.directory
@@ -830,7 +965,7 @@ impl<V> Session<V> {
                             binding,
                             &tables,
                             &self.directory.history(),
-                            MAX_NAME_BYTES - self.directory.bytes,
+                            available,
                         )?);
                     }
                     let judgment = graph.initializer(binding.id)?.0;
@@ -851,7 +986,7 @@ impl<V> Session<V> {
                         .as_ref()
                         .map(|i| i.snapshot(work))
                         .transpose()?;
-                    let mut available = MAX_NAME_BYTES - self.directory.bytes;
+                    let mut remaining = available;
                     types::charge(work, group.len())?;
                     pending
                         .try_reserve_exact(group.len())
@@ -867,12 +1002,13 @@ impl<V> Session<V> {
                             .ok_or(Error::InvalidHandle)?;
                         let history = History {
                             types: &self.directory.types,
+                            imported: &self.directory.imported,
                             entries: &self.directory.entries,
                             slots: index.as_ref().map_or(&[], names::Index::slots),
                             planned: &pending,
                         };
                         let item =
-                            Pending::reserve(work, name, binding, &tables, &history, available)?;
+                            Pending::reserve(work, name, binding, &tables, &history, remaining)?;
                         // Charge both the staged write and the eventual publication.
                         history.charge_write(item.position, work)?;
                         names::Index::publish(
@@ -880,7 +1016,7 @@ impl<V> Session<V> {
                             item.position,
                             self.directory.entries.len() + n,
                         );
-                        available -= name.len();
+                        remaining -= name.len();
                         pending.push(item);
                     }
                     let judgment = graph.initializer(pending[0].entry.id)?.0;
@@ -904,12 +1040,16 @@ impl<V> Session<V> {
                 target: pending.first().map(|b| b.entry.id),
                 pending: &pending,
                 tables: &tables,
+                dependencies,
+                linked: linked.as_deref(),
                 directory: &self.directory,
             };
             admit(&view, work).map_err(Rejected::Admission)
         })?;
         self.active = true;
         Ok(Prepared {
+            imported,
+            import_bytes,
             tx,
             evaluation: Evaluation {
                 directory: &mut self.directory,

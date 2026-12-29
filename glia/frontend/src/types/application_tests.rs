@@ -188,7 +188,7 @@ fn constrained_scheme_survives_import_and_fresh_instantiation() -> Result<(), Er
 
         let mut consumer = Graph::default();
         let mut tx = consumer.begin_with_planning(&mut work, planning)?;
-        let imported = tx.import_schemes(&source, &[(binding, (0..1).into())])?[0];
+        let imported = tx.import_schemes(&source, &[(binding, Some((0..1).into()))], false)?[0];
         let first = tx.instantiate(imported, 0..1)?.ty;
         let second = tx.instantiate(imported, 1..2)?.ty;
         let Shape::Tuple(first) = tx.resolve(first)?.1 else {

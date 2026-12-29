@@ -115,6 +115,7 @@ enum Context<'a, 'f> {
     },
     Phrase {
         previous: super::session::History<'a>,
+        linked: LinkedModules,
         // Borrow spellings from the parsed binders. Never slice a different revision.
         names: Vec<&'f str>,
     },
@@ -127,7 +128,9 @@ enum Context<'a, 'f> {
 impl Context<'_, '_> {
     fn linked(&self) -> Option<&[LinkedModule]> {
         match self {
-            Self::CommandLinked { linked, .. } | Self::Module { linked, .. } => linked.as_deref(),
+            Self::CommandLinked { linked, .. }
+            | Self::Phrase { linked, .. }
+            | Self::Module { linked, .. } => linked.as_deref(),
             _ => None,
         }
     }
@@ -187,7 +190,7 @@ pub(super) fn command(
         span,
         declarations.selection,
     )?;
-    checker.declare_types(file.types())?;
+    checker.declare_types(file.types(), None)?;
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
     checker.check_file(file, &closed)?;
@@ -236,7 +239,7 @@ pub(super) fn command_with_links(
         declarations.selection,
         links,
     )?;
-    checker.declare_types(file.types())?;
+    checker.declare_types(file.types(), None)?;
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
     checker.check_file(file, &closed)?;
@@ -258,6 +261,7 @@ pub(super) fn command_with_links(
 /// Check a complete module in library mode. No `main` definition is required.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn module_at(
+    sources: &crate::source::SourceTable,
     tx: &mut Transaction<'_>,
     file: &File,
     source: &str,
@@ -290,7 +294,7 @@ pub(super) fn module_at(
         declarations.selection,
         links,
     )?;
-    checker.declare_types(file.types())?;
+    checker.declare_types(file.types(), Some(sources))?;
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
     checker.check_file(file, &closed)?;
@@ -390,7 +394,9 @@ fn start_impl<'a, 'f, 'g>(
     if let Some(links) = links {
         let linked = install_links(tx, links)?;
         match &mut context {
-            Context::CommandLinked { linked: slot, .. } | Context::Module { linked: slot, .. } => {
+            Context::CommandLinked { linked: slot, .. }
+            | Context::Phrase { linked: slot, .. }
+            | Context::Module { linked: slot, .. } => {
                 *slot = linked;
             }
             _ => {}
@@ -422,43 +428,38 @@ fn start_impl<'a, 'f, 'g>(
     })
 }
 
-pub(super) fn phrase(
-    tx: &mut Transaction<'_>,
-    parsed: &crate::ParsedPhrase,
-    revision: u32,
-    span: &mut Span,
-    previous: super::session::History<'_>,
-) -> Result<Tables> {
-    phrase_at(tx, parsed, revision, revision, span, previous)
-}
-
 pub(super) fn phrase_at(
     tx: &mut Transaction<'_>,
     parsed: &crate::ParsedPhrase,
-    origin_source: u32,
     revision: u32,
     span: &mut Span,
     previous: super::session::History<'_>,
-) -> Result<Tables> {
+    links: &[LinkedModuleSpec<'_>],
+) -> Result<(Tables, LinkedModules)> {
     // A later submission can introduce a pin. Keep binary joins from the start.
-    let mut checker = start(
+    let mut checker = start_with_links(
         tx,
         Context::Phrase {
             previous,
+            linked: None,
             names: Vec::new(),
         },
         (
             parsed.expression_count(),
             parsed.arena().pattern_count as usize,
         ),
-        origin_source,
+        revision,
         span,
         super::Selection::Empty,
+        links,
     )?;
     match parsed.root() {
         crate::Phrase::Types(types) => {
-            checker.declare_types(types)?;
-            return Ok(checker.tables);
+            checker.declare_types(types, None)?;
+            let Context::Phrase { linked, .. } = checker.context else {
+                unreachable!()
+            };
+            return Ok((checker.tables, linked));
         }
         crate::Phrase::Definition(def) => checker.define(def, checker.top, None)?,
         crate::Phrase::Group(group) => {
@@ -482,9 +483,11 @@ pub(super) fn phrase_at(
     };
     checker
         .tables
-        .finish_collection_sites(checker.tx, anchor, origin_source)?;
-    let _ = revision;
-    Ok(checker.tables)
+        .finish_collection_sites(checker.tx, anchor, revision)?;
+    let Context::Phrase { linked, .. } = checker.context else {
+        unreachable!()
+    };
+    Ok((checker.tables, linked))
 }
 
 fn install_links(
@@ -509,14 +512,30 @@ fn install_links(
             .try_reserve_exact(link.exports.len())
             .map_err(|_| Error::Allocation)?;
         for export in &link.exports {
-            requests.push((export.binding, export.origin.clone()));
+            let origin = match link.session_sites {
+                Some((source, sites)) => {
+                    let probes = 1 + (usize::BITS - sites.len().leading_zeros()) as usize;
+                    tx.charge(probes.saturating_mul(1 + export.name.len()))?;
+                    sites.get(&export.name).map(|span| Origin {
+                        source,
+                        span: span.clone(),
+                    })
+                }
+                None => Some(export.origin.clone()),
+            };
+            requests.push((export.binding, origin));
         }
-        let bindings = tx.import_schemes(link.source, &requests)?;
+        let bindings = tx.import_schemes(link.source, &requests, link.session_sites.is_some())?;
+        let selected = link
+            .exports
+            .iter()
+            .zip(requests)
+            .filter_map(|(export, (_, site))| site.map(|_| export));
         let mut exports = Vec::new();
         exports
-            .try_reserve_exact(link.exports.len())
+            .try_reserve_exact(bindings.len())
             .map_err(|_| Error::Allocation)?;
-        for (export, binding) in link.exports.iter().zip(bindings) {
+        for (export, binding) in selected.zip(bindings) {
             tx.charge(1 + export.name.len())?;
             let mut export_name = String::new();
             export_name
@@ -524,6 +543,7 @@ fn install_links(
                 .map_err(|_| Error::Allocation)?;
             export_name.push_str(&export.name);
             exports.push(LinkedExport {
+                producer: export.binding,
                 name: export_name,
                 binding,
                 origin: export.origin.clone(),
