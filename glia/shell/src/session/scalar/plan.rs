@@ -2,7 +2,7 @@
 //! planner decides operations, order, destinations and call metadata; this
 //! module only retains identity evidence for persistent storage.
 
-use super::{charge, Failure, Handle, Store, MAX_RECORDS};
+use super::{charge, modules, Failure, Handle, Store, MAX_RECORDS};
 use glia_frontend::analysis::session::Checked;
 use glia_frontend::phrase::{self, Call, Declaration, Kind, Limits, Member, Plan, Reference};
 use glia_frontend::types::{BindingId, Error};
@@ -43,6 +43,11 @@ pub(super) struct Admitted {
     pub retained: usize,
 }
 
+pub(super) struct PlanAdmission {
+    pub admitted: Admitted,
+    pub modules: modules::ModuleAdmission,
+}
+
 fn map_failure(error: phrase::Failure) -> Failure {
     match error {
         phrase::Failure::Unsupported(origin) => Failure::Unsupported(origin),
@@ -67,7 +72,10 @@ fn prior<V>(
         .published(reference.binding, work)?
         .ok_or(Error::InvalidHandle)?;
     let handle = *published.value;
-    if handle.id != reference.binding || store.lookup(handle).is_none() {
+    let Handle::User { id, .. } = handle else {
+        return Err(Error::InvalidHandle.into());
+    };
+    if id != reference.binding || store.lookup(handle).is_none() {
         return Err(Error::InvalidHandle.into());
     }
     Ok(handle)
@@ -75,10 +83,12 @@ fn prior<V>(
 
 pub(super) fn admit<V>(
     view: &Checked<'_, Handle>,
-    store: &Store<V>,
+    store: &mut Store<V>,
     work: &mut u32,
-) -> Result<Admitted, Failure> {
+) -> Result<PlanAdmission, Failure> {
     let plan = phrase::plan(view, work, LIMITS).map_err(map_failure)?;
+    let (producer_handles, module_admission) =
+        modules::admit(view, &mut store.modules, &plan, work)?;
     let operation_count = plan.operations().len();
     charge(work, operation_count)?;
     let mut refs = Vec::new();
@@ -133,8 +143,14 @@ pub(super) fn admit<V>(
                 }
                 Resolved::Current(*member)
             }
-            Kind::ImportLoad { .. } | Kind::ImportCall { .. } => {
-                return Err(Failure::Unsupported(operation.origin.clone()))
+            Kind::ImportLoad { producer, .. } | Kind::ImportCall { producer, .. } => {
+                let handle = *producer_handles
+                    .get(*producer)
+                    .ok_or(Error::InvalidHandle)?;
+                if !matches!(handle, Handle::Module { .. }) {
+                    return Err(Error::InvalidHandle.into());
+                }
+                Resolved::Prior(handle)
             }
             Kind::Unit
             | Kind::I32(_)
@@ -152,11 +168,14 @@ pub(super) fn admit<V>(
     let retained = plan
         .retained_bytes()
         .saturating_add(refs.capacity().saturating_mul(size_of::<Resolved>()));
-    Ok(Admitted {
-        plan,
-        refs,
-        records,
-        retained,
+    Ok(PlanAdmission {
+        admitted: Admitted {
+            plan,
+            refs,
+            records,
+            retained,
+        },
+        modules: module_admission,
     })
 }
 

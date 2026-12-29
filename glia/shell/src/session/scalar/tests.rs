@@ -1,3 +1,4 @@
+use super::evaluate::Stored;
 use super::plan::Resolved;
 use super::*;
 use crate::{Outcome, PasteFraming};
@@ -12,6 +13,19 @@ struct Token(u32);
 
 fn editor() -> Session {
     Session::new(PasteFraming::Reliable).unwrap()
+}
+fn id(handle: Handle) -> BindingId {
+    match handle {
+        Handle::User { id, .. } => id,
+        Handle::Module { .. } => panic!("expected user handle"),
+    }
+}
+
+fn index(handle: Handle) -> usize {
+    match handle {
+        Handle::User { index, .. } => index,
+        Handle::Module { .. } => panic!("expected user handle"),
+    }
 }
 
 fn submit(editor: &mut Session, text: &str) -> Submission {
@@ -31,7 +45,7 @@ fn bind(editor: &mut Session, state: &mut Scalars<Token>, text: &str) -> Handle 
         .publish(editor, Token(input.ticket().revision()))
         .unwrap();
     editor.finish(input, Outcome::Consumed).unwrap();
-    Handle {
+    Handle::User {
         member: 0,
         index: state.store.revisions.len() - 1,
         id,
@@ -47,7 +61,7 @@ fn owns_original_formal_body_and_both_call_joins_across_rejection() {
     let (plan, _) = s.store.lookup(double).unwrap();
     let def = plan.definition().unwrap();
     let formal = def.parameter.unwrap();
-    assert_ne!(formal, x.id);
+    assert_ne!(formal, id(x));
     assert_eq!(def.parameter_origin.as_ref().unwrap().span, 11..12);
     assert_eq!(def.origin.source, 2);
     let [param, two, mul] = plan.plan.operations() else {
@@ -105,11 +119,11 @@ fn owns_original_formal_body_and_both_call_joins_across_rejection() {
         let Kind::Load(reference) = &arg.kind else {
             panic!()
         };
-        assert_eq!(reference.binding, x.id);
+        assert_eq!(reference.binding, id(x));
         let Kind::Call(reference) = &call_op.kind else {
             panic!()
         };
-        assert_eq!(reference.binding, double.id);
+        assert_eq!(reference.binding, id(double));
         let [call] = running.plan.calls() else {
             panic!()
         };
@@ -163,12 +177,12 @@ fn aliases_and_captures_keep_original_slots_after_shadow_and_history_eviction() 
         let Kind::Load(reference) = &arg.kind else {
             panic!()
         };
-        assert_eq!(reference.binding, next.id);
+        assert_eq!(reference.binding, id(next));
         let Kind::Call(reference) = &call.kind else {
             panic!()
         };
-        assert_eq!(reference.binding, alias.id);
-        assert_eq!(reference.original, f.id);
+        assert_eq!(reference.binding, id(alias));
+        assert_eq!(reference.original, id(f));
         assert_eq!(running.plan.calls()[0].reference_origin.span, 1..5);
         drop(running);
         e.finish(input, Outcome::Consumed).unwrap();
@@ -177,10 +191,10 @@ fn aliases_and_captures_keep_original_slots_after_shadow_and_history_eviction() 
     let Kind::Load(reference) = &captured.plan.operations()[0].kind else {
         panic!()
     };
-    assert_eq!(reference.binding, x.id);
+    assert_eq!(reference.binding, id(x));
     assert_eq!(captured.refs[0], Resolved::Prior(x));
     let (alias_plan, _) = s.store.lookup(alias).unwrap();
-    assert_eq!(alias_plan.definition().unwrap().alias, Some(f.id));
+    assert_eq!(alias_plan.definition().unwrap().alias, Some(id(f)));
     assert_eq!(s.source(1), Some("let x = 21"));
     assert_eq!(s.store.lookup(x).unwrap().1, Some(&Token(1)));
 }
@@ -212,7 +226,7 @@ fn cancellation_before_start_and_abandonment_after_start_release_source() {
     assert_eq!(s.store.revisions.len(), 1);
     assert!(s
         .store
-        .lookup(Handle {
+        .lookup(Handle::User {
             member: 0,
             index: 1,
             id: abandoned
@@ -220,11 +234,11 @@ fn cancellation_before_start_and_abandonment_after_start_release_source() {
         .is_none());
     let saved = bind(&mut e, &mut s, "let saved = x");
     let (plan, _) = s.store.lookup(saved).unwrap();
-    assert_eq!(plan.definition().unwrap().binding, saved.id);
+    assert_eq!(plan.definition().unwrap().binding, id(saved));
     let Kind::Load(reference) = &plan.plan.operations()[0].kind else {
         panic!()
     };
-    assert_eq!(reference.binding, x.id);
+    assert_eq!(reference.binding, id(x));
     assert_eq!(plan.refs[0], Resolved::Prior(x));
 }
 
@@ -234,7 +248,7 @@ fn foreign_owner_stale_ticket_and_mismatched_handle_cannot_access_another_sessio
     let (mut left, mut right) = (Scalars::new(&a), Scalars::new(&b));
     let x = bind(&mut a, &mut left, "let x = 1");
     let y = bind(&mut b, &mut right, "let x = 2");
-    assert_eq!(x.index, y.index);
+    assert_eq!(index(x), index(y));
     assert!(left.store.lookup(y).is_none());
     let s = submit(&mut a, "x");
     let t = submit(&mut b, "x");
@@ -505,6 +519,338 @@ fn allocation_and_work_cutoffs_do_not_publish_or_damage_earlier_handles() {
         assert_eq!(exact, 0);
         e.finish(retry, Outcome::Consumed).unwrap();
     }
+}
+
+struct RealDriver {
+    client: crate::transport::Client,
+    endpoint: crate::transport::Endpoint,
+    state: Scalars<Stored>,
+}
+
+impl RealDriver {
+    fn new(directory: &std::path::Path) -> Self {
+        use crate::transport::{Client, Endpoint};
+        use std::num::NonZeroU64;
+        let id = NonZeroU64::new(1).unwrap();
+        let mut client = Client::new(id, PasteFraming::Reliable);
+        let mut endpoint = Endpoint::new(id);
+        let bytes = client.next_write().unwrap().unwrap();
+        assert!(endpoint.receive(&mut bytes.as_slice()).unwrap().is_none());
+        let bytes = endpoint.next_write().unwrap().unwrap();
+        assert!(client.receive(&mut bytes.as_slice()).unwrap().is_some());
+        let mut state = Scalars::<Stored>::new(endpoint.editor().unwrap());
+        state.library = Some(FhsLibrary::new(directory.to_str().unwrap()).unwrap());
+        Self {
+            client,
+            endpoint,
+            state,
+        }
+    }
+
+    fn send(&mut self) -> Option<Submission> {
+        let bytes = self.client.next_write().unwrap().unwrap();
+        self.endpoint.receive(&mut bytes.as_slice()).unwrap()
+    }
+
+    fn receive(&mut self) -> crate::transport::Event {
+        let bytes = self.endpoint.next_write().unwrap().unwrap();
+        self.client.receive(&mut bytes.as_slice()).unwrap().unwrap()
+    }
+
+    fn run(&mut self, text: &str, fuel: u32) -> Report {
+        self.run_until(text, fuel, None).0
+    }
+
+    fn run_until(&mut self, text: &str, fuel: u32, stop: Option<usize>) -> (Report, usize) {
+        use crate::transport::{Action, Event};
+        let len = self.endpoint.editor().unwrap().draft().len();
+        self.client
+            .request(Action::Edit {
+                range: 0..len,
+                text,
+            })
+            .unwrap();
+        assert!(self.send().is_none());
+        assert!(matches!(self.receive(), Event::Draft(_)));
+        self.client.request(Action::Submit).unwrap();
+        let input = self.send().unwrap();
+        let ticket = input.ticket();
+        assert!(matches!(self.receive(), Event::Pending(_)));
+        let mut work = 1_000_000;
+        let Self {
+            client,
+            endpoint,
+            state,
+        } = self;
+        let mut polls = 0usize;
+        let mut service = async |cell: &mut crate::transport::Endpoint| {
+            polls += 1;
+            if stop == Some(polls) {
+                let control = client.interrupt(std::time::Instant::now());
+                assert!(matches!(control, crate::transport::Control::Deadline(_)));
+                let frame = client.next_write().unwrap().unwrap();
+                assert!(cell.receive(&mut frame.as_slice()).unwrap().is_none());
+            }
+        };
+        let report = ready(state.run(endpoint, &input, &mut work, fuel, &mut service)).unwrap();
+        let _ = ticket;
+        endpoint.complete(input, report.outcome, None).unwrap();
+        loop {
+            let frame = endpoint.next_write().unwrap().unwrap();
+            if matches!(
+                client.receive(&mut frame.as_slice()).unwrap().unwrap(),
+                Event::Finished(..)
+            ) {
+                break;
+            }
+        }
+        (report, polls)
+    }
+}
+
+fn ready<T>(f: impl std::future::Future<Output = T>) -> T {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+    match pin!(f).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("nonblocking test hook stalled"),
+    }
+}
+
+fn module_directory() -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let directory =
+        std::env::temp_dir().join(format!("ww-glia-shell-imports-{}-{id}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    directory
+}
+
+#[test]
+fn imported_module_values_and_functions_execute_in_the_persistent_session() {
+    let directory = module_directory();
+    std::fs::write(
+        directory.join("Mod.glia"),
+        "pub let offset = 21\npub let add n = offset + n\n",
+    )
+    .unwrap();
+    let mut d = RealDriver::new(&directory);
+    let report = d.run("let x = Mod::offset", 10_000);
+    assert_eq!(report.outcome, Outcome::Consumed, "{report:?}");
+    assert_eq!(report.result, Ok(Scalar::I32(21)));
+    assert_eq!(d.run("Mod::add x", 10_000).result, Ok(Scalar::I32(42)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn imported_module_initialization_is_cached_replaced_and_restored() {
+    let directory = module_directory();
+    let original = "let base = 1\nlet helper n = n + base\npub let make = helper\npub let offset = helper 0\npub let sum = 1 + 2 + 3\nlet _ = 40 + 2\n";
+    std::fs::write(directory.join("Mod.glia"), original).unwrap();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(d.run("Mod::offset", 10_000).result, Ok(Scalar::I32(1)));
+    assert_eq!(d.run("Mod::make 4", 10_000).result, Ok(Scalar::I32(5)));
+    assert_eq!(
+        d.run("let old = Mod::make", 10_000).result,
+        Ok(Scalar::Function)
+    );
+    assert_eq!(
+        d.run("let old_value = Mod::make 0", 10_000).result,
+        Ok(Scalar::I32(1))
+    );
+    assert_eq!(d.run("Mod::sum", 10_000).result, Ok(Scalar::I32(6)));
+    assert_eq!(d.run("Mod::sum", 2).result, Ok(Scalar::I32(6)));
+
+    let replaced = "let base = 10\nlet helper n = n + base\npub let make = helper\npub let offset = helper 0\npub let sum = 1 + 2 + 3\nlet _ = 40 + 2\n";
+    std::fs::write(directory.join("Mod.glia"), replaced).unwrap();
+    let failed = d.run("Mod::sum", 2);
+    assert_eq!(failed.outcome, Outcome::Consumed);
+    assert!(matches!(failed.result, Err(EvalError::Fuel(_))));
+    assert_eq!(d.run("Mod::sum", 10_000).result, Ok(Scalar::I32(6)));
+    assert_eq!(d.run("Mod::make 4", 10_000).result, Ok(Scalar::I32(14)));
+    assert_eq!(d.run("old 0", 10_000).result, Ok(Scalar::I32(1)));
+    assert_eq!(d.run("old_value", 10_000).result, Ok(Scalar::I32(1)));
+    assert_eq!(d.run("Mod::offset", 10_000).result, Ok(Scalar::I32(10)));
+
+    std::fs::write(directory.join("Mod.glia"), original).unwrap();
+    assert_eq!(d.run("Mod::sum", 2).result, Ok(Scalar::I32(6)));
+    assert_eq!(d.run("Mod::make 4", 10_000).result, Ok(Scalar::I32(5)));
+    assert_eq!(d.run("Mod::offset", 10_000).result, Ok(Scalar::I32(1)));
+    assert_eq!(d.run("old 0", 10_000).result, Ok(Scalar::I32(1)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn mutually_recursive_module_functions_use_persistent_handles() {
+    let directory = module_directory();
+    std::fs::write(
+        directory.join("Mod.glia"),
+        "let rec even n = if n == 0 then 1 else odd (n - 1) and odd n = if n == 0 then 0 else even (n - 1)\npub let check n = even n\n",
+    )
+    .unwrap();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(d.run("Mod::check 10", 10_000).result, Ok(Scalar::I32(1)));
+    assert_eq!(d.run("Mod::check 501", 10_000).result, Ok(Scalar::I32(0)));
+    assert_eq!(
+        d.run("let saved = Mod::check", 10_000).result,
+        Ok(Scalar::Function)
+    );
+    assert_eq!(d.run("saved 500", 10_000).result, Ok(Scalar::I32(1)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn non_tail_module_recursion_reaches_the_call_limit_and_preserves_handles() {
+    let directory = module_directory();
+    std::fs::write(
+        directory.join("Mod.glia"),
+        "pub let rec slow n = if n == 0 then 0 else n + slow (n - 1)\n",
+    )
+    .unwrap();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(d.run("Mod::slow 10", 10_000).result, Ok(Scalar::I32(55)));
+    assert!(matches!(
+        d.run("Mod::slow 1000", 10_000).result,
+        Err(EvalError::CallLimit(_))
+    ));
+    assert_eq!(d.run("Mod::slow 4", 10_000).result, Ok(Scalar::I32(10)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn failed_module_initializer_preserves_user_bindings_and_retries() {
+    let directory = module_directory();
+    std::fs::write(directory.join("Mod.glia"), "pub let sum = 1 + 2 + 3\n").unwrap();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(d.run("let keep = 7", 10_000).result, Ok(Scalar::I32(7)));
+    let failed = d.run("let broken = Mod::sum", 2);
+    assert_eq!(failed.outcome, Outcome::Consumed);
+    assert!(matches!(failed.result, Err(EvalError::Fuel(_))));
+    assert_eq!(d.run("keep", 2).result, Ok(Scalar::I32(7)));
+    assert!(matches!(
+        d.run("broken", 10_000).result,
+        Err(EvalError::Check(_))
+    ));
+    assert_eq!(
+        d.run("let value = Mod::sum", 10_000).result,
+        Ok(Scalar::I32(6))
+    );
+    assert_eq!(d.run("Mod::sum", 2).result, Ok(Scalar::I32(6)));
+    assert_eq!(d.run("keep", 2).result, Ok(Scalar::I32(7)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn cancelled_module_initializer_preserves_user_bindings_and_retries() {
+    let directory = module_directory();
+    let mut source = String::from("pub let sum = ");
+    for _ in 0..100 {
+        source.push_str("1 + ");
+    }
+    source.push_str("1\n");
+    std::fs::write(directory.join("Mod.glia"), source).unwrap();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(d.run("let keep = 7", 10_000).result, Ok(Scalar::I32(7)));
+    let (report, polls) = d.run_until("let broken = Mod::sum", 10_000, Some(2));
+    assert_eq!(polls, 2);
+    assert_eq!(report.outcome, Outcome::Consumed);
+    assert_eq!(report.result, Err(EvalError::Cancelled));
+    assert_eq!(d.run("keep", 2).result, Ok(Scalar::I32(7)));
+    assert!(matches!(
+        d.run("broken", 10_000).result,
+        Err(EvalError::Check(_))
+    ));
+    assert_eq!(d.run("Mod::sum", 10_000).result, Ok(Scalar::I32(101)));
+    assert_eq!(d.run("Mod::sum", 2).result, Ok(Scalar::I32(101)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn successful_module_initializer_survives_later_cancellation() {
+    let directory = module_directory();
+    std::fs::write(directory.join("Mod.glia"), "pub let sum = 1 + 2 + 3\n").unwrap();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(d.run("let keep = 7", 10_000).result, Ok(Scalar::I32(7)));
+    let (report, polls) = d.run_until("let broken = Mod::sum", 10_000, Some(2));
+    assert_eq!(polls, 2);
+    assert_eq!(report.outcome, Outcome::Consumed);
+    assert_eq!(report.result, Err(EvalError::Cancelled));
+    assert_eq!(d.run("keep", 2).result, Ok(Scalar::I32(7)));
+    assert!(matches!(
+        d.run("broken", 10_000).result,
+        Err(EvalError::Check(_))
+    ));
+    assert_eq!(d.run("Mod::sum", 2).result, Ok(Scalar::I32(6)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn cancelled_before_start_module_preparation_leaves_no_initializer() {
+    let directory = module_directory();
+    let mut source = String::from("pub let sum = ");
+    for _ in 0..100 {
+        source.push_str("1 + ");
+    }
+    source.push_str("1\n");
+    std::fs::write(directory.join("Mod.glia"), source).unwrap();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(d.run("let keep = 7", 10_000).result, Ok(Scalar::I32(7)));
+    let (report, polls) = d.run_until("let broken = Mod::sum", 10_000, Some(1));
+    assert_eq!(polls, 1);
+    assert_eq!(report.outcome, Outcome::CancelledBeforeStart);
+    assert_eq!(report.result, Err(EvalError::Cancelled));
+    assert_eq!(d.run("keep", 2).result, Ok(Scalar::I32(7)));
+    assert!(matches!(
+        d.run("broken", 10_000).result,
+        Err(EvalError::Check(_))
+    ));
+    assert_eq!(d.run("Mod::sum", 10_000).result, Ok(Scalar::I32(101)));
+    assert_eq!(d.run("Mod::sum", 2).result, Ok(Scalar::I32(101)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn imported_module_resolution_and_parse_errors_reject_before_start() {
+    let directory = module_directory();
+    std::fs::write(directory.join("Broken.glia"), "pub let value =").unwrap();
+    std::fs::write(directory.join("A.glia"), "pub let x = B::y\n").unwrap();
+    std::fs::write(directory.join("Bad.glia"), "pub let bad x = x + ()\n").unwrap();
+    std::fs::write(directory.join("B.glia"), "pub let y = A::x\n").unwrap();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(d.run("let keep = 7", 10_000).result, Ok(Scalar::I32(7)));
+    let bad = d.run("Bad::bad 1", 10_000);
+    assert_eq!(bad.outcome, Outcome::Rejected);
+    assert_eq!(bad.ticket.revision(), 2);
+    let display = super::display::render(&bad, bad.ticket.revision(), "Bad::bad 1", |revision| {
+        d.state.diagnostic_source(revision)
+    })
+    .unwrap();
+    assert!(display.text.contains("type"), "{}", display.text);
+    assert!(display.text.contains("x + ()"), "{}", display.text);
+    assert!(!display.text.contains("unavailable"), "{}", display.text);
+    let malformed = d.run("Broken::value", 10_000);
+    assert_eq!(malformed.outcome, Outcome::Rejected);
+    match malformed.result {
+        Err(EvalError::Admission(Failure::Module(message))) => {
+            assert!(message.contains("Broken"), "{message}");
+            assert!(message.contains("Broken.glia"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let cycle = d.run("A::x", 10_000);
+    assert_eq!(cycle.outcome, Outcome::Rejected);
+    assert!(
+        matches!(cycle.result, Err(EvalError::Admission(Failure::Module(ref message))) if message.contains("cycle"))
+    );
+    let missing = d.run("Missing::value", 10_000);
+    assert_eq!(missing.outcome, Outcome::Rejected);
+    assert!(
+        matches!(missing.result, Err(EvalError::Check(Check::Unsupported(_)))),
+        "{missing:?}"
+    );
+    assert_eq!(d.run("keep", 10_000).result, Ok(Scalar::I32(7)));
+    let _ = std::fs::remove_dir_all(&directory);
 }
 
 #[test]

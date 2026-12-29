@@ -137,11 +137,8 @@ fn render_observation<'a>(
         .try_reserve_exact(revisions.len())
         .map_err(|_| Fault::Allocation)?;
     for &source_revision in revisions.as_slice() {
-        let text = if source_revision == revision {
-            Some(current_source)
-        } else {
-            retained(source_revision)
-        };
+        let text = retained(source_revision)
+            .or_else(|| (source_revision == revision).then_some(current_source));
         if let Some(text) = text {
             sources.push(Source::new(source_revision, text));
         }
@@ -215,6 +212,7 @@ fn message(out: &mut Line, result: &Result<Scalar, EvalError>) -> fmt::Result {
         EvalError::Admission(Failure::Limit) => {
             return out.write_str("shell storage limit reached")
         }
+        EvalError::Admission(Failure::Module(message)) => return out.write_str(message),
         EvalError::Admission(Failure::Unsupported(o)) => (o, "unsupported in the scalar shell"),
         EvalError::Cancelled => return out.write_str("interrupted"),
         EvalError::InvalidBody => return out.write_str("invalid checked body"),

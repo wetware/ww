@@ -156,7 +156,7 @@ impl Shell {
                 &result,
                 input.ticket().revision(),
                 input.source(),
-                |revision| state.source(revision),
+                |revision| state.diagnostic_source(revision),
             )?
         };
         shell
@@ -187,7 +187,7 @@ impl Drop for Active<'_> {
 }
 
 impl Scalars<Stored> {
-    async fn run(
+    pub(super) async fn run(
         &mut self,
         endpoint: &mut Endpoint,
         input: &Submission,
@@ -215,7 +215,7 @@ impl Scalars<Stored> {
             Err(Rejected::Check(e)) => return Ok(rejected(EvalError::Check(e))),
             Err(Rejected::Admission(e)) => return Ok(rejected(EvalError::Admission(e))),
         };
-        let stack = match Stack::reserve(fuel) {
+        let mut stack = match Stack::reserve(fuel) {
             Ok(stack) => stack,
             Err(e) => return Ok(rejected(EvalError::Admission(e))),
         };
@@ -227,17 +227,29 @@ impl Scalars<Stored> {
 
         // From here even a failure consumes the phrase. The checker retains
         // shared refinements. Only the successful path can publish a name.
-        let mut execution = stack
-            .execute(&running, ticket, endpoint, service)
-            .await
-            .and_then(|value| {
-                let staged = if running.revision().is_some() {
-                    Some(running.stage(value)?)
-                } else {
-                    None
-                };
-                Ok((value.display(), staged))
-            });
+        let mut execution = async {
+            for at in 0..running.module_initializer_count() {
+                let index = running
+                    .module_initializer(at)
+                    .ok_or(EvalError::InvalidBody)?;
+                if !running.module_pending(index)? {
+                    continue;
+                }
+                let value = stack
+                    .execute_module(&running, index, ticket, endpoint, service)
+                    .await?;
+                running.initialize_module(index, value)?;
+            }
+            let value = stack.execute(&running, ticket, endpoint, service).await?;
+            let display = value.display();
+            let staged = if running.revision().is_some() {
+                Some(running.stage(value)?)
+            } else {
+                None
+            };
+            Ok::<_, EvalError>((display, staged))
+        }
+        .await;
         if execution.is_ok() {
             service(endpoint).await;
         }

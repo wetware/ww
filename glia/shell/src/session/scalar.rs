@@ -9,6 +9,7 @@
 mod display;
 mod evaluate;
 mod heap;
+mod modules;
 mod plan;
 mod shell;
 pub use shell::{EvalError, Report, Scalar, Shell};
@@ -19,7 +20,10 @@ use super::{Session, State, Submission, Ticket};
 use crate::transport::{Candidate, CompletionReply};
 use glia_frontend::analysis::session::CompletionLimits;
 use glia_frontend::analysis::session::{self, Rejected};
-use glia_frontend::source::FhsLibrary;
+use glia_frontend::lookup::library_sources;
+use glia_frontend::source::{
+    resolve_phrase, FhsLibrary, ParseOrigin, ResolveError, SourceError, SourceTable,
+};
 use glia_frontend::types::{BindingId, Error, Origin, Shape};
 use glia_frontend::SOURCE_BYTES;
 use plan::Admitted;
@@ -35,6 +39,7 @@ pub enum Failure {
     Unsupported(Origin),
     Limit,
     Graph(Error),
+    Module(String),
 }
 
 impl From<Error> for Failure {
@@ -66,13 +71,41 @@ fn reserve<T>(items: &mut Vec<T>, work: &mut u32) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The directory stores a locator, never a copy of the value. The full
-/// binding identity must match even when another session has the same index.
+fn source_failure(error: SourceError) -> Failure {
+    match error {
+        SourceError::AllocationFailed { .. } => Error::Allocation.into(),
+        _ => Failure::Limit,
+    }
+}
+
+fn resolve_failure(error: ResolveError<String>) -> Failure {
+    match error {
+        ResolveError::Source(error) => source_failure(error),
+        ResolveError::Parse { origin, diagnostic } => {
+            let place = match origin {
+                ParseOrigin::Source(slot) => format!("source slot {slot}"),
+                ParseOrigin::Module { name, path } => format!("module {name} ({path})"),
+            };
+            Failure::Module(format!("{place}: {diagnostic}"))
+        }
+        ResolveError::Provider(message) => Failure::Module(message),
+        other => Failure::Module(other.to_string()),
+    }
+}
+
+/// The directory stores a locator, never a copy of the value. User handles
+/// retain the full binding identity; module handles name immutable generation
+/// entries that remain live for the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Handle {
-    index: usize,
-    member: usize,
-    id: BindingId,
+enum Handle {
+    User {
+        index: usize,
+        member: usize,
+        id: BindingId,
+    },
+    Module {
+        index: usize,
+    },
 }
 
 struct Binding<V> {
@@ -97,18 +130,26 @@ struct Store<V> {
     bytes: usize,
     records: usize,
     retained: usize,
+    modules: modules::ModuleCache,
 }
 
 impl<V> Store<V> {
+    fn plan(&self, index: usize) -> Option<&Admitted> {
+        self.revisions.get(index)?.binding.as_ref().map(|b| &b.plan)
+    }
+
     // Only the first member carries the evaluated value. Other group members
     // are delayed functions represented by their exact handle.
     fn lookup(&self, handle: Handle) -> Option<(&Admitted, Option<&V>)> {
-        let revision = self.revisions.get(handle.index)?;
+        let Handle::User { index, member, id } = handle else {
+            return None;
+        };
+        let revision = self.revisions.get(index)?;
         let Binding { plan, value } = revision.binding.as_ref()?;
-        if plan.expected_id(handle.member)? != handle.id {
+        if plan.expected_id(member)? != id {
             return None;
         }
-        let value = (handle.member == 0).then_some(value);
+        let value = (member == 0).then_some(value);
         Some((plan, value))
     }
 
@@ -126,16 +167,19 @@ impl<V> Store<V> {
     fn release(&mut self, displaced: Handle) {
         let mut pending = None;
         let decrement = |revisions: &mut [Revision<V>], h: Handle, pending: &mut Option<usize>| {
-            let rev = &mut revisions[h.index];
+            let Handle::User { index, member, id } = h else {
+                return;
+            };
+            let rev = &mut revisions[index];
             debug_assert_eq!(
                 rev.binding
                     .as_ref()
-                    .and_then(|binding| binding.plan.expected_id(h.member)),
-                Some(h.id)
+                    .and_then(|binding| binding.plan.expected_id(member)),
+                Some(id)
             );
             rev.owners -= 1;
             if rev.owners == 0 {
-                rev.next = pending.replace(h.index);
+                rev.next = pending.replace(index);
             }
         };
         decrement(&mut self.revisions, displaced, &mut pending);
@@ -150,9 +194,14 @@ impl<V> Store<V> {
             self.retained -= plan.retained;
             if plan.delayed() {
                 for resolved in &plan.refs {
-                    if let plan::Resolved::Prior(dependency) = *resolved {
-                        if dependency.index != index {
-                            decrement(&mut self.revisions, dependency, &mut pending);
+                    if let plan::Resolved::Prior(
+                        handle @ Handle::User {
+                            index: dependency, ..
+                        },
+                    ) = *resolved
+                    {
+                        if dependency != index {
+                            decrement(&mut self.revisions, handle, &mut pending);
                         }
                     }
                 }
@@ -172,6 +221,8 @@ pub(crate) struct Scalars<V> {
     store: Store<V>,
     /// Host-supplied effective standard-library directory, when present.
     library: Option<FhsLibrary>,
+    /// Module source table retained only while reporting a module check error.
+    module_sources: Option<SourceTable>,
 }
 
 impl<V> Scalars<V> {
@@ -184,13 +235,22 @@ impl<V> Scalars<V> {
                 bytes: 0,
                 records: 0,
                 retained: 0,
+                modules: modules::ModuleCache::default(),
             },
             library: FhsLibrary::from_env().ok().flatten(),
+            module_sources: None,
         }
     }
 
     pub(crate) fn source(&self, revision: u32) -> Option<&str> {
         self.store.source(revision)
+    }
+
+    pub(crate) fn diagnostic_source(&self, revision: u32) -> Option<&str> {
+        self.module_sources
+            .as_ref()
+            .and_then(|sources| sources.text(revision))
+            .or_else(|| self.store.source(revision))
     }
 
     /// Answer one read-only completion query from the authoritative frontend
@@ -236,80 +296,40 @@ impl<V> Scalars<V> {
         if self.owner != ticket.owner || editor.state() != State::Pending(ticket) {
             return Err(Rejected::Admission(Error::InvalidHandle.into()));
         }
+        self.module_sources = None;
+        let library = self.library.clone();
         let store = &mut self.store;
-        let checked =
+        let checked = if let Some(library) = library {
+            let (mut sources, prelude) =
+                library_sources().map_err(|error| Rejected::Admission(source_failure(error)))?;
+            let resolved = resolve_phrase(&mut sources, input.parsed(), |name, limit| {
+                library.load_within(name, limit)
+            })
+            .map_err(|error| Rejected::Admission(resolve_failure(error)))?;
+            let config = prelude.config(ticket.revision());
+            let contracts = prelude.contracts();
+            let prepared = self.checker.prepare_with_imports(
+                &sources,
+                &resolved,
+                config,
+                contracts,
+                work,
+                |view, work| admit(view, store, input, work),
+            );
+            match prepared {
+                Ok(checked) => checked,
+                Err(session::ImportRejected::Submission(rejected)) => return Err(rejected),
+                Err(session::ImportRejected::Module(failure)) => {
+                    self.module_sources = Some(sources);
+                    return Err(Rejected::Check(failure));
+                }
+            }
+        } else {
             self.checker
                 .prepare(input.parsed(), ticket.revision(), work, |view, work| {
-                    let text = input.source();
-                    if store.revisions.len() >= MAX_STARTS
-                        || text.len() > SOURCE_BYTES - store.bytes
-                    {
-                        return Err(Failure::Limit);
-                    }
-                    reserve(&mut store.revisions, work)?;
-                    charge(work, text.len())?;
-                    let mut source = String::new();
-                    source
-                        .try_reserve_exact(text.len())
-                        .map_err(|_| Error::Allocation)?;
-                    source.push_str(text);
-                    let mut handles = Vec::new();
-                    let admitted = plan::admit(view, store, work)?;
-                    let retained = view.target.is_some();
-                    if retained {
-                        if admitted.first_target() != view.target {
-                            return Err(Error::InvalidHandle.into());
-                        }
-                        if admitted.records > MAX_RECORDS.saturating_sub(store.records)
-                            || admitted.retained > MAX_RETAINED_BYTES.saturating_sub(store.retained)
-                        {
-                            return Err(Failure::Limit);
-                        }
-                    }
-                    let mut displaced = Vec::new();
-                    for ordinal in 0..admitted.members().len().max(1) {
-                        if let Some(id) = view.shadowed(ordinal, work)? {
-                            let old = *view.published(id, work)?.ok_or(Error::InvalidHandle)?.value;
-                            if old.id != id || store.lookup(old).is_none() {
-                                return Err(Error::InvalidHandle.into());
-                            }
-                            reserve(&mut displaced, work)?;
-                            displaced.push(old);
-                        }
-                    }
-                    if !displaced.is_empty() {
-                        // Each obsolete group can be released at most once.
-                        charge(work, store.records + store.revisions.len())?;
-                    }
-                    let root = if retained
-                        && view.graph.resolve(admitted.plan.judgment().ty, work)?.1 == Shape::I32
-                    {
-                        Some(heap::Root::reserve().ok_or(Failure::Limit)?)
-                    } else {
-                        None
-                    };
-                    let siblings = admitted.members().len().saturating_sub(1);
-                    if siblings > 0 {
-                        charge(work, admitted.members().len())?;
-                        handles
-                            .try_reserve_exact(siblings)
-                            .map_err(|_| Error::Allocation)?;
-                        for (member, entry) in admitted.members().iter().enumerate().skip(1) {
-                            handles.push(Handle {
-                                index: store.revisions.len(),
-                                member,
-                                id: entry.declaration.binding,
-                            });
-                        }
-                    }
-                    Ok(Admission {
-                        source,
-                        plan: admitted,
-                        displaced,
-                        root,
-                        handles,
-                    })
-                })?;
+                    admit(view, store, input, work)
+                })?
+        };
         Ok(Prepared {
             checked,
             store,
@@ -318,9 +338,91 @@ impl<V> Scalars<V> {
     }
 }
 
+fn admit<V>(
+    view: &session::Checked<'_, Handle>,
+    store: &mut Store<V>,
+    input: &Submission,
+    work: &mut u32,
+) -> Result<Admission, Failure> {
+    let text = input.source();
+    if store.revisions.len() >= MAX_STARTS || text.len() > SOURCE_BYTES - store.bytes {
+        return Err(Failure::Limit);
+    }
+    reserve(&mut store.revisions, work)?;
+    charge(work, text.len())?;
+    let mut source = String::new();
+    source
+        .try_reserve_exact(text.len())
+        .map_err(|_| Error::Allocation)?;
+    source.push_str(text);
+    let mut handles = Vec::new();
+    let plan::PlanAdmission { admitted, modules } = plan::admit(view, store, work)?;
+    let retained = view.target.is_some();
+    if retained {
+        if admitted.first_target() != view.target {
+            return Err(Error::InvalidHandle.into());
+        }
+        if admitted.records > MAX_RECORDS.saturating_sub(store.records) {
+            return Err(Failure::Limit);
+        }
+    }
+    let user_retained = if retained { admitted.retained } else { 0 };
+    let added_retained = user_retained.saturating_add(modules.retained);
+    if added_retained > MAX_RETAINED_BYTES.saturating_sub(store.retained) {
+        return Err(Failure::Limit);
+    }
+    let mut displaced = Vec::new();
+    for ordinal in 0..admitted.members().len().max(1) {
+        if let Some(id) = view.shadowed(ordinal, work)? {
+            let old = *view.published(id, work)?.ok_or(Error::InvalidHandle)?.value;
+            let Handle::User { id: old_id, .. } = old else {
+                return Err(Error::InvalidHandle.into());
+            };
+            if old_id != id || store.lookup(old).is_none() {
+                return Err(Error::InvalidHandle.into());
+            }
+            reserve(&mut displaced, work)?;
+            displaced.push(old);
+        }
+    }
+    if !displaced.is_empty() {
+        // Each obsolete group can be released at most once.
+        charge(work, store.records + store.revisions.len())?;
+    }
+    let root = if retained && view.graph.resolve(admitted.plan.judgment().ty, work)?.1 == Shape::I32
+    {
+        Some(heap::Root::reserve().ok_or(Failure::Limit)?)
+    } else {
+        None
+    };
+    let siblings = admitted.members().len().saturating_sub(1);
+    if siblings > 0 {
+        charge(work, admitted.members().len())?;
+        handles
+            .try_reserve_exact(siblings)
+            .map_err(|_| Error::Allocation)?;
+        for (member, entry) in admitted.members().iter().enumerate().skip(1) {
+            handles.push(Handle::User {
+                index: store.revisions.len(),
+                member,
+                id: entry.declaration.binding,
+            });
+        }
+    }
+    Ok(Admission {
+        source,
+        plan: admitted,
+        modules,
+        displaced,
+        root,
+        handles,
+    })
+}
+
 struct Admission {
     source: String,
     plan: Admitted,
+    modules: modules::ModuleAdmission,
     displaced: Vec<Handle>,
     root: Option<heap::Root>,
     handles: Vec<Handle>,
@@ -347,6 +449,7 @@ impl<'a, V> Prepared<'a, V> {
             Admission {
                 source,
                 plan,
+                modules,
                 displaced,
                 root,
                 handles,
@@ -354,6 +457,10 @@ impl<'a, V> Prepared<'a, V> {
             evaluation,
         ) = self.checked.begin_evaluation();
         let store = self.store;
+        let module_retained = modules.retained;
+        let module_initializers = modules.initializers;
+        store.modules.commit(modules.pending);
+        store.retained += module_retained;
         let target = evaluation.target();
         let revision = if let Some(target) = target {
             debug_assert_eq!(plan.first_target(), Some(target));
@@ -374,6 +481,7 @@ impl<'a, V> Prepared<'a, V> {
         Some(Running {
             plan,
             handles,
+            module_initializers,
             evaluation,
             root,
             provisional: Provisional {
@@ -410,15 +518,21 @@ impl<V> Provisional<'_, V> {
         let (prior, current) = self.store.revisions.split_at_mut(index);
         if delayed {
             for resolved in &plan.refs {
-                if let plan::Resolved::Prior(dependency) = *resolved {
-                    if dependency.index != index {
-                        prior[dependency.index].owners += 1;
+                if let plan::Resolved::Prior(Handle::User {
+                    index: dependency, ..
+                }) = *resolved
+                {
+                    if dependency != index {
+                        prior[dependency].owners += 1;
                     }
                 }
             }
         }
-        if let Some(alias) = alias {
-            prior[alias.index].owners += 1;
+        if let Some(Handle::User {
+            index: alias_index, ..
+        }) = alias
+        {
+            prior[alias_index].owners += 1;
         }
         current[0].binding = Some(Binding { plan, value });
         self.committed = true;
@@ -444,6 +558,7 @@ pub(crate) struct Running<'a, V> {
     plan: Admitted,
     root: Option<heap::Root>,
     handles: Vec<Handle>,
+    module_initializers: Vec<usize>,
     evaluation: session::Evaluation<'a, Handle>,
     provisional: Provisional<'a, V>,
 }
@@ -479,7 +594,7 @@ impl<V> Running<'_, V> {
         provisional.commit(plan, value, id);
         let published = evaluation
             .publish_group(
-                Handle {
+                Handle::User {
                     index,
                     member: 0,
                     id,
