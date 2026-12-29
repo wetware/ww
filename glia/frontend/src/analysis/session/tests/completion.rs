@@ -331,13 +331,14 @@ fn library(files: &[(&str, &str)]) -> (tempfile::TempDir, FhsLibrary) {
     (directory, library)
 }
 
-const LIST_SOURCE: &str = "let map f x = x\nlet fold f g x = x\nlet length = 0\n";
+const LIST_SOURCE: &str =
+    "let helper = 0\npub let map f x = x\npub let fold f g x = x\npub let length = 0\n";
 
 fn list_files() -> Vec<(&'static str, &'static str)> {
     vec![
         ("List.glia", LIST_SOURCE),
-        ("Literal.glia", "let value = 1\n"),
-        ("String.glia", "let join left right = left\n"),
+        ("Literal.glia", "pub let value = 1\n"),
+        ("String.glia", "pub let join left right = left\n"),
     ]
 }
 
@@ -501,7 +502,7 @@ fn completion_exports_use_only_visible_checked_candidates() {
         ("MissingDependency.glia", "let value = Absent::value\n"),
         (
             "Output.glia",
-            "let greeting = perform IO::write_string \"not evaluated\"\nlet emit x = perform IO::write_string x\n",
+            "pub let greeting = perform IO::write_string \"not evaluated\"\npub let emit x = perform IO::write_string x\n",
         ),
     ]);
     let s = State::default();
@@ -553,8 +554,11 @@ fn completion_exports_use_only_visible_checked_candidates() {
 #[test]
 fn completion_filters_before_limiting_and_keeps_dependency_exports_out() {
     let (_directory, library) = library(&[
-        ("Base.glia", "let hidden = 1\n"),
-        ("Wrapper.glia", "let first = Base::hidden\nlet tail x = x\n"),
+        ("Base.glia", "pub let hidden = 1\n"),
+        (
+            "Wrapper.glia",
+            "pub let first = Base::hidden\npub let tail x = x\n",
+        ),
     ]);
     let mut s = State::default();
     bind(&mut s, "let hidden_local = 2");
@@ -582,9 +586,9 @@ fn completion_matches_late_module_names_and_exports_before_response_limits() {
     // order and public export declaration order.
     for i in 0..limits.max_candidates {
         std::fs::write(directory.path().join(format!("Module{i}.glia")), "").unwrap();
-        source.push_str(&format!("let item{i} = {i}\n"));
+        source.push_str(&format!("pub let item{i} = {i}\n"));
     }
-    source.push_str("let item_tail x = x\n");
+    source.push_str("pub let item_tail x = x\n");
     std::fs::write(directory.path().join("ModuleTail.glia"), source).unwrap();
 
     let s = State::default();
@@ -642,11 +646,11 @@ fn completion_module_and_export_bounds_signal_truncation() {
         ("alpha_three.glia", "let value = 3\n"),
         (
             "Alpha.glia",
-            "let many_one = 1\nlet many_two x = x\nlet many_three = 3\n",
+            "pub let many_one = 1\npub let many_two x = x\npub let many_three = 3\n",
         ),
         (
             "Long.glia",
-            "let abcdefghijklmnopqrstuvwxyz01 = 0\nlet abcdefghijklmnopqrstuvwxyz02 = 0\n",
+            "pub let abcdefghijklmnopqrstuvwxyz01 = 0\npub let abcdefghijklmnopqrstuvwxyz02 = 0\n",
         ),
     ]);
     let s = State::default();
@@ -763,7 +767,7 @@ fn completion_qualified_queries_do_not_publish_or_change_revision() {
         ("List.glia", LIST_SOURCE),
         (
             "Output.glia",
-            "let greeting = perform IO::write_string \"not evaluated\"\nlet emit x = perform IO::write_string x\n",
+            "pub let greeting = perform IO::write_string \"not evaluated\"\npub let emit x = perform IO::write_string x\n",
         ),
     ]);
     let mut s = State::default();

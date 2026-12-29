@@ -72,7 +72,7 @@ mod tests {
     #[test]
     fn fhs_library_path_preserves_bootstrap_entries_and_reports_lowering_boundary() {
         let directory = tempfile::tempdir().unwrap();
-        std::fs::write(directory.path().join("Leaf.glia"), "let value = 1\n").unwrap();
+        std::fs::write(directory.path().join("Leaf.glia"), "pub let value = 1\n").unwrap();
         let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
 
         for source in [
@@ -106,7 +106,7 @@ mod tests {
     fn fhs_library_reports_missing_malformed_and_source_owned_names() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("Broken.glia"), "let value = ").unwrap();
-        std::fs::write(directory.path().join("Option.glia"), "let fold x = x\n").unwrap();
+        std::fs::write(directory.path().join("Option.glia"), "pub let fold x = x\n").unwrap();
         let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
 
         let mut work = WORK;
@@ -124,7 +124,11 @@ mod tests {
             program.contains("InconsistentAnalysis") && !program.contains("IR Unsupported"),
             "{program}"
         );
-        std::fs::write(directory.path().join("Option.glia"), "let other x = x\n").unwrap();
+        std::fs::write(
+            directory.path().join("Option.glia"),
+            "pub let other x = x\n",
+        )
+        .unwrap();
 
         let mut work = WORK;
         let missing = compile(
@@ -254,7 +258,7 @@ mod tests {
 
         std::fs::write(
             directory.path().join("IO.glia"),
-            "let print x = perform IO::write_string x\n",
+            "pub let print x = perform IO::write_string x\n",
         )
         .unwrap();
         let mut work = WORK;
@@ -280,7 +284,7 @@ mod tests {
         let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
         let metadata = "Leaf".len() + "lib/glia/stdlib/Leaf.glia".len();
         let exact = 64 * 1024 - metadata;
-        let mut text = "let value = 1\n".to_string();
+        let mut text = "pub let value = 1\n".to_string();
         text.push_str(&" ".repeat(exact - text.len()));
         assert_eq!(text.len(), exact);
         std::fs::write(directory.path().join("Leaf.glia"), &text).unwrap();

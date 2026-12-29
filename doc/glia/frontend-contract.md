@@ -12,15 +12,21 @@ uses braces for repetition and brackets for optional text. The parser consumes
 a complete file, prelude or interactive phrase.
 
 ```ebnf
-file       = { definition }
-phrase     = definition | expr
+file       = { [ "pub" ] definition | family }
+phrase     = definition | expr | family { family }
+family     = ( "type" | "pub" "type" [ "opaque" ] ) lower
+             [ "<" variable { "," variable } ">" ] "{" variant { variant } "}"
+variant    = upper [ field ]
+field      = variable | "()" | "(" field { "," field } ")"
+           | [ upper "::" ] lower [ "<" field { "," field } ">" ]
+variable   = "'" lower
 definition = "let" binder [ parameter { parameter } [ "!pure" ] ] "=" expr
            | "let" "rec" function { "and" function }
 function   = identifier parameter { parameter } [ "!pure" ] "=" expr
 binder     = identifier | "_"
 parameter  = binder | "(" ")"
 expr       = definition "in" expr | "func" parameter { parameter } "->" expr
-           | "let" pair_pat "=" expr "in" expr
+           | "let" ( tuple_pat | ctor_pat ) "=" expr "in" expr
            | "match" expr "{" arm { arm } "}"
            | "if" expr "then" expr "else" expr | pipe
 pipe       = or { "|" or }
@@ -28,9 +34,10 @@ or         = and { "||" and }
 and        = compare { "&&" compare }
 compare    = sum [ comparison sum ]
 arm        = "case" pattern "->" expr
-pattern    = binder | "None" | "Some" pattern | "true" | "false"
-           | pair_pat | list_pat | "(" pattern ")"
-pair_pat   = "(" pattern "," pattern ")"
+pattern    = binder | ctor_pat | "true" | "false"
+           | tuple_pat | list_pat | "(" pattern ")"
+ctor_pat   = [ upper "::" ] upper [ pattern ]
+tuple_pat  = "(" pattern "," pattern { "," pattern } ")"
 list_pat   = "[" [ pattern { "," pattern } [ "," ".." binder ] ] "]"
 comparison = "==" | "!=" | "<" | "<=" | ">" | ">="
 sum        = product { ("+" | "-") product }
@@ -40,7 +47,7 @@ apply      = ( atom | "perform" name atom ) { atom }
 atom       = "None" | "Some" atom
            | name | decimal | string_literal | "true" | "false"
            | "[" [ expr { "," expr } [ "," ".." expr ] ] "]"
-           | "(" [ expr [ "," expr ] ] ")" | map
+           | "(" [ expr { "," expr } ] ")" | map
 map        = "{" [ map_entry { "," map_entry } ] "}"
 map_entry  = string_literal ":" expr
 name       = identifier [ "::" identifier ]
@@ -53,12 +60,13 @@ effect     = identifier [ "(" identifier ")" ]
 
 Identifiers match `[A-Za-z][A-Za-z0-9_]*`. Reserve `let`, `in`, `func`,
 `perform` and `operation`. In source expressions and binders, also reserve
-`true`, `false`, `if`, `then`, `else`, `Some`, `None`, `match`, `case`,
-`record`, `rec` and `and`. These additional words remain available as members after `::`.
+`true`, `false`, `if`, `then`, `else`, `type`, `opaque`, `pub`, `rec`, `and`, `match`, `case` and
+`record`. A `lower` identifier starts with a lowercase ASCII letter.
+An `upper` identifier starts with an uppercase ASCII letter. These additional words remain available as members after `::`.
 Recognize `!pure` as one token. `||` and `&&` are short-circuit tokens and
 do not parse as two pipe stages or two applications. A `{`
 immediately followed by `case` opens match arms; an ordinary `{` begins a
-map literal. In a type, `Option` requires one type argument.
+map literal. In a prelude signature, `Option` requires one type argument.
 `decimal` contains one or more ASCII digits. Whitespace, including newline,
 separates tokens where needed. A new top-level `let` starts the next
 definition. A local `let` requires `in`. `_` discards a value.
@@ -89,8 +97,7 @@ reject map literals as `Unsupported`; selected lookup and update declarations
 grant no runtime behavior.
 
 Comparisons bind less tightly than arithmetic. Reject ungrouped chains.
-The checker supports signed i32 ordering and equality, and equality of
-strings by decoded UTF-8 bytes. Both `==` and `!=` require operands of
+The checker supports signed i32 ordering and [structural equality](source-analysis.md#branching). Both `==` and `!=` require operands of
 the same supported type. The result is `bool`. Evaluate operands from
 left to right. An `if` requires a Boolean condition and an `else` arm.
 Check both arms against the same result type. Evaluate the condition
@@ -125,11 +132,43 @@ both operands and the exact operator span; `Analysis::short_circuit` and
 offending operand span. In `a || b | f`, `f` receives the short-circuit
 result because `|` remains lowest precedence.
 
-Use `Some (f x)` for a computed payload. A local pair binding accepts
-only names, discards and nested pairs. Pattern names start with a
-lowercase letter and must be unique within one pattern. Evaluate the
-initializer once. Both fields become visible in the body together.
-Top-level definitions still require a single binder.
+Use `Some (f x)` for a computed payload. Local destructuring accepts
+irrefutable patterns, including tuples and single-constructor families
+with irrefutable payloads. Pattern names start with a lowercase letter
+and must be unique within one pattern. Evaluate the initializer once.
+All fields become visible in the body together.
+A capitalized local binder such as `let Box x = v in e` denotes a
+constructor pattern when `Box` names a constructor in scope. Otherwise
+the checker treats `Box` as a local function. The same rule applies to
+nested patterns such as `let Outer Inner x = v in e`. Parentheses around the
+pattern require the constructor reading. Top-level definitions still
+require a single binder.
+
+### Nominal types in the frontend
+
+The checker collects every type header before checking payloads or values.
+This preserves initializer order. Each constructor takes zero or one payload.
+A triple occupies one payload and has three fields. A nested pair has two.
+Type arguments on every edge inside a recursive group must be the current
+parameters in order. The rule also applies under an ordinary container.
+See the [tree](../../glia/frontend/tests/fixtures/adt/tree.glia) and
+[plan](../../glia/frontend/tests/fixtures/adt/plan.glia) examples.
+
+An ordinary module exports only declarations marked `pub`. A `pub let rec`
+declaration exports all functions in its `and` group. Clients qualify
+constructors as `Module::Constructor`. A `pub type opaque` exposes its name
+and arity. Only the owner can construct, destructure or compare its values.
+The bootstrap constructors `Some` and `None` have ordinary shadowing rules.
+The separate operation prelude retains its existing `Option` signature syntax.
+
+These examples exercise source analysis. The command compiler and scalar
+shell still reject user-defined constructors and wide tuples. Explicit
+arrow fields remain unsupported because a fresh effect row on extraction
+would lose the stored function's effects. A generic field can hold a function
+and retains its inferred effects. Parameter patterns remain outside the
+current grammar.
+
+### Lists and matches
 
 An immutable list has one element type. Evaluate the elements once in
 source order, followed by the optional tail. In `[x, y, ..xs]`, the tail
@@ -380,6 +419,12 @@ again. The caller must enforce ticket ownership. Revision numbers increase
 within that session and remain consumed after rejection or cancellation.
 An exact-budget retry needs a fresh revision.
 
+A type submission publishes its complete group through
+`Evaluation::publish_types`. Dropping the evaluation discards the group.
+Checking selects the latest published constructor by name. Earlier values
+keep their original nominal identities. This API supports frontend admission
+tests independently of scalar shell execution.
+
 The command and phrase paths share declaration checking, expression tasks
 and scheme replay. A phrase needs no entry point. Its `main` is ordinary.
 The initial session profile selects no external declarations or operations.
@@ -462,7 +507,8 @@ exclusive guard keeps the plan valid. Only successful value publication
 applies it. The inline index needs no heap allocation.
 
 **Bounds.** The directory keeps shadowed entries for earlier uses. Its aggregate
-spelling limit is `MAX_NAME_BYTES` (one source buffer). Graph limits bound
+budget of `MAX_NAME_BYTES` (one source buffer) covers published spellings
+and the source spans of retained type declarations. Graph limits bound
 the number of definitions and formal parameters. The caller budgets
 runtime payloads, IR and source history separately. Graph allocations can
 grow after expression checks and failed evaluations. Rollback restores

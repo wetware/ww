@@ -1,0 +1,19 @@
+type tree<'a> {
+  Empty
+  Leaf 'a
+  Branch (tree<'a>, tree<'a>)
+}
+
+let left_or fallback tree =
+  match tree {
+    case Branch (Leaf x, _) -> x
+    case Branch (_, _) -> fallback
+    case Leaf x -> x
+    case Empty -> fallback
+  }
+
+let same x y = x == y
+let sample = Branch (Leaf 3, Empty)
+let main () =
+  let _ = same sample (Branch (Leaf 3, Empty)) in
+  let _ = left_or 0 sample in ()

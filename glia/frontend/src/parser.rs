@@ -22,6 +22,9 @@ enum Token<'a> {
     File,
     Phrase,
     Identifier(&'a str),
+    Constructor(&'a str),
+    Module(&'a str),
+    Variable(&'a str),
     Integer,
     Text,
     Compare(crate::Comparison),
@@ -83,10 +86,32 @@ impl ParseFailure {
 /// Parse zero or more definitions. Entry-point checks belong to the checker.
 pub fn parse_file(source: &str) -> Result<File, Diagnostic> {
     let (arena, Parsed::File { roots, groups }) =
-        parse(source, Token::File).map_err(|e| e.diagnostic)?
+        parse(source, Token::File, false).map_err(|e| e.diagnostic)?
     else {
         unreachable!()
     };
+    // The bootstrap Some atom groups its argument more tightly than
+    // ordinary application. A locally declared Some uses ordinary precedence
+    // throughout the file, including before its declaration.
+    if arena
+        .types
+        .iter()
+        .flat_map(|d| &d.constructors)
+        .any(|c| c.name.value == "Some")
+        && arena.ambiguous_some()
+    {
+        drop((arena, roots, groups));
+        let (arena, Parsed::File { roots, groups }) =
+            parse(source, Token::File, true).map_err(|e| e.diagnostic)?
+        else {
+            unreachable!()
+        };
+        return Ok(File {
+            arena,
+            roots,
+            groups,
+        });
+    }
     Ok(File {
         arena,
         roots,
@@ -102,10 +127,24 @@ pub fn parse_phrase(source: &str) -> Result<ParsedPhrase, Diagnostic> {
 /// Parse the same single root as [`parse_phrase`], distinguishing unexpected
 /// end of input for interactive continuation.
 pub fn parse_phrase_with_status(source: &str) -> Result<ParsedPhrase, ParseFailure> {
-    let (arena, Parsed::Phrase(root)) = parse(source, Token::Phrase)? else {
+    let (arena, Parsed::Phrase(root)) = parse(source, Token::Phrase, false)? else {
         unreachable!()
     };
-    Ok(ParsedPhrase { arena, root })
+    let failure = |error| ParseFailure::from_parser(source, true, ParseError::User { error });
+    let mut phrase = ParsedPhrase::new(arena, root).map_err(failure)?;
+    if phrase.arena().ambiguous_some() {
+        phrase
+            .ordinary
+            .try_reserve_exact(1)
+            .map_err(|_| failure(Failure::Allocation(0)))?;
+        let (arena, Parsed::Phrase(root)) = parse(source, Token::Phrase, true)? else {
+            unreachable!()
+        };
+        phrase
+            .ordinary
+            .push(ParsedPhrase::new(arena, root).map_err(failure)?);
+    }
+    Ok(phrase)
 }
 
 fn file(arena: &mut Arena, groups: Vec<GroupId>) -> Result<Parsed, Failure> {
@@ -147,13 +186,21 @@ fn local_group(
     }
 }
 
-fn parse(source: &str, mode: Token<'static>) -> Result<(Arena, Parsed), ParseFailure> {
+fn parse(
+    source: &str,
+    mode: Token<'static>,
+    shadowed: bool,
+) -> Result<(Arena, Parsed), ParseFailure> {
     let mut arena = Arena::default();
     let phrase = matches!(mode, Token::Phrase);
     let tokens = tokens(source, false).map_err(|diagnostic| ParseFailure {
         diagnostic,
         unexpected_eof: false,
     })?;
+    let tokens = tokens.map(|token| match token {
+        Ok((l, Token::Symbol("Some"), r)) if shadowed => Ok((l, Token::Constructor("Some"), r)),
+        other => other,
+    });
     let input = std::iter::once(Ok((0, mode, 0))).chain(tokens);
     let parsed = grammar::InputParser::new()
         .parse(source, &mut arena, input)
@@ -225,6 +272,41 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
             Token::Integer
         } else if !prelude && token.value.starts_with('"') {
             Token::Text
+        } else if !prelude && token.value == "'" {
+            let var = lexer::next(source, offset);
+            if var.span.start != offset || !var.value.starts_with(|c: char| c.is_ascii_lowercase())
+            {
+                return Some(Err(Failure::Syntax(
+                    token.span,
+                    "a type variable such as `'a`",
+                )));
+            }
+            offset = var.span.end;
+            Token::Variable(&source[token.span.start..offset])
+        } else if !prelude
+            && token.identifier()
+            && (!keyword || matches!(token.value, "Some" | "None"))
+        {
+            let next = lexer::next(source, offset);
+            if next.value == "::" {
+                Token::Module(token.value)
+            } else if keyword
+                && (token.value == "None"
+                    // A wildcard can start a pattern, but never an expression atom.
+                    || next.value == "_"
+                    || (next.starts_atom()
+                        && !(next.value == "{"
+                            && lexer::next(source, next.span.end).value == "case")))
+            {
+                // Preserve the bootstrap expression shapes, including
+                // application precedence in `f Some x`. Name resolution can
+                // still shadow either constructor in an ordinary module.
+                Token::Symbol(token.value)
+            } else if token.value.starts_with(|c: char| c.is_ascii_uppercase()) {
+                Token::Constructor(token.value)
+            } else {
+                Token::Identifier(token.value)
+            }
         } else if !keyword && token.identifier() && !(prelude && token.value == "Option") {
             Token::Identifier(token.value)
         } else {
@@ -232,9 +314,7 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
             match token.value {
                 "==" => Token::Compare(Equal),
                 "!=" => Token::Compare(NotEqual),
-                "<" => Token::Compare(Less),
                 "<=" => Token::Compare(LessEqual),
-                ">" => Token::Compare(Greater),
                 ">=" => Token::Compare(GreaterEqual),
                 _ => Token::Symbol(token.value),
             }
@@ -242,6 +322,7 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
         adjacent_index = matches!(
             kind,
             Token::Identifier(_)
+                | Token::Constructor(_)
                 | Token::Integer
                 | Token::Text
                 | Token::Symbol(")" | "]" | "}" | "true" | "false" | "None" | "Some")
@@ -270,6 +351,18 @@ fn identifier<'a>(span: Span, text: &str) -> Result<Identifier, Error<'a>> {
         .map_err(|_| Failure::Allocation(span.start))?;
     value.push_str(text);
     Ok(Identifier { span, value })
+}
+
+fn type_node(
+    terms: &mut Vec<Spanned<crate::TypeExprKind>>,
+    span: Span,
+    value: crate::TypeExprKind,
+) -> Result<(), Failure> {
+    terms
+        .try_reserve(1)
+        .map_err(|_| Failure::Allocation(span.start))?;
+    terms.push(Spanned { span, value });
+    Ok(())
 }
 
 fn name(first: Identifier, member: Option<Identifier>) -> Name {
@@ -350,6 +443,104 @@ fn string_literal(source: &str, span: Span, arena: &mut Arena) -> Result<ExprId,
 fn map_entry(source: &str, key: Span, value: ExprId) -> Result<MapField, Failure> {
     let text = decoded_string(source, key.clone())?;
     Ok(MapField { key, text, value })
+}
+
+fn upper_definition(
+    arena: &mut Arena,
+    start: usize,
+    id: Identifier,
+    (parameters, pure): (Vec<crate::Parameter>, Option<Span>),
+    body: ExprId,
+) -> Result<DefId, Failure> {
+    arena.define(Def {
+        public: false,
+        recursive: false,
+        span: start..arena[body].span.end,
+        binder: crate::Binder {
+            span: id.span,
+            value: Some(id.value),
+        },
+        parameters,
+        pure,
+        body,
+    })
+}
+
+// A sequence of uppercase parameters can also be nested constructors.
+// Build the pattern inside out without recursing on source depth.
+fn upper_pattern<'a>(
+    arena: &mut Arena,
+    id: &Identifier,
+    params: &[crate::Parameter],
+    mut payload: Option<PatId>,
+    end: usize,
+) -> Result<Option<PatId>, Error<'a>> {
+    let upper = |s: &str| s.starts_with(|c: char| c.is_ascii_uppercase());
+    // Check the whole prefix before allocating nodes for an alternative.
+    for (i, param) in params.iter().enumerate() {
+        let crate::Parameter::Bind(b) = param else {
+            return Ok(None);
+        };
+        if (payload.is_some() || i + 1 < params.len()) && !b.value.as_deref().is_some_and(upper) {
+            return Ok(None);
+        }
+    }
+    for param in params.iter().rev() {
+        let crate::Parameter::Bind(b) = param else {
+            unreachable!()
+        };
+        let value = b
+            .value
+            .as_ref()
+            .map(|n| identifier(b.span.clone(), n))
+            .transpose()?;
+        payload = Some(match value {
+            Some(part) if upper(&part.value) => {
+                let name = arena.name(name(part, None))?;
+                arena.constructor_pattern(b.span.start..end, name, payload)?
+            }
+            _ => arena.pattern(
+                b.span.clone(),
+                Pat::Bind(crate::Binder {
+                    span: b.span.clone(),
+                    value: value.map(|v| v.value),
+                }),
+            )?,
+        });
+    }
+    let name = arena.name(name(identifier(id.span.clone(), &id.value)?, None))?;
+    Ok(Some(arena.pattern(
+        id.span.start..end,
+        Pat::Constructor(name, payload),
+    )?))
+}
+
+// Keep the ordinary definition available when no constructor is in scope.
+// The two readings share both expressions and the same source spans.
+fn upper_local<'a>(
+    arena: &mut Arena,
+    start: usize,
+    id: Identifier,
+    params: (Vec<crate::Parameter>, Option<Span>),
+    rhs: ExprId,
+    body: ExprId,
+) -> Result<ExprId, Error<'a>> {
+    let span = start..arena[body].span.end;
+    let pattern = if params.1.is_none() {
+        let end = match params.0.last() {
+            Some(crate::Parameter::Bind(b)) => b.span.end,
+            _ => id.span.end,
+        };
+        upper_pattern(arena, &id, &params.0, None, end)?
+    } else {
+        None
+    };
+    let def = upper_definition(arena, start, id, params, rhs)?;
+    let node = match pattern {
+        Some(p) => Node::UpperLet(def, p, body),
+        None => Node::Let(def, body),
+    };
+    Ok(arena.push(span, node)?)
 }
 
 fn unary(
@@ -488,8 +679,8 @@ fn source_hint(expected: &[String], phrase_prefix: Option<&str>) -> &'static str
             "a match case"
         };
     }
-    if has("None") && has("_") {
-        return "a pattern";
+    if has("None") && has("_") && !has("let") {
+        return "an identifier or a pattern";
     }
     if has("then") {
         return "`then` after the condition";
@@ -536,6 +727,12 @@ fn source_hint(expected: &[String], phrase_prefix: Option<&str>) -> &'static str
         } else {
             "`)` to close the expression or parameter"
         };
+    }
+    if has("variable") {
+        return "a type expression or type variable";
+    }
+    if has("constructor") && !has("identifier") {
+        return "a capitalized constructor";
     }
     if has("let") && !has("func") {
         return "`let` to start a definition";

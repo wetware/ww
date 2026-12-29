@@ -179,11 +179,18 @@ returns the exact span and `source_ref(&Origin)` returns text with optional
 module metadata. Legacy entry points keep caller-supplied opaque revision
 origins and no source table.
 
-Current visibility is public-for-every-top-level-declaration and module
-analysis is one file per module. The shared lookup filters exports through
-`Visibility`, so future private declarations remain invisible without changing
-its interface. Multi-file modules and explicit `pub` visibility remain ordinary
-module work without placeholder policy in this source contract.
+The frontend checks one file per ordinary module. Declarations are private
+by default. A module can call its own `let step x = x + 1` from
+`pub let twice x = step (step x)`. Clients can use `Math::twice` when the
+module is named `Math`. They cannot use `Math::step`. The checker retains
+every initializer in source order and checks imported modules for effects,
+including effects in private declarations.
+
+`pub type` exposes the type and its constructors. `pub type opaque` exposes
+the type alone. A public value or function cannot expose a private type in
+its inferred signature. Compiler-supplied bootstrap declarations have no
+ordinary module source. The checker uses their selected identities only
+when no source module owns the namespace.
 
 ## Checked imports
 
@@ -218,7 +225,12 @@ the checked closure only during admission. The caller must own any plan
 needed after admission. The frontend does not execute initializers.
 
 All producer definitions pass the existing interface and purity checks.
-Only referenced export schemes enter the session graph. Imported bindings
+Only referenced export schemes enter the session graph. A module type ID
+includes its source table identity, slot and declaration ordinal. A new
+table defines a distinct owner even if the module path and slot recur.
+The session retains shared declaration groups for imported nominal types
+when evaluation starts. Later comparisons use their public equality
+requirements. Retention does not make constructor names visible. Imported bindings
 do not enter the session directory or shift recursive publication targets.
 Dropping preparation before evaluation rolls back the transaction.
 `ImportRejected::Module` uses the supplied source table.

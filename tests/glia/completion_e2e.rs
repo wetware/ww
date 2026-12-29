@@ -322,7 +322,7 @@ fn expect_no_module_match(session: &mut PtySession, draft: &str) -> Result<()> {
 
 fn module_many_source() -> String {
     (0..41)
-        .map(|i| format!("let many_{i:02} = {i}\n"))
+        .map(|i| format!("pub let many_{i:02} = {i}\n"))
         .collect()
 }
 
@@ -339,11 +339,11 @@ async fn completion_qualified_modules_follow_replacement_and_whiteout() -> Resul
     let beta = stdlib.join("beta.glia");
     let many = stdlib.join("many.glia");
     let output = stdlib.join("output.glia");
-    fs::write(&alpha, "let answer = 21\nlet double x = x * 2\n")?;
-    fs::write(&beta, "let beta_value = 7\n")?;
+    fs::write(&alpha, "pub let answer = 21\npub let double x = x * 2\n")?;
+    fs::write(&beta, "pub let beta_value = 7\n")?;
     fs::write(&many, module_many_source())?;
     let output_source =
-        "let greeting = perform IO::write_string \"not evaluated\"\nlet emit x = perform IO::write_string x\n";
+        "pub let greeting = perform IO::write_string \"not evaluated\"\npub let emit x = perform IO::write_string x\n";
     fs::write(&output, output_source)?;
     let descriptor = install_with(
         &home,
@@ -445,7 +445,7 @@ async fn completion_qualified_modules_follow_replacement_and_whiteout() -> Resul
     // the replacement source, while unshadowed beta.glia remains available.
     let overlay = home.join("overlay");
     fs::create_dir(&overlay)?;
-    let replacement = b"let replaced = 42\n";
+    let replacement = b"pub let replaced = 42\n";
     fs::write(overlay.join("alpha.glia"), replacement)?;
     let (mut host, port, _admin) = boot_admin_with(
         &home,

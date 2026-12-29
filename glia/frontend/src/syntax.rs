@@ -11,6 +11,44 @@ pub struct Name {
     pub member: Identifier,
 }
 
+/// A single, unresolved variant family. The checker resolves all headers
+/// before inspecting any constructor payloads.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TypeSyntax {
+    pub span: Span,
+    pub name: Identifier,
+    pub visibility: crate::types::TypeVisibility,
+    pub parameters: Vec<Identifier>,
+    pub constructors: Vec<ConstructorSyntax>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConstructorSyntax {
+    pub span: Span,
+    pub name: Identifier,
+    pub payload: Option<TypeExpr>,
+}
+
+/// Complete payload type in postorder. The last node is the root.
+/// A flat table keeps parsing and destruction independent of nesting depth.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TypeExpr {
+    pub span: Span,
+    pub nodes: Vec<Spanned<TypeExprKind>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TypeExprKind {
+    Unit,
+    Variable(Identifier),
+    /// Name and number of immediate type arguments.
+    Named(Name, usize),
+    /// Number of fields. Pairs have arity two.
+    Tuple(usize),
+    /// Exactly two children, argument followed by result.
+    Arrow,
+}
+
 /// None denotes the discard binder.
 pub type Binder = Spanned<Option<String>>;
 
@@ -29,6 +67,10 @@ pub struct File {
 }
 
 impl File {
+    pub fn types(&self) -> &[TypeSyntax] {
+        &self.arena.types
+    }
+
     pub(crate) fn expression_count(&self) -> usize {
         self.arena.expressions.len()
     }
@@ -72,38 +114,67 @@ impl File {
 /// ```
 #[derive(Debug)]
 pub struct ParsedPhrase {
-    pub(crate) arena: Arena,
-    pub(crate) root: Root,
+    // Zero or one alternative. An ambiguous argument can refer to either
+    // the bootstrap Some atom or an ordinary constructor from a prior phrase.
+    pub(crate) ordinary: Vec<ParsedPhrase>,
+    arena: Box<[Arena; 1]>,
+    root: Root,
 }
 
 impl ParsedPhrase {
+    pub(crate) fn new(arena: Arena, root: Root) -> Result<Self, crate::Failure> {
+        // Keep the arena out of the submission returned on a refused ticket.
+        // Reserve fallibly on stable Rust before moving the arena into the box.
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(1)
+            .map_err(|_| crate::Failure::Allocation(0))?;
+        storage.push(arena);
+        Ok(Self {
+            arena: storage.try_into().expect("exactly one phrase arena"),
+            root,
+            ordinary: Vec::new(),
+        })
+    }
+
+    pub(crate) fn arena(&self) -> &Arena {
+        &self.arena[0]
+    }
+
+    pub fn types(&self) -> &[TypeSyntax] {
+        &self.arena().types
+    }
+
     pub(crate) fn expression_count(&self) -> usize {
-        self.arena.expressions.len()
+        self.arena().expressions.len()
     }
 
     pub(crate) fn owns(&self, expr: Expr<'_>) -> bool {
-        std::ptr::eq(expr.arena, &self.arena)
+        std::ptr::eq(expr.arena, self.arena())
     }
 
     pub fn root(&self) -> Phrase<'_> {
         match self.root {
-            Root::Definition(id) => Phrase::Definition(self.arena.definition(id)),
+            Root::Types => Phrase::Types(self.types()),
+            Root::Definition(id) => Phrase::Definition(self.arena().definition(id)),
             Root::Group(id) => Phrase::Group(DefinitionGroup {
-                arena: &self.arena,
+                arena: self.arena(),
                 id,
             }),
-            Root::Expression(id) => Phrase::Expression(self.arena.expr(id)),
+            Root::Expression(id) => Phrase::Expression(self.arena().expr(id)),
         }
     }
 }
 
 pub enum Phrase<'a> {
+    Types(&'a [TypeSyntax]),
     Definition(Definition<'a>),
     Group(DefinitionGroup<'a>),
     Expression(Expr<'a>),
 }
 
 pub struct Definition<'a> {
+    pub public: bool,
     pub span: Span,
     pub binder: &'a Binder,
     pub parameters: &'a [Parameter],
@@ -157,6 +228,7 @@ impl Arena {
         let def = &self[id];
         Definition {
             span: def.span.clone(),
+            public: def.public,
             binder: &def.binder,
             parameters: &def.parameters,
             pure: def.pure.clone(),
@@ -178,6 +250,18 @@ pub struct Expr<'a> {
 }
 
 impl<'a> Expr<'a> {
+    /// A capitalized local binder with zero or one argument can also
+    /// denote a constructor pattern. The checker resolves the ambiguity.
+    pub fn let_pattern(self) -> Option<Pattern<'a>> {
+        match self.arena[self.id].value {
+            Node::UpperLet(_, id, _) => Some(Pattern {
+                arena: self.arena,
+                id,
+            }),
+            _ => None,
+        }
+    }
+
     pub(crate) fn index(self) -> usize {
         self.id.0
     }
@@ -264,8 +348,9 @@ impl<'a> Expr<'a> {
             Node::String(s) => String(s),
             Node::Unit => Unit,
             Node::Group(e) => Group(arena.expr(*e)),
+            Node::Tuple(args) => Tuple(Arguments { arena, args }),
             Node::Pair(l, r) => Pair(arena.expr(*l), arena.expr(*r)),
-            Node::Let(d, e) => Let(arena.definition(*d), arena.expr(*e)),
+            Node::Let(d, e) | Node::UpperLet(d, _, e) => Let(arena.definition(*d), arena.expr(*e)),
             Node::LetGroup(g, e) => LetGroup(DefinitionGroup { arena, id: *g }, arena.expr(*e)),
             Node::Func(params, e) => Func(params, arena.expr(*e)),
             Node::Perform(n, e) => Perform(&arena[*n], arena.expr(*e)),
@@ -300,6 +385,7 @@ pub enum Expression<'a> {
     Unit,
     Group(Expr<'a>),
     Pair(Expr<'a>, Expr<'a>),
+    Tuple(Arguments<'a>),
     Let(Definition<'a>, Expr<'a>),
     LetGroup(DefinitionGroup<'a>, Expr<'a>),
     Func(&'a [Parameter], Expr<'a>),
@@ -399,6 +485,8 @@ pub enum PatternKind<'a> {
     Cons(Pattern<'a>, Pattern<'a>),
     Bind(&'a Binder),
     Pair(Pattern<'a>, Pattern<'a>),
+    Tuple(Patterns<'a>),
+    Constructor(&'a Name, Option<Pattern<'a>>),
     None,
     Some(Pattern<'a>),
     Bool(bool),
@@ -419,6 +507,13 @@ impl<'a> Pattern<'a> {
         };
         match &self.arena.pattern_at(self.id).0.value {
             Pat::Bind(b) => PatternKind::Bind(b),
+            Pat::Tuple(items) => PatternKind::Tuple(Patterns {
+                arena: self.arena,
+                items,
+            }),
+            Pat::Constructor(name, payload) => {
+                PatternKind::Constructor(&self.arena[*name], payload.map(child))
+            }
             Pat::Pair(x, y) => PatternKind::Pair(child(*x), child(*y)),
             Pat::Some(x) => PatternKind::Some(child(*x)),
             Pat::EmptyList => PatternKind::EmptyList,
@@ -428,13 +523,35 @@ impl<'a> Pattern<'a> {
         }
     }
 
-    // A complete pattern occupies one contiguous interval. Irrefutable
-    // pair patterns use postorder, with binders in source order.
+    // Qualified constructors share the auxiliary table with patterns.
+    // Skip names when traversing the contiguous syntax interval.
     pub(crate) fn postorder_from(self, first: Self) -> impl Iterator<Item = Self> {
-        (first.id.0..=self.id.0).map(move |i| Self {
+        (first.id.0..=self.id.0)
+            .filter(move |&i| self.arena.is_pattern(i))
+            .map(move |i| Self {
+                arena: self.arena,
+                id: PatId(i),
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Patterns<'a> {
+    arena: &'a Arena,
+    items: &'a [PatId],
+}
+
+impl<'a> Patterns<'a> {
+    pub fn get(&self, index: usize) -> Option<Pattern<'a>> {
+        self.items.get(index).map(|&id| Pattern {
             arena: self.arena,
-            id: PatId(i),
+            id,
         })
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Pattern<'a>> + DoubleEndedIterator + 'a {
+        let arena = self.arena;
+        self.items.iter().map(move |&id| Pattern { arena, id })
     }
 }
 
@@ -586,6 +703,7 @@ mod tests {
             let start = center - i * "let x = ".len();
             let end = center + 2 + i * " in x".len();
             let def = arena.define(Def {
+                public: false,
                 span: start..arena[body].span.end,
                 binder: Binder {
                     span: start + 4..start + 5,
@@ -610,6 +728,20 @@ mod tests {
     }
 
     #[test]
+    fn phrase_arena_reservation_reports_failure_and_retries() {
+        use crate::faults::TRIAL;
+
+        let mut arena = Arena::default();
+        let root = Root::Expression(nested(&mut arena, 1).unwrap());
+        TRIAL.set(Some((0, 1)));
+        let refused = ParsedPhrase::new(arena, root);
+        TRIAL.take();
+        assert!(matches!(refused, Err(crate::Failure::Allocation(0))));
+        let retry = crate::parse_phrase("let x = () in x").unwrap();
+        assert!(matches!(retry.root(), Phrase::Expression(_)));
+    }
+
+    #[test]
     fn deep_traversal_and_drop_on_a_small_stack() {
         const DEPTH: usize = 20_000;
         std::thread::Builder::new()
@@ -617,7 +749,7 @@ mod tests {
             .spawn(|| {
                 let mut arena = Arena::default();
                 let root = Root::Expression(nested(&mut arena, DEPTH).unwrap());
-                let phrase = ParsedPhrase { arena, root };
+                let phrase = ParsedPhrase::new(arena, root).unwrap();
                 let Phrase::Expression(mut expr) = phrase.root() else {
                     panic!()
                 };

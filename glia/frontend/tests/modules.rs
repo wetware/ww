@@ -44,8 +44,12 @@ const CONSUMER_LIBRARY: &[(&str, &str, &str)] = &[
         "lib/consumer.glia",
         "let main () = Leaf::value\n",
     ),
-    ("Leaf", "lib/leaf.glia", "let value = Prelude::identity 1\n"),
-    ("Prelude", "lib/prelude.glia", "let identity x = x\n"),
+    (
+        "Leaf",
+        "lib/leaf.glia",
+        "pub let value = Prelude::identity 1\n",
+    ),
+    ("Prelude", "lib/prelude.glia", "pub let identity x = x\n"),
     ("Unused", "lib/unused.glia", "let unused = 1\n"),
 ];
 
@@ -120,10 +124,64 @@ fn resolves_only_transitive_modules_in_dependency_order() {
 }
 
 #[test]
+fn private_bindings_stay_local_while_public_functions_can_use_them() {
+    let library = [(
+        "Math",
+        "lib/math.glia",
+        "let step x = x + 1\npub let twice x = step (step x)\n",
+    )];
+    let mut table = SourceTable::new(limits());
+    let graph = resolve_module(&mut table, "Math", load(&library)).unwrap();
+    let mut work = 1 << 20;
+    let analysis = analyze_module(
+        &table,
+        graph.module("Math").unwrap(),
+        &[],
+        config(SourceSelection::Empty),
+        &mut work,
+    )
+    .unwrap();
+    let exports = analysis.module_exports(&mut work).unwrap();
+    assert_eq!(exports.initializers().len(), 2);
+    assert_eq!(exports.len(), 1);
+    assert_eq!(exports.get(0).unwrap().name, "twice");
+
+    for member in ["twice", "step"] {
+        let mut table = SourceTable::new(limits());
+        let program = format!("let main () = let _ = Math::{member} 1 in ()\n");
+        let command = table.push(&program).unwrap();
+        let graph = resolve_modules(&mut table, &[command], load(&library)).unwrap();
+        let result = analyze_sources_with_graph(
+            &table,
+            &graph,
+            SourceAnalysis {
+                command,
+                prelude: None,
+                revision: 1,
+                planning: Planning::Guarded,
+                retention: Retention::Conservative,
+                selection: SourceSelection::Empty,
+            },
+            &mut work,
+        );
+        if member == "twice" {
+            let client = result.unwrap();
+            assert!(client.imported("Math", "twice").is_some());
+            assert!(client.imported("Math", "step").is_none());
+        } else {
+            let Failure::Unsupported(origin) = result.err().unwrap() else {
+                panic!("unexpected diagnostic for a private member")
+            };
+            assert_eq!(table.resolve(&origin), Some("Math::step"));
+        }
+    }
+}
+
+#[test]
 fn module_resolution_rejects_cycles_missing_and_mismatched_modules() {
     let cycle = [
-        ("A", "lib/a.glia", "let a = B::b\n"),
-        ("B", "lib/b.glia", "let b = A::a\n"),
+        ("A", "lib/a.glia", "pub let a = B::b\n"),
+        ("B", "lib/b.glia", "pub let b = A::a\n"),
     ];
     let mut table = SourceTable::new(limits());
     let error = resolve_module(&mut table, "A", load(&cycle)).unwrap_err();
@@ -160,8 +218,8 @@ fn equal_offset_modules_remain_distinct_sources() {
             "lib/main.glia",
             "let main () = let _ = Alpha::value in Beta::value\n",
         ),
-        ("Alpha", "lib/a.glia", "let value = 1\n"),
-        ("Beta", "lib/b.glia", "let value = 1\n"),
+        ("Alpha", "lib/a.glia", "pub let value = 1\n"),
+        ("Beta", "lib/b.glia", "pub let value = 1\n"),
     ];
     let mut table = SourceTable::new(limits());
     let graph = resolve_module(&mut table, "Main", load(&library)).unwrap();
@@ -194,44 +252,50 @@ fn equal_offset_modules_remain_distinct_sources() {
 
 #[test]
 fn imported_effectful_initializer_fails_with_exact_source_origin() {
-    let bad_source = "let x = perform emit 1\n";
-    let entry_source = "let main () = Bad::x\n";
-    let library = [
-        ("Bad", "lib/bad.glia", bad_source),
-        ("Entry", "lib/entry.glia", entry_source),
-    ];
-    let mut table = SourceTable::new(limits());
-    let prelude = table
-        .push("operation emit : i32 -> unit !{output}")
-        .unwrap();
-    let graph = resolve_module(&mut table, "Entry", load(&library)).unwrap();
-    let bad = graph.module("Bad").unwrap().slot();
-    let mut work = 1 << 20;
-    let failure = analyze_with_modules(
-        &table,
-        &graph,
-        ModuleSelection {
-            entry: "Entry",
-            config: ModuleAnalysisConfig {
-                revision: 1,
-                planning: Planning::Guarded,
-                retention: Retention::Conservative,
-                prelude: Some(prelude),
-                selection: SourceSelection::Empty,
+    for (bad_source, entry_source) in [
+        ("pub let x = perform emit 1\n", "let main () = Bad::x\n"),
+        (
+            "let x = perform emit 1\npub let value = ()\n",
+            "let main () = Bad::value\n",
+        ),
+    ] {
+        let library = [
+            ("Bad", "lib/bad.glia", bad_source),
+            ("Entry", "lib/entry.glia", entry_source),
+        ];
+        let mut table = SourceTable::new(limits());
+        let prelude = table
+            .push("operation emit : i32 -> unit !{output}")
+            .unwrap();
+        let graph = resolve_module(&mut table, "Entry", load(&library)).unwrap();
+        let bad = graph.module("Bad").unwrap().slot();
+        let mut work = 1 << 20;
+        let failure = analyze_with_modules(
+            &table,
+            &graph,
+            ModuleSelection {
+                entry: "Entry",
+                config: ModuleAnalysisConfig {
+                    revision: 1,
+                    planning: Planning::Guarded,
+                    retention: Retention::Conservative,
+                    prelude: Some(prelude),
+                    selection: SourceSelection::Empty,
+                },
             },
-        },
-        &mut work,
-    )
-    .err()
-    .unwrap();
-    let Failure::Unsupported(origin) = failure else {
-        panic!("expected Unsupported, got {failure:?}");
-    };
-    assert_eq!(origin.source, bad);
-    assert_eq!(&bad_source[origin.span.clone()], "x");
-    let source = table.get(origin.source).unwrap();
-    assert_eq!(source.module, Some("Bad"));
-    assert_eq!(source.path, Some("lib/bad.glia"));
+            &mut work,
+        )
+        .err()
+        .unwrap();
+        let Failure::Unsupported(origin) = failure else {
+            panic!("expected Unsupported, got {failure:?}");
+        };
+        assert_eq!(origin.source, bad);
+        assert_eq!(&bad_source[origin.span.clone()], "x");
+        let source = table.get(origin.source).unwrap();
+        assert_eq!(source.module, Some("Bad"));
+        assert_eq!(source.path, Some("lib/bad.glia"));
+    }
 }
 
 #[test]
@@ -240,12 +304,12 @@ fn failed_module_resolution_rolls_back_slots_and_can_retry() {
     let command = table.push("let main () = A::x\n").unwrap();
     let before = table.len();
     let malformed = [
-        ("A", "lib/a.glia", "let x = B::y\n"),
+        ("A", "lib/a.glia", "pub let x = B::y\n"),
         ("B", "lib/b.glia", "let y = "),
     ];
     let cycle = [
-        ("A", "lib/a.glia", "let x = B::y\n"),
-        ("B", "lib/b.glia", "let y = A::x\n"),
+        ("A", "lib/a.glia", "pub let x = B::y\n"),
+        ("B", "lib/b.glia", "pub let y = A::x\n"),
     ];
     for (library, parse) in [(&malformed[..], true), (&cycle[..], false)] {
         let error = resolve_modules(&mut table, &[command], |name, limit| {
@@ -268,8 +332,8 @@ fn failed_module_resolution_rolls_back_slots_and_can_retry() {
     }
 
     let valid = [
-        ("A", "lib/a.glia", "let x = B::y\n"),
-        ("B", "lib/b.glia", "let y = 1\n"),
+        ("A", "lib/a.glia", "pub let x = B::y\n"),
+        ("B", "lib/b.glia", "pub let y = 1\n"),
     ];
     let graph = resolve_modules(&mut table, &[command], |name, limit| {
         load(&valid)(name, limit)
@@ -288,7 +352,11 @@ fn failed_module_resolution_rolls_back_slots_and_can_retry() {
 #[test]
 fn latent_effect_functions_are_pure_initializers_and_entry_effects_remain() {
     let library = [
-        ("Latent", "lib/latent.glia", "let emit x = perform emit x\n"),
+        (
+            "Latent",
+            "lib/latent.glia",
+            "pub let emit x = perform emit x\n",
+        ),
         (
             "Entry",
             "lib/entry.glia",
@@ -333,7 +401,7 @@ fn latent_effect_functions_are_pure_initializers_and_entry_effects_remain() {
 
 #[test]
 fn duplicate_exports_and_foreign_interfaces_reject_deterministically() {
-    let duplicate = "let x = 1\nlet x = 2\n";
+    let duplicate = "pub let x = 1\npub let x = 2\n";
     let library = [("Duplicate", "lib/dup.glia", duplicate)];
     let mut table = SourceTable::new(limits());
     let graph = resolve_module(&mut table, "Duplicate", load(&library)).unwrap();
@@ -407,7 +475,7 @@ fn imported_schemes_preserve_polymorphism_and_arrow_structure() {
         (
             "Prelude",
             "lib/prelude.glia",
-            "let identity x = x\n",
+            "pub let identity x = x\n",
         ),
         (
             "Entry",
@@ -417,7 +485,7 @@ fn imported_schemes_preserve_polymorphism_and_arrow_structure() {
         (
             "Helpers",
             "lib/helpers.glia",
-            "let apply f x = f x\nlet twice x = apply (func n -> n + 1) x\n",
+            "pub let apply f x = f x\npub let twice x = apply (func n -> n + 1) x\n",
         ),
         (
             "ApplyEntry",
@@ -454,7 +522,7 @@ fn imported_schemes_preserve_polymorphism_and_arrow_structure() {
 
 #[test]
 fn command_entry_links_modules_without_extending_ordinary_prefix() {
-    let prelude_source = "let identity x = x\n";
+    let prelude_source = "pub let identity x = x\n";
     let command_text =
         "let main () = let _ = Prelude::identity 1 in let _ = Prelude::identity () in ()\n";
     let mut table = SourceTable::new(limits());
@@ -524,7 +592,7 @@ fn command_entry_links_modules_without_extending_ordinary_prefix() {
 
 #[test]
 fn entry_effectful_roots_are_allowed_and_keep_definition_order() {
-    let entry_source = "let root = perform emit 1\nlet main () = root\n";
+    let entry_source = "pub let root = perform emit 1\npub let main () = root\n";
     let mut table = SourceTable::new(limits());
     let prelude = table
         .push("operation emit : i32 -> unit !{output}")
@@ -574,7 +642,7 @@ fn reserved_names_are_ordinary_source_modules() {
         let source = module(
             namespace,
             &format!("lib/{namespace}.glia"),
-            "let value = 1\n",
+            "pub let value = 1\n",
         );
         let graph = resolve_modules(&mut table, &[command], |name, _| {
             if name == namespace {
@@ -622,7 +690,7 @@ fn source_module_owns_namespace_and_never_falls_back_to_a_primitive() {
     let mut table = SourceTable::new(limits());
     let command = table.push(command_text).unwrap();
     let schemes = table.push("Option::fold\n").unwrap();
-    let option = module("Option", "lib/Option.glia", "let fold x = x\n");
+    let option = module("Option", "lib/Option.glia", "pub let fold x = x\n");
     let graph = resolve_modules(&mut table, &[command], |name, _| {
         if name == "Option" {
             Ok::<_, ()>(Some(option.clone()))
@@ -676,7 +744,7 @@ fn source_module_owns_namespace_and_never_falls_back_to_a_primitive() {
     let mut missing_table = SourceTable::new(limits());
     let missing_command = missing_table.push(command_text).unwrap();
     let missing_schemes = missing_table.push("Option::fold\n").unwrap();
-    let other = module("Option", "lib/Option.glia", "let other x = x\n");
+    let other = module("Option", "lib/Option.glia", "pub let other x = x\n");
     let missing_graph = resolve_modules(&mut missing_table, &[missing_command], |name, _| {
         if name == "Option" {
             Ok::<_, ()>(Some(other.clone()))
@@ -732,7 +800,7 @@ fn module_exports_and_interface_work_cutoffs_retry_exactly() {
     let graph = resolve_module(
         &mut table,
         "Prelude",
-        load(&[("Prelude", "lib/prelude.glia", "let identity x = x\n")]),
+        load(&[("Prelude", "lib/prelude.glia", "pub let identity x = x\n")]),
     )
     .unwrap();
     let mut work = 1 << 20;
@@ -836,11 +904,11 @@ fn minimal_work(mut succeeds: impl FnMut(u32) -> bool) -> u32 {
 #[test]
 fn graph_level_module_analysis_work_cutoff_retries_exactly() {
     let library = [
-        ("Prelude", "lib/prelude.glia", "let identity x = x\n"),
+        ("Prelude", "lib/prelude.glia", "pub let identity x = x\n"),
         (
             "Entry",
             "lib/entry.glia",
-            "let main () = let _ = Prelude::identity 1 in ()\n",
+            "pub let main () = let _ = Prelude::identity 1 in ()\n",
         ),
     ];
     let mut table = SourceTable::new(limits());
@@ -918,7 +986,7 @@ fn graph_level_module_analysis_work_cutoff_retries_exactly() {
             Ok::<_, ()>(Some(module(
                 "Prelude",
                 "lib/prelude.glia",
-                "let identity x = x\n",
+                "pub let identity x = x\n",
             )))
         } else {
             Ok(None)
@@ -960,7 +1028,7 @@ fn graph_level_module_analysis_work_cutoff_retries_exactly() {
 
 #[test]
 fn weak_or_shared_monomorphic_exports_are_rejected_at_interface_boundary() {
-    let helpers = "let keep a x = x\nlet weak = keep 0\nlet read = weak\n";
+    let helpers = "pub let keep a x = x\npub let weak = keep 0\npub let read = weak\n";
     for (name, library, expected_span) in [
         (
             "single consumer",
@@ -978,8 +1046,8 @@ fn weak_or_shared_monomorphic_exports_are_rejected_at_interface_boundary() {
             "diamond dependencies",
             vec![
                 ("Helpers", "lib/helpers.glia", helpers),
-                ("Left", "lib/left.glia", "let n = Helpers::weak 1\n"),
-                ("Right", "lib/right.glia", "let u = Helpers::read ()\n"),
+                ("Left", "lib/left.glia", "pub let n = Helpers::weak 1\n"),
+                ("Right", "lib/right.glia", "pub let u = Helpers::read ()\n"),
                 (
                     "Entry",
                     "lib/entry.glia",
@@ -994,7 +1062,7 @@ fn weak_or_shared_monomorphic_exports_are_rejected_at_interface_boundary() {
                 (
                     "Helpers",
                     "lib/helpers.glia",
-                    "let keep a x = x\nlet weak = keep 0\nlet capture x = weak\n",
+                    "pub let keep a x = x\npub let weak = keep 0\npub let capture x = weak\n",
                 ),
                 (
                     "Entry",
@@ -1038,7 +1106,7 @@ fn weak_or_shared_monomorphic_exports_are_rejected_at_interface_boundary() {
 #[test]
 fn distinct_tables_with_equal_generations_reject_foreign_graphs() {
     let command_text = "let main () = let _ = Leaf::value in ()\n";
-    let leaf_text = "let value = 1\n";
+    let leaf_text = "pub let value = 1\n";
     let library = [("Leaf", "lib/leaf.glia", leaf_text)];
     let mut original = SourceTable::new(limits());
     let original_command = original.push(command_text).unwrap();
@@ -1110,7 +1178,7 @@ fn distinct_tables_with_equal_generations_reject_foreign_graphs() {
 
 #[test]
 fn unresolved_shared_latent_effect_rows_are_rejected_at_interface_boundary() {
-    let source = "let call h x = h x\nlet apply = call (func x -> x)\nlet force () = apply 1 + 1\n";
+    let source = "pub let call h x = h x\npub let apply = call (func x -> x)\npub let force () = apply 1 + 1\n";
     let library = [("Helpers", "lib/helpers.glia", source)];
     let mut table = SourceTable::new(limits());
     let graph = resolve_module(&mut table, "Helpers", load(&library)).unwrap();
@@ -1169,10 +1237,10 @@ fn unresolved_shared_latent_effect_rows_are_rejected_at_interface_boundary() {
 
 #[test]
 fn shared_export_type_dag_traversal_is_bounded_and_retries_exactly() {
-    let mut source = String::from("let id x = x\nlet p0 = id (1, 1)\n");
+    let mut source = String::from("pub let id x = x\npub let p0 = id (1, 1)\n");
     for index in 1..=24 {
         source.push_str(&format!(
-            "let p{index} = id (p{}, p{})\n",
+            "pub let p{index} = id (p{}, p{})\n",
             index - 1,
             index - 1
         ));
@@ -1217,7 +1285,7 @@ fn shared_export_type_dag_traversal_is_bounded_and_retries_exactly() {
 #[test]
 fn foreign_module_graph_and_unknown_command_roots_reject_before_analysis() {
     let library = [
-        ("Leaf", "lib/leaf.glia", "let value = 1\n"),
+        ("Leaf", "lib/leaf.glia", "pub let value = 1\n"),
         ("Entry", "lib/entry.glia", "let main () = Leaf::value\n"),
     ];
     let mut table = SourceTable::new(limits());
@@ -1306,7 +1374,7 @@ fn foreign_module_graph_and_unknown_command_roots_reject_before_analysis() {
 #[test]
 fn foreign_interface_with_same_metadata_rejects_changed_body_or_zero_exports() {
     let mut source_table = SourceTable::new(limits());
-    let source_library = [("Leaf", "Leaf.glia", "let value = 1\n")];
+    let source_library = [("Leaf", "Leaf.glia", "pub let value = 1\n")];
     let source_graph = resolve_module(&mut source_table, "Leaf", load(&source_library)).unwrap();
     let mut work = 1 << 20;
     let source_analysis = analyze_module(
@@ -1323,7 +1391,7 @@ fn foreign_interface_with_same_metadata_rejects_changed_body_or_zero_exports() {
 
     let mut changed_table = SourceTable::new(limits());
     changed_table
-        .push_module(&module("Leaf", "Leaf.glia", "let value = ()\n"))
+        .push_module(&module("Leaf", "Leaf.glia", "pub let value = ()\n"))
         .unwrap();
     let command = changed_table
         .push("let main () = let _ = Leaf::value + 1 in ()\n")
@@ -1394,4 +1462,39 @@ fn foreign_interface_with_same_metadata_rejects_changed_body_or_zero_exports() {
         failure,
         Failure::InvalidHandle | Failure::InconsistentAnalysis(_)
     ));
+}
+
+#[test]
+fn public_type_observations_hide_private_and_opaque_constructors() {
+    let source = "type hidden { Secret } pub type opaque port { Port i32 }
+                  pub type result<'a> { Ok 'a Failed }";
+    let mut table = SourceTable::new(limits());
+    let graph =
+        resolve_module(&mut table, "Net", load(&[("Net", "lib/net.glia", source)])).unwrap();
+    let mut work = 1 << 20;
+    let analysis = analyze_module(
+        &table,
+        graph.module("Net").unwrap(),
+        &[],
+        config(SourceSelection::Empty),
+        &mut work,
+    )
+    .unwrap();
+    let exports = analysis.module_exports(&mut work).unwrap();
+    assert!(exports.initializers().is_empty());
+    let interface = ModuleInterface::new(&exports, &mut work).unwrap();
+    for types in [exports.types(), interface.types()] {
+        let visible = types.public_types().collect::<Vec<_>>();
+        assert_eq!(visible.len(), 2);
+        assert_eq!((visible[0].0, visible[0].2), ("port", 0));
+        assert_eq!((visible[1].0, visible[1].2), ("result", 1));
+        assert_eq!(visible[1].1, analysis.type_declarations()[2].id);
+        assert_eq!(
+            types
+                .public_constructors()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Ok", "Failed"]
+        );
+    }
 }

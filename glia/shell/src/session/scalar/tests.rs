@@ -499,12 +499,12 @@ fn completion_uses_module_library_exports_without_evaluating_initializers() {
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(
         directory.join("Alpha.glia"),
-        "let answer = 21\nlet double x = x * 2\n",
+        "pub let answer = 21\npub let double x = x * 2\n",
     )
     .unwrap();
     std::fs::write(
         directory.join("Output.glia"),
-        "let greeting = perform IO::write_string \"not evaluated\"\n",
+        "pub let greeting = perform IO::write_string \"not evaluated\"\n",
     )
     .unwrap();
     let library = FhsLibrary::new(directory.to_str().unwrap()).unwrap();

@@ -34,9 +34,9 @@ fn module_names_and_exports_keep_late_positions_eligible() {
     let mut source = String::new();
     for index in 0..128 {
         std::fs::write(directory.path().join(format!("Alpha{index}.glia")), "").unwrap();
-        source.push_str(&format!("let item{index} = 1\n"));
+        source.push_str(&format!("pub let item{index} = 1\n"));
     }
-    source.push_str("let tail = 3\n");
+    source.push_str("pub let tail = 3\n");
     std::fs::write(directory.path().join("Zeta.glia"), source).unwrap();
     let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
     let names = library.module_names().unwrap();
@@ -65,9 +65,10 @@ fn module_exports_reports_checked_public_exports_and_links_dependencies() {
     let (_directory, library) = library(&[
         (
             "Alpha.glia",
-            "let value = 1\nlet from_beta = Beta::number\nlet identity x = x\nlet alias = value\n",
+            "let helper = 0\npub let value = 1\n\
+             pub let from_beta = Beta::number\npub let identity x = x\npub let alias = value\n",
         ),
-        ("Beta.glia", "let number = 7\n"),
+        ("Beta.glia", "pub let number = 7\n"),
     ]);
     let mut work = 1 << 20;
     let exports = library.module_exports("Alpha", &mut work).unwrap();
@@ -105,7 +106,7 @@ fn module_exports_reports_checked_public_exports_and_links_dependencies() {
 fn module_exports_keeps_late_exports_and_reports_incomplete_checks() {
     let (_directory, library) = library(&[(
         "Alpha.glia",
-        "let first = 1\nlet second x = x\nlet third = 3\n",
+        "pub let first = 1\npub let second x = x\npub let third = 3\n",
     )]);
     let mut work = 1 << 20;
     let complete = library.module_exports("Alpha", &mut work).unwrap();
@@ -147,7 +148,7 @@ fn module_exports_checks_operations_without_evaluating_initializers() {
     let (_directory, library) = library(&[
         (
             "Output.glia",
-            "let greeting = perform IO::write_string \"not evaluated\"\nlet emit x = perform IO::write_string x\n",
+            "pub let greeting = perform IO::write_string \"not evaluated\"\npub let emit x = perform IO::write_string x\n",
         ),
     ]);
     let mut work = 1 << 20;
@@ -177,7 +178,7 @@ fn module_exports_preserves_parse_check_and_resolution_diagnostics() {
         ("Consumer.glia", "let value = Impure::value\n"),
         (
             "Impure.glia",
-            "let value = perform IO::write_string \"x\"\n",
+            "pub let value = perform IO::write_string \"x\"\n",
         ),
     ]);
     let mut work = 1 << 20;
@@ -229,4 +230,20 @@ fn module_exports_preserves_parse_check_and_resolution_diagnostics() {
             .and_then(|source| source.path),
         Some("lib/glia/stdlib/Impure.glia")
     );
+}
+
+#[test]
+fn module_exports_rejects_an_escaping_private_type() {
+    let (_directory, library) = library(&[(
+        "Private.glia",
+        "type secret { Secret } pub let expose = Secret",
+    )]);
+    let Err(ModuleLookupError::Check(error)) = library.module_exports("Private", &mut (1 << 20))
+    else {
+        panic!("expected invalid public interface");
+    };
+    let Failure::Unsupported(origin) = error.failure else {
+        panic!("expected a private type escape");
+    };
+    assert_eq!(error.sources.resolve(&origin), Some("expose"));
 }

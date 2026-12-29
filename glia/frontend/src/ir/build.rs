@@ -363,8 +363,11 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     span: span.clone(),
                 })
             };
+            if fact.constructor.is_some() {
+                return Err(unsupported());
+            }
             let op = match expr.kind() {
-                Expression::Map(..) => return Err(unsupported()),
+                Expression::Tuple(_) | Expression::Map(..) => return Err(unsupported()),
                 Expression::List(items, tail) => {
                     let Some(observed) = analysis.list(expr) else {
                         return Err(inconsistent());
@@ -1088,6 +1091,18 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     let span = pattern.span();
                     self.charge(1)?;
                     let leaf = match pattern.kind() {
+                        PatternKind::Constructor(..) | PatternKind::Tuple(_) => {
+                            return Err(Failure::Unsupported(Origin {
+                                source: revision,
+                                span,
+                            }))
+                        }
+                        _ if fact.constructor.is_some() => {
+                            return Err(Failure::Unsupported(Origin {
+                                source: revision,
+                                span,
+                            }))
+                        }
                         PatternKind::Bind(binder) => Some(PatternKindIr::Bind {
                             named: binder.value.is_some(),
                         }),

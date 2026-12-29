@@ -1,2 +1,2 @@
 let alias = Base::add
-let step x = alias x
+pub let step x = alias x

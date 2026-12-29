@@ -257,7 +257,7 @@ fn prepare_observation(
         }
         Detail::DuplicateBinder => {
             prepared.code = "check.duplicate_binder";
-            prepared.message = "name bound twice in one pattern".into();
+            prepared.message = "duplicate name in this scope".into();
         }
         Detail::NotCallable { actual } => {
             prepared.code = "check.not_callable";
@@ -686,8 +686,8 @@ fn apply_brief(prepared: &mut Prepared, detail: &Detail<'_>) {
             ),
         ),
         Detail::DuplicateBinder => (
-            "name bound twice in one pattern".into(),
-            Some("Rename or discard repeated pattern binders.".into()),
+            "duplicate name in this scope".into(),
+            Some("Use a distinct name for each declaration or pattern binder.".into()),
         ),
         Detail::NotCallable { actual } => (
             format!(
@@ -958,8 +958,8 @@ fn apply_guidance(prepared: &mut Prepared, detail: &Detail<'_>) {
             "Use a match expression for refutable list, literal or constructor patterns.".into(),
         ),
         Detail::DuplicateBinder => (
-            "This pattern binds the same name more than once.".into(),
-            "Rename or discard repeated pattern binders.".into(),
+            "This scope defines the same name more than once.".into(),
+            "Use a distinct name for each declaration or pattern binder.".into(),
         ),
         Detail::NotCallable { actual } => (
             format!(
@@ -1078,6 +1078,8 @@ fn expected_action(expected: Constructor) -> &'static str {
         Constructor::Option => "Use an `option` expression.",
         Constructor::Map => "Use a map literal with consistent value types.",
         Constructor::List => "Use a list expression.",
+        Constructor::Tuple => "Use a tuple with matching fields and arity.",
+        Constructor::Nominal(_) => "Use a value of the expected declared type.",
         Constructor::Pair => "Use a pair expression `(left, right)`.",
         Constructor::Function => "Use a function, or apply a function to the required arguments.",
     }
@@ -1173,6 +1175,8 @@ fn constructor(constructor: Constructor) -> &'static str {
         Constructor::Option => "option",
         Constructor::Map => "map",
         Constructor::List => "list",
+        Constructor::Tuple => "tuple",
+        Constructor::Nominal(_) => "declared type",
         Constructor::Pair => "pair",
         Constructor::Function => "function",
     }

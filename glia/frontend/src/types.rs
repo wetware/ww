@@ -1,9 +1,16 @@
 //! Finite first-command types. A transaction refines a shared graph.
 //! Commit checks all pending effects before publishing either kind of refinement.
+#[cfg(test)]
+mod application_tests;
+mod declarations;
 mod effects;
 #[cfg(test)]
 mod preparation_tests;
 mod schemes;
+pub use declarations::{
+    ConstructorDeclaration, ConstructorId, DeclarationId, EqualitySummary, TypeDeclaration,
+    TypeParameter, TypeTemplate, TypeTemplateKind, TypeVisibility,
+};
 pub(crate) use effects::charge;
 use effects::EffectRow;
 pub use effects::{
@@ -55,11 +62,25 @@ pub enum Shape {
     List(Ty),
     /// Ordered components. Reusing the same handle expresses sharing.
     Pair(Ty, Ty),
+    /// Tuple of three or more components. Arity is the length of the argument
+    /// set, so `(a, b, c)` is distinct from `(a, (b, c))`.
+    Tuple(ArgumentSetId),
+    /// Nominal application identified by declaration identity, not spelling.
+    Nominal {
+        declaration: DeclarationId,
+        arguments: ArgumentSetId,
+    },
     Arrow {
         argument: Ty,
         latent: Row,
         result: Ty,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ArgumentSetId {
+    index: u32,
+    birth: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,10 +94,23 @@ pub enum Constructor {
     Map,
     List,
     Pair,
+    Tuple,
+    Nominal(DeclarationId),
     Function,
 }
 
 impl Shape {
+    fn with_arguments(self, arguments: ArgumentSetId) -> Result<Self, Error> {
+        match self {
+            Self::Tuple(_) => Ok(Self::Tuple(arguments)),
+            Self::Nominal { declaration, .. } => Ok(Self::Nominal {
+                declaration,
+                arguments,
+            }),
+            _ => Err(Error::InvalidHandle),
+        }
+    }
+
     pub(crate) fn constructor(self) -> Constructor {
         match self {
             Self::Variable => unreachable!("variable handled before decomposition"),
@@ -89,6 +123,8 @@ impl Shape {
             Self::Map(_) => Constructor::Map,
             Self::List(_) => Constructor::List,
             Self::Pair(..) => Constructor::Pair,
+            Self::Tuple(_) => Constructor::Tuple,
+            Self::Nominal { declaration, .. } => Constructor::Nominal(declaration),
             Self::Arrow { .. } => Constructor::Function,
         }
     }
@@ -129,6 +165,8 @@ struct Node {
     rank: u8,
     shape: Shape,
     birth: u32,
+    // Structural equality obligations attach to a type variable class.
+    requires_equality: bool,
     // Traversal scratch only. Even values mark active nodes, odd finished.
     visit: u64,
 }
@@ -159,6 +197,8 @@ pub enum Planning {
 pub struct Graph {
     replay: ReplayPolicy,
     nodes: Vec<Node>,
+    arguments: Vec<Ty>,
+    argument_sets: Vec<(u32, std::ops::Range<u32>)>,
     constraints: Vec<RowEquality>,
     pins: Vec<u64>,
     rows: Vec<EffectRow>,
@@ -277,6 +317,19 @@ impl Graph {
         &self.constraints
     }
 
+    /// Arguments of a tuple or nominal application by argument-set identity.
+    pub fn arguments(&self, id: ArgumentSetId) -> Option<&[Ty]> {
+        let (birth, range) = self.argument_sets.get(id.index as usize)?;
+        if *birth != id.birth {
+            return None;
+        }
+        self.arguments.get(range.start as usize..range.end as usize)
+    }
+
+    fn args(&self, id: ArgumentSetId) -> Result<&[Ty], Error> {
+        self.arguments(id).ok_or(Error::InvalidHandle)
+    }
+
     /// Use guarded planning with one cumulative work allowance for the batch.
     /// Dropping the transaction without committing restores the graph.
     pub fn begin<'a>(&'a mut self, work: &'a mut u32) -> Result<Transaction<'a>, Error> {
@@ -299,6 +352,9 @@ impl Graph {
             birth,
             work,
             start: self.nodes.len(),
+            start_arguments: self.arguments.len(),
+            start_argument_sets: self.argument_sets.len(),
+            pending_equality: Vec::new(),
             equalities: self.constraints.len(),
             rows: self.rows.len(),
             labels: self.labels.len(),
@@ -320,11 +376,15 @@ struct Undo {
     root: Ty,
     rank: u8,
     shape: Shape,
+    requires_equality: bool,
 }
 
 pub struct Transaction<'a> {
     graph: &'a mut Graph,
     start: usize,
+    start_arguments: usize,
+    start_argument_sets: usize,
+    pending_equality: Vec<Ty>,
     equalities: usize,
     rows: usize,
     labels: usize,
@@ -356,6 +416,8 @@ impl<T> Prepared<'_, T> {
         let tx = &mut self.tx;
         tx.trail.clear();
         tx.start = tx.graph.nodes.len();
+        tx.start_arguments = tx.graph.arguments.len();
+        tx.start_argument_sets = tx.graph.argument_sets.len();
         tx.equalities = tx.graph.constraints.len();
         tx.rows = tx.graph.rows.len();
         tx.labels = tx.graph.labels.len();
@@ -371,8 +433,11 @@ impl Drop for Transaction<'_> {
             let root = &mut self.graph.nodes[undo.root.index as usize];
             root.rank = undo.rank;
             root.shape = undo.shape;
+            root.requires_equality = undo.requires_equality;
         }
         self.graph.nodes.truncate(self.start);
+        self.graph.arguments.truncate(self.start_arguments);
+        self.graph.argument_sets.truncate(self.start_argument_sets);
         self.graph.constraints.truncate(self.equalities);
         self.graph.pins.truncate(self.equalities.div_ceil(64));
         self.graph.rows.truncate(self.rows);
@@ -427,7 +492,7 @@ impl<'a> Transaction<'a> {
         if let Some(error) = self.failure.take() {
             return Err(error);
         }
-        if self.depth != 0 {
+        if self.depth != 0 || !self.pending_equality.is_empty() {
             return Err(Error::InvalidHandle);
         }
         // Fresh rows only define expressions over older rows. Only an
@@ -480,6 +545,13 @@ impl<'a> Transaction<'a> {
                     tx.node(left)?;
                     tx.node(right)?;
                 }
+                Shape::Tuple(arguments) | Shape::Nominal { arguments, .. } => {
+                    let args = tx.graph.args(arguments)?;
+                    if matches!(shape, Shape::Tuple(_)) && args.len() < 3 {
+                        return Err(Error::InvalidHandle);
+                    }
+                    // Handles were validated when this immutable set was stored.
+                }
                 Shape::Arrow {
                     argument,
                     result,
@@ -505,10 +577,160 @@ impl<'a> Transaction<'a> {
                     rank: 0,
                     shape,
                     birth: tx.birth,
+                    requires_equality: false,
                     visit: 0,
                 },
             )?;
             Ok(id)
+        })
+    }
+
+    fn push_arguments(&mut self, arguments: &[Ty]) -> Result<ArgumentSetId, Error> {
+        self.attempt(|tx| {
+            tx.step()?;
+            let start = tx.graph.arguments.len();
+            let end = start.checked_add(arguments.len()).ok_or(Error::NodeLimit)?;
+            if end > MAX_NODES || tx.graph.argument_sets.len() == MAX_NODES {
+                return Err(Error::NodeLimit);
+            }
+            tx.charge(arguments.len())?;
+            for &argument in arguments {
+                tx.node(argument)?;
+            }
+            tx.graph
+                .arguments
+                .try_reserve(arguments.len())
+                .map_err(|_| Error::Allocation)?;
+            let id = ArgumentSetId {
+                index: tx.graph.argument_sets.len() as u32,
+                birth: tx.birth,
+            };
+            push(
+                &mut tx.graph.argument_sets,
+                (id.birth, start as u32..end as u32),
+            )?;
+            tx.graph.arguments.extend_from_slice(arguments);
+            Ok(id)
+        })
+    }
+
+    /// Keep the compact pair shape for arity two.
+    pub fn alloc_tuple(&mut self, arguments: &[Ty]) -> Result<Ty, Error> {
+        match arguments {
+            [] | [_] => self.attempt(|_| Err(Error::InvalidHandle)),
+            [left, right] => self.alloc(Shape::Pair(*left, *right)),
+            _ => {
+                let id = self.push_arguments(arguments)?;
+                self.alloc(Shape::Tuple(id))
+            }
+        }
+    }
+
+    pub fn alloc_nominal(
+        &mut self,
+        declaration: DeclarationId,
+        arguments: &[Ty],
+    ) -> Result<Ty, Error> {
+        let arguments = self.push_arguments(arguments)?;
+        self.alloc(Shape::Nominal {
+            declaration,
+            arguments,
+        })
+    }
+
+    /// Imported nominal applications can survive the current submission,
+    /// including through refinements of older weak variables.
+    pub(crate) fn mentions_group(&mut self, group: DeclarationId) -> Result<bool, Error> {
+        self.charge(self.graph.nodes.len() - self.start)?;
+        Ok(self.graph.nodes[self.start..].iter().any(|node| {
+            matches!(node.shape, Shape::Nominal { declaration, .. } if declaration.same_group(group))
+        }))
+    }
+
+    /// Enqueue one comparison. Concrete refinements of constrained variables
+    /// enqueue the same obligation in solve, including on imported instances.
+    pub(crate) fn require_equality(&mut self, ty: Ty) -> Result<(), Error> {
+        self.attempt(|tx| {
+            tx.step()?;
+            tx.node(ty)?;
+            push(&mut tx.pending_equality, ty)
+        })
+    }
+
+    /// Resolve queued obligations under the checker's visibility rules. Only
+    /// variables need a persistent requirement. A later refinement transfers
+    /// that requirement to the components selected by the concrete shape.
+    pub(crate) fn check_equality<'s>(
+        &mut self,
+        mut summary: impl FnMut(DeclarationId, &mut u32) -> Result<Option<&'s EqualitySummary>, Error>,
+    ) -> Result<bool, Error> {
+        self.attempt(|tx| {
+            if tx.pending_equality.is_empty() {
+                return Ok(true);
+            }
+            let epoch = tx.next_epoch()?;
+            while let Some(ty) = tx.pending_equality.pop() {
+                let (root, node) = tx.find(ty)?;
+                if node.visit == epoch {
+                    continue;
+                }
+                tx.graph.nodes[root.index as usize].visit = epoch;
+                match node.shape {
+                    Shape::Variable => {
+                        if !node.requires_equality {
+                            // Even an older weak variable may become constrained
+                            // without a merge. Log its previous state for rollback.
+                            push(
+                                &mut tx.trail,
+                                Undo {
+                                    root,
+                                    child: root,
+                                    shape: node.shape,
+                                    rank: node.rank,
+                                    requires_equality: false,
+                                },
+                            )?;
+                            tx.graph.nodes[root.index as usize].requires_equality = true;
+                        }
+                    }
+                    Shape::Unit | Shape::I32 | Shape::Bool | Shape::String | Shape::Byte => (),
+                    Shape::Arrow { .. } => {
+                        tx.pending_equality.push(root);
+                        return Ok(false);
+                    }
+                    Shape::Option(t) | Shape::Map(t) | Shape::List(t) => {
+                        push(&mut tx.pending_equality, t)?;
+                    }
+                    Shape::Pair(x, y) => {
+                        push(&mut tx.pending_equality, y)?;
+                        push(&mut tx.pending_equality, x)?;
+                    }
+                    Shape::Tuple(id) => {
+                        let args = tx.graph.args(id)?;
+                        charge(tx.work, args.len())?;
+                        for &t in args.iter().rev() {
+                            push(&mut tx.pending_equality, t)?;
+                        }
+                    }
+                    Shape::Nominal {
+                        declaration,
+                        arguments,
+                    } => {
+                        let Some(info) = summary(declaration, tx.work)?.filter(|s| s.comparable)
+                        else {
+                            tx.pending_equality.push(root);
+                            return Ok(false);
+                        };
+                        let args = tx.graph.args(arguments)?;
+                        charge(tx.work, info.parameters.len())?;
+                        for &slot in info.parameters.iter().rev() {
+                            let t = *args.get(slot as usize).ok_or(Error::InvalidHandle)?;
+                            push(&mut tx.pending_equality, t)?;
+                        }
+                    }
+                }
+            }
+            Ok(true)
         })
     }
 
@@ -564,6 +786,20 @@ impl<'a> Transaction<'a> {
                 (Option(x), Option(y)) | (Map(x), Map(y)) | (List(x), List(y)) => {
                     push(&mut self.equations, (x, y))?
                 }
+                (Tuple(x), Tuple(y))
+                | (Nominal { arguments: x, .. }, Nominal { arguments: y, .. }) => {
+                    let xs = self.graph.args(x)?;
+                    let ys = self.graph.args(y)?;
+                    let expected = left.shape.constructor();
+                    let actual = right.shape.constructor();
+                    if expected != actual || xs.len() != ys.len() {
+                        return Err(Error::Mismatch { expected, actual });
+                    }
+                    charge(self.work, xs.len())?;
+                    for (&l, &r) in xs.iter().zip(ys).rev() {
+                        push(&mut self.equations, (l, r))?;
+                    }
+                }
                 (Pair(x, y), Pair(u, v)) => {
                     // LIFO: match corresponding left fields first.
                     push(&mut self.equations, (y, v))?;
@@ -610,6 +846,7 @@ impl<'a> Transaction<'a> {
                     root,
                     rank: winner.rank,
                     shape: winner.shape,
+                    requires_equality: winner.requires_equality,
                 },
             )?;
             self.graph.nodes[child.index as usize].parent = root;
@@ -618,6 +855,11 @@ impl<'a> Transaction<'a> {
             if node.shape == Variable {
                 node.shape = loser.shape;
             }
+            node.requires_equality = winner.requires_equality || loser.requires_equality;
+            if node.requires_equality && node.shape != Variable {
+                node.requires_equality = false;
+                push(&mut self.pending_equality, root)?;
+            }
         }
         if self.trail.len() != before {
             self.check_finite(expected)?;
@@ -625,16 +867,20 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
-    // After decomposition both sides have the same children modulo find.
-    // Every changed class is reachable from the original equation. Any
-    // newly created cycle must pass through one of these classes.
-    fn check_finite(&mut self, root: Ty) -> Result<(), Error> {
-        let active = self
+    fn next_epoch(&mut self) -> Result<u64, Error> {
+        self.graph.epoch = self
             .graph
             .epoch
             .checked_add(2)
             .ok_or(Error::IdentityLimit)?;
-        self.graph.epoch = active;
+        Ok(self.graph.epoch)
+    }
+
+    // After decomposition both sides have the same children modulo find.
+    // Every changed class is reachable from the original equation. Any
+    // newly created cycle must pass through one of these classes.
+    fn check_finite(&mut self, root: Ty) -> Result<(), Error> {
+        let active = self.next_epoch()?;
         push(&mut self.visits, (root, false))?;
         while let Some((id, leaving)) = self.visits.pop() {
             if leaving {
@@ -654,6 +900,13 @@ impl<'a> Transaction<'a> {
             match node.shape {
                 Shape::Option(t) | Shape::Map(t) | Shape::List(t) => {
                     push(&mut self.visits, (t, false))?
+                }
+                Shape::Tuple(arguments) | Shape::Nominal { arguments, .. } => {
+                    let args = self.graph.args(arguments)?;
+                    charge(self.work, args.len())?;
+                    for &child in args {
+                        push(&mut self.visits, (child, false))?;
+                    }
                 }
                 Shape::Pair(left, right)
                 | Shape::Arrow {

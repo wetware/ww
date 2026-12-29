@@ -1,0 +1,11 @@
+type plan<'a> { Run 'a Batch bag<plan<'a>> }
+type bag<'a> { Empty More ('a, bag<'a>) }
+let first p =
+  match p {
+    case Run n -> n
+    case Batch Empty -> 0
+    case Batch (More (Run n, _)) -> n
+    case Batch (More (Batch _, _)) -> 0
+  }
+let main () =
+  let _ = first (Batch (More (Run 7, Empty))) in ()

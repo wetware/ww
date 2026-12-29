@@ -288,3 +288,82 @@ operation IO::write_string : string -> unit !{output,suspend,fail(WriteError)}";
         ));
     }
 }
+
+#[test]
+fn linked_declaration_charges_the_selected_closure_and_hides_owner_only_layouts() {
+    use crate::source::{resolve_modules, Module, SourceLimits};
+    use crate::types::DeclarationId;
+
+    let mut sources = SourceTable::new(SourceLimits::new(16, 4096, 32768));
+    let command = sources
+        .push("let main () = let _ = Left::x in let _ = Right::x in ()")
+        .unwrap();
+    let sibling = sources
+        .push("let main () = let _ = Other::x in ()")
+        .unwrap();
+    let graph = resolve_modules(&mut sources, &[command, sibling], |name, _| {
+        let source = match name {
+            "Core" => {
+                "
+                type secret { Secret }
+                pub type opaque key { Key }
+                pub type wrap { Wrap key }
+                pub let x = Wrap Key
+            "
+            }
+            "Left" | "Right" => "pub let x = Core::x",
+            "Other" => "pub type t { T } pub let x = T",
+            _ => panic!("{name}"),
+        };
+        Ok::<_, ()>(Some(
+            Module::new(name, format!("lib/{name}.glia"), source).unwrap(),
+        ))
+    })
+    .unwrap();
+    let analysis = analyze_sources_with_graph(
+        &sources,
+        &graph,
+        SourceAnalysis {
+            command,
+            prelude: None,
+            revision: 1,
+            planning: Planning::Guarded,
+            retention: Retention::Conservative,
+            selection: SourceSelection::Empty,
+        },
+        &mut 1_000_000,
+    )
+    .unwrap();
+    let links = analysis.meta.as_ref().unwrap().linked.as_deref().unwrap();
+    assert_eq!(links.len(), 2);
+    let core = graph.module("Core").unwrap().slot();
+    let wrap = DeclarationId::new(core, 2).in_table(&sources);
+    let lookup = |id, work: &mut u32| linked_declaration(links, id, work);
+    let visible = lookup(wrap, &mut 100).unwrap().unwrap();
+    assert_eq!(visible.name, "wrap");
+    assert!(visible.equality.comparable);
+    assert!(!visible.public_equality.comparable);
+    for link in links {
+        let via = linked_declaration(std::slice::from_ref(link), wrap, &mut 100)
+            .unwrap()
+            .unwrap();
+        assert!(std::ptr::eq(via, visible));
+    }
+    let other = DeclarationId::new(graph.module("Other").unwrap().slot(), 0).in_table(&sources);
+    for id in [
+        wrap,
+        DeclarationId::new(core, 0).in_table(&sources),
+        DeclarationId::new(core, 1).in_table(&sources),
+        other,
+    ] {
+        let mut work = 100;
+        let result = lookup(id, &mut work).unwrap();
+        assert_eq!(result.is_some(), id == wrap);
+        let cost = 100 - work;
+        assert!(cost > 0);
+        assert!(matches!(lookup(id, &mut (cost - 1)), Err(Error::WorkLimit)));
+        let mut exact = cost;
+        assert_eq!(lookup(id, &mut exact).unwrap(), result);
+        assert_eq!(exact, 0);
+    }
+}

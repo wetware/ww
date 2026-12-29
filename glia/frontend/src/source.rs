@@ -211,6 +211,10 @@ pub struct SourceTable {
 }
 
 impl SourceTable {
+    pub(crate) fn identity(&self) -> u64 {
+        self.id
+    }
+
     pub fn new(limits: SourceLimits) -> Self {
         Self {
             id: NEXT_SOURCE_TABLE_ID.fetch_add(1, Ordering::Relaxed),
@@ -656,6 +660,7 @@ pub fn resolve_phrase<'p, E>(
         }
     };
     match parsed.root() {
+        crate::Phrase::Types(types) => collect_types(types, &mut record),
         crate::Phrase::Expression(expr) => collect_expr(expr, &mut record),
         crate::Phrase::Definition(def) => collect_expr(def.body, &mut record),
         crate::Phrase::Group(group) => {
@@ -828,14 +833,45 @@ fn commit_state<E>(state: ResolveState<'_>) -> Result<ModuleGraph, ResolveError<
 fn collect_qualified_names(text: &str) -> Result<BTreeSet<String>, crate::Diagnostic> {
     let parsed = crate::parse_file(text)?;
     let mut names = BTreeSet::new();
+    let mut record = |name: &crate::Name| {
+        if let Some(module) = &name.module {
+            names.insert(module.value.clone());
+        }
+    };
+    collect_types(parsed.types(), &mut record);
     for definition in parsed.definitions() {
-        collect_expr(definition.body, &mut |name| {
-            if let Some(module) = &name.module {
-                names.insert(module.value.clone());
-            }
-        });
+        collect_expr(definition.body, &mut record);
     }
     Ok(names)
+}
+
+fn collect_types(types: &[crate::TypeSyntax], record: &mut impl FnMut(&crate::Name)) {
+    for ty in types {
+        for payload in ty.constructors.iter().filter_map(|c| c.payload.as_ref()) {
+            for node in &payload.nodes {
+                if let crate::TypeExprKind::Named(name, _) = &node.value {
+                    record(name);
+                }
+            }
+        }
+    }
+}
+
+fn collect_pattern(pattern: crate::Pattern<'_>, record: &mut impl FnMut(&crate::Name)) {
+    let mut stack = vec![pattern];
+    while let Some(p) = stack.pop() {
+        use crate::PatternKind as P;
+        match p.kind() {
+            P::Constructor(name, payload) => {
+                record(name);
+                stack.extend(payload)
+            }
+            P::Pair(a, b) | P::Cons(a, b) => stack.extend([a, b]),
+            P::Tuple(fields) => stack.extend(fields.iter()),
+            P::Some(child) => stack.push(child),
+            P::Bind(_) | P::EmptyList | P::None | P::Bool(_) => (),
+        }
+    }
 }
 
 fn collect_expr(expr: crate::Expr<'_>, record: &mut impl FnMut(&crate::Name)) {
@@ -861,6 +897,7 @@ fn collect_expr(expr: crate::Expr<'_>, record: &mut impl FnMut(&crate::Name)) {
                 stack.push(when_true);
                 stack.push(when_false);
             }
+            crate::Expression::Tuple(fields) => stack.extend(fields.iter()),
             crate::Expression::Pair(left, right) => {
                 stack.push(left);
                 stack.push(right);
@@ -899,9 +936,13 @@ fn collect_expr(expr: crate::Expr<'_>, record: &mut impl FnMut(&crate::Name)) {
             crate::Expression::OptionSome(inner) => stack.push(inner),
             crate::Expression::Match(subject, arms) => {
                 stack.push(subject);
-                stack.extend(arms.iter().map(|(_, arm)| arm));
+                for (pattern, arm) in arms.iter() {
+                    collect_pattern(pattern, record);
+                    stack.push(arm);
+                }
             }
-            crate::Expression::Destructure(_, value, body) => {
+            crate::Expression::Destructure(pattern, value, body) => {
+                collect_pattern(pattern, record);
                 stack.push(value);
                 stack.push(body);
             }
