@@ -91,8 +91,8 @@ impl Driver {
 
     fn succeeds(&mut self, text: &str, expected: Scalar) {
         let report = self.run(text);
-        assert_eq!(report.outcome, Outcome::Consumed);
-        assert_eq!(report.result, Ok(expected));
+        assert_eq!(report.outcome, Outcome::Consumed, "{text}: {report:?}");
+        assert_eq!(report.result, Ok(expected), "{text}");
     }
 }
 
@@ -761,6 +761,25 @@ fn recursive_group_publication_and_failure_are_atomic() {
     d.succeeds("saved 3", Scalar::I32(1));
     d.succeeds("even 3", Scalar::I32(4));
     d.succeeds("odd 3", Scalar::I32(5));
+}
+
+#[test]
+fn function_valued_conditionals_select_published_unary_functions() {
+    let mut d = Driver::new();
+    d.succeeds("let f x = x + 1", Scalar::Function);
+    d.succeeds("let g x = x + 2", Scalar::Function);
+    d.succeeds("if 1 == 1 then f else g", Scalar::Function);
+    d.succeeds(
+        "if 1 == 2 then f else (if 2 == 2 then g else f)",
+        Scalar::Function,
+    );
+    let rejected = d.run("let h = if 1 == 1 then f else g");
+    assert_eq!(rejected.outcome, Outcome::Rejected);
+    assert!(matches!(
+        rejected.result,
+        Err(EvalError::Admission(AdmissionFailure::Unsupported(_)))
+    ));
+    d.succeeds("f 41", Scalar::I32(42));
 }
 
 #[test]
