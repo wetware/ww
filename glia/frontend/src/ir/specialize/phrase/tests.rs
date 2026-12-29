@@ -47,12 +47,24 @@ fn owns_postfix_operands_after_admission() {
 
 #[test]
 fn exact_costs_and_allocation_failures_leave_the_same_checked_input_reusable() {
-    use crate::faults::{REQUESTED, TRIAL};
     let mut session = Session::<()>::default();
-    let parsed = parse_phrase("21 * (2 - -3)").unwrap();
+    exact(&mut session, 1, "21 * 2");
+    exact(&mut session, 2, "21 * (2 - -3)");
+    exact(&mut session, 3, "()");
+    submit(&mut session, 4, "let x = 21");
+    exact(&mut session, 5, "let double n = n * 2");
+    submit(&mut session, 6, "let add n = x + n");
+    submit(&mut session, 7, "let alias = add");
+    exact(&mut session, 8, "alias (add x)");
+    exact(&mut session, 9, "let nested n = alias n + add n");
+}
+
+fn exact(session: &mut Session<()>, revision: u32, text: &str) {
+    use crate::faults::{REQUESTED, TRIAL};
+    let parsed = parse_phrase(text).unwrap();
     let mut allowance = 100000;
     let _cancel = session
-        .prepare(&parsed, 1, &mut allowance, |checked, work| {
+        .prepare(&parsed, revision, &mut allowance, |checked, work| {
             let limits = Limits::default();
             let initial = *work;
             REQUESTED.set(0);
@@ -63,7 +75,11 @@ fn exact_costs_and_allocation_failures_leave_the_same_checked_input_reusable() {
             let cost = initial - *work;
             let bytes = good.requested_bytes();
             assert_eq!(REQUESTED.get(), bytes);
-            eprintln!("phrase work={cost} requested={bytes} allocations={requests}");
+            eprintln!(
+                "{text}: work={cost} requested={bytes} retained={} allocations={requests}",
+                good.retained_bytes()
+            );
+            assert_ne!(requests, 0);
             let attempt = |allowed, limits| plan(checked, &mut { allowed }, limits);
             assert_eq!(attempt(cost - 1, limits).unwrap_err(), Failure::WorkLimit);
             for (limit, reason) in [
@@ -97,7 +113,10 @@ fn exact_costs_and_allocation_failures_leave_the_same_checked_input_reusable() {
                 let failed = attempt(cost, exact);
                 TRIAL.set(None);
                 assert_eq!(failed.unwrap_err(), Failure::Allocation);
-                assert_eq!(attempt(cost, exact)?.operations(), good.operations());
+                let retry = attempt(cost, exact)?;
+                assert_eq!(retry.operations(), good.operations());
+                assert_eq!(retry.calls(), good.calls());
+                assert_eq!(retry.dependencies(), good.dependencies());
             }
             Ok::<_, Failure>(())
         })
@@ -244,4 +263,109 @@ fn unit_values_keep_load_identity_and_discards_do_not_publish() {
         submit(&mut s, 6, "let _ = ()").operations()[0].kind,
         Kind::Unit
     );
+}
+
+#[test]
+fn failed_shadow_and_cancelled_preparation_preserve_the_published_value() {
+    use crate::analysis::session::Rejected;
+    let mut s = Session::default();
+    let x = submit(&mut s, 1, "let x = 21")
+        .definition()
+        .unwrap()
+        .binding;
+    let parsed = parse_phrase("let x = 99").unwrap();
+    let prepare = |v: &Checked<'_, ()>, w: &mut u32| plan(v, w, Limits::default());
+    let mut allowance = 100000;
+    let mut tentative = None;
+    drop(
+        s.prepare(&parsed, 2, &mut allowance, |v, w| {
+            tentative = v.target;
+            prepare(v, w)
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        s.prepare(&parsed, 3, &mut allowance, |v, w| {
+            assert!(v.graph.initializer(tentative.unwrap()).is_err());
+            assert_ne!(tentative, v.target);
+            plan(
+                v,
+                w,
+                Limits {
+                    bytes: 0,
+                    ..Limits::default()
+                },
+            )
+        }),
+        Err(Rejected::Admission(Failure::StorageLimit))
+    ));
+    let (plan, evaluation) = s
+        .prepare(&parsed, 4, &mut allowance, prepare)
+        .unwrap()
+        .begin_evaluation();
+    let failed = plan.definition().unwrap().binding;
+    assert_eq!(evaluation.target(), Some(failed));
+    drop(evaluation);
+    let parsed = parse_phrase("x").unwrap();
+    let ready = s
+        .prepare(&parsed, 5, &mut allowance, |v, w| {
+            assert!(v.graph.initializer(failed).is_ok());
+            assert!(v.published(failed, w).unwrap().is_none());
+            prepare(v, w)
+        })
+        .unwrap();
+    let (plan, _) = ready.begin_evaluation();
+    assert!(matches!(plan.operations()[0].kind,Kind::Load(r) if r.binding == x));
+}
+
+#[test]
+fn call_and_deferred_body_limits_are_independent() {
+    use crate::analysis::session::Rejected;
+    let mut s = Session::default();
+    let f = parse_phrase("let f n = n + 1").unwrap();
+    assert!(matches!(
+        s.prepare(&f, 1, &mut 100000, |v, w| plan(
+            v,
+            w,
+            Limits {
+                bodies: 0,
+                ..Limits::default()
+            }
+        )),
+        Err(Rejected::Admission(Failure::BodyLimit))
+    ));
+    submit(&mut s, 2, "let f n = n + 1");
+    let nested = parse_phrase("f (f 40)").unwrap();
+    assert!(matches!(
+        s.prepare(&nested, 3, &mut 100000, |v, w| plan(
+            v,
+            w,
+            Limits {
+                calls: 1,
+                ..Limits::default()
+            }
+        )),
+        Err(Rejected::Admission(Failure::CallLimit))
+    ));
+    let mut work = 100000;
+    let (ready, _) = s
+        .prepare(&nested, 4, &mut work, |v, w| {
+            plan(
+                v,
+                w,
+                Limits {
+                    calls: 2,
+                    bodies: 0,
+                    ..Limits::default()
+                },
+            )
+        })
+        .unwrap()
+        .begin_evaluation();
+    let [inner, outer] = ready.calls() else {
+        panic!()
+    };
+    assert_eq!((inner.operation, outer.operation), (1, 2));
+    assert_ne!(inner.latent, outer.latent);
+    assert_eq!(outer.effect, ready.effect());
 }
