@@ -531,6 +531,10 @@ impl ModuleGraph {
         self.roots.get(&slot).map(Vec::as_slice)
     }
 
+    pub(crate) fn multiple_roots(&self) -> bool {
+        self.roots.len() > 1
+    }
+
     pub(crate) fn belongs_to(&self, sources: &SourceTable) -> bool {
         sources.belongs_to_graph(self)
     }
@@ -621,6 +625,57 @@ pub fn resolve_modules<E>(
         state.roots.insert(slot, root_dependencies);
     }
     commit_state(state)
+}
+
+/// A phrase and its resolved source dependencies. The borrowed syntax keeps
+/// the import sites tied to the exact submission used during discovery.
+pub struct ResolvedPhrase<'p> {
+    pub(crate) parsed: &'p crate::ParsedPhrase,
+    pub(crate) graph: ModuleGraph,
+    pub(crate) direct: BTreeMap<String, BTreeMap<String, Span>>,
+}
+
+/// Discover dependencies of a parsed submission through the ordinary resolver.
+/// Missing names remain available to the checker's namespace diagnostics.
+pub fn resolve_phrase<'p, E>(
+    table: &mut SourceTable,
+    parsed: &'p crate::ParsedPhrase,
+    mut load: impl FnMut(&str, usize) -> Result<Option<Module>, E>,
+) -> Result<ResolvedPhrase<'p>, ResolveError<E>> {
+    let mut names = BTreeMap::<String, BTreeMap<String, Span>>::new();
+    let mut record = |name: &crate::Name| {
+        if let Some(module) = &name.module {
+            let site = module.span.start..name.member.span.end;
+            let members = names.entry(module.value.clone()).or_default();
+            let first = members
+                .entry(name.member.value.clone())
+                .or_insert_with(|| site.clone());
+            if site.start < first.start {
+                *first = site;
+            }
+        }
+    };
+    match parsed.root() {
+        crate::Phrase::Expression(expr) => collect_expr(expr, &mut record),
+        crate::Phrase::Definition(def) => collect_expr(def.body, &mut record),
+        crate::Phrase::Group(group) => {
+            for def in group.definitions() {
+                collect_expr(def.body, &mut record);
+            }
+        }
+    }
+    let mut state = ResolveState::new(table);
+    let mut direct = BTreeMap::new();
+    for (name, site) in names {
+        if visit_module(&name, &mut load, &mut state)? {
+            direct.insert(name, site);
+        }
+    }
+    Ok(ResolvedPhrase {
+        parsed,
+        graph: commit_state(state)?,
+        direct,
+    })
 }
 
 /// Load one named source module and its transitive dependencies.
@@ -774,22 +829,20 @@ fn collect_qualified_names(text: &str) -> Result<BTreeSet<String>, crate::Diagno
     let parsed = crate::parse_file(text)?;
     let mut names = BTreeSet::new();
     for definition in parsed.definitions() {
-        collect_expr(definition.body, &mut names);
+        collect_expr(definition.body, &mut |name| {
+            if let Some(module) = &name.module {
+                names.insert(module.value.clone());
+            }
+        });
     }
     Ok(names)
 }
 
-fn collect_name(name: &crate::Name, names: &mut BTreeSet<String>) {
-    if let Some(module) = &name.module {
-        names.insert(module.value.clone());
-    }
-}
-
-fn collect_expr(expr: crate::Expr<'_>, names: &mut BTreeSet<String>) {
+fn collect_expr(expr: crate::Expr<'_>, record: &mut impl FnMut(&crate::Name)) {
     let mut stack = vec![expr];
     while let Some(expr) = stack.pop() {
         match expr.kind() {
-            crate::Expression::Name(name) => collect_name(name, names),
+            crate::Expression::Name(name) => record(name),
             crate::Expression::Perform(_, argument) => {
                 // Operation names resolve only through the operation prelude;
                 // they never introduce a source-module dependency.

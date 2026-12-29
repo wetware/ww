@@ -46,7 +46,7 @@ pub use modules::{
     analyze_module, analyze_sources_with_graph, analyze_sources_with_graph_with_contracts,
     analyze_with_modules, analyze_with_modules_with_contracts, ExportKind, ModuleAnalysisConfig,
     ModuleExport, ModuleExports, ModuleFile, ModuleInitializer, ModuleInterface, ModuleSelection,
-    ModuleSet, Visibility,
+    ModuleSet, ResolvedImport, Visibility,
 };
 pub use operations::{OperationDeclaration, OperationId, OperationKind, OperationUse, Prelude};
 pub use ordinary::{
@@ -529,6 +529,7 @@ pub(crate) struct AnalysisMeta<'s> {
     pub(crate) sources: Option<&'s SourceTable>,
     pub(crate) module: Option<ModuleIdentity>,
     pub(crate) linked: Option<Vec<modules::LinkedModule>>,
+    pub(crate) dependencies: Vec<Analysis<'s>>,
 }
 
 pub struct Analysis<'s> {
@@ -1088,6 +1089,7 @@ fn run_with_links<'s>(
             origin_source,
             sources: Some(sources),
             module: None,
+            dependencies: Vec::new(),
             linked,
         })
     });

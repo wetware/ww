@@ -4,11 +4,12 @@
 mod names;
 
 use super::{
-    check, Application, ArithmeticSteps, Binding, BindingKind, CollectionCall, Detail, ExportKind,
-    Fact, Failure, MapItems, PairConstruction, ParameterFact, PipeSteps, ShortCircuitSteps, Tables,
+    check, modules, Analysis, Application, ArithmeticSteps, Binding, BindingKind, CollectionCall,
+    Detail, ExportKind, Fact, Failure, MapItems, ModuleAnalysisConfig, OperationDeclaration,
+    PairConstruction, ParameterFact, PipeSteps, ResolvedImport, ShortCircuitSteps, Tables,
 };
 use crate::lookup::{ModuleLookupError, VisibleExport};
-use crate::source::{FhsLibrary, ResolveError};
+use crate::source::{FhsLibrary, ResolveError, ResolvedPhrase, SourceTable};
 use crate::types::{self, BindingId, Error, Graph, JoinOperand, Judgment, Origin, Planning};
 use crate::{Expr, ParsedPhrase, Phrase};
 use glia_lex::{lexical_observation, LexicalClass, LexicalToken};
@@ -24,6 +25,14 @@ const MODULE_LOOKUP_WORK: u32 = 1 << 20;
 pub enum Rejected<E> {
     Check(Failure),
     Admission(E),
+}
+
+/// Module diagnostics refer to the supplied source table. Submission
+/// diagnostics refer to session revisions, including copied scheme evidence.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImportRejected<E> {
+    Module(Failure),
+    Submission(Rejected<E>),
 }
 
 // Only transaction creation, validation and storage can reach this conversion.
@@ -427,6 +436,8 @@ pub struct Checked<'a, V> {
     pub effect: JoinOperand,
     /// First named top-level target. See `target_at` for additional members.
     pub target: Option<BindingId>,
+    dependencies: &'a [Analysis<'a>],
+    linked: Option<&'a [modules::LinkedModule]>,
     tables: &'a Tables,
     directory: &'a Directory<V>,
     pending: &'a [Pending],
@@ -441,7 +452,33 @@ impl Tables {
     }
 }
 
-impl<V> Checked<'_, V> {
+impl<'s, V> Checked<'s, V> {
+    /// Borrowed for admission only. Build owned plans before returning.
+    pub fn dependencies(&self) -> &'s [Analysis<'s>] {
+        self.dependencies
+    }
+
+    /// Resolve a current submission reference, keeping its instance in this graph.
+    #[allow(clippy::result_large_err)]
+    pub fn resolve_import(
+        &self,
+        binding: BindingId,
+        work: &mut u32,
+    ) -> Result<Option<ResolvedImport<'s, 's>>, Failure> {
+        modules::resolve_link(self.dependencies, self.graph, self.linked, binding, work)
+    }
+
+    /// Follow an edge within the same dependency closure.
+    #[allow(clippy::result_large_err)]
+    pub fn resolve_dependency(
+        &self,
+        consumer: &Analysis<'_>,
+        binding: BindingId,
+        work: &mut u32,
+    ) -> Result<Option<ResolvedImport<'s, 's>>, Failure> {
+        modules::resolve_dependency(self.dependencies, consumer, binding, work)
+    }
+
     pub fn fact(&self, expr: Expr<'_>) -> Option<&Fact> {
         if !self.parsed.owns(expr) {
             return None;
@@ -713,18 +750,71 @@ impl<V> Session<V> {
         work: &'a mut u32,
         admit: impl FnOnce(&Checked<'_, V>, &mut u32) -> Result<A, E>,
     ) -> Result<Prepared<'a, V, A>, Rejected<E>> {
+        self.start_revision(revision)?;
+        self.prepare_linked(parsed, revision, &[], &[], work, admit)
+    }
+
+    /// Check producers and expose them during the same transactional admission
+    /// as an ordinary submission. Use a fresh config.revision even on retry.
+    #[allow(clippy::result_large_err)]
+    pub fn prepare_with_imports<'a, A, E>(
+        &'a mut self,
+        sources: &SourceTable,
+        phrase: &ResolvedPhrase<'_>,
+        config: ModuleAnalysisConfig<'_>,
+        contracts: &[OperationDeclaration],
+        work: &'a mut u32,
+        admit: impl FnOnce(&Checked<'_, V>, &mut u32) -> Result<A, E>,
+    ) -> Result<Prepared<'a, V, A>, ImportRejected<E>> {
+        let revision = config.revision;
+        self.start_revision(revision)
+            .map_err(ImportRejected::Submission)?;
+        let dependencies =
+            modules::analyze_graph_modules(sources, &phrase.graph, config, contracts, work)
+                .map_err(ImportRejected::Module)?;
+        let interfaces = modules::interfaces(&dependencies, phrase.direct.keys(), work)
+            .map_err(ImportRejected::Module)?;
+        let mut links = modules::build_link_specs(sources, &interfaces, true, work)
+            .map_err(ImportRejected::Module)?;
+        for link in &mut links {
+            let sites = phrase
+                .direct
+                .get(&link.module)
+                .ok_or(ImportRejected::Module(Failure::InvalidHandle))?;
+            link.session_sites = Some((revision, sites));
+        }
+        self.prepare_linked(phrase.parsed, revision, &dependencies, &links, work, admit)
+            .map_err(ImportRejected::Submission)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn start_revision<E>(&mut self, revision: u32) -> Result<(), Rejected<E>> {
         if self.active || self.revision.is_some_and(|last| revision <= last) {
             return Err(Rejected::Check(Failure::InvalidHandle));
         }
         self.revision = Some(revision);
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn prepare_linked<'a, A, E>(
+        &'a mut self,
+        parsed: &ParsedPhrase,
+        revision: u32,
+        dependencies: &[Analysis<'_>],
+        links: &[modules::LinkedModuleSpec<'_>],
+        work: &'a mut u32,
+        admit: impl FnOnce(&Checked<'_, V>, &mut u32) -> Result<A, E>,
+    ) -> Result<Prepared<'a, V, A>, Rejected<E>> {
         let mut tx = self.graph.begin_with_planning(work, self.planning)?;
         let mut span = 0..0;
-        let tables = check::phrase(
+        let (tables, linked) = check::phrase_at(
             &mut tx,
             parsed,
             revision,
             &mut span,
             self.directory.history(),
+            links,
         )
         .map_err(|problem| {
             Rejected::Check(problem.at(Origin {
@@ -824,6 +914,8 @@ impl<V> Session<V> {
                 target: pending.first().map(|b| b.entry.id),
                 pending: &pending,
                 tables: &tables,
+                dependencies,
+                linked: linked.as_deref(),
                 directory: &self.directory,
             };
             admit(&view, work).map_err(Rejected::Admission)

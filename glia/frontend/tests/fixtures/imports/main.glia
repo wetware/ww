@@ -1,0 +1,2 @@
+let answer = Left::step (Right::step 40)
+let main () = ()
