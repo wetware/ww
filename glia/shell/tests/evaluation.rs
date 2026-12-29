@@ -773,6 +773,8 @@ fn function_valued_conditionals_select_published_unary_functions() {
         "if 1 == 2 then f else (if 2 == 2 then g else f)",
         Scalar::Function,
     );
+    d.succeeds("(if 1 == 1 then f else g) 41", Scalar::I32(42));
+    d.succeeds("(if 1 == 2 then f else g) 41", Scalar::I32(43));
     let rejected = d.run("let h = if 1 == 1 then f else g");
     assert_eq!(rejected.outcome, Outcome::Rejected);
     assert!(matches!(

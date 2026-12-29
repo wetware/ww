@@ -138,6 +138,7 @@ pub(super) fn admit<V>(
             }
             Kind::Unit
             | Kind::I32(_)
+            | Kind::Apply
             | Kind::Arithmetic(_)
             | Kind::Compare(_)
             | Kind::BranchFalse(_)

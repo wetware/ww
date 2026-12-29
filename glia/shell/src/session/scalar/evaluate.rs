@@ -81,6 +81,16 @@ impl Running<'_, Stored> {
         })
     }
 
+    fn apply_target<'a>(&'a self, handle: Handle) -> Result<Target<'a>, EvalError> {
+        let (_, value) = self.entry(handle)?;
+        let closure = match value {
+            Some(Stored::Function(target)) => *target,
+            None => handle,
+            _ => return Err(EvalError::InvalidBody),
+        };
+        self.target(closure)
+    }
+
     fn callee<'a>(&'a self, handle: Handle, original: BindingId) -> Result<Target<'a>, EvalError> {
         let (_, value) = self.entry(handle)?;
         let closure = match value {
@@ -280,6 +290,7 @@ impl<'a> Stack<'a> {
             let cost = match &operation.kind {
                 Kind::Load(_) => 2,
                 Kind::Call(_) | Kind::PeerCall { .. } => 5,
+                Kind::Apply => 3,
                 _ => 1,
             };
             let site = &operation.origin;
@@ -356,6 +367,38 @@ impl<'a> Stack<'a> {
                         },
                         None,
                     )
+                }
+                Kind::Apply => {
+                    let tail = plan::call_at(&plan.calls()[frame.calls.clone()], pc)
+                        .ok_or(EvalError::InvalidBody)?
+                        .tail;
+                    let arg = self.integer(frame.base)?;
+                    let Value::Function(Some(handle)) = self.pop(frame.base)? else {
+                        return Err(EvalError::InvalidBody);
+                    };
+                    if !tail && self.callers.len() == CALLS {
+                        return Err(EvalError::CallLimit(site.clone()));
+                    }
+                    let target = running.apply_target(handle)?;
+                    let base = if tail {
+                        if self.values.len() != frame.base {
+                            return Err(EvalError::InvalidBody);
+                        }
+                        frame.base
+                    } else {
+                        let base = self.values.len();
+                        self.callers.push(frame);
+                        base
+                    };
+                    let parameter = target.body.parameter;
+                    frame = Frame::new(
+                        target.plan,
+                        target.body,
+                        base,
+                        Some((parameter, arg)),
+                        Some(target.owner),
+                    );
+                    continue;
                 }
                 Kind::Call(reference) => {
                     let Resolved::Prior(handle) = resolved else {
