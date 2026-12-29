@@ -796,7 +796,7 @@ impl Transaction<'_> {
         rows.try_reserve_exact(count)
             .map_err(|_| Error::Allocation)?;
         rows.resize(count, (None, 0usize));
-        let is_input = self.recursive_inputs(outer_types, parameters)?;
+        let is_input = self.recursive_inputs(outer_types, first_equality, parameters)?;
         for &(latent, body, _) in equations {
             // Unifying an unconstrained parameter with a partial application
             // can share the arrow itself without recording an equality.

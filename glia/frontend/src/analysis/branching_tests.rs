@@ -454,6 +454,10 @@ fn recursive_aliases_keep_independent_callback_effects() {
         "let rec run f n = if n == 0 then f n else (if n == 1 then f else run f) (n - 1)",
         "let rec run f n = (if n == 1 then run f else f) n",
         "let run f n = let rec loop i = if i == 0 then f i else (if i == 1 then f else loop) (i - 1) in loop n",
+        "let apply f x = f x
+         let rec run f n = let touch x = f x in (if n == 0 then apply f else run f) n",
+        "let apply f x = f x
+         let rec run f n = let touch x = f x in (if n == 1 then run f else apply f) n",
     ] {
         let source = format!(
             "{definition}

@@ -491,6 +491,7 @@ impl Transaction<'_> {
     pub(super) fn recursive_inputs(
         &mut self,
         outer_types: usize,
+        first_equality: usize,
         parameters: impl Iterator<Item = Ty>,
     ) -> Result<impl Fn(Row) -> bool, Error> {
         let mut types = Visits {
@@ -506,6 +507,25 @@ impl Transaction<'_> {
             self.walk(ty, Visit::Captured, &mut types, &mut rows)?;
         }
         self.operands(0, &mut rows, Visit::Captured)?;
+        // A replayed higher-order function can give a callback a fresh
+        // latent row. Follow equalities in both directions before replacing
+        // recursive aliases. An input equal to a union does not identify
+        // the union's individual operands.
+        let edges = self.constraints().len() - first_equality;
+        loop {
+            self.charge(edges)?;
+            let mut changed = false;
+            for edge in &self.constraints()[first_equality..] {
+                for (a, b) in [(edge.left, edge.right), (edge.right, edge.left)] {
+                    if rows.slots[a.index as usize] == Visit::Captured && self.row(b)?.unknown() {
+                        changed |= rows.mark(b.index, Visit::Captured);
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         Ok(move |row: Row| rows.slots[row.index as usize] == Visit::Captured)
     }
 
