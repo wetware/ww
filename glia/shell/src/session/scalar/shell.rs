@@ -231,11 +231,11 @@ impl Scalars<Stored> {
             .execute(&running, ticket, endpoint, service)
             .await
             .and_then(|value| {
-                let staged = running
-                    .body
-                    .target
-                    .map(|_| running.stage(value))
-                    .transpose()?;
+                let staged = if running.revision().is_some() {
+                    Some(running.stage(value)?)
+                } else {
+                    None
+                };
                 Ok((value.display(), staged))
             });
         if execution.is_ok() {

@@ -6,10 +6,10 @@
     reason = "preserve the frontend's owned errors without allocating on rejection"
 )]
 
-mod body;
 mod display;
 mod evaluate;
 mod heap;
+mod plan;
 mod shell;
 pub use shell::{EvalError, Report, Scalar, Shell};
 #[cfg(test)]
@@ -17,16 +17,18 @@ mod tests;
 
 use super::{Session, State, Submission, Ticket};
 use crate::transport::{Candidate, CompletionReply};
-use body::Body;
 use glia_frontend::analysis::session::CompletionLimits;
 use glia_frontend::analysis::session::{self, Rejected};
 use glia_frontend::source::FhsLibrary;
-use glia_frontend::types::{BindingId, Error, Origin};
+use glia_frontend::types::{BindingId, Error, Origin, Shape};
 use glia_frontend::SOURCE_BYTES;
+use plan::Admitted;
 
-// Bound checker history separately from live source and payloads. Retained code is charged by capacity, not just length.
+// Bound checker history separately from live source and payloads. Retained plans
+// are charged by executable operation count and cumulative retained bytes.
 const MAX_STARTS: usize = 4096;
 const MAX_RECORDS: usize = 8192;
+const MAX_RETAINED_BYTES: usize = 8 << 20;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -73,37 +75,41 @@ struct Handle {
     id: BindingId,
 }
 
+struct Binding<V> {
+    plan: Admitted,
+    value: V,
+}
+
 struct Revision<V> {
     ticket: Ticket,
     source: String,
-    binding: Option<(Body, V)>,
+    binding: Option<Binding<V>>,
     // One owner per visible member, plus incoming edges from other
     // revisions. Recursive peers share this owner without counting cycles.
     owners: usize,
     alias: Option<Handle>,
     // Intrusive work list for allocation-free, nonrecursive destruction.
     next: Option<usize>,
-    siblings: Vec<Body>,
 }
 
 struct Store<V> {
     revisions: Vec<Revision<V>>,
     bytes: usize,
     records: usize,
+    retained: usize,
 }
 
 impl<V> Store<V> {
-    // Only the first member can initialize an arbitrary value. Every
-    // sibling is a delayed function represented by its own exact handle.
-    fn lookup(&self, handle: Handle) -> Option<(&Body, Option<&V>)> {
+    // Only the first member carries the evaluated value. Other group members
+    // are delayed functions represented by their exact handle.
+    fn lookup(&self, handle: Handle) -> Option<(&Admitted, Option<&V>)> {
         let revision = self.revisions.get(handle.index)?;
-        let (first, value) = revision.binding.as_ref()?;
-        let (body, value) = if handle.member == 0 {
-            (first, Some(value))
-        } else {
-            (revision.siblings.get(handle.member - 1)?, None)
-        };
-        (body.target == Some(handle.id)).then_some((body, value))
+        let Binding { plan, value } = revision.binding.as_ref()?;
+        if plan.expected_id(handle.member)? != handle.id {
+            return None;
+        }
+        let value = (handle.member == 0).then_some(value);
+        Some((plan, value))
     }
 
     fn source(&self, revision: u32) -> Option<&str> {
@@ -122,11 +128,9 @@ impl<V> Store<V> {
         let decrement = |revisions: &mut [Revision<V>], h: Handle, pending: &mut Option<usize>| {
             let rev = &mut revisions[h.index];
             debug_assert_eq!(
-                if h.member == 0 {
-                    rev.binding.as_ref().unwrap().0.target
-                } else {
-                    rev.siblings[h.member - 1].target
-                },
+                rev.binding
+                    .as_ref()
+                    .and_then(|binding| binding.plan.expected_id(h.member)),
                 Some(h.id)
             );
             rev.owners -= 1;
@@ -138,20 +142,25 @@ impl<V> Store<V> {
         while let Some(index) = pending {
             let rev = &mut self.revisions[index];
             pending = rev.next.take();
-            let (body, _value) = rev.binding.take().expect("live dependency");
-            let siblings = std::mem::take(&mut rev.siblings);
+            let Binding { plan, value } = rev.binding.take().expect("live dependency");
             self.bytes -= rev.source.len();
             rev.source = String::new();
             let alias = rev.alias.take();
-            for member in std::iter::once(&body).chain(&siblings) {
-                self.records -= member.code.capacity();
-                for dependency in member.captures().filter(|h| h.index != index) {
-                    decrement(&mut self.revisions, dependency, &mut pending);
+            self.records -= plan.records;
+            self.retained -= plan.retained;
+            if plan.delayed() {
+                for resolved in &plan.refs {
+                    if let plan::Resolved::Prior(dependency) = *resolved {
+                        if dependency.index != index {
+                            decrement(&mut self.revisions, dependency, &mut pending);
+                        }
+                    }
                 }
             }
             if let Some(alias) = alias {
                 decrement(&mut self.revisions, alias, &mut pending);
             }
+            drop(value);
         }
     }
 }
@@ -174,6 +183,7 @@ impl<V> Scalars<V> {
                 revisions: Vec::new(),
                 bytes: 0,
                 records: 0,
+                retained: 0,
             },
             library: FhsLibrary::from_env().ok().flatten(),
         }
@@ -243,41 +253,21 @@ impl<V> Scalars<V> {
                         .try_reserve_exact(text.len())
                         .map_err(|_| Error::Allocation)?;
                     source.push_str(text);
-                    let mut siblings = Vec::new();
                     let mut handles = Vec::new();
-                    let mut records = store.records;
-                    let body = if let glia_frontend::Phrase::Group(group) = view.parsed.root() {
-                        if group.len() > MAX_RECORDS - records {
+                    let admitted = plan::admit(view, store, work)?;
+                    let retained = view.target.is_some();
+                    if retained {
+                        if admitted.first_target() != view.target {
+                            return Err(Error::InvalidHandle.into());
+                        }
+                        if admitted.records > MAX_RECORDS.saturating_sub(store.records)
+                            || admitted.retained > MAX_RETAINED_BYTES.saturating_sub(store.retained)
+                        {
                             return Err(Failure::Limit);
                         }
-                        charge(work, group.len())?;
-                        siblings
-                            .try_reserve_exact(group.len() - 1)
-                            .map_err(|_| Error::Allocation)?;
-                        handles
-                            .try_reserve_exact(group.len() - 1)
-                            .map_err(|_| Error::Allocation)?;
-                        let mut members = group.definitions();
-                        let first = Body::admit(view, store, work, members.next(), 0, records)?;
-                        records += first.code.capacity();
-                        for (i, def) in members.enumerate() {
-                            let member = i + 1;
-                            let body = Body::admit(view, store, work, Some(def), member, records)?;
-                            let id = body.target.ok_or(Error::InvalidHandle)?;
-                            records += body.code.capacity();
-                            siblings.push(body);
-                            handles.push(Handle {
-                                index: store.revisions.len(),
-                                member,
-                                id,
-                            });
-                        }
-                        first
-                    } else {
-                        Body::admit(view, store, work, None, 0, records)?
-                    };
+                    }
                     let mut displaced = Vec::new();
-                    for ordinal in 0..=siblings.len() {
+                    for ordinal in 0..admitted.members().len().max(1) {
                         if let Some(id) = view.shadowed(ordinal, work)? {
                             let old = *view.published(id, work)?.ok_or(Error::InvalidHandle)?.value;
                             if old.id != id || store.lookup(old).is_none() {
@@ -291,19 +281,32 @@ impl<V> Scalars<V> {
                         // Each obsolete group can be released at most once.
                         charge(work, store.records + store.revisions.len())?;
                     }
-                    let root = if body.target.is_some()
-                        && body.shape == glia_frontend::types::Shape::I32
+                    let root = if retained
+                        && view.graph.resolve(admitted.plan.judgment().ty, work)?.1 == Shape::I32
                     {
                         Some(heap::Root::reserve().ok_or(Failure::Limit)?)
                     } else {
                         None
                     };
+                    let siblings = admitted.members().len().saturating_sub(1);
+                    if siblings > 0 {
+                        charge(work, admitted.members().len())?;
+                        handles
+                            .try_reserve_exact(siblings)
+                            .map_err(|_| Error::Allocation)?;
+                        for (member, entry) in admitted.members().iter().enumerate().skip(1) {
+                            handles.push(Handle {
+                                index: store.revisions.len(),
+                                member,
+                                id: entry.declaration.binding,
+                            });
+                        }
+                    }
                     Ok(Admission {
                         source,
-                        body,
+                        plan: admitted,
                         displaced,
                         root,
-                        siblings,
                         handles,
                     })
                 })?;
@@ -317,10 +320,9 @@ impl<V> Scalars<V> {
 
 struct Admission {
     source: String,
-    body: Body,
+    plan: Admitted,
     displaced: Vec<Handle>,
     root: Option<heap::Root>,
-    siblings: Vec<Body>,
     handles: Vec<Handle>,
 }
 
@@ -344,33 +346,33 @@ impl<'a, V> Prepared<'a, V> {
         let (
             Admission {
                 source,
-                body,
+                plan,
                 displaced,
                 root,
-                siblings,
                 handles,
             },
             evaluation,
         ) = self.checked.begin_evaluation();
         let store = self.store;
-        let revision = if body.target.is_some() {
+        let target = evaluation.target();
+        let revision = if let Some(target) = target {
+            debug_assert_eq!(plan.first_target(), Some(target));
             let index = store.revisions.len();
             store.bytes += source.len();
             store.revisions.push(Revision {
                 ticket,
                 source,
                 binding: None,
-                owners: 1 + siblings.len(),
+                owners: plan.target_count(),
                 alias: None,
                 next: None,
-                siblings,
             });
             Some(index)
         } else {
             None
         };
         Some(Running {
-            body,
+            plan,
             handles,
             evaluation,
             root,
@@ -394,23 +396,31 @@ struct Provisional<'a, V> {
 }
 
 impl<V> Provisional<'_, V> {
-    fn commit(&mut self, body: Body, value: V, id: BindingId) {
+    fn commit(&mut self, plan: Admitted, value: V, id: BindingId) {
         let Some(index) = self.revision else {
             return;
         };
-        debug_assert_eq!(body.target, Some(id));
+        debug_assert_eq!(plan.first_target(), Some(id));
+        let records = plan.records;
+        let retained = plan.retained;
+        let delayed = plan.delayed();
+        let alias = self.store.revisions[index].alias;
+        self.store.records += records;
+        self.store.retained += retained;
         let (prior, current) = self.store.revisions.split_at_mut(index);
-        let rev = &mut current[0];
-        for member in std::iter::once(&body).chain(&rev.siblings) {
-            self.store.records += member.code.capacity();
-            for dependency in member.captures().filter(|h| h.index != index) {
-                prior[dependency.index].owners += 1;
+        if delayed {
+            for resolved in &plan.refs {
+                if let plan::Resolved::Prior(dependency) = *resolved {
+                    if dependency.index != index {
+                        prior[dependency.index].owners += 1;
+                    }
+                }
             }
         }
-        if let Some(alias) = rev.alias {
+        if let Some(alias) = alias {
             prior[alias.index].owners += 1;
         }
-        self.store.revisions[index].binding = Some((body, value));
+        current[0].binding = Some(Binding { plan, value });
         self.committed = true;
     }
 }
@@ -431,7 +441,7 @@ impl<V> Drop for Provisional<'_, V> {
 /// named initializer transfers its checked body and value into the store.
 #[must_use]
 pub(crate) struct Running<'a, V> {
-    body: Body,
+    plan: Admitted,
     root: Option<heap::Root>,
     handles: Vec<Handle>,
     evaluation: session::Evaluation<'a, Handle>,
@@ -451,7 +461,7 @@ impl<V> Running<'_, V> {
     /// return the unpublished value to its owner for disposal.
     pub(crate) fn publish(self, editor: &Session, value: V) -> Result<BindingId, V> {
         let Running {
-            body,
+            plan,
             handles,
             evaluation,
             mut provisional,
@@ -466,7 +476,7 @@ impl<V> Running<'_, V> {
         if editor.state() != State::Pending(provisional.store.revisions[index].ticket) {
             return Err(value);
         }
-        provisional.commit(body, value, id);
+        provisional.commit(plan, value, id);
         let published = evaluation
             .publish_group(
                 Handle {

@@ -1,8 +1,9 @@
-use super::body::{Initializer, Op};
+use super::plan::Resolved;
 use super::*;
 use crate::{Outcome, PasteFraming};
 use glia_frontend::analysis::{ArithmeticOperator, Failure as Check};
-use glia_frontend::types::{Constructor, JoinSource, Shape};
+use glia_frontend::phrase::Kind;
+use glia_frontend::types::{Constructor, JoinSource};
 use glia_frontend::Operator;
 
 // Non-cloneable slot markers exercise ownership. No phrase is evaluated.
@@ -43,55 +44,35 @@ fn owns_original_formal_body_and_both_call_joins_across_rejection() {
     let mut s = Scalars::new(&e);
     let x = bind(&mut e, &mut s, "let x = 21");
     let double = bind(&mut e, &mut s, "let double x = x * 2");
-    let (body, _) = s.store.lookup(double).unwrap();
-    let def = body.definition.as_ref().unwrap();
-    let Initializer::Function { formal, site } = &def.initializer else {
-        panic!()
-    };
-    let formal = formal.binding.unwrap();
+    let (plan, _) = s.store.lookup(double).unwrap();
+    let def = plan.definition().unwrap();
+    let formal = def.parameter.unwrap();
     assert_ne!(formal, x.id);
-    assert_eq!(site.span, 11..12);
-    assert_eq!(def.binder.source, 2);
-    assert_eq!(def.parent, Some(x.id));
-    let [param, two, mul] = &body.code[..] else {
+    assert_eq!(def.parameter_origin.as_ref().unwrap().span, 11..12);
+    assert_eq!(def.origin.source, 2);
+    let [param, two, mul] = plan.plan.operations() else {
         panic!()
     };
-    let Op::Reference {
-        instance,
-        prior: None,
-        ..
-    } = &param.op
-    else {
+    let Kind::Load(reference) = &param.kind else {
         panic!()
     };
-    assert_eq!(instance.binding, formal);
-    assert_eq!(param.scope, Some(formal));
-    assert_eq!(two.op, Op::Integer(2));
-    let Op::Arithmetic {
-        operator,
-        site,
-        inputs: Some(inputs),
-    } = &mul.op
-    else {
+    assert_eq!(reference.binding, formal);
+    assert_eq!(two.kind, Kind::I32(2));
+    let Kind::Arithmetic(ArithmeticOperator::Infix(Operator::Multiply)) = &mul.kind else {
         panic!()
     };
-    assert_eq!(operator, &ArithmeticOperator::Infix(Operator::Multiply));
-    assert_eq!(&s.source(site.source).unwrap()[site.span.clone()], "*");
-    assert_eq!((inputs.left, inputs.right), (param.effect, two.effect));
+    let (effect, operator) = mul.arithmetic.as_ref().unwrap();
+    assert_eq!(&s.source(2).unwrap()[operator.clone()], "*");
     assert_eq!(
-        mul.site,
+        mul.origin,
         Origin {
             source: 2,
             span: 15..20
         }
     );
-    let Shape::Arrow { latent, .. } = body.shape else {
-        panic!()
-    };
-    assert_eq!(latent, mul.effect.row());
-    assert_ne!(body.effect, mul.effect);
+    assert_eq!(mul.result.evaluation, effect.row());
+    assert_ne!(plan.plan.effect(), *effect);
 
-    let mut previous = None;
     for revision in 3..=5 {
         let mut work = 10_000;
         if revision == 4 {
@@ -118,49 +99,41 @@ fn owns_original_formal_body_and_both_call_joins_across_rejection() {
             .unwrap()
             .begin_evaluation(&e)
             .unwrap();
-        assert_eq!(running.body.shape, Shape::I32);
-        let [f, arg, call] = &running.body.code[..] else {
+        let [arg, call_op] = running.plan.plan.operations() else {
             panic!()
         };
-        let Op::Reference {
-            instance,
-            prior,
-            declaration,
-            scheme,
-        } = &f.op
-        else {
+        let Kind::Load(reference) = &arg.kind else {
             panic!()
         };
-        assert_eq!(*prior, Some(double));
-        assert_eq!(*declaration, double.id);
-        assert!(scheme.is_some());
-        assert_ne!(previous.replace(instance.id), Some(instance.id));
-        assert!(matches!(arg.op, Op::Reference { prior: Some(h), .. } if h==x));
-        let Op::Apply {
-            callee,
-            argument,
-            latent,
-            evaluated,
-            invoked,
-            ..
-        } = &call.op
-        else {
+        assert_eq!(reference.binding, x.id);
+        let Kind::Call(reference) = &call_op.kind else {
             panic!()
         };
-        assert_eq!((*callee, *argument), (f.judgment, arg.judgment));
-        assert_eq!((evaluated.left, evaluated.right), (f.effect, arg.effect));
-        assert_eq!(invoked.right.source(), JoinSource::Call(instance.id));
-        assert_eq!(invoked.right.row(), *latent);
-        assert_ne!(invoked.left, call.effect);
+        assert_eq!(reference.binding, double.id);
+        let [call] = running.plan.calls() else {
+            panic!()
+        };
+        assert_eq!(call.operation, 1);
+        assert!(!call.tail);
         assert_eq!(
-            call.site,
+            call.reference_origin,
+            Origin {
+                source: revision,
+                span: 0..6
+            }
+        );
+        assert_eq!(
+            call_op.origin,
             Origin {
                 source: revision,
                 span: 0..8
             }
         );
-        assert_eq!(call.judgment, running.body.judgment);
-        assert_eq!(call.effect, running.body.effect);
+        assert_eq!(call.argument, arg.result);
+        assert_eq!(call.latent.source(), JoinSource::Call(reference.instance));
+        assert_eq!(call.effect, running.plan.plan.effect());
+        assert_eq!(call_op.result, running.plan.plan.judgment());
+        assert_eq!(call_op.result.evaluation, call.effect.row());
         assert_eq!(running.store().lookup(x).unwrap().1, Some(&Token(1)));
         assert_eq!(running.publish(&e, Token(999)), Err(Token(999)));
         e.finish(input, Outcome::Consumed).unwrap();
@@ -184,33 +157,30 @@ fn aliases_and_captures_keep_original_slots_after_shadow_and_history_eviction() 
             .unwrap()
             .begin_evaluation(&e)
             .unwrap();
-        let [name, group, arg, _] = &running.body.code[..] else {
+        let [arg, call] = running.plan.plan.operations() else {
             panic!()
         };
-        let Op::Reference {
-            instance,
-            prior,
-            declaration,
-            ..
-        } = &name.op
-        else {
+        let Kind::Load(reference) = &arg.kind else {
             panic!()
         };
-        assert_eq!(instance.binding, alias.id);
-        assert_eq!(instance.origin.span, 1..5);
-        assert_eq!(*prior, Some(alias));
-        assert_eq!(*declaration, f.id);
-        assert_eq!(group.op, Op::Group);
-        assert!(matches!(arg.op, Op::Reference { prior: Some(id), .. } if id == next));
+        assert_eq!(reference.binding, next.id);
+        let Kind::Call(reference) = &call.kind else {
+            panic!()
+        };
+        assert_eq!(reference.binding, alias.id);
+        assert_eq!(reference.original, f.id);
+        assert_eq!(running.plan.calls()[0].reference_origin.span, 1..5);
         drop(running);
         e.finish(input, Outcome::Consumed).unwrap();
     }
-    assert!(matches!(s.store.lookup(f).unwrap().0.code[0].op,
-        Op::Reference { prior: Some(captured), .. } if captured == x));
-    assert!(
-        matches!(s.store.lookup(alias).unwrap().0.definition.as_ref().unwrap().initializer,
-        Initializer::Alias(id) if id == f.id)
-    );
+    let (captured, _) = s.store.lookup(f).unwrap();
+    let Kind::Load(reference) = &captured.plan.operations()[0].kind else {
+        panic!()
+    };
+    assert_eq!(reference.binding, x.id);
+    assert_eq!(captured.refs[0], Resolved::Prior(x));
+    let (alias_plan, _) = s.store.lookup(alias).unwrap();
+    assert_eq!(alias_plan.definition().unwrap().alias, Some(f.id));
     assert_eq!(s.source(1), Some("let x = 21"));
     assert_eq!(s.store.lookup(x).unwrap().1, Some(&Token(1)));
 }
@@ -234,7 +204,7 @@ fn cancellation_before_start_and_abandonment_after_start_release_source() {
         .unwrap()
         .begin_evaluation(&e)
         .unwrap();
-    let abandoned = active.body.target.unwrap();
+    let abandoned = active.plan.first_target().unwrap();
     assert_eq!(e.cancel(), Some(input.ticket()));
     assert_eq!(active.publish(&e, Token(3)), Err(Token(3)));
     e.finish(input, Outcome::Consumed).unwrap();
@@ -249,9 +219,13 @@ fn cancellation_before_start_and_abandonment_after_start_release_source() {
         })
         .is_none());
     let saved = bind(&mut e, &mut s, "let saved = x");
-    assert_eq!(s.store.lookup(saved).unwrap().0.shape, Shape::I32);
-    assert!(matches!(s.store.lookup(saved).unwrap().0.code[0].op,
-        Op::Reference { prior:Some(h), .. } if h==x));
+    let (plan, _) = s.store.lookup(saved).unwrap();
+    assert_eq!(plan.definition().unwrap().binding, saved.id);
+    let Kind::Load(reference) = &plan.plan.operations()[0].kind else {
+        panic!()
+    };
+    assert_eq!(reference.binding, x.id);
+    assert_eq!(plan.refs[0], Resolved::Prior(x));
 }
 
 #[test]
@@ -322,6 +296,47 @@ fn exact_work_budget_and_limits_fail_before_publication() {
 }
 
 #[test]
+fn retained_plan_bytes_are_bounded_and_refunded_on_displacement() {
+    let mut e = editor();
+    let mut s = Scalars::<Token>::new(&e);
+    let mut handles = Vec::new();
+    for i in 0..12 {
+        let source = if i == 0 {
+            "let a0 = 0".to_owned()
+        } else {
+            format!("let a{i} = a{}", i - 1)
+        };
+        handles.push(bind(&mut e, &mut s, &source));
+    }
+    let retained: Vec<_> = handles
+        .iter()
+        .map(|&handle| s.store.lookup(handle).unwrap().0.retained)
+        .collect();
+    assert!(retained[0] > 0);
+    assert!(retained[11] > retained[0]);
+    assert_eq!(s.store.retained, retained.iter().sum::<usize>());
+
+    let input = submit(&mut e, "let a12 = a11");
+    let mut work = 10_000;
+    let saved = s.store.retained;
+    s.store.retained = MAX_RETAINED_BYTES;
+    assert_eq!(
+        s.prepare(&e, &input, &mut work).err(),
+        Some(Rejected::Admission(Failure::Limit))
+    );
+    e.finish(input, Outcome::Rejected).unwrap();
+    s.store.retained = saved;
+
+    let last = *handles.last().unwrap();
+    let last_retained = *retained.last().unwrap();
+    let unit = bind(&mut e, &mut s, "let a11 = ()");
+    let unit_retained = s.store.lookup(unit).unwrap().0.retained;
+    assert_eq!(s.store.retained, saved - last_retained + unit_retained);
+    assert!(s.store.lookup(last).is_none());
+    assert!(s.store.lookup(handles[0]).is_some());
+}
+
+#[test]
 fn operator_order_and_unsupported_checked_forms_are_explicit() {
     let mut e = editor();
     let mut s = Scalars::<Token>::new(&e);
@@ -333,10 +348,11 @@ fn operator_order_and_unsupported_checked_forms_are_explicit() {
         .begin_evaluation(&e)
         .unwrap();
     let order: Vec<_> = active
-        .body
-        .code
+        .plan
+        .plan
+        .operations()
         .iter()
-        .map(|r| r.site.span.clone())
+        .map(|operation| operation.origin.span.clone())
         .collect();
     assert_eq!(order, [0..1, 4..5, 8..9, 4..9, 0..9, 12..13, 0..13]);
     drop(active);
@@ -400,7 +416,7 @@ fn transport_can_interrupt_sealed_preparation_and_reuse_the_original_binding() {
         } else {
             let active = ready.begin_evaluation(cell.editor().unwrap()).unwrap();
             if n == 4 {
-                assert_eq!(active.body.shape, Shape::I32);
+                assert!(active.plan.plan.definition().is_none());
                 assert!(active.store().source(3).is_none());
             } else {
                 active.publish(cell.editor().unwrap(), Token(n)).unwrap();

@@ -1,0 +1,239 @@
+//! Owned compiler plan plus shell-resolved binding handles. The frontend
+//! planner decides operations, order, destinations and call metadata; this
+//! module only retains identity evidence for persistent storage.
+
+use super::{charge, Failure, Handle, Store, MAX_RECORDS};
+use glia_frontend::analysis::session::Checked;
+use glia_frontend::phrase::{self, Call, Declaration, Kind, Limits, Member, Plan, Reference};
+use glia_frontend::types::{BindingId, Error};
+use std::ops::Range;
+
+// Keep the existing shell record limit in force across every retained plan
+// vector. The planner also rejects an already oversized single request.
+const LIMITS: Limits = Limits {
+    bodies: MAX_RECORDS,
+    pending: MAX_RECORDS * 2,
+    operations: MAX_RECORDS,
+    calls: MAX_RECORDS,
+    bytes: 8 << 20,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Resolved {
+    None,
+    /// The current function frame's formal parameter.
+    Formal,
+    /// A member of this plan's recursive group; no external owner edge.
+    Current(usize),
+    /// A previously published revision, including an alias handle.
+    Prior(Handle),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BodyRange {
+    pub operations: Range<usize>,
+    pub calls: Range<usize>,
+    pub parameter: BindingId,
+}
+
+pub(super) struct Admitted {
+    pub plan: Plan,
+    pub refs: Vec<Resolved>,
+    pub records: usize,
+    pub retained: usize,
+}
+
+fn map_failure(error: phrase::Failure) -> Failure {
+    match error {
+        phrase::Failure::Unsupported(origin) => Failure::Unsupported(origin),
+        phrase::Failure::WorkLimit => Error::WorkLimit.into(),
+        phrase::Failure::Allocation => Error::Allocation.into(),
+        phrase::Failure::InconsistentAnalysis => Error::InvalidHandle.into(),
+        phrase::Failure::StorageLimit
+        | phrase::Failure::BodyLimit
+        | phrase::Failure::PendingLimit
+        | phrase::Failure::OperationLimit
+        | phrase::Failure::CallLimit => Failure::Limit,
+    }
+}
+
+fn prior<V>(
+    view: &Checked<'_, Handle>,
+    store: &Store<V>,
+    reference: &Reference,
+    work: &mut u32,
+) -> Result<Handle, Failure> {
+    let published = view
+        .published(reference.binding, work)?
+        .ok_or(Error::InvalidHandle)?;
+    let handle = *published.value;
+    if handle.id != reference.binding || store.lookup(handle).is_none() {
+        return Err(Error::InvalidHandle.into());
+    }
+    Ok(handle)
+}
+
+pub(super) fn admit<V>(
+    view: &Checked<'_, Handle>,
+    store: &Store<V>,
+    work: &mut u32,
+) -> Result<Admitted, Failure> {
+    let plan = phrase::plan(view, work, LIMITS).map_err(map_failure)?;
+    let operation_count = plan.operations().len();
+    charge(work, operation_count)?;
+    let mut refs = Vec::new();
+    refs.try_reserve_exact(operation_count)
+        .map_err(|_| Error::Allocation)?;
+    let members = plan.members();
+    let nonrecursive_parameter = plan.definition().and_then(|d| d.parameter);
+    let mut member_index = 0usize;
+    for (pc, operation) in plan.operations().iter().enumerate() {
+        let parameter = if members.is_empty() {
+            nonrecursive_parameter
+        } else {
+            while member_index < members.len() && pc >= members[member_index].operations.end {
+                member_index += 1;
+            }
+            members
+                .get(member_index)
+                .filter(|member| member.operations.contains(&pc))
+                .and_then(|member| member.declaration.parameter)
+        };
+        let resolved = match &operation.kind {
+            Kind::Load(reference) => {
+                if Some(reference.binding) == parameter {
+                    Resolved::Formal
+                } else if !members.is_empty() && view.target_position(reference.binding).is_some() {
+                    let member = view
+                        .target_position(reference.binding)
+                        .ok_or(Error::InvalidHandle)?;
+                    let target = members.get(member).ok_or(Error::InvalidHandle)?;
+                    if target.declaration.binding != reference.binding {
+                        return Err(Error::InvalidHandle.into());
+                    }
+                    Resolved::Current(member)
+                } else {
+                    Resolved::Prior(prior(view, store, reference, work)?)
+                }
+            }
+            Kind::Call(reference) => {
+                if Some(reference.binding) == parameter
+                    || view.target_position(reference.binding).is_some()
+                {
+                    return Err(Error::InvalidHandle.into());
+                }
+                Resolved::Prior(prior(view, store, reference, work)?)
+            }
+            Kind::PeerCall { reference, member } => {
+                let target = members.get(*member).ok_or(Error::InvalidHandle)?;
+                if target.declaration.binding != reference.binding
+                    || view.target_position(reference.binding) != Some(*member)
+                {
+                    return Err(Error::InvalidHandle.into());
+                }
+                Resolved::Current(*member)
+            }
+            Kind::ImportLoad { .. } | Kind::ImportCall { .. } => {
+                return Err(Failure::Unsupported(operation.origin.clone()))
+            }
+            Kind::Unit
+            | Kind::I32(_)
+            | Kind::Apply
+            | Kind::Arithmetic(_)
+            | Kind::Compare(_)
+            | Kind::BranchFalse(_)
+            | Kind::Jump(_) => Resolved::None,
+            _ => return Err(Error::InvalidHandle.into()),
+        };
+        refs.push(resolved);
+    }
+    // Keep the pre-existing record budget measured in executable operations.
+    // Compiler-owned side tables are bounded by their own admission limits.
+    let records = plan.operations().len();
+    let retained = plan
+        .retained_bytes()
+        .saturating_add(refs.capacity().saturating_mul(size_of::<Resolved>()));
+    Ok(Admitted {
+        plan,
+        refs,
+        records,
+        retained,
+    })
+}
+
+impl Admitted {
+    pub(super) fn members(&self) -> &[Member] {
+        self.plan.members()
+    }
+
+    pub(super) fn calls(&self) -> &[Call] {
+        self.plan.calls()
+    }
+
+    pub(super) fn definition(&self) -> Option<&Declaration> {
+        self.plan.definition()
+    }
+
+    pub(super) fn target_count(&self) -> usize {
+        let members = self.members().len();
+        if members == 0 {
+            1
+        } else {
+            members
+        }
+    }
+
+    pub(super) fn first_target(&self) -> Option<BindingId> {
+        self.members()
+            .first()
+            .map(|member| member.declaration.binding)
+            .or_else(|| self.definition().map(|declaration| declaration.binding))
+    }
+
+    pub(super) fn expected_id(&self, member: usize) -> Option<BindingId> {
+        if self.members().is_empty() {
+            (member == 0)
+                .then(|| self.definition().map(|declaration| declaration.binding))
+                .flatten()
+        } else {
+            self.members()
+                .get(member)
+                .map(|member| member.declaration.binding)
+        }
+    }
+
+    pub(super) fn delayed(&self) -> bool {
+        !self.members().is_empty()
+            || self
+                .definition()
+                .is_some_and(|declaration| declaration.parameter.is_some())
+    }
+
+    pub(super) fn body(&self, member: usize) -> Option<BodyRange> {
+        if self.members().is_empty() {
+            if member != 0 {
+                return None;
+            }
+            let declaration = self.definition()?;
+            let parameter = declaration.parameter?;
+            return Some(BodyRange {
+                operations: 0..self.plan.operations().len(),
+                calls: 0..self.plan.calls().len(),
+                parameter,
+            });
+        }
+        let member = self.members().get(member)?;
+        Some(BodyRange {
+            operations: member.operations.clone(),
+            calls: member.calls.clone(),
+            parameter: member.declaration.parameter?,
+        })
+    }
+}
+
+pub(super) fn call_at(calls: &[Call], pc: usize) -> Option<&Call> {
+    calls
+        .binary_search_by_key(&pc, |call| call.operation)
+        .ok()
+        .map(|index| &calls[index])
+}

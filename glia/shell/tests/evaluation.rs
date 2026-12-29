@@ -91,8 +91,8 @@ impl Driver {
 
     fn succeeds(&mut self, text: &str, expected: Scalar) {
         let report = self.run(text);
-        assert_eq!(report.outcome, Outcome::Consumed);
-        assert_eq!(report.result, Ok(expected));
+        assert_eq!(report.outcome, Outcome::Consumed, "{text}: {report:?}");
+        assert_eq!(report.result, Ok(expected), "{text}");
     }
 }
 
@@ -761,6 +761,60 @@ fn recursive_group_publication_and_failure_are_atomic() {
     d.succeeds("saved 3", Scalar::I32(1));
     d.succeeds("even 3", Scalar::I32(4));
     d.succeeds("odd 3", Scalar::I32(5));
+}
+
+#[test]
+fn function_valued_conditionals_select_published_unary_functions() {
+    let mut d = Driver::new();
+    d.succeeds("let f x = x + 1", Scalar::Function);
+    d.succeeds("let g x = x + 2", Scalar::Function);
+    d.succeeds("if 1 == 1 then f else g", Scalar::Function);
+    d.succeeds(
+        "if 1 == 2 then f else (if 2 == 2 then g else f)",
+        Scalar::Function,
+    );
+    d.succeeds("(if 1 == 1 then f else g) 41", Scalar::I32(42));
+    d.succeeds("(if 1 == 2 then f else g) 41", Scalar::I32(43));
+    d.succeeds("let h = if 1 == 1 then f else g", Scalar::Function);
+    d.succeeds("h 41", Scalar::I32(42));
+    d.succeeds("let saved = h", Scalar::Function);
+    d.succeeds("let f x = x + 100", Scalar::Function);
+    d.succeeds("let h x = x + 100", Scalar::Function);
+    d.succeeds("saved 41", Scalar::I32(42));
+    d.succeeds("h 41", Scalar::I32(141));
+    d.succeeds("f 41", Scalar::I32(141));
+}
+
+#[test]
+fn conditional_selection_of_recursive_peer_uses_group_handles() {
+    let mut d = Driver::new();
+    d.succeeds(
+        "let rec a n = if n == 0 then 10 else (if n == 1 then a else b) (n - 1) and b n = a n + 1",
+        Scalar::Function,
+    );
+    d.succeeds("a 1", Scalar::I32(10));
+    d.succeeds("a 2", Scalar::I32(11));
+    d.succeeds("b 2", Scalar::I32(12));
+    d.succeeds("let old = b", Scalar::Function);
+    d.succeeds("let rec a n = n + 1 and b n = n + 2", Scalar::Function);
+    d.succeeds("old 2", Scalar::I32(12));
+}
+
+#[test]
+fn mutual_non_tail_recursion_reaches_the_call_limit_and_preserves_bindings() {
+    let mut d = Driver::new();
+    d.succeeds("let seed = 21", Scalar::I32(21));
+    d.succeeds(
+        "let rec even n = if n == 0 then seed else 1 + odd (n - 1) and odd n = if n == 0 then 0 else even (n - 1)",
+        Scalar::Function,
+    );
+    d.succeeds("even 4", Scalar::I32(23));
+    assert!(matches!(
+        d.run("even 1000").result,
+        Err(EvalError::CallLimit(_))
+    ));
+    d.succeeds("even 4", Scalar::I32(23));
+    d.succeeds("seed", Scalar::I32(21));
 }
 
 #[test]
