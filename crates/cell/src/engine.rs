@@ -24,6 +24,8 @@ const WASMTIME_ARTIFACT_VERSION: &str = "ww-48.0.11-07f22883c4acbdbbb406f720a0b7
 
 /// Directory for Wasmtime's persistent compilation cache.
 pub const CWASM_DIR_ENV: &str = "WW_CWASM_DIR";
+/// Set to 1 to disable both explicit and automatic persistent caching.
+pub const CWASM_DISABLE_ENV: &str = "WW_CWASM_DISABLE";
 /// Wasmtime cache cleanup threshold, in bytes.
 pub const CWASM_CACHE_MAX_BYTES_ENV: &str = "WW_CWASM_CACHE_MAX_BYTES";
 /// Conservative default below the production PVC capacity.
@@ -157,6 +159,22 @@ impl WasmtimeCacheMetrics {
         self.factory.snapshot()
     }
 
+    /// Return the snapshot and the number of successful canonical calls
+    /// unaccounted for by a cache hit or store. Only meaningful with a cache.
+    /// Wasmtime records hits and stores before returning. Sample successes
+    /// first to reduce skew. The counters have no joint ordering across
+    /// threads, so concurrent observations can overstate or mask a gap.
+    pub fn snapshot_with_persistence_gap(&self) -> (WasmtimeCacheSnapshot, Option<u64>) {
+        let successes = self.factory.compilation.snapshot().success;
+        let cache = self.snapshot();
+        let gap = (cache.state == WasmtimeCacheState::Enabled).then(|| {
+            successes
+                .saturating_sub(cache.hits)
+                .saturating_sub(cache.stores)
+        });
+        (cache, gap)
+    }
+
     /// Completed operations across the same process-wide factory lifetime.
     pub fn lifecycle_snapshot(&self) -> WasmtimeLifecycleSnapshot {
         WasmtimeLifecycleSnapshot {
@@ -173,8 +191,31 @@ struct CacheSettings {
 }
 
 impl CacheSettings {
-    fn from_env() -> Result<Option<Self>, String> {
-        let Some(directory) = std::env::var_os(CWASM_DIR_ENV).map(PathBuf::from) else {
+    fn directory(
+        disable: Option<&std::ffi::OsStr>,
+        explicit: Option<PathBuf>,
+        default: fn() -> Result<Option<PathBuf>, String>,
+    ) -> Result<Option<PathBuf>, String> {
+        match disable {
+            Some(value) if value == "1" => return Ok(None),
+            Some(value) if value != "0" => {
+                return Err(format!("{CWASM_DISABLE_ENV} must be 0 or 1"))
+            }
+            _ => {}
+        }
+        match explicit {
+            Some(directory) => Ok(Some(directory)),
+            None => default(),
+        }
+    }
+
+    fn from_env(default: fn() -> Result<Option<PathBuf>, String>) -> Result<Option<Self>, String> {
+        let Some(directory) = Self::directory(
+            std::env::var_os(CWASM_DISABLE_ENV).as_deref(),
+            std::env::var_os(CWASM_DIR_ENV).map(PathBuf::from),
+            default,
+        )?
+        else {
             return Ok(None);
         };
 
@@ -211,10 +252,6 @@ struct EngineFactory {
 }
 
 impl EngineFactory {
-    fn from_env() -> Self {
-        Self::from_settings(CacheSettings::from_env())
-    }
-
     fn from_settings(settings: Result<Option<CacheSettings>, String>) -> Self {
         match settings {
             Ok(None) => {
@@ -335,9 +372,24 @@ impl EngineFactory {
     }
 }
 
+static FACTORY: OnceLock<Arc<EngineFactory>> = OnceLock::new();
+
+/// Select the installed CLI's storage policy before the first engine.
+/// Library, bootstrap and release callers retain the explicit-only default.
+pub fn init_installed_cache(default: fn() -> Result<Option<PathBuf>, String>) {
+    FACTORY.get_or_init(|| {
+        Arc::new(EngineFactory::from_settings(CacheSettings::from_env(
+            default,
+        )))
+    });
+}
+
 fn engine_factory() -> &'static Arc<EngineFactory> {
-    static FACTORY: OnceLock<Arc<EngineFactory>> = OnceLock::new();
-    FACTORY.get_or_init(|| Arc::new(EngineFactory::from_env()))
+    FACTORY.get_or_init(|| {
+        Arc::new(EngineFactory::from_settings(CacheSettings::from_env(
+            || Ok(None),
+        )))
+    })
 }
 
 /// Build the canonical Wasmtime `Config` for wetware cells.
@@ -485,6 +537,30 @@ mod tests {
     }
 
     #[test]
+    fn cache_selection_is_lazy_and_disable_takes_precedence() {
+        let unused = || panic!("must not create a default cache");
+        let explicit = Some(PathBuf::from("operator"));
+        assert_eq!(
+            CacheSettings::directory(None, explicit.clone(), unused).unwrap(),
+            explicit
+        );
+        assert!(
+            CacheSettings::directory(Some("1".as_ref()), explicit, unused)
+                .unwrap()
+                .is_none()
+        );
+        assert!(CacheSettings::directory(Some("1".as_ref()), None, unused)
+            .unwrap()
+            .is_none());
+        assert!(CacheSettings::directory(Some("bad".as_ref()), None, unused).is_err());
+        assert_eq!(
+            CacheSettings::directory(None, None, || Ok(Some("auto".into()))).unwrap(),
+            Some("auto".into())
+        );
+        assert!(CacheSettings::directory(None, None, || Err("unsafe".into())).is_err());
+    }
+
+    #[test]
     fn disabled_cache_still_compiles_components() {
         let factory = EngineFactory::from_settings(Ok(None));
         let engine = factory.engine().expect("engine");
@@ -524,6 +600,35 @@ mod tests {
         assert_eq!(snapshot.component_compilations, 2);
         assert_eq!(factory.compilation.snapshot().success, 2);
         assert_eq!(factory.compilation.snapshot().duration.count, 2);
+    }
+
+    #[test]
+    fn cache_write_failure_after_initialization_leaves_a_persistence_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = Arc::new(EngineFactory::from_settings(Ok(Some(CacheSettings {
+            directory: dir.path().to_path_buf(),
+            max_bytes: DEFAULT_CWASM_CACHE_MAX_BYTES,
+        }))));
+        let metrics = WasmtimeCacheMetrics {
+            factory: factory.clone(),
+        };
+        let engine = factory.engine().unwrap();
+        let wasm = component_bytes();
+        // Obstruct the first write after startup, even when testing as root.
+        let modules = dir.path().join("modules");
+        std::fs::write(&modules, b"blocked").unwrap();
+        assert!(factory.compile_component(&engine, b"invalid").is_err());
+        assert_eq!(metrics.snapshot_with_persistence_gap().1, Some(0));
+        factory.compile_component(&engine, &wasm).unwrap();
+        let (snapshot, gap) = metrics.snapshot_with_persistence_gap();
+        assert_eq!(snapshot.state, WasmtimeCacheState::Enabled);
+        assert_eq!((snapshot.hits, snapshot.stores, gap), (0, 0, Some(1)));
+
+        std::fs::remove_file(modules).unwrap();
+        factory.compile_component(&engine, &wasm).unwrap();
+        factory.compile_component(&engine, &wasm).unwrap();
+        let (snapshot, gap) = metrics.snapshot_with_persistence_gap();
+        assert_eq!((snapshot.hits, snapshot.stores, gap), (1, 1, Some(1)));
     }
 
     #[test]
@@ -618,6 +723,7 @@ mod tests {
             }
         });
         drop(factory);
+        assert_eq!(metrics.snapshot_with_persistence_gap().1, None);
         let snapshot = metrics.lifecycle_snapshot();
         assert_eq!(metrics.snapshot().component_compilations, 8);
         assert_eq!(snapshot.compilation.success, 4);

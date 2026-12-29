@@ -237,12 +237,15 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 fn recognized(state: &Receipt, index: usize, bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && (state.hashes[index] == digest(bytes)
-            || state
-                .previous
-                .as_ref()
-                .is_some_and(|old| old[index] == digest(bytes)))
+    if bytes.is_empty() {
+        return false;
+    }
+    let hash = digest(bytes);
+    state.hashes[index] == hash
+        || state
+            .previous
+            .as_ref()
+            .is_some_and(|old| old[index] == hash)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
@@ -432,10 +435,15 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
     let native = if args.release.release.is_some() {
         selected
             .as_mut()
-            .and_then(|s| s.host.take())
+            .and_then(upgrade_cmd::SelectedRelease::take_verified_host)
             .context("selected Host bytes missing")?
     } else {
-        std::fs::read(&current)?
+        let bytes = std::fs::read(&current)?;
+        if let Some(selected) = &selected {
+            // Metadata-only bootstrap did not fetch or verify this executable.
+            selected.selection().verify_host(&bytes)?;
+        }
+        bytes
     };
     let files = if args.release.release.is_some() {
         std::mem::take(&mut selected.as_mut().context("missing release")?.fhs)
@@ -493,8 +501,7 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
             .collect::<Result<_>>()?
     };
     if let Some(selected) = &selected {
-        selected.selection.verify_host(&native)?;
-        selected.selection.verify_deployment(&files)?;
+        selected.selection().verify_deployment(&files)?;
     }
     // A retry may finish a partially written installation, but may not
     // relabel already bound bytes with another release.
@@ -1187,14 +1194,15 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
         "installed Host differs from its ownership receipt"
     );
     ensure!(std::fs::read(std::env::current_exe()?)? == installed, "ww image upgrade must run with the installed Host so baseline validation uses its production engine");
-    let selected = upgrade_cmd::select_update_release(
+    let mut selected = upgrade_cmd::select_update_release(
         &args.release,
         Scope::Fhs,
         &home,
         args.release_ipns.as_deref(),
     )
     .await?;
-    let payload = relative_files(selected.fhs)?;
+    let payload = relative_files(std::mem::take(&mut selected.fhs))?;
+    ww::cell::engine::init_installed_cache(super::compilation_cache::installed_directory);
     ww::packaging::validate_files(&payload)?;
     let mut after = before.clone();
     record_image(&mut after, &payload);
@@ -1247,7 +1255,7 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
     // installed bytes before publishing the single new record. Never relabel
     // an already bound generation on an equivalent update.
     if !changed && prior == Baseline::Unbound {
-        check_fhs(&root, Some(&selected.selection))?;
+        check_fhs(&root, Some(selected.selection()))?;
         if !args.check {
             let proof = durable::retain_release_proof(&home, selected.native.generation())?;
             Baseline::Signed(proof).publish(&root)?;
@@ -1527,6 +1535,21 @@ mod tests {
             image_summary(&before, &before, false),
             ("Already up to date", vec![])
         );
+    }
+
+    #[test]
+    fn interrupted_install_recognizes_only_the_recorded_slot_and_generations() {
+        let (_home, before, mut after) = fixture();
+        after.complete = false;
+        after.previous = Some(before.hashes);
+        assert!(recognized(&after, 1, b"old kernel"));
+        assert!(recognized(&after, 1, b"new kernel"));
+        assert!(!recognized(&after, 1, b"old status"));
+        assert!(!recognized(&after, 1, b"unknown"));
+        after.previous = None;
+        assert!(!recognized(&after, 1, b"old kernel"));
+        after.hashes[1] = digest(b"");
+        assert!(!recognized(&after, 1, b""));
     }
 
     fn fixture() -> (tempfile::TempDir, Receipt, Receipt) {
