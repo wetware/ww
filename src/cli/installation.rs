@@ -1109,6 +1109,7 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
     )
     .await?;
     let payload = relative_files(selected.fhs)?;
+    ww::cell::engine::init_installed_cache(super::compilation_cache::installed_directory);
     ww::packaging::validate_files(&payload)?;
     let mut after = before.clone();
     record_image(&mut after, &payload);

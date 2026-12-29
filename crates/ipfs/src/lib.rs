@@ -1676,6 +1676,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn add_dir_rejects_links_into_private_native_cache_before_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join(cache::PRIVATE_WASMTIME_DIRECTORY);
+        let project = dir.path().join("project");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(cache.join("key"), b"private").unwrap();
+        std::os::unix::fs::symlink(cache.join("key"), project.join("alias")).unwrap();
+        let client = HttpClient::new("http://127.0.0.1:1".into());
+        let error = client.add_dir(&project).await.unwrap_err();
+        assert!(
+            error.to_string().contains("private Wasmtime cache"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn add_dir_rejects_malformed_root_acknowledgement() {
         for hash in [
             "not-a-cid".to_owned(),
@@ -2533,7 +2550,12 @@ impl HttpClient {
                     // meaningful as IPFS-added content. The admin UDS
                     // endpoint at `~/.ww/run/<peer-id>.sock` is the
                     // concrete case that motivated this guard.
-                    let bytes = fs::read(&path)
+                    use std::io::Read;
+                    let mut file = fs::File::open(&path)
+                        .with_context(|| format!("Failed to open file: {}", path.display()))?;
+                    cache::check_image_source(&file)?;
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes)
                         .with_context(|| format!("Failed to read file: {}", path.display()))?;
                     files_to_add.push((rel_path, bytes));
                 }
