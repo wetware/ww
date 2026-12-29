@@ -8,8 +8,11 @@ use crate::analysis::{session::Checked, ArithmeticOperator};
 use crate::ir::{build::checked_join, Stage};
 use crate::types::{BindingId, Graph, InstanceId, JoinOperand, Judgment, Origin, Ty};
 mod bindings;
+mod imports;
 use crate::{Comparison, Expression, Phrase, Span};
 pub use bindings::{Call, Declaration, Dependency, Reference};
+pub use imports::{Block, Producer};
+use imports::{Input, Queue};
 use std::ops::Range;
 
 #[cfg(test)]
@@ -28,6 +31,15 @@ pub enum Kind {
     PeerCall {
         reference: Reference,
         member: usize,
+    },
+    /// Reference belongs to the consumer graph. Producer indexes Plan::producers().
+    ImportLoad {
+        reference: Reference,
+        producer: usize,
+    },
+    ImportCall {
+        reference: Reference,
+        producer: usize,
     },
     Compare(Comparison),
     /// Pop a Boolean. Both destinations are absolute operation offsets.
@@ -65,6 +77,9 @@ pub struct Control {
 
 #[derive(Debug)]
 pub struct Plan {
+    producers: Vec<Producer>,
+    producer_bytes: usize,
+    initializers: Vec<usize>,
     members: Vec<Member>,
     controls: Vec<Control>,
     operations: Vec<Operation>,
@@ -77,6 +92,17 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// One reachable declaration per producer binding, shared across the diamond.
+    pub fn producers(&self) -> &[Producer] {
+        &self.producers
+    }
+
+    /// Indices into producers(), in dependency and source order. Run each once
+    /// before the submission. Callable bodies never appear in this list.
+    pub fn initializers(&self) -> &[usize] {
+        &self.initializers
+    }
+
     pub fn operations(&self) -> &[Operation] {
         &self.operations
     }
@@ -118,7 +144,10 @@ impl Plan {
     /// Heap capacity held by this plan, excluding the inline Plan and the
     /// session graph. The caller accounts for the containing storage.
     pub fn retained_bytes(&self) -> usize {
-        self.operations.capacity() * size_of::<Operation>()
+        self.producers.capacity() * size_of::<Producer>()
+            + self.initializers.capacity() * size_of::<usize>()
+            + self.producer_bytes
+            + self.operations.capacity() * size_of::<Operation>()
             + self.members.capacity() * size_of::<Member>()
             + self.controls.capacity() * size_of::<Control>()
             + self.dependencies.capacity() * size_of::<Dependency>()
@@ -131,9 +160,45 @@ impl Plan {
     }
 }
 
+/// A producer rejection uses the source table slot in origin.source. All
+/// other origins belong to the submitting session, even on a numeric collision.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Rejection {
+    Submission(Failure),
+    UnsupportedProducer { table: u64, origin: Origin },
+}
+
+impl From<Failure> for Rejection {
+    fn from(error: Failure) -> Self {
+        Self::Submission(error)
+    }
+}
+
 /// Pass the allowance lent by Session::prepare. Admission never starts
 /// evaluation and never reads the caller's opaque runtime values.
 pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Result<Plan, Failure> {
+    plan_with_imports(checked, work, limits).map_err(|error| match error {
+        Rejection::Submission(error) => error,
+        // A producer span cannot be rendered against the submission text.
+        Rejection::UnsupportedProducer { .. } => Failure::Unsupported(Origin {
+            source: checked.revision,
+            span: match checked.parsed.root() {
+                Phrase::Expression(e) => e.span(),
+                Phrase::Definition(d) => d.span,
+                Phrase::Group(g) => g.span(),
+                Phrase::Types(t) => t[0].span.clone(),
+            },
+        }),
+    })
+}
+
+/// The same planner with separate producer diagnostics for callers that
+/// hold the source table during admission.
+pub fn plan_with_imports<V>(
+    checked: &Checked<'_, V>,
+    work: &mut u32,
+    limits: Limits,
+) -> Result<Plan, Rejection> {
     let mut budget = Budget::new(work, limits);
     let unsupported = |span| {
         Failure::Unsupported(Origin {
@@ -159,7 +224,7 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
             }
             last.ok_or(Failure::InconsistentAnalysis)?
         }
-        Phrase::Types(types) => return Err(unsupported(types[0].span.clone())),
+        Phrase::Types(types) => return Err(unsupported(types[0].span.clone()).into()),
     };
     let declaration = if members.is_empty() {
         bindings::declaration(checked, &mut budget)?
@@ -168,10 +233,71 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
     };
     let parameter = declaration.as_ref().and_then(|d| d.parameter);
     let mut prior = Vec::new();
-    let (program, root) = build(checked, &mut budget, body, parameter, &members, &mut prior)?;
+    let input = Input::session(checked);
+    budget.limits.bodies = budget
+        .limits
+        .bodies
+        .checked_sub(members.len() + usize::from(parameter.is_some()))
+        .ok_or(Failure::BodyLimit)?;
+    let mut queue = Queue::new(checked, &mut budget)?;
+    let (program, root) = build(
+        &input,
+        &mut budget,
+        body,
+        parameter,
+        &members,
+        &mut prior,
+        &mut queue,
+    )?;
     let dependencies = bindings::dependencies(checked, prior, &mut budget)?;
-    let mut planner = Planner::new(&program, budget.work, limits);
-    planner.budget.usage = budget.usage;
+    let output = lower(&input, &program, root, parameter, &mut members, &mut budget)?;
+    let (producers, initializers) = queue.finish(checked, &mut budget).map_err(|error| {
+        if let Failure::Unsupported(origin) = error {
+            if let Some(table) = checked.dependencies().first().and_then(|a| a.sources()) {
+                return Rejection::UnsupportedProducer {
+                    table: table.identity(),
+                    origin,
+                };
+            }
+            return Failure::InconsistentAnalysis.into();
+        }
+        error.into()
+    })?;
+    budget.charge(producers.len())?;
+    let producer_bytes = producers
+        .iter()
+        .map(|p| {
+            p.body.operations.capacity() * size_of::<Operation>()
+                + p.body.calls.capacity() * size_of::<Call>()
+                + p.body.controls.capacity() * size_of::<Control>()
+        })
+        .sum();
+    Ok(Plan {
+        members,
+        producers,
+        producer_bytes,
+        initializers,
+        controls: output.controls,
+        operations: output.operations,
+        declaration,
+        dependencies,
+        calls: output.calls,
+        judgment: checked.judgment,
+        effect: checked.effect,
+        requested: budget.usage.requested,
+    })
+}
+
+fn lower<V>(
+    input: &Input<'_, V>,
+    program: &Program<'_>,
+    root: Id,
+    parameter: Option<BindingId>,
+    members: &mut [Member],
+    budget: &mut Budget<'_>,
+) -> Result<Block, Failure> {
+    let mut planner = Planner::new(program, budget.work, budget.limits);
+    planner.budget.usage = std::mem::take(&mut budget.usage);
     let mut draft = planner.root_draft()?;
     let mut tasks = Vec::new();
     let mut output = Output::default();
@@ -186,7 +312,7 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
         )?;
         planner.drain(&mut draft, &mut tasks)?;
         for action in draft.actions.drain(..) {
-            output.append(checked, &mut planner, action)?;
+            output.append(input, &mut planner, action)?;
         }
         if !output.pending.is_empty() {
             return Err(Failure::InconsistentAnalysis);
@@ -200,25 +326,22 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
     // persistent Boolean values, even through parenthesized expressions.
     if !output.controls.is_empty()
         && matches!(
-            checked
+            program
                 .graph
-                .resolve(checked.judgment.ty, planner.budget.work)?
+                .resolve(program.node(root).judgment.ty, planner.budget.work)?
                 .1,
             crate::types::Shape::Bool
         )
     {
-        return Err(unsupported(body.span()));
+        return Err(planner.unsupported(&program.node(root).span));
     }
-    Ok(Plan {
-        members,
-        controls: output.controls,
+    budget.usage = planner.budget.usage;
+    budget.limits = planner.budget.limits;
+    budget.limits.operations -= planner.action_count;
+    Ok(Block {
         operations: output.operations,
-        declaration,
-        dependencies,
         calls: output.calls,
-        judgment: checked.judgment,
-        effect: checked.effect,
-        requested: planner.budget.usage.requested,
+        controls: output.controls,
     })
 }
 
@@ -233,7 +356,7 @@ struct Output {
 impl Output {
     fn append<'p, V>(
         &mut self,
-        checked: &Checked<'_, V>,
+        checked: &Input<'_, V>,
         planner: &mut Planner<'p, '_>,
         action: Action<'p>,
     ) -> Result<(), Failure> {
@@ -328,7 +451,7 @@ impl Output {
                 }
             }
             Action::Session { reference, call } => {
-                let Op::Session(instance) = reference.op else {
+                let Op::Session(instance, producer) = reference.op else {
                     return Err(Failure::InconsistentAnalysis);
                 };
                 let operand = Reference {
@@ -366,13 +489,23 @@ impl Output {
                             effect: stage.effect,
                         },
                     )?;
-                    if let Some(member) = checked.target_position(instance.binding) {
+                    if let Some(producer) = producer {
+                        Kind::ImportCall {
+                            reference: operand,
+                            producer,
+                        }
+                    } else if let Some(member) = checked.peer(instance.binding) {
                         Kind::PeerCall {
                             reference: operand,
                             member,
                         }
                     } else {
                         Kind::Call(operand)
+                    }
+                } else if let Some(producer) = producer {
+                    Kind::ImportLoad {
+                        reference: operand,
+                        producer,
                     }
                 } else {
                     Kind::Load(operand)
@@ -398,12 +531,13 @@ impl Output {
 
 // Normalize the checked arena once, without an entry declaration or text.
 fn build<'a, V>(
-    checked: &'a Checked<'_, V>,
+    checked: &Input<'a, V>,
     budget: &mut Budget<'_>,
     root: crate::Expr<'a>,
     parameter: Option<BindingId>,
     members: &[Member],
     prior: &mut Vec<bindings::Prior<'a>>,
+    queue: &mut Queue,
 ) -> Result<(Program<'a>, Id), Failure> {
     let revision = checked.revision;
     let unsupported = |span| {
@@ -416,7 +550,11 @@ fn build<'a, V>(
     let mut stages = Vec::new();
     let mut steps = Vec::new();
     let mut bodies = members.iter().peekable();
-    for expr in root.arena_expressions() {
+    for expr in root
+        .arena_expressions()
+        .skip(checked.range.start)
+        .take(checked.range.len())
+    {
         if bodies.peek().is_some_and(|m| expr.index() > m.root.0) {
             bodies.next();
         }
@@ -435,7 +573,7 @@ fn build<'a, V>(
                 })
                 .ok_or(Failure::InconsistentAnalysis)?
             }
-            Expression::Name(name) if name.module.is_none() => {
+            Expression::Name(name) => {
                 let instance = checked
                     .graph
                     .instance(fact.reference.ok_or(Failure::InconsistentAnalysis)?)?;
@@ -445,16 +583,21 @@ fn build<'a, V>(
                 {
                     return Err(Failure::InconsistentAnalysis);
                 }
-                bindings::reference(checked, instance, parameter, prior, budget)?
+                checked.reference(
+                    instance,
+                    name.module.is_some(),
+                    parameter,
+                    prior,
+                    queue,
+                    budget,
+                )?
             }
             Expression::Apply(callee, args) => {
                 if args.iter().len() != 1 {
                     return Err(unsupported(expr.span()));
                 }
-                let mut observed = checked.stages(expr).ok_or(Failure::InconsistentAnalysis)?;
-                let (arg, call) = observed.next().ok_or(Failure::InconsistentAnalysis)?;
-                if observed.len() != 0
-                    || arg.index() >= expr.index()
+                let (arg, call) = checked.stage(expr).ok_or(Failure::InconsistentAnalysis)?;
+                if arg.index() >= expr.index()
                     || callee.index() >= expr.index()
                     || checked.fact(callee).map(|f| f.judgment) != Some(call.callee)
                     || checked.fact(arg).map(|f| f.judgment) != Some(call.argument)
@@ -490,7 +633,7 @@ fn build<'a, V>(
                 }
                 for step in
                     crate::ir::build::checked_steps(expr, first, fact.judgment, observed, |x| {
-                        checked.parsed.owns(x)
+                        checked.fact(x).is_some()
                     })
                 {
                     budget.push(&mut steps, step.ok_or(Failure::InconsistentAnalysis)?)?;
@@ -518,6 +661,7 @@ fn build<'a, V>(
         modules: Vec::new(),
         imports: std::collections::HashMap::new(),
         positions: std::collections::HashMap::new(),
+        node_base: checked.range.start,
         source: "",
         revision,
         graph: checked.graph,

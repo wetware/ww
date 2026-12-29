@@ -149,6 +149,8 @@ pub(crate) struct Program<'a> {
     modules: Vec<Program<'a>>,
     imports: std::collections::HashMap<BindingId, Import>,
     positions: std::collections::HashMap<usize, usize>,
+    // Dense producer body slices retain their original arena indices.
+    node_base: usize,
     pub source: &'a str,
     pub revision: u32,
     pub graph: &'a Graph,
@@ -221,7 +223,7 @@ impl<'a> Program<'a> {
 
     fn position(&self, id: Id) -> usize {
         if self.positions.is_empty() {
-            id.0
+            id.0 - self.node_base
         } else {
             self.positions[&id.0]
         }
@@ -346,7 +348,7 @@ pub(crate) enum Op<'a> {
     Reference(&'a Instance),
     /// A formal or a previously published session binding. The session owns
     /// its value and any retained body, never the current syntax arena.
-    Session(&'a Instance),
+    Session(&'a Instance, Option<usize>),
     Pinned(&'a Instance),
     Ordinary {
         instance: &'a Instance,
