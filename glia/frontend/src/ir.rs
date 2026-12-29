@@ -385,6 +385,9 @@ pub(crate) enum Op<'a> {
     /// A formal or a previously published session binding. The session owns
     /// its value and any retained body, never the current syntax arena.
     Session(&'a Instance, Option<usize>),
+    /// A published handle whose callable target was chosen by evaluation.
+    /// Its original binder identifies the stored value, not a function body.
+    StoredFunction(&'a Instance),
     Pinned(&'a Instance),
     Ordinary {
         instance: &'a Instance,
