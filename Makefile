@@ -455,7 +455,7 @@ glia-dev-package glia-personal-package:
 
 # Disposable production-path rehearsal: the stock manifest carries the real
 # compiler, shell and library sources; the paired Host build pins match its
-# signed owner policy and shell artifacts.
+# signed opt-in source policy and shell artifacts.
 glia-production-package:
 	@test "$$(uname -sm)" = "Darwin arm64" || { echo "requires macOS ARM64" >&2; exit 1; }
 	@set -e; revision=$$(git rev-parse --verify HEAD); \
@@ -478,8 +478,16 @@ glia-production-package:
 			glia_cli::production_stock_package \
 			glia_cli::production_missing_frontend \
 			glia_cli::owner_without_source_grant; do \
-			cargo test --locked $(GLIA_TEST_PROFILE) -p ww --test cli_image_update -- \
-				--ignored --exact "$$name" --show-output || exit 1; \
+			log="$$(mktemp "$${TMPDIR:-/tmp}/glia-production.XXXXXXXX")"; \
+			if ! cargo test --locked $(GLIA_TEST_PROFILE) -p ww --test cli_image_update -- \
+				--ignored --exact "$$name" --show-output --test-threads=1 >"$$log" 2>&1; then \
+				cat "$$log"; rm -f "$$log"; exit 1; \
+			fi; \
+			cat "$$log"; \
+			if test "$$(grep -Fxc "test $$name ... ok" "$$log")" -ne 1; then \
+				rm -f "$$log"; exit 1; \
+			fi; \
+			rm -f "$$log"; \
 		done
 
 .PHONY: test-glia-parser

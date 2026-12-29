@@ -160,7 +160,8 @@ cargo test --locked --config 'profile.test.package."blake3".opt-level=3' \
 ```
 
 The stock production-path rehearsal uses `make -j1 glia-production-package`.
-It builds the release Host with the matching stock owner-policy and shell
+It builds the release Host with the matching signed opt-in source-policy
+(`target/glia/source-policy.wasm`) and shell (`target/glia/shell.wasm`)
 digests and qualifies installation, compilation of imported library modules,
 execution without source modules, shell startup, denial, upgrades, recovery,
 rollback and artifact substitution refusal. See
