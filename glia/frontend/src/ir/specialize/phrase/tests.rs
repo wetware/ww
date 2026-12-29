@@ -144,7 +144,12 @@ fn submit(session: &mut Session<()>, revision: u32, text: &str) -> Plan {
         .unwrap();
     let (owned, evaluation) = prepared.begin_evaluation();
     let target = evaluation.target();
-    assert_eq!(evaluation.publish(()).ok(), target);
+    if text.starts_with("let _ =") {
+        assert_eq!(target, None);
+        assert_eq!(evaluation.publish(()), Err(()));
+    } else {
+        assert_eq!(evaluation.publish(()).ok(), target);
+    }
     owned
 }
 
@@ -368,4 +373,33 @@ fn call_and_deferred_body_limits_are_independent() {
     assert_eq!((inner.operation, outer.operation), (1, 2));
     assert_ne!(inner.latent, outer.latent);
     assert_eq!(outer.effect, ready.effect());
+}
+
+#[test]
+fn repeated_uses_retain_each_alias_edge_once() {
+    let mut session = Session::default();
+    submit(&mut session, 1, "let x = 21");
+    for revision in 2..=64 {
+        submit(&mut session, revision, "let x = x");
+    }
+    let text = vec!["x"; 64].join(" + ");
+    let parsed = parse_phrase(&text).unwrap();
+    let mut work = 1_000_000;
+    let (result, _) = session
+        .prepare(&parsed, 65, &mut work, |v, w| {
+            let start = *w;
+            let result = plan(v, w, Limits::default())?;
+            eprintln!(
+                "work={} requested={} retained={} slots={}",
+                start - *w,
+                result.requested_bytes(),
+                result.retained_bytes(),
+                result.dependencies.capacity()
+            );
+            Ok::<_, Failure>(result)
+        })
+        .unwrap()
+        .begin_evaluation();
+    assert_eq!(result.dependencies().len(), 64);
+    assert_eq!(result.dependencies.capacity(), 64);
 }

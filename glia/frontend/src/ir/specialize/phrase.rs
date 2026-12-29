@@ -94,12 +94,9 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
     let mut budget = Budget::new(work, limits);
     let declaration = bindings::declaration(checked, &mut budget)?;
     let parameter = declaration.as_ref().and_then(|d| d.parameter);
-    let mut dependencies = Vec::new();
-    let (program, root) = build(checked, &mut budget, parameter, &mut dependencies)?;
-    let n = dependencies.len();
-    budget.charge(n.saturating_mul(1 + (usize::BITS - n.leading_zeros()) as usize))?;
-    dependencies.sort_unstable_by_key(|d| d.binding.index);
-    dependencies.dedup_by_key(|d| d.binding);
+    let mut prior = Vec::new();
+    let (program, root) = build(checked, &mut budget, parameter, &mut prior)?;
+    let dependencies = bindings::dependencies(checked, prior, &mut budget)?;
     let mut planner = Planner::new(&program, budget.work, limits);
     planner.budget.usage = budget.usage;
     let mut draft = planner.root_draft()?;
@@ -201,7 +198,7 @@ fn build<'a, V>(
     checked: &'a Checked<'_, V>,
     budget: &mut Budget<'_>,
     parameter: Option<BindingId>,
-    dependencies: &mut Vec<Dependency>,
+    prior: &mut Vec<bindings::Prior<'a>>,
 ) -> Result<(Program<'a>, Id), Failure> {
     let revision = checked.revision;
     let unsupported = |span| {
@@ -233,7 +230,7 @@ fn build<'a, V>(
                 {
                     return Err(Failure::InconsistentAnalysis);
                 }
-                bindings::reference(checked, instance, parameter, dependencies, budget)?
+                bindings::reference(checked, instance, parameter, prior, budget)?
             }
             Expression::Apply(callee, args) => {
                 if args.iter().len() != 1 {

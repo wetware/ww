@@ -111,10 +111,9 @@ pub(super) fn reference<'a, V>(
     checked: &'a Checked<'_, V>,
     instance: &'a Instance,
     parameter: Option<BindingId>,
-    dependencies: &mut Vec<Dependency>,
+    prior: &mut Vec<Prior<'a>>,
     budget: &mut Budget<'_>,
 ) -> Result<Op<'a>> {
-    let graph = checked.graph;
     let binding = instance.binding;
     if Some(binding) == parameter {
         if !matches!(
@@ -128,41 +127,95 @@ pub(super) fn reference<'a, V>(
     if checked.binding(binding).is_some() {
         return Err(Failure::Unsupported(instance.origin.clone()));
     }
-    // The checker caches the terminal identity. Preserve each immediate edge
-    // as well, without resolving names against the current visible scope.
-    let original = graph.original(binding)?;
-    let mut current = binding;
-    loop {
-        let prior = checked
-            .published(current, budget.work)?
+    budget.pending(0, prior.len())?;
+    budget.push(
+        prior,
+        Prior {
+            binding,
+            site: &instance.origin,
+        },
+    )?;
+    Ok(Op::Session(instance))
+}
+
+// Within one graph, an alias always points to an earlier declaration. Process
+// newest first so every use of a shared suffix meets at its first edge. Index
+// orders the queue only. Publication and deduplication check the complete ID.
+pub(super) struct Prior<'a> {
+    binding: BindingId,
+    site: &'a Origin,
+}
+impl Ord for Prior<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.binding.index.cmp(&other.binding.index)
+    }
+}
+impl PartialOrd for Prior<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Prior<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Prior<'_> {}
+
+pub(super) fn dependencies<V>(
+    checked: &Checked<'_, V>,
+    prior: Vec<Prior<'_>>,
+    budget: &mut Budget<'_>,
+) -> Result<Vec<Dependency>> {
+    let graph = checked.graph;
+    let mut result: Vec<Dependency> = Vec::new();
+    budget.charge(prior.len().saturating_mul(2))?;
+    let mut queue = std::collections::BinaryHeap::from(prior);
+    while !queue.is_empty() {
+        let height = (usize::BITS - queue.len().leading_zeros()) as usize;
+        budget.charge(height * 3)?;
+        let Prior { binding, site } = queue.pop().ok_or(Failure::InconsistentAnalysis)?;
+        if result.last().is_some_and(|last| last.binding == binding) {
+            continue;
+        }
+        let published = checked
+            .published(binding, budget.work)?
             .ok_or(Failure::InconsistentAnalysis)?;
-        let (judgment, origin, alias) = graph.initializer(current)?;
+        let original = graph.original(binding)?;
+        let (judgment, origin, alias) = graph.initializer(binding)?;
         budget.push(
-            dependencies,
+            &mut result,
             Dependency {
-                binding: current,
+                binding,
                 original,
                 origin: origin.clone(),
                 alias,
             },
         )?;
         if let Some(target) = alias {
-            current = target;
+            if target.index >= binding.index || graph.original(target)? != original {
+                return Err(Failure::InconsistentAnalysis);
+            }
+            // Reuse the slot just popped. No growth or additional live task.
+            queue.push(Prior {
+                binding: target,
+                site,
+            });
             continue;
         }
-        if current != original {
+        if binding != original {
             return Err(Failure::InconsistentAnalysis);
         }
-        match prior.parameters {
-            Some([param]) if param.binding.is_some() => {
-                function(graph, judgment.ty, &instance.origin, budget)?
-            }
+        match published.parameters {
+            Some([param]) if param.binding.is_some() => function(graph, judgment.ty, site, budget)?,
             None if matches!(
                 graph.resolve(judgment.ty, budget.work)?.1,
                 Shape::I32 | Shape::Unit
             ) => {}
-            _ => return Err(Failure::Unsupported(instance.origin.clone())),
+            _ => return Err(Failure::Unsupported(site.clone())),
         }
-        return Ok(Op::Session(instance));
     }
+    budget.charge(result.len())?;
+    result.reverse();
+    Ok(result)
 }
