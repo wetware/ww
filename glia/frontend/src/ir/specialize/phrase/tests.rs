@@ -224,3 +224,24 @@ fn closure_and_alias_keep_original_capture_through_shadowing() {
         assert_eq!(x.wrapping_add(n), 42);
     }
 }
+
+#[test]
+fn unit_values_keep_load_identity_and_discards_do_not_publish() {
+    let mut s = Session::default();
+    assert_eq!(submit(&mut s, 1, "()").operations()[0].kind, Kind::Unit);
+    let value = submit(&mut s, 2, "let x = ()");
+    let id = value.definition().unwrap().binding;
+    assert_eq!(value.operations()[0].kind, Kind::Unit);
+    let saved = submit(&mut s, 3, "let saved = x");
+    assert_eq!(saved.definition().unwrap().alias, Some(id));
+    let use_site = submit(&mut s, 4, "saved");
+    assert!(
+        matches!(use_site.operations()[0].kind, Kind::Load(r) if r.binding == saved.definition().unwrap().binding && r.original == id)
+    );
+    let discard = submit(&mut s, 5, "let _ = saved");
+    assert_eq!(discard.dependencies(), use_site.dependencies());
+    assert_eq!(
+        submit(&mut s, 6, "let _ = ()").operations()[0].kind,
+        Kind::Unit
+    );
+}

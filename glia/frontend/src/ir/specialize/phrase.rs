@@ -18,6 +18,7 @@ mod tests;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Kind {
+    Unit,
     I32(i32),
     Load(Reference),
     Call(Reference),
@@ -54,7 +55,9 @@ impl Plan {
     }
 
     /// Unique prior bindings, including intermediate aliases and their targets.
-    /// For a function, these are the values to retain before publication.
+    /// This is identity evidence. Retain the values addressed by each
+    /// Reference.binding (excluding the formal), not intermediate aliases.
+    /// The published handle already owns any transitive captures.
     pub fn dependencies(&self) -> &[Dependency] {
         &self.dependencies
     }
@@ -110,12 +113,14 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
         let op = match action {
             // The owned operand stack already preserves the left value.
             Action::BeginRhs(_) => continue,
-            Action::Value(node, ValueKind::Scalar(Scalar::I32)) => {
-                let Op::Integer(value) = node.op else {
-                    return Err(Failure::InconsistentAnalysis);
+            Action::Value(node, kind) => {
+                let kind = match (node.op, kind) {
+                    (Op::Integer(value), ValueKind::Scalar(Scalar::I32)) => Kind::I32(value),
+                    (Op::Unit, ValueKind::UNIT) => Kind::Unit,
+                    _ => return Err(Failure::InconsistentAnalysis),
                 };
                 Operation {
-                    kind: Kind::I32(value),
+                    kind,
                     origin: planner.origin(&node.span),
                     result: node.judgment,
                     arithmetic: None,
@@ -216,6 +221,7 @@ fn build<'a, V>(
         budget.charge(1)?;
         let fact = checked.fact(expr).ok_or(Failure::InconsistentAnalysis)?;
         let op = match expr.kind() {
+            Expression::Unit => Op::Unit,
             Expression::Integer(value) => Op::Integer(value),
             Expression::Name(name) if name.module.is_none() => {
                 let instance = checked

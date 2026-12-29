@@ -16,7 +16,7 @@ pub struct Declaration {
 }
 
 /// A load uses the written binding. Calls retain the same use site, but
-/// dispatch to the original published closure, even through an alias.
+/// check the loaded closure against the original declaration, even through an alias.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reference {
     pub binding: BindingId,
@@ -157,7 +157,10 @@ pub(super) fn reference<'a, V>(
             Some([param]) if param.binding.is_some() => {
                 function(graph, judgment.ty, &instance.origin, budget)?
             }
-            None if graph.resolve(judgment.ty, budget.work)?.1 == Shape::I32 => {}
+            None if matches!(
+                graph.resolve(judgment.ty, budget.work)?.1,
+                Shape::I32 | Shape::Unit
+            ) => {}
             _ => return Err(Failure::Unsupported(instance.origin.clone())),
         }
         return Ok(Op::Session(instance));
