@@ -1,10 +1,17 @@
 {
   "version": 1,
   "files": [
+    {"path": "bin/glia/assembler.wasm", "build": "glia-fhs-tools", "source": "target/glia/assembler.wasm"},
+    {"path": "bin/glia/driver.wasm", "build": "glia-fhs-tools", "source": "target/glia/command-driver.wasm"},
+    {"path": "bin/glia/frontend.wasm", "build": "glia-fhs-tools", "source": "target/glia/frontend.wasm"},
+    {"path": "bin/glia/shell.wasm", "build": "glia-fhs-tools", "source": "target/glia/shell.wasm"},
     {"path": "bin/status.wasm", "build": "status", "source": "std/status/bin/status.wasm"},
     {"path": "bin/welcome.wasm", "build": "p3-welcome", "source": "examples/welcome/bin/welcome.wasm"},
     {"path": "boot/auth.wasm", "build": "owner-policy", "source": "target/owner-policy.wasm"},
     {"path": "boot/discovery.wasm", "build": "discovery-cell", "source": "std/discovery/bin/discovery.wasm"},
-    {"path": "boot/kernel.wasm", "build": "kernel", "source": "std/kernel/bin/main.wasm"}
+    {"path": "boot/kernel.wasm", "build": "kernel", "source": "std/kernel/bin/main.wasm"},
+    {"path": "lib/glia/stdlib/Base.glia", "source": "glia/stdlib/Base.glia"},
+    {"path": "lib/glia/stdlib/Left.glia", "source": "glia/stdlib/Left.glia"},
+    {"path": "lib/glia/stdlib/Right.glia", "source": "glia/stdlib/Right.glia"}
   ]
 }

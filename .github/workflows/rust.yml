@@ -129,6 +129,10 @@ jobs:
           target/owner-policy.wasm
           target/fhs/
           target/fhs-inventory.json
+          target/glia/command-driver.wasm
+          target/glia/frontend.wasm
+          target/glia/assembler.wasm
+          target/glia/shell.wasm
           target/run-command.wasm
           target/debug/examples/stage_fhs
           examples/*/bin/
@@ -217,6 +221,15 @@ jobs:
         test -s target/owner-policy.wasm
         test -s target/fhs/bin/status.wasm
         test -s target/fhs/bin/welcome.wasm
+        test -s target/fhs/bin/glia/driver.wasm
+        test -s target/fhs/bin/glia/frontend.wasm
+        test -s target/fhs/bin/glia/assembler.wasm
+        test -s target/fhs/bin/glia/shell.wasm
+        test -s target/fhs/lib/glia/stdlib/Base.glia
+        test -s target/glia/command-driver.wasm
+        test -s target/glia/frontend.wasm
+        test -s target/glia/assembler.wasm
+        test -s target/glia/shell.wasm
         test -s target/routing-key-probe/wasm32-wasip3/release/routing_key_probe.wasm
         test -s examples/echo/bin/echo.wasm
         test -s examples/discovery/bin/discovery.wasm

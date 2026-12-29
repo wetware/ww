@@ -79,7 +79,7 @@ MEMBERS = {"ww", *SIDECARS, *FHS}
 EXAMPLE_SOURCES = tuple(sorted({"/".join(path.split("/")[:2]) for path in FHS_SOURCE.values()
                                 if path.startswith("examples/")}))
 GENERATED_COMPONENTS = set(FHS_SOURCE.values())
-SOURCE_PATHS = ("src", "crates", "capnp", "std", "wit", ".cargo", "Cargo*",
+SOURCE_PATHS = ("src", "crates", "capnp", "std", "glia", "wit", ".cargo", "Cargo*",
                 "build.rs", "Cross.toml", "rust-toolchain*", "VERSION", ".gitmodules",
                 ".github/actions/setup-capnp", "scripts/install-capnp.sh", "examples/discovery/greeter.capnp",
                 "fhs-sources.json", *EXAMPLE_SOURCES)
@@ -95,7 +95,7 @@ def git(checkout, *args):
 
 def protected_source(name):
     top = name.split("/", 1)[0]
-    return (top in {"src", "crates", "capnp", "std", "wit", ".cargo"}
+    return (top in {"src", "crates", "capnp", "std", "glia", "wit", ".cargo"}
             or name in {"build.rs", "Cross.toml", "VERSION", ".gitmodules",
                         "examples/discovery/greeter.capnp", "scripts/install-capnp.sh"}
             or ("/" not in name and (fnmatch.fnmatch(name, "Cargo*") or fnmatch.fnmatch(name, "rust-toolchain*")))

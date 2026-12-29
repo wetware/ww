@@ -58,6 +58,23 @@ def record(root, revision, run, attempt, target):
     checksums(root)
 
 
+def validate_case_collisions(paths):
+    entries = {}
+    for path in paths:
+        parts = path.split('/')
+        for i in range(1, len(parts)):
+            directory = '/'.join(parts[:i])
+            key = directory.lower()
+            previous = entries.get(key)
+            if previous is not None and previous != (directory, False):
+                raise ValueError('case-colliding FHS path')
+            entries[key] = (directory, False)
+        key = path.lower()
+        if key in entries:
+            raise ValueError('case-colliding FHS path')
+        entries[key] = (path, True)
+
+
 def validate_fhs(root, sources=None):
     """Match the Rust stage_fhs receipt exactly, including order and file set."""
     tree = root / 'fhs'
@@ -65,18 +82,20 @@ def validate_fhs(root, sources=None):
     if tree.is_symlink() or not tree.is_dir() or manifest.is_symlink() or not manifest.is_file():
         raise ValueError('missing or invalid FHS inputs')
     entries = []
+    paths = []
     total = 0
     for name, digest in inventory(tree, skip_receipt=False).items():
         parts = name.split('/')
         if (len(parts) > 60 or len(name) > 251
-                or any(not re.fullmatch('[a-z0-9][a-z0-9_.-]*', p) or p.endswith('.') for p in parts)):
+                or any(not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]*', p) or p.endswith('.') for p in parts)):
             raise ValueError('invalid FHS path')
         size = (tree / name).stat().st_size
         total += size
         if not 0 < size <= 256 << 20 or total > 1 << 30 or len(entries) >= 128:
             raise ValueError('invalid FHS size')
         entries.append({'path': name, 'size': size, 'sha256': digest})
-    paths = [entry['path'] for entry in entries]
+        paths.append(name)
+    validate_case_collisions(paths)
     if not {'boot/kernel.wasm', 'boot/auth.wasm', 'bin/status.wasm'} <= set(paths):
         raise ValueError('missing required FHS files')
     if any(p.is_dir() and not any(p.iterdir()) for p in tree.rglob('*')):

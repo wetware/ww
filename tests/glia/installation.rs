@@ -46,6 +46,12 @@ fn package_with_files(
     let sources = dir.path().join("sources.json");
     let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read("fhs-sources.json")?)?;
     let files = manifest["files"].as_array_mut().unwrap();
+    // The stock manifest now carries real Glia tools and library sources.
+    // This fixture replaces them with its three synthetic tool roles.
+    files.retain(|entry| {
+        let path = entry["path"].as_str().unwrap_or("");
+        !path.starts_with("bin/glia/") && !path.starts_with("lib/glia/stdlib/")
+    });
     for (role, name) in TOOLS {
         let path = role.path();
         let source = dir.path().join(name);

@@ -1,0 +1,1 @@
+- Ship the production Glia compiler driver, frontend, assembler, shell and ordinary standard-library sources in the stock authenticated FHS package, with portable mixed-case path validation and disposable production-path qualification.

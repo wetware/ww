@@ -168,6 +168,11 @@ class ProducerArtifacts(unittest.TestCase):
         self.assertEqual(entries['boot/discovery.wasm'], {
             'path': 'boot/discovery.wasm', 'build': 'discovery-cell',
             'source': 'std/discovery/bin/discovery.wasm'})
+        for path in ('bin/glia/assembler.wasm', 'bin/glia/driver.wasm',
+                     'bin/glia/frontend.wasm', 'bin/glia/shell.wasm',
+                     'lib/glia/stdlib/Base.glia', 'lib/glia/stdlib/Left.glia',
+                     'lib/glia/stdlib/Right.glia'):
+            self.assertIn(path, entries)
         root = self.root / 'ww-linux-x86_64'
         discovery = root / 'fhs/boot/discovery.wasm'
         discovery.write_bytes(b'discovery')
@@ -223,7 +228,7 @@ class ProducerArtifacts(unittest.TestCase):
 
     def test_reject_unlisted_payloads_and_unsafe_paths(self):
         root = self.root / 'ww-linux-x86_64'
-        for name in ('bin/extra', 'bin/A', 'bin/.private', 'SHA256SUMS'):
+        for name in ('bin/extra', 'bin/.private', 'SHA256SUMS'):
             with self.subTest(name=name):
                 path = root / 'fhs' / name
                 path.write_bytes(b'unknown')
@@ -233,6 +238,20 @@ class ProducerArtifacts(unittest.TestCase):
         (root / 'fhs/empty').mkdir()
         with self.assertRaises(ValueError):
             producer.validate_fhs(root)
+
+    def test_mixed_case_paths_are_accepted_and_case_collisions_rejected(self):
+        root = self.root / 'ww-linux-x86_64'
+        mixed = root / 'fhs/lib/glia/stdlib/Map.glia'
+        mixed.parent.mkdir(parents=True)
+        mixed.write_bytes(b'pub let value = 1\n')
+        write_inventory(root)
+        producer.validate_fhs(root)
+        producer.validate_case_collisions(['lib/glia/stdlib/Map.glia', 'lib/glia/stdlib/Option.glia'])
+        for paths in (['lib/glia/stdlib/Map.glia', 'lib/glia/stdlib/map.glia'],
+                      ['lib/Glia', 'lib/glia/Map.glia'],
+                      ['lib/A/one.glia', 'lib/a/two.glia']):
+            with self.subTest(paths=paths), self.assertRaisesRegex(ValueError, 'case-colliding FHS path'):
+                producer.validate_case_collisions(paths)
 
     def test_substitution_extra_file_missing_and_stale_receipts(self):
         root = self.root / 'ww-linux-x86_64'

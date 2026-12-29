@@ -63,7 +63,7 @@ test: test-deps
 std: kernel status owner-policy discovery-cell
 
 # Every consumer receives these exact validated bytes, not a home-directory copy.
-FHS_COMPONENTS := $(shell python3 -c 'import json,sys; print(" ".join(f["build"] for f in json.load(open(sys.argv[1]))["files"] if "build" in f))' "$(FHS_SOURCES)")
+FHS_COMPONENTS := $(shell python3 -c 'import json,sys; print(" ".join(dict.fromkeys(f["build"] for f in json.load(open(sys.argv[1]))["files"] if "build" in f)))' "$(FHS_SOURCES)")
 fhs: $(FHS_COMPONENTS)
 	cargo run --locked --example stage_fhs -- stage "$(FHS_SOURCES)" "$(FHS_INVENTORY)" "$(FHS_DIR)"
 
@@ -386,18 +386,21 @@ GLIA_COMMAND_DRIVER = $(P3_BUILD) --manifest glia/driver-cell/Cargo.toml --artif
 GLIA_ASSEMBLER = $(P3_BUILD) --manifest glia/assembler/Cargo.toml --artifact glia_assembler \
 	--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS)
 
-.PHONY: glia-shell
+.PHONY: glia-shell glia-fhs-tools glia-stage-fixtures
 glia-shell:
 	$(P3_BUILD) --manifest glia/shell-cell/Cargo.toml --artifact glia_shell_cell \
 		--target-dir $(P3_TARGET_DIR) $(GLIA_LIBRARY_IMPORTS) $(P3_TRANSPORT) \
 		--name shell --output target/glia/shell.wasm
 
-glia-stage-fixtures: glia-shell
+# Keep guest output serial and shared by stock FHS staging and Glia fixtures.
+glia-fhs-tools: glia-shell
 	$(GLIA_COMMAND_DRIVER) --name command-driver --output target/glia/command-driver.wasm
-	$(GLIA_COMMAND_DRIVER) --features measure --name command-driver-meter --output target/glia/command-driver-meter.wasm
 	$(GLIA_FRONTEND) --name frontend --output target/glia/frontend.wasm
-	$(GLIA_FRONTEND) --features measure --name frontend-meter --output target/glia/frontend-meter.wasm
 	$(GLIA_ASSEMBLER) --name assembler --output target/glia/assembler.wasm
+
+glia-stage-fixtures: glia-fhs-tools
+	$(GLIA_COMMAND_DRIVER) --features measure --name command-driver-meter --output target/glia/command-driver-meter.wasm
+	$(GLIA_FRONTEND) --features measure --name frontend-meter --output target/glia/frontend-meter.wasm
 	$(GLIA_ASSEMBLER) --features measure --name assembler-meter --output target/glia/assembler-meter.wasm
 	$(GLIA_FIXTURE) --name driver --output target/glia/driver.wasm
 	$(GLIA_FIXTURE) --name tool --features tool --output target/glia/tool.wasm
@@ -420,7 +423,7 @@ glia-ci-stage glia-ci-fhs: glia-stage-fixtures glia-test-binaries
 glia-ci-fhs:
 	@$(MAKE) -j1 glia-fhs-fixtures >&2
 
-glia-fhs-fixtures: $(FHS_COMPONENTS)
+glia-fhs-fixtures: $(filter-out glia-fhs-tools,$(FHS_COMPONENTS))
 
 test-glia-stage: glia-stage-fixtures
 test-glia-stage glia-ci-stage:
@@ -438,7 +441,7 @@ test-glia-installation test-glia-ci:
 
 # Disposable local qualification only. Build the ordinary Host separately from
 # the test executable so its dependency features match the native Host recipe.
-.PHONY: glia-dev-package glia-personal-package
+.PHONY: glia-dev-package glia-personal-package glia-production-package
 glia-dev-package glia-personal-package:
 	@test "$$(uname -sm)" = "Darwin arm64" || { echo "requires macOS ARM64" >&2; exit 1; }
 	@set -e; revision=$$(git rev-parse --verify HEAD); \
@@ -449,6 +452,43 @@ glia-dev-package glia-personal-package:
 		WW_GLIA_DEV_HOST="$(abspath $(or $(CARGO_TARGET_DIR),target))/release/ww" WW_TEST_REQUIRE_KUBO=1 \
 		cargo test --locked -p ww --test cli_image_update -- \
 		--ignored --exact glia_development::$(if $(filter glia-personal-package,$@),personal::owner_package,disposable_package) --show-output
+
+# Disposable production-path rehearsal: the stock manifest carries the real
+# compiler, shell and library sources; the paired Host build pins match its
+# signed opt-in source policy and shell artifacts.
+glia-production-package:
+	@test "$$(uname -sm)" = "Darwin arm64" || { echo "requires macOS ARM64" >&2; exit 1; }
+	@set -e; revision=$$(git rev-parse --verify HEAD); \
+		test -z "$$(git status --porcelain)" || { echo "requires a clean checkout" >&2; exit 1; }; \
+		export WW_BUILD_GIT_SHA="$$revision"; \
+		$(MAKE) -j1 $(FHS_COMPONENTS) glia-stage-fixtures glia-source-policy; \
+		test "$$(git rev-parse HEAD)" = "$$revision" && test -z "$$(git status --porcelain)" || exit 1; \
+		export WW_GLIA_SOURCE_POLICY_SHA256=$$(shasum -a 256 target/glia/source-policy.wasm | cut -d' ' -f1); \
+		export WW_GLIA_SHELL_SHA256=$$(shasum -a 256 target/glia/shell.wasm | cut -d' ' -f1); \
+		export WW_GLIA_RUN_ACCEPTED=1; \
+		unset WW_GLIA_PROGRAM_CID; \
+		$(MAKE) -j1 host; \
+		test "$$(git rev-parse HEAD)" = "$$revision" && test -z "$$(git status --porcelain)" || exit 1; \
+		export WW_GLIA_DEV_HOST="$(abspath $(or $(CARGO_TARGET_DIR),target))/release/ww" WW_TEST_REQUIRE_KUBO=1; \
+		for name in \
+			glia_development::disposable_package \
+			glia_development::source_only_update \
+			glia_development::personal::installed_shell::interactive \
+			glia_development::personal::installed_shell::host_profile \
+			glia_cli::production_stock_package \
+			glia_cli::production_missing_frontend \
+			glia_cli::owner_without_source_grant; do \
+			log="$$(mktemp "$${TMPDIR:-/tmp}/glia-production.XXXXXXXX")"; \
+			if ! cargo test --locked $(GLIA_TEST_PROFILE) -p ww --test cli_image_update -- \
+				--ignored --exact "$$name" --show-output --test-threads=1 >"$$log" 2>&1; then \
+				cat "$$log"; rm -f "$$log"; exit 1; \
+			fi; \
+			cat "$$log"; \
+			if test "$$(grep -Fc "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;" "$$log")" -ne 1; then \
+				rm -f "$$log"; exit 1; \
+			fi; \
+			rm -f "$$log"; \
+		done
 
 .PHONY: test-glia-parser
 test-glia-parser:
