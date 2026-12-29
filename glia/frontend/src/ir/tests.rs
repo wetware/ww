@@ -1854,3 +1854,19 @@ fn command_and_phrase_branch_before_the_selected_call() {
         emit_unlimited(&plan, EMIT).unwrap();
     }
 }
+
+#[test]
+fn command_has_no_implicit_layout_for_selected_function_handles() {
+    let source =
+        "let f n = n + 1 let g n = n - 1 let main () = let _ = (if 1 == 1 then f else g) 41 in ()";
+    for planning in [Planning::Full, Planning::Guarded] {
+        let analysis = analyze(source, Profile::Plain, planning);
+        let mut work = 1_000_000;
+        assert!(matches!(
+            command::core_wat(&analysis, &mut work, PLAN, EMIT),
+            Err(LowerFailure::Specialization(
+                specialize::Failure::Unsupported(_)
+            ))
+        ));
+    }
+}

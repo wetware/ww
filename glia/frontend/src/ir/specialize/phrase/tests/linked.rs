@@ -235,10 +235,6 @@ fn producer_failure_has_a_distinct_owner_even_when_numbers_overlap() {
     for (body, site) in [
         ("pub let bad x = if true then x + 1 else x", "true"),
         ("pub let bad n = let x = 1 in x + n", "x"),
-        (
-            "let f n = n + 1 let g n = n - 1 pub let bad = if 1 == 1 then f else g",
-            "if 1 == 1 then f else g",
-        ),
     ] {
         check_producer_rejection(body, site);
     }
@@ -435,4 +431,50 @@ fn producer_identity_survives_reordering_but_follows_dependency_replacement() {
                 .all(|q| p.generation != q.generation));
         }
     }
+}
+
+#[test]
+fn conditional_module_call_retains_both_loads_and_a_single_tail_transfer() {
+    let source = "let f x = x + 1 let g x = x - 1 pub let choose x = (if x == 41 then f else g) x";
+    let p = prepare(
+        &mut Session::default(),
+        1,
+        "Mod::choose 41",
+        &[("Mod", source)],
+        Planning::Guarded,
+        admit,
+    );
+    let body = &p.producers()[target(&p.operations()[1])].body;
+    assert_eq!(p.producers().len(), 3);
+    assert!(p.initializers().is_empty());
+    assert_ne!(target(&body.operations[4]), target(&body.operations[6]));
+    let [call] = body.calls.as_slice() else {
+        panic!()
+    };
+    assert!(call.tail);
+    assert_eq!(body.operations[call.operation].kind, Kind::Apply);
+}
+
+#[test]
+fn selected_module_function_is_initialized_once_before_its_uses() {
+    let source = "let f n = n + 1 let g n = n - 1 pub let h = if 1 == 1 then f else g";
+    let p = prepare(
+        &mut Session::default(),
+        1,
+        "Mod::h (Mod::h 40)",
+        &[("Mod", source)],
+        Planning::Guarded,
+        admit,
+    );
+    let &[h] = p.initializers() else { panic!() };
+    let selected = &p.producers()[h];
+    assert_eq!(selected.ordinal, 2);
+    assert!(selected.declaration.parameter.is_none());
+    assert!(selected.declaration.alias.is_none());
+    assert!(selected.body.calls.is_empty());
+    let ops = &selected.body.operations;
+    assert_ne!(target(&ops[4]), target(&ops[6]));
+    assert_eq!(target(&p.operations()[1]), h);
+    assert_eq!(target(&p.operations()[2]), h);
+    assert_eq!(p.calls().len(), 2);
 }

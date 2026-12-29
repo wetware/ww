@@ -52,10 +52,6 @@ impl<'a, V> Input<'a, V> {
         }
     }
 
-    pub fn is_submission_expression(&self) -> bool {
-        self.module.is_none() && matches!(self.checked.parsed.root(), Phrase::Expression(_))
-    }
-
     fn analysis(&self) -> Option<&'a Analysis<'a>> {
         self.module.map(|m| &self.checked.dependencies()[m])
     }

@@ -2,6 +2,7 @@
 enum Callable {
     Named(Symbol),
     Published(Id),
+    Selected(Id),
     Literal { node: Id, callback: u32 },
 }
 
@@ -59,6 +60,9 @@ impl<'p, 'w> Planner<'p, 'w> {
             match program.node(current).op {
                 Op::Group(child) => current = child,
                 Op::Session(..) => return Ok(Callable::Published(current)),
+                Op::If { .. } | Op::StoredFunction(_) if self.root.entry.is_none() => {
+                    return Ok(Callable::Selected(current));
+                }
                 Op::Callback(callback) => {
                     return Ok(Callable::Literal {
                         node: current,

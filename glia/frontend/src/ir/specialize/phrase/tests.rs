@@ -582,12 +582,158 @@ fn conditional_preserves_each_published_function_without_calling_it() {
     assert_eq!(nested.operations()[9].kind, Kind::BranchFalse(12));
     assert_eq!(nested.operations()[11].kind, Kind::Jump(13));
     assert!(nested.calls().is_empty());
+}
 
+#[test]
+fn conditional_callee_preserves_the_selected_handle_until_after_the_argument() {
+    let mut s = Session::default();
+    submit(&mut s, 1, "let f x = x + 1");
+    submit(&mut s, 2, "let g x = x - 1");
+    let source = "(if 1 == 1 then f else g) 41";
+    exact(&mut s, 3, source);
+    let p = submit(&mut s, 4, source);
+    let [call] = p.calls() else { panic!() };
+    assert_eq!(call.operation, 8);
+    assert!(!call.tail);
+    assert_eq!(call.effect, p.effect());
+    assert_eq!(
+        &source[call.reference_origin.span.clone()],
+        "if 1 == 1 then f else g"
+    );
+    let ops = p.operations();
+    assert_eq!(ops[3].kind, Kind::BranchFalse(6));
+    assert_eq!(ops[5].kind, Kind::Jump(7));
+    assert_eq!(ops[7].kind, Kind::I32(41));
+    assert_eq!(ops[3].result, call.callee);
+    assert_eq!(ops[7].result, call.argument);
+    assert_eq!(ops[8].kind, Kind::Apply);
+    assert_eq!(ops[8].result, p.judgment());
+    let definition = submit(&mut s, 5, "let answer = (if 1 == 2 then f else g) 43");
+    assert_eq!(definition.operations()[8].kind, Kind::Apply);
+    assert!(!definition.calls()[0].tail);
+    assert_eq!(
+        submit(&mut s, 6, "answer").dependencies()[0].binding,
+        definition.definition().unwrap().binding
+    );
+}
+
+#[test]
+fn selected_call_charges_once_and_only_transfers_after_its_argument() {
     use crate::analysis::session::Rejected;
-    let definition = parse_phrase("let h = if 1 == 1 then f else g").unwrap();
+    let mut s = Session::default();
+    submit(&mut s, 1, "let f n = n + 1");
+    submit(&mut s, 2, "let g n = n - 1");
+    let source = "let h n = (if f n == 1 then g else f) (g n)";
+    let parsed = parse_phrase(source).unwrap();
     assert!(matches!(
-        s.prepare(&definition, 6, &mut 100000, |v,w| plan(v,w,Limits::default())),
-        Err(Rejected::Admission(Failure::Unsupported(Origin {source:6,span}))) if span == (8..31)
+        s.prepare(&parsed, 3, &mut 100000, |v, w| plan(
+            v,
+            w,
+            Limits {
+                calls: 2,
+                ..Limits::default()
+            }
+        )),
+        Err(Rejected::Admission(Failure::CallLimit))
     ));
-    submit(&mut s, 7, "f 41");
+    exact(&mut s, 4, source);
+    let p = submit(&mut s, 5, source);
+    let [condition, argument, apply] = p.calls() else {
+        panic!()
+    };
+    assert!(!condition.tail && !argument.tail && apply.tail);
+    let ops = p.operations();
+    assert!(condition.operation < p.controls()[1].operation);
+    assert!(p.controls()[1].operation < argument.operation);
+    assert_eq!(argument.operation + 1, apply.operation);
+    assert_eq!(ops[apply.operation].kind, Kind::Apply);
+    assert_eq!(&source[ops[argument.operation].origin.span.clone()], "g n");
+
+    let nested = submit(
+        &mut s,
+        6,
+        "(if 1 == 2 then f else g) ((if 0 == 0 then g else f) 42)",
+    );
+    assert_eq!(nested.calls().len(), 2);
+    for call in nested.calls() {
+        assert_eq!(nested.operations()[call.operation].kind, Kind::Apply);
+        assert!(!call.tail);
+    }
+    assert_ne!(nested.calls()[0].effect, nested.calls()[1].effect);
+}
+
+#[test]
+fn selecting_a_recursive_peer_uses_current_member_identities() {
+    let source =
+        "let rec a n = if n == 0 then 1 else (if n == 1 then a else b) (n - 1) and b n = a n";
+    let mut s = Session::default();
+    let old = submit(&mut s, 1, "let b x = x + 1");
+    let parsed = parse_phrase(source).unwrap();
+    let mut work = 100000;
+    let (p, _) = s
+        .prepare(&parsed, 2, &mut work, |v, w| plan(v, w, Limits::default()))
+        .unwrap()
+        .begin_evaluation();
+    let [a, b] = p.members() else { panic!() };
+    assert!(p.dependencies().is_empty());
+    assert_ne!(b.declaration.binding, old.definition().unwrap().binding);
+    let peers = p.operations()[a.operations.clone()]
+        .iter()
+        .filter_map(|op| match op.kind {
+            Kind::Load(r) if Some(r.binding) != a.declaration.parameter => Some(r.binding),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(peers, [a.declaration.binding, b.declaration.binding]);
+    let [call] = &p.calls()[a.calls.clone()] else {
+        panic!()
+    };
+    assert!(call.tail);
+    assert_eq!(p.operations()[call.operation].kind, Kind::Apply);
+}
+
+#[test]
+fn stored_selection_and_its_alias_load_the_published_value_before_applying() {
+    let mut s = Session::default();
+    submit(&mut s, 1, "let f n = n + 1");
+    submit(&mut s, 2, "let g n = n - 1");
+    let source = "let h = if 1 == 1 then f else g";
+    exact(&mut s, 3, source);
+    let p = submit(&mut s, 4, source);
+    let h = p.definition().unwrap();
+    assert!(h.parameter.is_none() && h.alias.is_none());
+    assert_eq!(p.dependencies().len(), 2);
+    assert!(p.calls().is_empty());
+    let saved = submit(&mut s, 5, "let saved = h");
+    let alias = saved.definition().unwrap();
+    assert_eq!(alias.alias, Some(h.binding));
+    exact(&mut s, 6, "h 41");
+    let call = submit(&mut s, 7, "h 41");
+    submit(&mut s, 8, "let h n = n + 100");
+    submit(&mut s, 9, "let f = 0");
+    let later = submit(&mut s, 10, "saved 41");
+    for (p, id) in [(&call, h.binding), (&later, alias.binding)] {
+        let [load, arg, apply] = p.operations() else {
+            panic!()
+        };
+        let Kind::Load(reference) = load.kind else {
+            panic!()
+        };
+        assert_eq!(reference.binding, id);
+        assert_eq!(reference.original, h.binding);
+        assert_eq!(arg.kind, Kind::I32(41));
+        assert_eq!(apply.kind, Kind::Apply);
+        let [site] = p.calls() else { panic!() };
+        assert_eq!(site.reference_origin, load.origin);
+        assert_eq!(site.effect, p.effect());
+        assert_eq!(site.operation, 2);
+    }
+    assert_eq!(later.dependencies().len(), 2);
+    assert!(matches!(
+        submit(&mut s, 11, "h 41").operations()[1].kind,
+        Kind::Call(_)
+    ));
+    let body = submit(&mut s, 12, "let use n = saved n");
+    assert!(body.calls()[0].tail);
+    assert_eq!(body.operations().last().unwrap().kind, Kind::Apply);
 }
