@@ -170,8 +170,9 @@ encoded_flags="-Clink-arg=--wasm-ld-path=$wasm_ld"$'\x1f'"-Lnative=$p3_lib"
 encoded_flags+=$'\x1f'"--remap-path-prefix=$repo_root=/wetware"
 encoded_flags+=$'\x1f'"--remap-path-prefix=$cargo_home_path=/cargo"
 encoded_flags+=$'\x1f'"--remap-path-prefix=$rust_sysroot=/rust"
-cargo_command=build
 cargo_args=(
+  "+$NIGHTLY"
+  build
   --locked
   --manifest-path "$manifest"
   -Z "build-std=std,panic_abort"
@@ -190,7 +191,7 @@ fi
 if [[ "$artifact_stem" == glia_shell_cell ]]; then
   # Apply the linker option only to the shell cdylib. The pinned linker
   # cannot reduce a WasmGC adapter, so compose the core below instead.
-  cargo_command=rustc
+  cargo_args[1]=rustc
   cargo_args+=(--lib -- -Clink-arg=--skip-wit-component)
 fi
 
@@ -199,7 +200,7 @@ env \
   CARGO_TARGET_WASM32_WASIP3_LINKER="$component_ld" \
   CARGO_ENCODED_RUSTFLAGS="$encoded_flags" \
   CARGO_TARGET_DIR="$target_dir" \
-  cargo "+$NIGHTLY" "$cargo_command" "${cargo_args[@]}"
+  cargo "${cargo_args[@]}"
 
 if [[ ! -s "$artifact" ]]; then
   echo "$name artifact is missing or empty: $artifact" >&2
