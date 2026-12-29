@@ -582,4 +582,12 @@ fn conditional_preserves_each_published_function_without_calling_it() {
     assert_eq!(nested.operations()[9].kind, Kind::BranchFalse(12));
     assert_eq!(nested.operations()[11].kind, Kind::Jump(13));
     assert!(nested.calls().is_empty());
+
+    use crate::analysis::session::Rejected;
+    let definition = parse_phrase("let h = if 1 == 1 then f else g").unwrap();
+    assert!(matches!(
+        s.prepare(&definition, 6, &mut 100000, |v,w| plan(v,w,Limits::default())),
+        Err(Rejected::Admission(Failure::Unsupported(Origin {source:6,span}))) if span == (8..31)
+    ));
+    submit(&mut s, 7, "f 41");
 }

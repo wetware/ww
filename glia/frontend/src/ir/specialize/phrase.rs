@@ -399,7 +399,14 @@ impl Output {
             }
             Action::If(action) => {
                 let (node, kind) = match action {
-                    IfAction::Begin(node, _) => {
+                    IfAction::Begin(node, result) => {
+                        // A selected handle may be returned directly. Publishing it
+                        // would require a callable target distinct from the binder.
+                        if matches!(result, super::BranchResult::Function)
+                            && !checked.is_submission_expression()
+                        {
+                            return Err(planner.unsupported(&node.span));
+                        }
                         let Op::If { prefix, join, .. } = node.op else {
                             return Err(Failure::InconsistentAnalysis);
                         };
