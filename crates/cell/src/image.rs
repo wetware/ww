@@ -208,6 +208,16 @@ pub async fn dag_merge_whiteout_layers(
     .await
 }
 
+/// Test-only access to unretained whiteout composition blocks.
+#[cfg(test)]
+pub(crate) async fn compose_whiteout_blocks_for_test(
+    layers: &[Cid],
+    client: &ipfs::HttpClient,
+) -> Result<(Cid, Vec<(Cid, Vec<u8>)>)> {
+    let composition = composer::compose_whiteout_layers(client, layers).await?;
+    Ok((composition.root, composition.blocks))
+}
+
 async fn store_composition(
     client: &ipfs::BootClient,
     composition: composer::Composition,

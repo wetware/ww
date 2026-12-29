@@ -1,5 +1,6 @@
 //! One persistent checker and one store per editor. Only the checker owns
-//! the graph. Started revisions retain source even when no name is published.
+//! the graph. The store retains source for live published definitions; an
+//! expression or failed evaluation releases its source when the submission ends.
 #![allow(
     clippy::result_large_err,
     reason = "preserve the frontend's owned errors without allocating on rejection"
@@ -207,17 +208,60 @@ impl<'a, V> Prepared<'a, V> {
         // source together. Dropping Running cannot undo either of them.
         let ((source, body), evaluation) = self.checked.begin_evaluation();
         let store = self.store;
-        store.bytes += source.len();
-        store.revisions.push(Revision {
-            ticket,
-            source,
-            binding: None,
-        });
+        let revision = if body.target.is_some() {
+            let index = store.revisions.len();
+            store.bytes += source.len();
+            store.revisions.push(Revision {
+                ticket,
+                source,
+                binding: None,
+            });
+            Some(index)
+        } else {
+            None
+        };
         Some(Running {
             body,
-            store,
             evaluation,
+            provisional: Provisional {
+                store,
+                revision,
+                committed: false,
+            },
         })
+    }
+}
+
+/// Provisional store slot for a named initializer. Only publication keeps the
+/// source and body in the live store; otherwise drop releases them.
+struct Provisional<'a, V> {
+    store: &'a mut Store<V>,
+    revision: Option<usize>,
+    committed: bool,
+}
+
+impl<V> Provisional<'_, V> {
+    fn commit(&mut self, body: Body, value: V, id: BindingId) {
+        let Some(index) = self.revision else {
+            return;
+        };
+        debug_assert_eq!(body.target, Some(id));
+        // No allocation, callback or suspension between these two writes.
+        self.store.records += body.code.capacity();
+        self.store.revisions[index].binding = Some((body, value));
+        self.committed = true;
+    }
+}
+
+impl<V> Drop for Provisional<'_, V> {
+    fn drop(&mut self) {
+        if let Some(index) = self.revision {
+            if !self.committed {
+                debug_assert_eq!(index + 1, self.store.revisions.len());
+                let removed = self.store.revisions.pop().expect("provisional revision");
+                self.store.bytes -= removed.source.len();
+            }
+        }
     }
 }
 
@@ -226,27 +270,38 @@ impl<'a, V> Prepared<'a, V> {
 #[must_use]
 pub(crate) struct Running<'a, V> {
     body: Body,
-    store: &'a mut Store<V>,
     evaluation: session::Evaluation<'a, Handle>,
+    provisional: Provisional<'a, V>,
 }
 
 impl<V> Running<'_, V> {
+    fn store(&self) -> &Store<V> {
+        self.provisional.store
+    }
+
+    fn revision(&self) -> Option<usize> {
+        self.provisional.revision
+    }
+
     /// Call only with a successful value. If cancellation won the race,
     /// return the unpublished value to its owner for disposal.
     pub(crate) fn publish(self, editor: &Session, value: V) -> Result<BindingId, V> {
-        let Some(id) = self.evaluation.target() else {
+        let Running {
+            body,
+            evaluation,
+            mut provisional,
+        } = self;
+        let Some(id) = evaluation.target() else {
             return Err(value);
         };
-        let index = self.store.revisions.len() - 1;
-        if editor.state() != State::Pending(self.store.revisions[index].ticket) {
+        let Some(index) = provisional.revision else {
+            return Err(value);
+        };
+        if editor.state() != State::Pending(provisional.store.revisions[index].ticket) {
             return Err(value);
         }
-        debug_assert_eq!(self.body.target, Some(id));
-        // No allocation, callback or suspension between these two writes.
-        self.store.records += self.body.code.capacity();
-        self.store.revisions[index].binding = Some((self.body, value));
-        Ok(self
-            .evaluation
+        provisional.commit(body, value, id);
+        Ok(evaluation
             .publish(Handle { index, id })
             .expect("named target"))
     }

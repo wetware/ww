@@ -238,7 +238,7 @@ pub(super) fn core_wat(
 impl<'a, 's, 'w> GcCompiler<'a, 's, 'w> {
     fn origin(&self, span: &Span) -> Origin {
         Origin {
-            source: self.analysis.revision(),
+            source: self.analysis.origin_source(),
             span: span.clone(),
         }
     }

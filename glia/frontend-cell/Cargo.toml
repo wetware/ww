@@ -15,3 +15,6 @@ measure = ["glia-stdio/measure"]
 glia-frontend = { path = "../frontend" }
 glia-stdio = { path = "../stdio" }
 wit-bindgen.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

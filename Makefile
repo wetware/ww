@@ -371,8 +371,9 @@ GLIA_P3_IMPORTS = $(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_ST
 GLIA_FIXTURE = $(P3_BUILD) --manifest tests/glia/stage/Cargo.toml \
 	--artifact glia_stage_fixture --target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS) $(P3_TRANSPORT)
 
+GLIA_LIBRARY_IMPORTS = $(GLIA_P3_IMPORTS) --allow-import wasi:filesystem/types@0.3.0 --allow-import wasi:filesystem/preopens@0.3.0
 GLIA_FRONTEND = $(P3_BUILD) --manifest glia/frontend-cell/Cargo.toml --artifact glia_frontend_cell \
-	--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS)
+	--target-dir $(P3_TARGET_DIR) $(GLIA_LIBRARY_IMPORTS)
 
 GLIA_COMMAND_DRIVER = $(P3_BUILD) --manifest glia/driver-cell/Cargo.toml --artifact glia_driver_cell \
 	--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS) $(P3_TRANSPORT)
@@ -382,7 +383,7 @@ GLIA_ASSEMBLER = $(P3_BUILD) --manifest glia/assembler/Cargo.toml --artifact gli
 .PHONY: glia-shell
 glia-shell:
 	$(P3_BUILD) --manifest glia/shell-cell/Cargo.toml --artifact glia_shell_cell \
-		--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS) $(P3_TRANSPORT) \
+		--target-dir $(P3_TARGET_DIR) $(GLIA_LIBRARY_IMPORTS) $(P3_TRANSPORT) \
 		--name shell --output target/glia/shell.wasm
 
 glia-stage-fixtures:
@@ -406,12 +407,6 @@ test-glia-installation: $(FHS_COMPONENTS) glia-stage-fixtures
 		-p ww --test cli_image_update -- \
 		--ignored --exact glia_installation::signed_tools_follow_the_running_host_root \
 		--test-threads=1 --format pretty --color never
-
-.PHONY: test-glia-stdlib-installation
-test-glia-stdlib-installation: $(FHS_COMPONENTS) glia-stage-fixtures
-	WW_TEST_REQUIRE_KUBO=1 cargo test --locked -p ww --test cli_image_update -- \
-		--ignored --exact glia_installation::stdlib_installation::signed_sources_follow_the_running_generation \
-		--test-threads=1 --format pretty --color never --show-output
 
 # Disposable local qualification only. Build the ordinary Host separately from
 # the test executable so its dependency features match the native Host recipe.

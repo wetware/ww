@@ -14,8 +14,6 @@ mod admission_tests;
 mod fhs_proof;
 #[path = "pipes.rs"]
 mod pipes;
-#[path = "stdlib_installation.rs"]
-mod stdlib_installation;
 
 use admission::{Pool, Role};
 const TOOLS: [(Role, &str); 3] = [
@@ -33,7 +31,6 @@ fn package(legacy: &Fixture, generation: u8) -> Result<Fixture> {
         generation,
         generation,
         (generation == 1).then(|| Path::new(env!("CARGO_BIN_EXE_ww"))),
-        &[],
     )
 }
 
@@ -42,7 +39,6 @@ fn package_with_files(
     generation: u8,
     tool_marker: u8,
     host_source: Option<&Path>,
-    extra_files: &[(&str, &[u8])],
 ) -> Result<Fixture> {
     let dir = tempfile::tempdir()?;
     let tree = dir.path().join("tree");
@@ -55,11 +51,6 @@ fn package_with_files(
         let source = dir.path().join(name);
         let mut bytes = fs::read(format!("target/glia/{name}.wasm"))?;
         bytes.extend([0, 3, 1, b'g', tool_marker]);
-        fs::write(&source, bytes)?;
-        files.push(serde_json::json!({"path":path, "source":source}));
-    }
-    for (index, (path, bytes)) in extra_files.iter().enumerate() {
-        let source = dir.path().join(format!("extra-{index}"));
         fs::write(&source, bytes)?;
         files.push(serde_json::json!({"path":path, "source":source}));
     }

@@ -10,7 +10,7 @@ printf 'Hi' | ww run first.glia
 
 The source comes from the local file. The two bytes from `printf` are waiting for your program. They never become input to the Glia parser.
 
-1. The installed toolchain selects one compiler generation and its matching library snapshot.
+1. The installed toolchain selects one compiler generation. The standard library is the ordinary `lib/glia/stdlib` directory in the same effective FHS.
 2. The frontend reads the source, checks it and lowers the program to WebAssembly text for the command interface.
 3. The builder supplies the component interface. The assembler encodes the component and checks that it is valid for the target.
 4. The launcher requests permission to run those exact bytes. If granted, the program receives its own arguments and streams.
