@@ -1,7 +1,8 @@
 ;; Private to one shell component. A handle combines an allocation serial
 ;; and a table index. No reference or linear memory crosses the interface.
 (module
-  (type $value (struct (field i32)))
+  ;; -1 denotes a reserved value. Initialized bits are zero-extended.
+  (type $value (struct (field (mut i64))))
   (type $slot (struct
     (field $token (mut i64))
     (field $next (mut i32))
@@ -38,6 +39,8 @@
         (local.set $i (global.get $free))
         (local.set $s (table.get $roots (local.get $i)))
         (global.set $free (struct.get $slot $next (local.get $s)))))
+    ;; Allocate before the checker commits. Initialization never allocates.
+    (struct.set $slot $data (local.get $s) (struct.new $value (i64.const -1)))
     (global.set $serial (i64.add (global.get $serial) (i64.const 1)))
     (struct.set $slot $token (local.get $s)
       (i64.or (i64.shl (global.get $serial) (i64.const 32)) (i64.extend_i32_u (local.get $i))))
@@ -47,7 +50,7 @@
     (local $s (ref null $slot))
     (local.set $s (call $get (local.get $h)))
     (if (ref.is_null (local.get $s)) (then (return (ref.null $slot))))
-    (if (ref.is_null (struct.get $slot $data (local.get $s)))
+    (if (i64.eq (struct.get $value 0 (struct.get $slot $data (local.get $s))) (i64.const -1))
       (then (return (local.get $s))))
     (ref.null $slot))
 
@@ -55,7 +58,7 @@
     (local $s (ref null $slot))
     (local.set $s (call $empty (local.get $h)))
     (if (ref.is_null (local.get $s)) (then (return (i32.const 0))))
-    (struct.set $slot $data (local.get $s) (struct.new $value (local.get $n)))
+    (struct.set $value 0 (struct.get $slot $data (local.get $s)) (i64.extend_i32_u (local.get $n)))
     (i32.const 1))
 
   (func $load (param $h i64) (result (ref null $value))
@@ -70,6 +73,8 @@
     (local.set $v (call $load (local.get $src)))
     (if (i32.or (ref.is_null (local.get $s)) (ref.is_null (local.get $v)))
       (then (return (i32.const 0))))
+    (if (i64.eq (struct.get $value 0 (local.get $v)) (i64.const -1))
+      (then (return (i32.const 0))))
     (struct.set $slot $data (local.get $s) (local.get $v))
     (i32.const 1))
 
@@ -77,7 +82,7 @@
     (local $v (ref null $value))
     (local.set $v (call $load (local.get $h)))
     (if (ref.is_null (local.get $v)) (then (return (i64.const -1))))
-    (i64.extend_i32_u (struct.get $value 0 (local.get $v))))
+    (struct.get $value 0 (local.get $v)))
 
   (func (export "release") (param $h i64) (result i32)
     (local $s (ref null $slot))

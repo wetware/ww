@@ -386,7 +386,7 @@ glia-shell:
 		--target-dir $(P3_TARGET_DIR) $(GLIA_LIBRARY_IMPORTS) $(P3_TRANSPORT) \
 		--name shell --output target/glia/shell.wasm
 
-glia-stage-fixtures:
+glia-stage-fixtures: glia-shell
 	$(GLIA_COMMAND_DRIVER) --name command-driver --output target/glia/command-driver.wasm
 	$(GLIA_COMMAND_DRIVER) --features measure --name command-driver-meter --output target/glia/command-driver-meter.wasm
 	$(GLIA_FRONTEND) --name frontend --output target/glia/frontend.wasm
