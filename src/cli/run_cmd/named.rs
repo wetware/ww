@@ -129,7 +129,7 @@ pub(super) async fn run(
                 if !execution.has_runtime() {
                     bail!("launch denied: session lacks Runtime for immutable command search");
                 }
-                let kubo = kubo_client();
+                let kubo = kubo_client(&command.host.ipfs_url);
                 let resolved = interruptible(execution.interrupt(), kubo.name_resolve(&ipns))
                     .await
                     .with_context(|| format!("resolving IPNS name {ipns:?}"))?;

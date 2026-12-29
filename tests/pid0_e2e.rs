@@ -180,6 +180,7 @@ struct NodeOptions {
     identity_path: Option<PathBuf>,
     insecure_ephemeral: bool,
     stem: Option<StemOptions>,
+    ipns_stem: Option<(String, String)>,
     pid0_result_race: Option<(u64, SocketAddr)>,
     discover_flag: Option<String>,
     discover_env: Option<String>,
@@ -204,6 +205,7 @@ impl NodeOptions {
             identity_path: None,
             insecure_ephemeral: true,
             stem: None,
+            ipns_stem: None,
             pid0_result_race: None,
             discover_flag: None,
             discover_env: None,
@@ -267,6 +269,13 @@ impl RunningNode {
                 .arg(&stem.ws_url)
                 .arg("--chain-id")
                 .arg(support::atom::ANVIL_CHAIN_ID.to_string());
+        }
+        if let Some((name, routing_url)) = options.ipns_stem.as_ref() {
+            command
+                .arg("--ipns-stem")
+                .arg(name)
+                .arg("--ipns-routing-url")
+                .arg(routing_url);
         }
         if let Some((seq, address)) = options.pid0_result_race {
             command.env("WW_TEST_PID0_RESULT_RACE", format!("{seq}@{address}"));

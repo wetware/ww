@@ -21,6 +21,68 @@ fn local_commands_default_to_the_boot_port() {
 }
 
 #[test]
+fn host_selection_parses_and_conflicts_with_port() {
+    for argv in [
+        vec!["ww", "auth", "check", "--host", "office"],
+        vec!["ww", "stat", "--host", "office"],
+    ] {
+        let local = match crate::Cli::try_parse_from(&argv).unwrap().command {
+            crate::Commands::Auth {
+                action: AuthAction::Check(local),
+            }
+            | crate::Commands::Stat(local) => local,
+            _ => panic!("expected Host command"),
+        };
+        assert_eq!(local.host.as_deref(), Some("office"));
+        assert_eq!(local.port.get(), 2025);
+        assert_eq!(
+            local.ipfs_url,
+            std::env::var("IPFS_API")
+                .as_deref()
+                .unwrap_or(host::DEFAULT_IPFS_URL)
+        );
+    }
+    for argv in [
+        vec!["ww", "stat", "--host", "office", "--port", "2025"],
+        vec!["ww", "auth", "check", "--host", "office", "--port", "2025"],
+    ] {
+        assert!(crate::Cli::try_parse_from(&argv).is_err(), "{argv:?}");
+    }
+    let run = match crate::Cli::try_parse_from([
+        "ww",
+        "run",
+        "--host",
+        "office",
+        "--ipfs-url",
+        "http://127.0.0.1:5001",
+        "hello",
+        "--flag",
+    ])
+    .unwrap()
+    .command
+    {
+        crate::Commands::Run(args) => args,
+        _ => panic!("expected run"),
+    };
+    assert_eq!(run.host.host.as_deref(), Some("office"));
+    assert_eq!(run.host.ipfs_url, "http://127.0.0.1:5001");
+    assert_eq!(run.argv, ["hello", "--flag"]);
+    assert!(crate::Cli::try_parse_from([
+        "ww", "run", "--host", "office", "--port", "2025", "hello"
+    ])
+    .is_err());
+    let guest_args = match crate::Cli::try_parse_from(["ww", "run", "hello", "--host", "office"])
+        .unwrap()
+        .command
+    {
+        crate::Commands::Run(args) => args,
+        _ => panic!("expected run"),
+    };
+    assert_eq!(guest_args.host.host, None);
+    assert_eq!(guest_args.argv, ["hello", "--host", "office"]);
+}
+
+#[test]
 fn authentication_failures_are_distinct_from_transport_and_session_errors() {
     for (status, message) in [
         (LoginStatus::StaleEpoch, "stale epoch"),
@@ -49,6 +111,7 @@ async fn refused_port_and_broken_handshake_have_different_diagnostics() {
     let port = listener.local_addr().unwrap().port();
     let host = LocalHost {
         port: port.try_into().unwrap(),
+        ..LocalHost::default()
     };
     let pin = Keypair::generate_ed25519().public().to_peer_id();
     let try_dial = || async {
@@ -58,7 +121,8 @@ async fn refused_port_and_broken_handshake_have_different_diagnostics() {
             .unwrap()
             .err()
             .expect("dial failed");
-        host.dial_error(pin, error).to_string()
+        host.dial_error(pin, error, host::SelectionKind::Personal)
+            .to_string()
     };
     let close = tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
     assert!(try_dial().await.contains("transport failure"));

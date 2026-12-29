@@ -569,10 +569,12 @@ lowercase base32 with a multibase prefix (80 characters total).
 ### User Terminal login
 
 The client authenticates the pinned Host PeerID and opens only
-`/ww/0.2.0/terminal` before presenting a single-use `Signer`. A local client
-derives the pin from the public key of the persistent Host identity.
-The same principal can use that identity or a separate login credential.
-The client uses a fresh transport identity in either case.
+`/ww/0.2.0/terminal` before presenting a single-use `Signer`. A native client
+selects the pin from the personal Host identity, a trusted profile, a PeerID,
+or an explicit multiaddr with terminal `/p2p`. The Host identity and the
+caller’s login credential are independent; the default personal installation
+uses `~/.ww/identity` for both. A profile may select another validated login
+credential. The client uses a fresh transport identity in either case.
 
 The client derives the signing domain from the verified pin. The Host
 derives the expected domain from its own local PeerID. Both use the

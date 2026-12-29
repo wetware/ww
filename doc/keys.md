@@ -62,6 +62,19 @@ Ed25519 private key
   └─ default IPNS signer and name
 ```
 
+### Host profiles and login credentials
+
+Native CLI Host selection is documented in [the CLI reference](cli.md#host-selection-and-profiles).
+A profile at `~/.ww/hosts/<name>` maps a name to a trusted Host `peer_id`, with
+optional explicit `address` hints and an optional `credential` key path.
+Without `credential`, the login credential remains `~/.ww/identity`. Host
+profiles and their `~/.ww`/`~/.ww/hosts` directories reject symlinks,
+non-regular files, unexpected ownership, and group/world writes; credential
+key files retain the existing `ww::keys::load` validation and must be created
+or protected with `ww keygen`/permissions. The Host identity and login
+credential selection are independent, while the default personal installation
+continues to use one `~/.ww/identity` key for both.
+
 Identity rotation changes both the Peer ID and the default IPNS name.
 Installation and software updates never rewrite `~/.ww/etc/ns/ww`. Fresh
 installation does not create that namespace. Publication requires an explicit
