@@ -24,9 +24,11 @@ use glia_frontend::types::{BindingId, Error, Origin, Shape};
 use glia_frontend::SOURCE_BYTES;
 use plan::Admitted;
 
-// Bound checker history separately from live source and payloads. Retained plans are charged by executable operation count.
+// Bound checker history separately from live source and payloads. Retained plans
+// are charged by executable operation count and cumulative retained bytes.
 const MAX_STARTS: usize = 4096;
 const MAX_RECORDS: usize = 8192;
+const MAX_RETAINED_BYTES: usize = 8 << 20;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -94,6 +96,7 @@ struct Store<V> {
     revisions: Vec<Revision<V>>,
     bytes: usize,
     records: usize,
+    retained: usize,
 }
 
 impl<V> Store<V> {
@@ -144,6 +147,7 @@ impl<V> Store<V> {
             rev.source = String::new();
             let alias = rev.alias.take();
             self.records -= plan.records;
+            self.retained -= plan.retained;
             if plan.delayed() {
                 for resolved in &plan.refs {
                     if let plan::Resolved::Prior(dependency) = *resolved {
@@ -179,6 +183,7 @@ impl<V> Scalars<V> {
                 revisions: Vec::new(),
                 bytes: 0,
                 records: 0,
+                retained: 0,
             },
             library: FhsLibrary::from_env().ok().flatten(),
         }
@@ -255,7 +260,9 @@ impl<V> Scalars<V> {
                         if admitted.first_target() != view.target {
                             return Err(Error::InvalidHandle.into());
                         }
-                        if admitted.records > MAX_RECORDS.saturating_sub(store.records) {
+                        if admitted.records > MAX_RECORDS.saturating_sub(store.records)
+                            || admitted.retained > MAX_RETAINED_BYTES.saturating_sub(store.retained)
+                        {
                             return Err(Failure::Limit);
                         }
                     }
@@ -395,9 +402,11 @@ impl<V> Provisional<'_, V> {
         };
         debug_assert_eq!(plan.first_target(), Some(id));
         let records = plan.records;
+        let retained = plan.retained;
         let delayed = plan.delayed();
         let alias = self.store.revisions[index].alias;
         self.store.records += records;
+        self.store.retained += retained;
         let (prior, current) = self.store.revisions.split_at_mut(index);
         if delayed {
             for resolved in &plan.refs {
