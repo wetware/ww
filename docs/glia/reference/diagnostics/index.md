@@ -114,12 +114,12 @@ The read still happens. Only `number` is pure. The notebook displays the value. 
 
 ## A module cannot be found
 
-Check the fully qualified name, exported member and selected profile. Compare the command’s library inventory with the shell’s inventory. Importing an unsupported module a second time cannot add it to a profile.
+Check the fully qualified name, exported member and the effective FHS library used by the command or shell. Compare `lib/glia/stdlib` under the effective FHS for each check. Importing an unsupported module or adding a file to the wrong root cannot add it to a library.
 
 - **Missing dependency.** Resolve the first missing module before investigating errors from its dependents.
-- **Ambiguous identity.** Find the two declarations or inventory entries claiming the same module. Don’t rely on search order.
+- **Ambiguous identity.** Find the two declarations or files claiming the same module. Don’t rely on search order.
 - **Cycle.** Follow the dependency chain back to its first repeated module. Move a shared definition into a dependency both sides can use.
-- **Incomplete generation.** Use a complete authenticated installation. A copied file in a local overlay won’t repair a signed inventory.
+- **Wrong library.** An overlay at `lib/glia/stdlib` intentionally changes the library. Remove it and restart to recover the original library.
 
 If the name resolves but an operation is denied, check [the grant](/docs/reference/diagnostics/#missing-permissions) instead.
 

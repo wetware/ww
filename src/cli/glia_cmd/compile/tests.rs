@@ -1557,6 +1557,7 @@ async fn wat_tools_verify_only_driver_and_assembler() -> Result<()> {
         driver,
         frontend: Some(frontend),
         assembler,
+        library: None,
     };
     tools.verify().await?;
     assert_eq!(driver_calls.get(), 1);
@@ -1584,6 +1585,7 @@ fn bound_probe(mode: Mode, allow: bool) -> BoundProbe {
         driver,
         frontend: (mode == Mode::Source).then_some(frontend),
         assembler,
+        library: None,
     };
     let client: executor::Client =
         capnp_rpc::new_client(binding::Bound(Rc::new(tools), Default::default()));

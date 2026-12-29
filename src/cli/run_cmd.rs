@@ -38,7 +38,6 @@ impl RunArgs {
 
     #[cfg(unix)]
     pub(super) fn execute(self) -> Result<ExitCode> {
-        crate::installation::reject_obsolete_command_configuration()?;
         if let Some(source) = self.argv.first().cloned() {
             // Reserve names, CIDs and UnixFS paths for ordinary resolution.
             // Only a classified local .glia source may open a compiler session.

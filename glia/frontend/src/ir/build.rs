@@ -85,6 +85,42 @@ fn callback_schema_supported(callback: &crate::analysis::CallbackSchema<'_>) -> 
     }
 }
 
+fn ordinary_declaration_valid(
+    analysis: &Analysis<'_>,
+    ordinary: crate::analysis::Ordinary<'_>,
+) -> bool {
+    if let Some(sources) = analysis.sources() {
+        let (namespace, member) = ordinary.kind.name();
+        ordinary.origin.source != analysis.source_key()
+            && sources
+                .get(ordinary.origin.source)
+                .is_some_and(|source| source.module.is_none())
+            && analysis
+                .source_text(ordinary.origin)
+                .is_some_and(|text| crate::source::scheme_matches(text, namespace, member))
+    } else {
+        analysis.source_key() != super::sites::ORDINARY_REVISION
+            && super::sites::declarations()
+                .iter()
+                .any(|site| site.kind == ordinary.kind && site.origin == *ordinary.origin)
+    }
+}
+
+fn pinned_declaration_valid(analysis: &Analysis<'_>, pinned: crate::analysis::Pinned<'_>) -> bool {
+    if let Some(sources) = analysis.sources() {
+        let (namespace, member) = pinned.kind.name();
+        pinned.origin.source != analysis.source_key()
+            && sources
+                .get(pinned.origin.source)
+                .is_some_and(|source| source.module.is_none())
+            && analysis
+                .source_text(pinned.origin)
+                .is_some_and(|text| crate::source::scheme_matches(text, namespace, member))
+    } else {
+        true
+    }
+}
+
 fn collection_supported(call: &CollectionCall<'_>) -> bool {
     matches!(
         call.declaration.kind,
@@ -408,6 +444,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                         if ordinary.id != instance.binding
                             || ordinary.origin != origin
                             || analysis.binding(instance.binding).is_some()
+                            || !ordinary_declaration_valid(analysis, ordinary)
                         {
                             return Err(inconsistent());
                         }
@@ -431,6 +468,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                         if pinned.id != instance.binding
                             || pinned.origin != origin
                             || analysis.binding(instance.binding).is_some()
+                            || !pinned_declaration_valid(analysis, pinned)
                         {
                             return Err(inconsistent());
                         }
@@ -1149,6 +1187,16 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
             span: span.clone(),
         };
         let inconsistent = || Failure::InconsistentAnalysis(site.clone());
+        if let Some(sources) = analysis.sources() {
+            let prelude = analysis.prelude().ok_or_else(inconsistent)?;
+            if prelude.revision == analysis.source_key()
+                || sources
+                    .get(prelude.revision)
+                    .is_none_or(|source| source.module.is_some())
+            {
+                return Err(Failure::Unsupported(site));
+            }
+        }
         let occurrence = analysis.performed(expr).ok_or_else(inconsistent)?;
         let signature = analysis
             .operation(occurrence.declaration)

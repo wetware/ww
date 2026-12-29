@@ -3152,10 +3152,9 @@ name = "glia-frontend"
 version = "0.1.0"
 dependencies = [
  "glia-lex",
- "glia-library",
  "lalrpop",
  "lalrpop-util",
- "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]
@@ -3164,6 +3163,7 @@ version = "0.1.0"
 dependencies = [
  "glia-frontend",
  "glia-stdio",
+ "tempfile",
  "wit-bindgen 0.62.0",
 ]
 
@@ -3180,14 +3180,6 @@ name = "glia-lex"
 version = "0.1.0"
 dependencies = [
  "glia-geometry",
-]
-
-[[package]]
-name = "glia-library"
-version = "0.1.0"
-dependencies = [
- "glia-frontend",
- "sha2 0.10.9",
 ]
 
 [[package]]
@@ -9023,7 +9015,6 @@ dependencies = [
  "glia-frontend",
  "glia-geometry",
  "glia-lex",
- "glia-library",
  "glia-shell",
  "hex",
  "indicatif",

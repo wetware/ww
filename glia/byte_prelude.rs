@@ -71,23 +71,49 @@ pub(super) const OPERATIONS: Prelude<'static> = Prelude {
 // Revision 3 contains one ordinary declaration name per line. The checker
 // supplies the scheme for each kind and issues fresh IDs for each analysis.
 pub(super) const ORDINARY_REVISION: u32 = 3;
+pub(super) const ORDINARY_SOURCE: &str = "Byte::of_i32\nByte::to_i32\nOption::fold";
 const SITES: [(&str, OrdinaryKind); 3] = [
     ("Byte::of_i32", OrdinaryKind::ByteOfI32),
     ("Byte::to_i32", OrdinaryKind::ByteToI32),
     ("Option::fold", OrdinaryKind::OptionFold),
 ];
 
-pub(super) fn declarations() -> [OrdinaryDeclaration; 3] {
-    let mut start = 0;
-    SITES.map(|(name, kind)| {
-        let span = start..start + name.len();
-        start = span.end + 1;
-        OrdinaryDeclaration {
+pub(super) fn operation_declarations_at(source: u32) -> [OperationDeclaration; 3] {
+    [
+        ("IO::read_byte", OperationKind::ReadByte),
+        ("IO::write_byte", OperationKind::WriteByte),
+        ("IO::write_string", OperationKind::WriteString),
+    ]
+    .map(|(name, kind)| {
+        let start = OPERATIONS
+            .source
+            .find(name)
+            .expect("operation source lists every site");
+        OperationDeclaration {
             kind,
             origin: Origin {
-                source: ORDINARY_REVISION,
-                span,
+                source,
+                span: start..start + name.len(),
             },
         }
     })
+}
+
+pub(super) fn declarations_at(source: u32) -> [OrdinaryDeclaration; 3] {
+    SITES.map(|(name, kind)| {
+        let start = ORDINARY_SOURCE
+            .find(name)
+            .expect("ordinary declaration source lists every site");
+        OrdinaryDeclaration {
+            kind,
+            origin: Origin {
+                source,
+                span: start..start + name.len(),
+            },
+        }
+    })
+}
+
+pub(super) fn declarations() -> [OrdinaryDeclaration; 3] {
+    declarations_at(ORDINARY_REVISION)
 }

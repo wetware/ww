@@ -99,7 +99,7 @@ This section defines behavior for profiles that support these facilities.
 The [first-command grammar](frontend-contract.md) and its
 [five bootstrap entries](command-contract.md#source-operations) remain
 unchanged. The same source rules apply at a prompt and in a compiled file.
-A named transformation can move between them under the same module snapshot,
+A named transformation can move between them under the same effective FHS library,
 profile and grants. These decisions make no claim of installed support.
 
 ### Forward application
@@ -132,9 +132,9 @@ partial application. It introduces no argument reordering rule.
 
 Ship reusable algorithms as inspectable Glia source wherever expressible.
 Keep representation operations, language semantics and provider adapters
-at their existing boundaries. The compiler and shell select one authenticated
-library snapshot per compilation or session. Importing a module grants no
-authority. Do not silently rebind live values to an updated library.
+at their existing boundaries. The compiler and shell read the same effective
+FHS library. A session keeps one library selection; an update does not silently
+rebind live values. Importing a module grants no authority.
 
 In profiles with explicit stream handles, the environment may prebind
 `stdin` and `stdout` as values for the supplied input and output capabilities.

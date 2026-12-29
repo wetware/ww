@@ -1,13 +1,14 @@
 //! One authenticated shell invocation. The private owner stays inside the
 //! Terminal callback through Process cleanup, even after an interrupt.
 mod editor;
+mod history;
 mod keys;
 mod pump;
 mod tty;
 
 use crate::auth_cmd::{LocalHost, UserSession};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use glia_shell::transport::Fault;
+use glia_shell::transport::{Fault, PROTOCOL_VERSION};
 use std::io;
 use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
@@ -18,14 +19,15 @@ use ww::system_capnp::{executor, process};
 const CLEANUP: Duration = Duration::from_secs(5);
 
 fn protocol<T>(result: Result<T, Fault>) -> Result<T> {
-    result.map_err(|e| anyhow!("shell transport: {e:?}"))
+    result.map_err(|e| match e {
+        Fault::Incompatible(peer) => anyhow!(
+            "incompatible shell protocol: the peer speaks version {peer}; this client requires version {PROTOCOL_VERSION}"
+        ),
+        e => anyhow!("shell transport: {e:?}"),
+    })
 }
 
 pub(super) async fn run(host: LocalHost) -> Result<()> {
-    ensure!(
-        std::env::var_os("WW_EXECUTOR_FD").is_none(),
-        "an inherited command grant cannot authorize a shell"
-    );
     // Install signal watchers before changing the line discipline. Ctrl-C
     // typed in raw mode is a byte handled separately by the session.
     let mut hup = signal(SignalKind::hangup())?;
@@ -161,5 +163,21 @@ async fn terminate<T>(
     tokio::select! {
         _ = kill => wait.await,
         response = &mut wait => response,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incompatible_protocol_is_reported_clearly() {
+        let error = protocol::<()>(Err(Fault::Incompatible(1))).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "incompatible shell protocol: the peer speaks version 1; this client requires version 2"
+        );
+        let error = protocol::<()>(Err(Fault::Protocol)).unwrap_err();
+        assert_eq!(error.to_string(), "shell transport: Protocol");
     }
 }

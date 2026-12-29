@@ -14,7 +14,7 @@ for workloads. The tutorial uses language features beyond the pinned compiler.
 
 | File | Review question |
 |---|---|
-| [manifest.json](manifest.json) | Which compiler and tutorial revisions, bootstrap sets, existing programs and synthetic snapshots does this version reference? |
+| [manifest.json](manifest.json) | Which compiler and tutorial revisions, bootstrap sets and existing programs does this version reference? |
 | [inventory.tsv](inventory.tsv) | Who supplies each name, which effects and capabilities can it use, and where is it available? |
 | [gates.tsv](gates.tsv) | What must exist before a candidate can run? Priority identifies the workstream. Stage identifies the crawler milestone. Parallel rows can proceed as soon as their dependencies hold. |
 | [cases.tsv](cases.tsv) | Which input, grant, failure or observation distinguishes the behavior? Each ID denotes one program or fragment. |
@@ -120,15 +120,15 @@ explicit reader. Test pure resident lookup after removing that reader.
 Retention, publication and worker execution each require separate authority.
 Shared vectors and the combined distributed deployment remain research probes.
 
-**Distribution.** The two [synthetic inventory CIDs](../../../tests/glia/stdlib_installation.rs)
-identify test fixtures only. Bind the profile, generation, descriptor and
-index CIDs, logical name and every signed contributing path and digest to
-verified source bytes. Preserve binder and definition spans separately.
-Test missing dependencies, cycles, duplicate normalized names, shuffled
-discovery, overlays and replacement with the [read-only resolver](../../../tests/glia/stdlib_resolver.rs).
-Keep acquisition and verification budgets separate from admitted storage.
-Retain existing snapshots or report cancellation. Commands and shell must
-select the same authenticated library under equivalent profiles. Verify
-that a pure compiled command can run without sources and that unused
-modules add no authority. Record linked size, allocation, I/O and cold
-costs for minimal, parser and KV workloads before choosing the release subset.
+**Distribution.** The standard library is an ordinary directory in the
+effective FHS, conventionally `lib/glia/stdlib`. Its effective directory CID
+identifies the selected library. Standard-library overlays are intended and
+change the source observed by both the compiler and shell using that effective
+FHS. Resolve only the transitive dependencies a program requires; whole-library
+validation belongs in CI. Keep confinement against path traversal,
+deterministic resolution, duplicate-definition diagnostics and cycle detection.
+Distinguish compiler primitives by resolved declaration identity. A compiled
+application carries the library code it uses and executes without the source
+library. Importing a module confers no authority. No separately signed Glia
+inventory, independent snapshot identity or dedicated source delivery protocol
+exists.

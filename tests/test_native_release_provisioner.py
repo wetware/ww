@@ -127,6 +127,7 @@ class CopiedFhs(unittest.TestCase):
         for label in ('a', 'b'):
             if label == 'b':
                 expected['fhs/boot/auth.wasm'] = b'AUTH_PAYLOAD'
+                expected['fhs/boot/discovery.wasm'] = b'DISCOVERY_PAYLOAD'
                 expected['fhs/bin/welcome.wasm'] = b'WELCOME_PAYLOAD'
             receipts = {}
             for name, value in expected.items():
@@ -158,6 +159,12 @@ class CopiedFhs(unittest.TestCase):
     def test_candidate_receipt_cannot_drop_auth_policy(self):
         del self.record['producer_evidence']['b']['fhs']['fhs/boot/auth.wasm']
         (self.root / 'b/fhs/boot/auth.wasm').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'original FHS member set differs'):
+            self.verify()
+
+    def test_candidate_receipt_cannot_drop_discovery_component(self):
+        del self.record['producer_evidence']['b']['fhs']['fhs/boot/discovery.wasm']
+        (self.root / 'b/fhs/boot/discovery.wasm').unlink()
         with self.assertRaisesRegex(RuntimeError, 'original FHS member set differs'):
             self.verify()
 

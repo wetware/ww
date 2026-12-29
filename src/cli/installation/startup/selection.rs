@@ -8,7 +8,10 @@ use ed25519_dalek::VerifyingKey;
 use std::fmt;
 use std::future::Future;
 use tokio::sync::watch;
-use ww::cell::{image::read_verified_path_bounded, sched::MAX_COMPONENT_BYTES};
+use ww::cell::{
+    image::{read_verified_path_bounded, select_executable, ExecutableSelection},
+    sched::MAX_COMPONENT_BYTES,
+};
 
 /// A signed image path absent from the installed capture.
 #[derive(Debug)]
@@ -88,6 +91,27 @@ impl Installed {
 
     pub(crate) fn trace(&self) {
         self.capture.trace();
+    }
+
+    /// Resolve the ordinary standard-library directory in the effective FHS.
+    /// An absent directory is an older generation without bundled sources.
+    pub(crate) async fn standard_library_directory(
+        &self,
+        generation: &Generation,
+    ) -> Result<Option<Cid>> {
+        let components = ["lib".to_owned(), "glia".to_owned(), "stdlib".to_owned()];
+        let selection = generation
+            .until_retired(async {
+                select_executable(&self.client, generation.root, &components).await
+            })
+            .await?;
+        match selection {
+            ExecutableSelection::Directory(cid) => Ok(Some(cid)),
+            ExecutableSelection::Missing => Ok(None),
+            ExecutableSelection::File { .. } => {
+                anyhow::bail!("standard library path is not a directory")
+            }
+        }
     }
 }
 

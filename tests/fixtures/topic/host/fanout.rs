@@ -223,10 +223,13 @@ async fn check_exit(role: &str, process: &process::Client) -> capnp::Result<()> 
     Ok(())
 }
 
-async fn check(test: impl AsyncFnOnce(executor::Client) -> capnp::Result<()>) {
-    let artifact = std::env::var_os("TOPIC_WASM")
+async fn check_wasm(
+    artifact_env: &str,
+    test: impl AsyncFnOnce(executor::Client) -> capnp::Result<()>,
+) {
+    let artifact = std::env::var_os(artifact_env)
         .expect("run make -f Makefile -f tests/fixtures/topic/probe.mk topic-fanout");
-    let wasm = std::fs::read(artifact).expect("read validated Topic component");
+    let wasm = std::fs::read(artifact).expect("read validated P3 component");
     let (owner, resources) = cache::HostFsOwner::start(
         tokio::runtime::Handle::current(),
         cache::HostLimits::default(),
@@ -268,6 +271,14 @@ async fn check(test: impl AsyncFnOnce(executor::Client) -> capnp::Result<()>) {
         Ok(result) => result.expect("Topic fixture timed out").unwrap(),
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+async fn check(test: impl AsyncFnOnce(executor::Client) -> capnp::Result<()>) {
+    check_wasm("TOPIC_WASM", test).await;
+}
+
+async fn check_discovery(test: impl AsyncFnOnce(executor::Client) -> capnp::Result<()>) {
+    check_wasm("DISCOVERY_WASM", test).await;
 }
 
 async fn fanout(executor: executor::Client) -> capnp::Result<()> {

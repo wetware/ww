@@ -51,8 +51,10 @@ def main():
             'stock_auth::owner::rust_pid0_policy_owner_same_key',
             'stock_auth::owner::rust_pid0_policy_requires_bound_proof',
             'stock_auth::owner::rust_pid0_policy_absent_disables_terminal',
+            'stock_auth::owner::rust_pid0_whiteout_masked_auth_disables_admission_and_withdrawal_restores_it',
             'stock_auth::rust_pid0_policy_replacement_selects_execution',
             'stock_auth::rust_pid0_policy_cli_distinguishes_denial_from_missing_stat',
+            'whiteout_masked_kernel_never_falls_back_to_installed_kernel',
         ], env, release=args.cold_release)
 
 

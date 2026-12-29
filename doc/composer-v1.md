@@ -374,7 +374,7 @@ single root, compares every CAR record with its UnixFS closure and imports into
 an empty offline blockstore. Consumers that want the exact image must select the
 effective CID with `--root-cid` and omit overlays. Stem publishers can obtain the
 materialized root CID through [`ww image materialize`](images.md#materialize-an-image-for-a-stem).
-Local descriptor authoring and durable rollback retention belong to later checkpoints.
+Operators author and retain descriptors with [`ww image whiteout`](images.md#author-a-whiteout-descriptor); durable rollback retention belongs to a later checkpoint.
 Whiteout descriptors are composition inputs outside authenticated release inventories.
 Consumers that use an authenticated inventory must verify the required artifacts
 on the effective root for the selected epoch.

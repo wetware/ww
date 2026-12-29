@@ -24,6 +24,8 @@ pub(super) enum Key {
     Newer,
     Search,
     Escape,
+    Tab,
+    BackTab,
 }
 
 #[derive(Default)]
@@ -186,6 +188,7 @@ impl Keys {
                             b"\x1b[D" | b"\x1bOD" => Some(Key::Left),
                             b"\x1b[H" | b"\x1bOH" => Some(Key::Home),
                             b"\x1b[F" | b"\x1bOF" => Some(Key::End),
+                            b"\x1b[Z" => Some(Key::BackTab),
                             b"\x1b[3~" => Some(Key::Delete),
                             _ => None,
                         };
@@ -241,7 +244,7 @@ impl Keys {
                 8 | 127 => Key::Backspace,
                 18 => Key::Search,
                 21 => Key::Clear,
-                9 => Key::Insert("\t".into()),
+                9 => Key::Tab,
                 26 | 28 => bail!("shell terminated"),
                 _ => continue,
             };
@@ -387,5 +390,15 @@ mod tests {
             inserted.push_str(&text);
         }
         assert_eq!(inserted, literal);
+    }
+
+    #[test]
+    fn tab_and_backtab_decode_navigation_keys() {
+        let mut keys = Keys::default();
+        keys.feed(b"\t").unwrap();
+        assert!(matches!(keys.pop(), Some(Key::Tab)));
+        let mut keys = Keys::default();
+        keys.feed(b"\x1b[Z").unwrap();
+        assert!(matches!(keys.pop(), Some(Key::BackTab)));
     }
 }

@@ -67,7 +67,14 @@ fn build(
             Image::Shell => &[SOURCE_POLICY, SHELL],
             _ => &[],
         };
-        for (path, source) in TOOLS.into_iter().chain(extra.iter().copied()) {
+        // Schema-2 FHS sources already carry boot/auth.wasm; replace our
+        // controlled copies instead of appending duplicate paths.
+        let controlled: Vec<(&str, &str)> =
+            TOOLS.into_iter().chain(extra.iter().copied()).collect();
+        for (path, _) in &controlled {
+            files.retain(|entry| entry["path"].as_str() != Some(*path));
+        }
+        for (path, source) in controlled {
             files.push(json!({"path": path, "source": source}));
         }
         files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
@@ -175,10 +182,12 @@ fn measure(stock: &Descriptor, dev: &Descriptor) -> Result<()> {
         [
             "fhs/bin/status.wasm",
             "fhs/bin/welcome.wasm",
+            "fhs/boot/auth.wasm",
+            "fhs/boot/discovery.wasm",
             "fhs/boot/kernel.wasm"
         ]
     );
-    assert_eq!(dev.deployment.files.len(), 3 + TOOLS.len());
+    assert_eq!(dev.deployment.files.len(), 5 + TOOLS.len());
     for file in stock.deployment.artifacts() {
         assert!(dev.deployment.files.contains(file));
     }

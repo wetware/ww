@@ -22,6 +22,16 @@ pub(super) fn default_listen() -> Vec<String> {
     ]
 }
 
+fn frozen_discovery(explicit: Option<&str>, environment: Option<&std::ffi::OsStr>) -> String {
+    match explicit {
+        Some(value) => value.to_owned(),
+        None => match environment {
+            Some(value) => value.to_string_lossy().into_owned(),
+            None => ww::discovery_types::DEFAULT_DISCOVERY_ENDPOINT.to_owned(),
+        },
+    }
+}
+
 impl super::BootArgs {
     /// Persist the same arguments accepted by `boot`, with invocation-local paths
     /// frozen. This validates metadata and identity, but imports no content.
@@ -84,6 +94,10 @@ impl super::BootArgs {
             matches!(self.runtime_cache_policy.as_str(), "shared" | "isolated"),
             "invalid runtime cache policy"
         );
+        let discovery = frozen_discovery(
+            self.discover.as_deref(),
+            std::env::var_os("WW_DISCOVER").as_deref(),
+        );
         let mut argv = vec!["boot".to_owned()];
         let mut pair = |flag: &str, value: String| {
             argv.extend([flag.to_owned(), value]);
@@ -125,6 +139,7 @@ impl super::BootArgs {
         }
         pair("--runtime-cache-policy", self.runtime_cache_policy);
         pair("--with-http-admin", self.with_http_admin);
+        pair("--discover", discovery);
         pair("--ipfs-url", self.ipfs_url);
         if self.wasm_debug {
             argv.push("--wasm-debug".into());

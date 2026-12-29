@@ -15,15 +15,16 @@ The production identifiers differ. Rebuild the Cell and Host together.
 The fixture uses the [production Datagram adapter](../../../crates/rpc/src/topic/datagram.rs).
 The [live tests](multicast.md) use the production Host multicast owner.
 The recording sink and test driver remain experimental. CandidateSink uses
-a fresh interface ID after Transport was added; pre-transport callers and
-sinks fail at interface dispatch rather than reaching the recording sink.
+a fresh interface ID after submit changed from one transport candidate to a
+bounded candidate list; earlier callers and sinks fail at interface dispatch
+rather than reaching the recording sink.
 The [production Topic API](../../../capnp/topic.capnp) stays unchanged.
 
 | Reference | What the Cell can do | What the Host determines |
 | --- | --- | --- |
 | `Topic(Datagram)` | Publish bytes and register a `Consumer(Datagram)` | Interface generation, multicast group, UDP port, receive metadata and queue limits |
 | `Subscription` | Cancel or observe termination | Registration lifetime and cleanup |
-| `CandidateSink` | Submit a binary PeerID, proposed IPv4 socket address and optional TCP or QUIC v1 transport | Transport selection, interface generation, address eligibility and admission limits |
+| `CandidateSink` | Submit a binary PeerID and a bounded list of proposed IPv4 socket addresses with TCP or QUIC v1 transports | Transport selection, interface generation, address eligibility and admission limits |
 
 The [Cell](src/datagram.rs) gives the Host only a callback reference for
 `consume(Datagram) -> ()`. The test harness also supplies a separate
@@ -37,9 +38,10 @@ a source of `192.0.2.22:49001` can yield a proposal for `192.0.2.22:43144`.
 A sink holder can also nominate `192.0.2.77:43145` without receiving any
 datagram. The Host checks eligibility independently of packet history.
 The fixture policy accepts both TCP and QUIC v1 on ports 43144 and
-43145. An omitted transport remains TCP, including the fixture-local
-Survey submission. An invalid port fails with `Failed` and spends the
-shared attempt budget without recording a candidate.
+43145. Each candidate carries a transport; the fixture-local Survey
+submission sends a one-candidate TCP list explicitly. An invalid port fails
+with `Failed` and spends the shared attempt budget without recording a
+candidate.
 The sink grant determines the interface even when two interfaces have
 the same subnet, local address, index and Topic name. Operators must
 trust holders of this grant to select appropriate hints. Revoking the
@@ -123,27 +125,31 @@ directly to check policy failures and exact retirement errors. RPC barriers
 control callback progress. The harness advances the submission clock.
 
 Checkpoint 2A uses no sockets. [Checkpoint 2B](multicast.md) adds opt-in
-IPv4 multicast tests. Physical LAN qualification, actual dialing, Survey,
-PeerStore changes and activation remain open.
+IPv4 multicast tests. Physical LAN qualification, Survey and PeerStore changes
+remain outside this fixture; stock activation is qualified separately.
 
-## Ratified decisions for later [#1043](https://github.com/wetware/ww/issues/1043) checkpoints
+## Ratified stock discovery decisions for [#1043](https://github.com/wetware/ww/issues/1043)
 
-These decisions describe future stock behavior. The fixture uses its own
-controlled group and does not read startup configuration.
+These decisions describe stock behavior. The fixture uses its own controlled
+group and does not read startup configuration.
 
-- Run the operator-selected discovery Cell from `/boot/discovery.wasm`.
-  If the executable is absent, stock discovery stays disabled.
+- Run the discovery Cell from `/boot/discovery.wasm`. The stock FHS includes
+  the component; if it is absent or removed by effective whiteout composition,
+  stock discovery stays disabled.
 - Resolve the multicast endpoint in descending precedence. An explicit
-  `--discover` value overrides `WW_DISCOVER`. The default is
-  `228.8.8.8:8822`. PID0 passes the effective value to the Cell as
-  `WW_DISCOVER` in its environment. The environment value describes the
-  endpoint. Only the delegated Topic authorizes communication.
+  `--discover` value overrides `WW_DISCOVER`; the default is
+  `228.8.8.8:8822`. `off` (case-insensitive) explicitly opts out and disables
+  stock discovery. Enabled endpoints accept only an IPv4 multicast address and
+  a nonzero port. The Host passes the effective value to PID0, which passes it
+  to the Cell as `WW_DISCOVER` in its environment. The environment value
+  describes the endpoint. Only the delegated Topic authorizes communication.
 - Set the outgoing UDP multicast TTL to 1. Bind reception and egress to
   the selected interface generation.
 - The stock Cell derives the candidate IP from the datagram source and
-  proposes the advertised TCP port. It must not probe address ranges.
-  The Host retains scheduling, authentication, protocol compatibility
-  checks, bounded PeerStore admission and expiry.
+  nominates one bounded candidate list using the advertised TCP/QUIC v1
+  listener suffixes. It must not probe address ranges. The Host retains
+  scheduling, authentication, protocol compatibility checks, bounded PeerStore
+  admission and expiry.
 
 **Intentional RFC 5771 deviation.** The default honors
 [Go Circuit's discovery endpoint](https://github.com/gocircuit/circuit/blob/master/cmd/circuit/main.go#L82).

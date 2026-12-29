@@ -169,6 +169,13 @@ struct BootArgs {
     #[arg(long, default_value = "0", env = "WW_EXECUTOR_THREADS")]
     executor_threads: usize,
 
+    /// IPv4 multicast discovery endpoint, or "off" to disable stock discovery.
+    /// Overrides WW_DISCOVER when the effective FHS includes discovery; the
+    /// default is 228.8.8.8:8822. Values are validated only when the component
+    /// is present so absence and whiteout masking disable before parsing.
+    #[arg(long, value_name = "ADDR")]
+    discover: Option<String>,
+
     /// Enable the WAGI HTTP server on the given address.
     /// Example: --http-listen 127.0.0.1:8080
     #[arg(long, value_name = "ADDR")]
@@ -770,9 +777,9 @@ impl Commands {
                 http_dial,
                 runtime_cache_policy,
                 with_http_admin,
+                discover,
                 ipfs_url,
             }) => {
-                installation::reject_obsolete_host_configuration()?;
                 let (installed_baseline, mounts) = Self::startup_mounts(
                     &mount_args,
                     fhs_root,
@@ -812,6 +819,7 @@ impl Commands {
                     http_dial.into(),
                     runtime_cache_policy,
                     admin_listen_addr(with_http_admin),
+                    discover,
                     ipfs_url,
                 )
                 .await
@@ -1493,6 +1501,7 @@ system::export!({iface_name}Guest);
         http_dial: HttpDialGrants,
         runtime_cache_policy: String,
         with_http_admin: Option<String>,
+        discovery: Option<String>,
         ipfs_url: String,
     ) -> Result<()> {
         let stem_contract = stem.as_deref().map(parse_contract_address).transpose()?;
@@ -1888,6 +1897,7 @@ system::export!({iface_name}Guest);
         tracing::debug!("swarm ready");
         let network_state = swarm_ready.network_state;
         let stream_control = swarm_ready.stream_control;
+        let discovery_dialer = swarm_ready.discovery_dialer;
         // Executor pool: M:N cell scheduling across N worker threads.
         executor_pool_slot = Some(
             ww::services::ExecutorPool::try_new_with_collectors(
@@ -2034,7 +2044,11 @@ system::export!({iface_name}Guest);
             signing_key,
             stream_control,
             http_dial,
-        );
+        )
+        .with_discovery_dialer(discovery_dialer);
+        if let Some(discovery) = discovery {
+            kernel_bootstrap = kernel_bootstrap.with_discovery(discovery);
+        }
         if let Some(ref registry) = route_registry {
             kernel_bootstrap = kernel_bootstrap.with_route_registry(registry.clone());
         }
@@ -2775,6 +2789,38 @@ mod tests {
         };
         assert_eq!(mounts, ["./override:/boot/kernel.wasm"]);
         assert_eq!(fhs_root, Some(PathBuf::from("/opt/wetware/fhs")));
+    }
+
+    fn parse_boot_discover(endpoint_args: &[&str]) -> Option<String> {
+        let args = ["ww", "boot"]
+            .into_iter()
+            .chain(endpoint_args.iter().copied());
+        let Commands::Boot(BootArgs { discover, .. }) = Cli::try_parse_from(args)
+            .expect("parse boot discovery")
+            .command
+        else {
+            panic!("expected boot command");
+        };
+        discover
+    }
+
+    #[test]
+    fn boot_discovery_cli_preserves_presence_gated_raw_override() {
+        assert_eq!(parse_boot_discover(&[]), None);
+        assert_eq!(
+            parse_boot_discover(&["--discover", "239.1.2.3:1234"]),
+            Some("239.1.2.3:1234".to_owned())
+        );
+        assert_eq!(
+            parse_boot_discover(&["--discover", "off"]),
+            Some("off".to_owned())
+        );
+        // Invalid explicit and environment values are parsed by Host
+        // resolution only after effective component presence is established.
+        assert_eq!(
+            parse_boot_discover(&["--discover", "invalid"]),
+            Some("invalid".to_owned())
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@ P3_TARGET_DIR ?= $(CURDIR)/target/wasip3
 FHS_DIR ?= target/fhs
 FHS_INVENTORY ?= $(dir $(FHS_DIR))fhs-inventory.json
 FHS_SOURCES ?= fhs-sources.json
+FHS_DISCOVERY_SOURCES ?= std/discovery/fhs-sources.json
 
 P3_CLI_ENV := --allow-import wasi:cli/environment@0.3.0 --allow-import wasi:cli/exit@0.3.0
 P3_CLI_TYPES := --allow-import wasi:cli/types@0.3.0
@@ -30,7 +31,8 @@ P3_INSECURE_SEED := --allow-import wasi:random/insecure-seed@0.3.0
 P3_TRANSPORT := --allow-import wetware:transport/connection@0.2.0
 P3_ROUTING := --allow-import wetware:routing/key@0.1.0
 
-.PHONY: all host install-dev std kernel status examples chess echo counter dictionary discovery oracle snap-hello-rs clean run-kernel
+.PHONY: all host install-dev std kernel status discovery-cell fhs-discovery examples chess echo counter dictionary discovery oracle snap-hello-rs clean run-kernel
+.PHONY: discovery-cell-reproducible
 .PHONY: publish-std test-deps test
 .PHONY: p3-chess p3-counter p3-dictionary p3-discovery p3-echo p3-oracle p3-snap-hello-rs
 .PHONY: dictionary-demo dictionary-test
@@ -58,12 +60,19 @@ test: test-deps
 
 # --- Std components ----------------------------------------------------------
 
-std: kernel status owner-policy
+std: kernel status owner-policy discovery-cell
 
 # Every consumer receives these exact validated bytes, not a home-directory copy.
 FHS_COMPONENTS := $(shell python3 -c 'import json,sys; print(" ".join(f["build"] for f in json.load(open(sys.argv[1]))["files"] if "build" in f))' "$(FHS_SOURCES)")
 fhs: $(FHS_COMPONENTS)
 	cargo run --locked --example stage_fhs -- stage "$(FHS_SOURCES)" "$(FHS_INVENTORY)" "$(FHS_DIR)"
+
+# Operator-selected staging alias for the same discovery inventory. The stock
+# fhs-sources.json includes /boot/discovery.wasm; this target keeps a separate
+# output directory and inventory for explicit staging checks.
+.PHONY: fhs-discovery
+fhs-discovery:
+	$(MAKE) fhs FHS_SOURCES=$(FHS_DISCOVERY_SOURCES) FHS_DIR=target/fhs-discovery FHS_INVENTORY=target/fhs-discovery-inventory.json
 
 # Build the bundled owner policy for FHS staging and development mounts.
 .PHONY: owner-policy
@@ -114,6 +123,17 @@ status:
 		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
 		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) \
 		$(P3_SYSTEM_CLOCK) $(P3_INSECURE_SEED) $(P3_TRANSPORT)
+
+discovery-cell:
+	$(P3_BUILD) \
+		--name discovery-cell \
+		--manifest std/discovery/Cargo.toml \
+		--artifact discovery_cell \
+		--target-dir $(P3_TARGET_DIR) \
+		--output std/discovery/bin/discovery.wasm \
+		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) \
+		$(P3_SYSTEM_CLOCK) $(P3_RANDOM) $(P3_TRANSPORT)
 
 # --- Examples ----------------------------------------------------------------
 
@@ -272,6 +292,7 @@ clean:
 	cargo clean
 	rm -f std/kernel/bin/main.wasm
 	rm -f std/status/bin/status.wasm
+	rm -f std/discovery/bin/discovery.wasm
 	rm -f target/owner-policy.wasm
 	rm -f examples/welcome/bin/welcome.wasm
 	$(MAKE) -C examples/chess clean
@@ -350,8 +371,9 @@ GLIA_P3_IMPORTS = $(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_ST
 GLIA_FIXTURE = $(P3_BUILD) --manifest tests/glia/stage/Cargo.toml \
 	--artifact glia_stage_fixture --target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS) $(P3_TRANSPORT)
 
+GLIA_LIBRARY_IMPORTS = $(GLIA_P3_IMPORTS) --allow-import wasi:filesystem/types@0.3.0 --allow-import wasi:filesystem/preopens@0.3.0
 GLIA_FRONTEND = $(P3_BUILD) --manifest glia/frontend-cell/Cargo.toml --artifact glia_frontend_cell \
-	--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS)
+	--target-dir $(P3_TARGET_DIR) $(GLIA_LIBRARY_IMPORTS)
 
 GLIA_COMMAND_DRIVER = $(P3_BUILD) --manifest glia/driver-cell/Cargo.toml --artifact glia_driver_cell \
 	--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS) $(P3_TRANSPORT)
@@ -361,7 +383,7 @@ GLIA_ASSEMBLER = $(P3_BUILD) --manifest glia/assembler/Cargo.toml --artifact gli
 .PHONY: glia-shell
 glia-shell:
 	$(P3_BUILD) --manifest glia/shell-cell/Cargo.toml --artifact glia_shell_cell \
-		--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS) $(P3_TRANSPORT) \
+		--target-dir $(P3_TARGET_DIR) $(GLIA_LIBRARY_IMPORTS) $(P3_TRANSPORT) \
 		--name shell --output target/glia/shell.wasm
 
 glia-stage-fixtures:
@@ -385,12 +407,6 @@ test-glia-installation: $(FHS_COMPONENTS) glia-stage-fixtures
 		-p ww --test cli_image_update -- \
 		--ignored --exact glia_installation::signed_tools_follow_the_running_host_root \
 		--test-threads=1 --format pretty --color never
-
-.PHONY: test-glia-stdlib-installation
-test-glia-stdlib-installation: $(FHS_COMPONENTS) glia-stage-fixtures
-	WW_TEST_REQUIRE_KUBO=1 cargo test --locked -p ww --test cli_image_update -- \
-		--ignored --exact glia_installation::stdlib_installation::signed_sources_follow_the_running_generation \
-		--test-threads=1 --format pretty --color never --show-output
 
 # Disposable local qualification only. Build the ordinary Host separately from
 # the test executable so its dependency features match the native Host recipe.
@@ -437,13 +453,17 @@ routing-key-probe:
 		$(P3_ROUTING)
 
 # Build and validate the first-party guest artifacts used by CI.
+discovery-cell-reproducible:
+	bash scripts/check_discovery_reproducibility.sh
+
 test-wasm: std examples p3-welcome authority-probe gate2b-root-probe routing-key-probe stream-lifecycle-probe
 	bash scripts/check_first_party_wasip3.sh
+	bash scripts/check_discovery_reproducibility.sh
 
 verify-fhs:
 	cargo run --locked --example stage_fhs -- verify "$(FHS_INVENTORY)" "$(FHS_DIR)"
 
-package-check: fhs
+package-check: fhs discovery-cell
 	cargo test --locked --test canonical_package -- --include-ignored
 
 # --- Authenticated remote Executor checkpoint fixtures ----------------------

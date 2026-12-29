@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
-use std::num::{NonZeroU8, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -17,6 +17,8 @@ use libp2p::{Multiaddr, PeerId, SwarmBuilder};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use rpc::{NatReachability, NetworkState, PeerInfo};
+
+use connectivity::{ConnectivityTracker, WETWARE_PROTOCOL_VERSION};
 
 // ---------------------------------------------------------------------------
 // NAT traversal constants
@@ -459,8 +461,10 @@ fn is_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
+mod connectivity;
 #[cfg(test)]
 mod delayed_dial_tests;
+pub mod discovery;
 pub mod interfaces;
 #[cfg(test)]
 mod listener_tests;
@@ -469,7 +473,6 @@ mod listener_tests;
 pub mod multicast;
 mod peer_store;
 mod relays;
-mod scoped_tcp;
 mod streams;
 
 async fn reconcile_listener_event<B: libp2p::swarm::NetworkBehaviour>(
@@ -601,6 +604,8 @@ pub struct Net {
     // Drop after the swarm so the final report includes discarded streams.
     admission: crate::logging::InboundAdmission,
     listener_logs: crate::logging::SwarmListeners,
+    discovery_tx: mpsc::Sender<discovery::DiscoveryDial>,
+    discovery_rx: Option<mpsc::Receiver<discovery::DiscoveryDial>>,
 }
 
 impl Net {
@@ -625,6 +630,7 @@ impl Net {
 
         let stream_behaviour = Streams::default();
         let stream_control = stream_behaviour.new_control();
+        let (discovery_tx, discovery_rx) = mpsc::channel(discovery::DISCOVERY_DIAL_QUEUE);
 
         // PeerID-derived jitter for the WAN periodic bootstrap interval.
         //
@@ -718,17 +724,17 @@ impl Net {
         }
 
         let identify_config =
-            libp2p::identify::Config::new("wetware/0.1.0".to_string(), keypair.public());
+            libp2p::identify::Config::new(WETWARE_PROTOCOL_VERSION.to_string(), keypair.public());
         let local_peer_id = peer_id;
 
-        let tcp = scoped_tcp::transport(
-            stream_behaviour.dispatch.clone(),
-            libp2p::noise::Config::new(&keypair)?,
-        );
         let mut swarm = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
+            .with_tcp(
+                libp2p::tcp::Config::default(),
+                libp2p::noise::Config::new,
+                libp2p::yamux::Config::default,
+            )?
             .with_quic()
-            .with_other_transport(|_| tcp)?
             .with_relay_client(libp2p::noise::Config::new, libp2p::yamux::Config::default)?
             .with_behaviour(|_keypair, relay_client| {
                 let conn_limits = libp2p::connection_limits::ConnectionLimits::default()
@@ -749,7 +755,7 @@ impl Net {
             })?
             .with_swarm_config(|c: libp2p::swarm::Config| {
                 c.with_idle_connection_timeout(Duration::from_secs(60))
-                    .with_dial_concurrency_factor(NonZeroU8::new(1).unwrap())
+                    .with_smart_dial()
             })
             .build();
 
@@ -770,6 +776,8 @@ impl Net {
             local_peer_id: peer_id,
             admission: crate::logging::InboundAdmission::new(stream_control),
             listener_logs,
+            discovery_tx,
+            discovery_rx: Some(discovery_rx),
         })
     }
 
@@ -786,7 +794,12 @@ impl Net {
         network_state: NetworkState,
         mut cmd_rx: mpsc::Receiver<SwarmCommand>,
     ) -> Result<()> {
+        let mut discovery_rx = self
+            .discovery_rx
+            .take()
+            .expect("Net::run may only be called once");
         let mut connected_peers: HashSet<PeerId> = HashSet::new();
+        let mut compatibility = ConnectivityTracker::default();
         struct PendingConnect {
             peer: PeerId,
             reply: oneshot::Sender<Result<(), String>>,
@@ -934,12 +947,14 @@ impl Net {
                         }
                         SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
                             connected_peers.insert(peer_id);
+                            compatibility.established(connection_id, peer_id);
+                            network_state.set_connected_compatible(compatibility.connected());
                             network_state
                                 .set_connected_peer_count(connected_peers.len())
                                 .await;
 
                             // A peer can still connect back while our dial is pending.
-                            // Outbound attempts, including scoped ones, have their own IDs.
+                            // Outbound attempts, including discovery ones, have their own IDs.
                             for (_, request) in pending_connects.extract_if(|id, request| {
                                 *id == connection_id || (endpoint.is_listener() && request.peer == peer_id)
                             }) {
@@ -948,12 +963,15 @@ impl Net {
                         }
                         SwarmEvent::ConnectionClosed {
                             peer_id,
+                            connection_id,
                             num_established,
                             ..
                         } => {
                             if num_established == 0 {
                                 connected_peers.remove(&peer_id);
                             }
+                            compatibility.closed(connection_id);
+                            network_state.set_connected_compatible(compatibility.connected());
                             network_state
                                 .set_connected_peer_count(connected_peers.len())
                                 .await;
@@ -968,10 +986,17 @@ impl Net {
                             }
                         }
                         SwarmEvent::Behaviour(BehaviourEvent::Identify(
-                            libp2p::identify::Event::Received { peer_id, info, .. },
+                            libp2p::identify::Event::Received {
+                                peer_id,
+                                connection_id,
+                                info,
+                                ..
+                            },
                         )) => {
                             self.swarm.behaviour_mut().stream.store_mut()
                                 .identify(peer_id, &info.listen_addrs);
+                            compatibility.identify(connection_id, peer_id, &info);
+                            network_state.set_connected_compatible(compatibility.connected());
                         }
                         // Generic reports seed Kad but cannot refresh source evidence.
                         SwarmEvent::NewExternalAddrOfPeer { peer_id, address } => {
@@ -1120,6 +1145,11 @@ impl Net {
                         // --- Stream behaviour has no events ---
                         SwarmEvent::Behaviour(BehaviourEvent::Stream(_)) => {}
                         _ => {}
+                    }
+                }
+                request = discovery_rx.recv() => {
+                    if let Some(request) = request {
+                        discovery::handle_dial(&mut self, request);
                     }
                 }
                 cmd = cmd_rx.recv() => {

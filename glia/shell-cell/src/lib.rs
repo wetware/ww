@@ -1,7 +1,10 @@
 //! One retained shell per authenticated Process. Stdio carries the editor
 //! protocol only. No user program inherits the command streams or graft.
 use futures::{stream, FutureExt, StreamExt};
-use glia_shell::{transport::Endpoint, Shell};
+use glia_shell::{
+    transport::{Endpoint, Fault, PROTOCOL_VERSION},
+    Shell,
+};
 use glia_stdio::{failed, stdio::wasi::cli::stdin, write};
 use std::{cell::Cell, rc::Rc};
 use system::{
@@ -87,9 +90,12 @@ async fn session(control: Control) -> capnp::Result<()> {
         let chunk = chunk?;
         let mut bytes = chunk.as_slice();
         while !bytes.is_empty() {
-            let pending = shell
-                .receive(&mut bytes)
-                .map_err(|_| failed("invalid shell frame"))?;
+            let pending = shell.receive(&mut bytes).map_err(|fault| match fault {
+                Fault::Incompatible(peer) => failed(&format!(
+                    "incompatible shell protocol version {peer} (this Cell speaks version {PROTOCOL_VERSION})"
+                )),
+                _ => failed("invalid shell frame"),
+            })?;
             if let Some(key) = shell.interrupt_key() {
                 control.0.set(Interrupt::Armed(key));
             }

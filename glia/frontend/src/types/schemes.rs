@@ -244,6 +244,117 @@ impl Graph {
     }
 }
 
+/// Reusable bounded traversal over exported schemes. Each resolved type or row
+/// node is visited once per export using generation stamps; allocation is
+/// fallible and charged once, matching the planning traversal pattern.
+pub(crate) struct SchemeTraversal {
+    type_marks: Vec<u32>,
+    row_marks: Vec<u32>,
+    stamp: u32,
+    types: Vec<Ty>,
+    rows: Vec<Row>,
+}
+
+impl SchemeTraversal {
+    pub(crate) fn new(graph: &Graph, work: &mut u32) -> Result<Self, Error> {
+        Ok(Self {
+            type_marks: table(work, graph.type_table_len(), 0u32)?,
+            row_marks: table(work, graph.row_table_len(), 0u32)?,
+            stamp: 0,
+            types: Vec::new(),
+            rows: Vec::new(),
+        })
+    }
+
+    /// Whether this binding's exported scheme contains a shared unresolved
+    /// type variable or effect row that is not generalized by its own
+    /// declaration plan. Such an export cannot be copied into independent
+    /// consumer graphs without changing its meaning.
+    pub(crate) fn has_unresolved_shared_scheme(
+        &mut self,
+        graph: &Graph,
+        id: BindingId,
+        work: &mut u32,
+    ) -> Result<bool, Error> {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.type_marks.fill(0);
+            self.row_marks.fill(0);
+            self.stamp = 1;
+        }
+        let stamp = self.stamp;
+        let binding = graph.schemes.binding(id)?;
+        let original = graph.schemes.binding(binding.original)?;
+        let judgment = original.judgment;
+        let local_types = original.plan.as_ref().map(|plan| plan.local_types.clone());
+        let local_rows = original.plan.as_ref().map(|plan| plan.local_rows.clone());
+        self.types.clear();
+        self.rows.clear();
+        push(&mut self.types, judgment.ty)?;
+        push(&mut self.rows, judgment.evaluation)?;
+        while !self.types.is_empty() || !self.rows.is_empty() {
+            if let Some(ty) = self.types.pop() {
+                let (root, shape) = graph.resolve(ty, work)?;
+                let slot = &mut self.type_marks[root.index as usize];
+                if *slot == stamp {
+                    continue;
+                }
+                *slot = stamp;
+                match shape {
+                    Shape::Variable => {
+                        if !local_types
+                            .as_ref()
+                            .is_some_and(|range| range.contains(&(root.index as usize)))
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Shape::Option(inner) | Shape::Map(inner) | Shape::List(inner) => {
+                        push(&mut self.types, inner)?;
+                    }
+                    Shape::Pair(left, right) => {
+                        push(&mut self.types, left)?;
+                        push(&mut self.types, right)?;
+                    }
+                    Shape::Arrow {
+                        argument,
+                        latent,
+                        result,
+                    } => {
+                        push(&mut self.types, argument)?;
+                        push(&mut self.types, result)?;
+                        push(&mut self.rows, latent)?;
+                    }
+                    Shape::Unit | Shape::I32 | Shape::Bool | Shape::Byte | Shape::String => {}
+                }
+                continue;
+            }
+            let row = self.rows.pop().expect("row pending when type stack empty");
+            let slot = &mut self.row_marks[row.index as usize];
+            if *slot == stamp {
+                continue;
+            }
+            *slot = stamp;
+            match graph.inspect(row, work)? {
+                RowExpr::Unknown => {
+                    if !local_rows
+                        .as_ref()
+                        .is_some_and(|range| range.contains(&(row.index as usize)))
+                    {
+                        return Ok(true);
+                    }
+                }
+                RowExpr::Fixed(..) => {}
+                RowExpr::Union(left, right, _) => {
+                    push(&mut self.rows, left)?;
+                    push(&mut self.rows, right)?;
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 // Reserve and debit dense scratch before initialization. All lengths are
 // bounded by the type or row table, including on 32-bit guests.
 fn table<T: Copy>(work: &mut u32, n: usize, value: T) -> Result<Vec<T>, Error> {

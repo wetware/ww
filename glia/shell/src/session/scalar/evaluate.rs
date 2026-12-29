@@ -17,7 +17,7 @@ const QUANTUM: usize = 64;
 pub(super) enum Value {
     Unit,
     I32(i32),
-    Function(Handle),
+    Function(Option<Handle>),
 }
 
 impl Value {
@@ -92,12 +92,11 @@ impl<'a> Stack<'a> {
         if let Some(def) = &running.body.definition {
             if matches!(def.initializer, Initializer::Function { .. }) {
                 self.charge(1, &def.binder)?;
-                // Publication will fill this exact revision slot. A discarded
-                // function is never reachable from a later lookup.
-                return Ok(Value::Function(Handle {
-                    index: running.store.revisions.len() - 1,
-                    id: def.id,
-                }));
+                // Publication fills the provisional slot for a named function.
+                // A discarded function has no slot or handle and is display-only.
+                return Ok(Value::Function(
+                    running.revision().map(|index| Handle { index, id: def.id }),
+                ));
             }
         }
 
@@ -143,7 +142,7 @@ impl<'a> Stack<'a> {
                     match prior {
                         Some(handle) if handle.id == instance.binding => {
                             *running
-                                .store
+                                .store()
                                 .lookup(*handle)
                                 .ok_or(EvalError::InvalidBody)?
                                 .1
@@ -178,10 +177,13 @@ impl<'a> Stack<'a> {
                         return Err(EvalError::CallLimit(site.clone()));
                     }
                     let arg = self.integer(frame.base)?;
-                    let Value::Function(handle) = self.pop(frame.base)? else {
+                    let Value::Function(Some(handle)) = self.pop(frame.base)? else {
                         return Err(EvalError::InvalidBody);
                     };
-                    let (body, _) = running.store.lookup(handle).ok_or(EvalError::InvalidBody)?;
+                    let (body, _) = running
+                        .store()
+                        .lookup(handle)
+                        .ok_or(EvalError::InvalidBody)?;
                     let def = body.definition.as_ref().ok_or(EvalError::InvalidBody)?;
                     let Initializer::Function { formal, .. } = def.initializer else {
                         return Err(EvalError::InvalidBody);

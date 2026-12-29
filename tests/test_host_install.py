@@ -186,7 +186,8 @@ class HostInstall(unittest.TestCase):
         self.assertFalse(self.shim.is_symlink())
         self.assertEqual(self.shim.stat().st_mode & 0o777, 0o755)
         self.assertIn(str(self.destination).encode(), self.shim.read_bytes())
-        for name in ("boot/kernel.wasm", "boot/auth.wasm", "bin/status.wasm", "bin/welcome.wasm"):
+        for name in ("boot/kernel.wasm", "boot/auth.wasm", "boot/discovery.wasm",
+                     "bin/status.wasm", "bin/welcome.wasm"):
             self.assertEqual((self.home / ".ww/fhs" / name).read_bytes(),
                              (self.payload / name).read_bytes())
         result = subprocess.run([str(self.destination), "--version"], env=self.env,

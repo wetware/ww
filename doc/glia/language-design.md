@@ -1,7 +1,7 @@
 # Glia language design record
 
 A programmer can discover a computation in the shell, give it a name and use it
-unchanged in a command under the same profile, library snapshot and grants.
+unchanged in a command under the same profile, effective FHS library and grants.
 OCaml is the reference for familiar behavior. When diverging, record the
 problem solved and a production precedent where one exists.
 
@@ -77,7 +77,7 @@ provable residual row. Preserve ordinary forwarding of unknown effects.
 General subtraction from open rows remains unqualified.
 
 Infer exact effects per arrow. Preserve the exact scheme on import from
-each pinned library generation. A public declaration can specify a separate
+each module. A public declaration can specify a separate
 effect ceiling. Check the bound without narrowing the inferred scheme.
 The implementation must accept every promised callback input and stay
 within the bound for every possible outcome. Initially check ceilings on producer
@@ -182,22 +182,28 @@ automatically invoke the function, delete the expression or change spacing.
 ## R3 library
 
 R3 prioritizes the language, compiler, interactive shell and a small,
-coherent standard library. Ship inspectable library source in the authenticated
-FHS alongside the compatible tools. A standalone command needs no project
-manifest, package installation or network lookup to use the installed library.
+coherent standard library. The standard library is an ordinary directory in
+the Wetware FHS. Ship readable `.glia` source there alongside the compatible
+tools. Ordinary FHS lookup, content identity, composition, retention and
+lifecycle semantics apply. A standalone command needs no project manifest,
+package installation or network lookup to use the installed library.
 
-Resolve logical module names against the library selected for the installation
-generation and profile. Keep the same source identities throughout a compilation
-or shell session. An upgrade must never mix generations. Retaining source
-evidence does not extend authority to execute.
+The effective standard-library directory CID identifies the selected library.
+Standard-library overlays are an intended feature. The compiler and shell
+naturally see the same library when they use the same effective FHS; different
+roots may legitimately supply different libraries. There is no separate Glia
+library signature, inventory, snapshot identity, lifecycle or delivery
+protocol.
 
-The preferred design gives the frontend and shell a restricted, immutable
-view of the verified library subtree. The exact filesystem wiring and offline
-behavior still need qualification under [#1120](https://github.com/wetware/ww/issues/1120)
-and [#1121](https://github.com/wetware/ww/issues/1121).
+Resolve only the transitive dependencies a program requires. Whole-library
+validation belongs in CI. Keep source identities consistent within one
+compilation or shell session. Importing a module confers no authority.
+Compiled applications carry the library code they use and need no source
+library at runtime.
 
-Package management, user-supplied library roots and imports by CID, IPFS or
-IPNS address are outside R3. See the [software distribution exploration](../explorations/software-distribution.md)
+Package management, remote imports, independent library upgrades,
+user-configured library roots and imports by CID, IPFS or IPNS address are
+outside R3. See the [software distribution exploration](../explorations/software-distribution.md)
 for open questions about these and other ways to publish software.
 
 Provide immutable persistent lists and resident maps. The R3 resident
@@ -315,8 +321,8 @@ alias count = i32
   directly. Visibility applies to the whole representation.
 - A module can span files. Allow dependencies across those files. Restrict
   ordinary library initialization to pure computations initially. Keep command
-  initializer order unchanged. The compiler and shell resolve the same
-  authenticated source snapshot for a given profile.
+  initializer order unchanged. The compiler and shell resolve the same source
+  library when they use the same effective FHS.
 - Use explicit numeric base prefixes. Leading zeroes never imply octal.
   Use `f"..."` for interpolation. Use zero-based half-open slices with
   omitted endpoints at the natural boundaries, as in `bytes[2:]`.
@@ -420,14 +426,13 @@ following typing and initialization choices also remain proposals.
   comparison function. This prevents a representation change from silently
   changing a client's equality. Keep implicit formatting from exposing
   private fields or invoking effectful user code.
-- Resolve a module's declarations across its pinned files before ordering
+- Resolve a module's declarations across its source files before ordering
   initialization. Check explicit recursive function groups together. Reject
   other dependency cycles with a source path for the cycle. Use dependency
-  order, breaking independent ties by stable snapshot-relative path and
+  order, breaking independent ties by stable library-relative path and
   declaration offset. Directory enumeration and fetch order must have no
   effect. Purity alone guarantees neither termination nor bounded cost.
-  Check duplicate normalized names and permuted discovery order under
-  [#1121](https://github.com/wetware/ww/issues/1121).
+  Check duplicate normalized names and permuted discovery order.
 
 ## Research and delivery
 
@@ -440,8 +445,8 @@ following typing and initialization choices also remain proposals.
 | [#1135](https://github.com/wetware/ww/issues/1135) | Replay input, stage construction, invocation and failure in distinct traces. Include grammar and formatter boundaries above as the forms become available. |
 
 R3 requires the installed compiler, [local source execution](https://github.com/wetware/ww/issues/1141),
-persistent shell and a usable source library with [authenticated distribution](https://github.com/wetware/ww/issues/1120)
-and pinned imports. Preserve all five bootstrap entries and distinct compile
+persistent shell and a usable source library in the effective FHS with pinned
+imports. Preserve all five bootstrap entries and distinct compile
 and execute grants. Choose the supported subset through the inventory.
 Pipelines follow the first command independently. The UNIX examples and the
 downloader are design probes. They add no release gates. Self-hosting and

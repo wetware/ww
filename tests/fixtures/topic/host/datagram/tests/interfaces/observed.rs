@@ -259,6 +259,7 @@ async fn namespace() {
         let mut run = std::pin::pin!(manager.watch_multicast(
             stop.clone(),
             view.clone(),
+            ww::rpc::NetworkState::default(),
             GROUP,
             limits(),
             |_| Rc::new(Reject)

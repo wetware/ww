@@ -38,11 +38,11 @@
     "blockers": "doc/glia/library/collections/blockers.tsv"
   },
   "baseline_sha256": {
-    "doc/glia/library/README.md": "cfc585bee9f679c5c6e56efc389eff2c9b03f7f04c7bce83066e4a3123f33b2e",
+    "doc/glia/library/README.md": "efa88e443faaace146461494d5dae753a0140f9321e4602e3d5a301269adec6d",
     "doc/glia/library/cases.tsv": "2f1ee3ed020411196e6e5738a994a9c155bf4cdec80b1453b3db4630859507bc",
     "doc/glia/library/gates.tsv": "a0cbb3e68873bf33fcb136ec05ca756d9c2a2ed3d2e275864746ae66d4bbf509",
     "doc/glia/library/inventory.tsv": "edc224288ae1f44e88131ce24cbb860dcb447180008cf7893e880ffe12e39b06",
-    "doc/glia/library/manifest.json": "447edf79eed5bd392ca34042ee15dcfa5b3085153096dff869d5eaa3e8ec68b9",
+    "doc/glia/library/manifest.json": "79d424bf2c7de44da0dcc92d1d9479a91c0a34a54b27ace270009689c66ec0f2",
     "doc/glia/library/validate.py": "0323491ab9b6b44b918f20fa72b4c1e2aa03f2abd8a7dac3ac6c9ee9c281a861",
     "glia/frontend/tests/fixtures/ordinary.prelude": "41062be3cb0dcbb5b34a8e2a0126a2a4f64d85545421a297d5d40d939ed89d4b",
     "glia/frontend/tests/fixtures/ordinary-shadow.prelude": "27dee28d28b61223ab920f46cb18c16a9d87e23bc246a12ef9e4f1f9862462ff",

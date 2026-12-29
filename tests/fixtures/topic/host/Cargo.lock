@@ -2827,13 +2827,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "glia-library"
-version = "0.1.0"
-dependencies = [
- "sha2 0.10.9",
-]
-
-[[package]]
 name = "glia-shell"
 version = "0.1.0"
 
@@ -6689,7 +6682,10 @@ dependencies = [
  "capnp",
  "capnp-rpc",
  "futures",
+ "hex",
+ "libp2p",
  "libp2p-identity",
+ "libp2p-stream",
  "nix",
  "socket2",
  "tokio",
@@ -8227,7 +8223,6 @@ dependencies = [
  "futures",
  "glia-geometry",
  "glia-lex",
- "glia-library",
  "glia-shell",
  "hex",
  "indicatif",

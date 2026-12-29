@@ -1,14 +1,17 @@
 //! Rust PID0 for the shipped Wetware production composition.
 //!
 //! One PID0 instance grafts the capabilities it needs, installs the status
-//! component at `/status`, and supervises the selected policy Cell. The Host
-//! owns deployment replacement and PID0 generation lifetime.
+//! component at `/status`, and supervises the selected policy Cell. When
+//! `/boot/discovery.wasm` exists under `WW_ROOT`, it also composes and
+//! supervises one operator-selected discovery Cell. The Host owns deployment
+//! replacement and PID0 generation lifetime.
 
 use std::sync::Mutex;
 
 use system::{system_capnp, Guest};
 use wit_bindgen::StreamResult;
 
+mod discovery;
 mod policy;
 
 #[allow(
@@ -146,9 +149,31 @@ async fn install_services(membrane: &Membrane) -> capnp::Result<Option<policy::S
         install_status_route(peer_id.clone(), stat, listener, &runtime).await?;
     }
     // Reserve the kernel's own services before delegating listeners.
-    policy::activate(graft).await.map_err(|error| {
+    let policy = policy::activate(graft).await.map_err(|error| {
         capnp::Error::failed(format!("failed to activate /boot/auth.wasm: {error}"))
-    })
+    })?;
+    let discovery = discovery::activate(graft).await.map_err(|error| {
+        capnp::Error::failed(format!("failed to activate /boot/discovery.wasm: {error}"))
+    })?;
+    Ok(combine_supervisors(policy, discovery))
+}
+
+fn combine_supervisors(
+    policy: Option<policy::Supervisor>,
+    discovery: Option<discovery::Supervisor>,
+) -> Option<policy::Supervisor> {
+    use futures::FutureExt;
+    match (policy, discovery) {
+        (None, None) => None,
+        (Some(policy), None) => Some(policy),
+        (None, Some(discovery)) => Some(discovery),
+        (Some(policy), Some(discovery)) => Some(Box::pin(async move {
+            futures::select_biased! {
+                error = policy.fuse() => error,
+                error = discovery.fuse() => error,
+            }
+        })),
+    }
 }
 
 async fn wait_for_tty_exit() {
@@ -225,5 +250,27 @@ mod tests {
             status_component_path("/ipfs/example").expect("resolve status path"),
             "/ipfs/example/bin/status.wasm"
         );
+    }
+
+    #[test]
+    fn combined_supervisors_return_either_failure_or_none() {
+        assert!(combine_supervisors(None, None).is_none());
+        let failure = || -> policy::Supervisor {
+            Box::pin(futures::future::ready(capnp::Error::failed(
+                "child failed".into(),
+            )))
+        };
+        let discovery = combine_supervisors(None, Some(failure())).unwrap();
+        assert!(futures::executor::block_on(discovery)
+            .to_string()
+            .contains("child failed"));
+        let policy = combine_supervisors(Some(failure()), None).unwrap();
+        assert!(futures::executor::block_on(policy)
+            .to_string()
+            .contains("child failed"));
+        let combined = combine_supervisors(Some(failure()), Some(failure())).unwrap();
+        assert!(futures::executor::block_on(combined)
+            .to_string()
+            .contains("child failed"));
     }
 }

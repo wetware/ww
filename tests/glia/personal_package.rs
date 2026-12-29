@@ -404,7 +404,7 @@ async fn transition(
         .check(&home, &["auth", "check"], unavailable)
         .await?;
     restored.child.kill().await?;
-    println!("six-file control preserved, seven files recovered offline, rollback removed policy, restart disabled login");
+    println!("seven-file control preserved, seven files recovered offline, rollback removed policy, restart disabled login");
     Ok(())
 }
 
@@ -423,11 +423,13 @@ async fn owner_package() -> Result<()> {
     let seven = &personal.descriptor;
     ensure!(
         six.hosts == seven.hosts
-            && six.deployment.files.len() == 6
-            && seven.deployment.files.len() == 7
+            && six.deployment.files.len() == 8
+            && seven.deployment.files.len() == 8
     );
+    // Control and personal share the stock manifest's owner policy at
+    // boot/auth.wasm, so the personal image contains every control file.
     for file in six.deployment.artifacts() {
-        ensure!(seven.deployment.files.contains(file) && file.path != "fhs/boot/auth.wasm");
+        ensure!(seven.deployment.files.contains(file));
     }
     measure_tools(seven)?;
     let policy = seven

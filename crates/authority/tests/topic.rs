@@ -373,7 +373,7 @@ async fn discovery_bindings_share_method_keys_and_datagram_layout() -> capnp::Re
     let ids = [
         0xf1ca_5a62_13a1_824c,
         0xdaef_941c_acaf_24c9,
-        0xb95c_cb7e_0f6c_a6f5,
+        0xfefa_1b3e_2056_ea3b,
         0xf432_0f69_7ef5_b254,
         0xc8af_fed2_ac09_7d5a,
     ];
@@ -500,41 +500,46 @@ fn discovery_ipv6_validates_network_octets_in_both_bindings() -> capnp::Result<(
 }
 
 #[test]
-fn discovery_transport_defaults_to_tcp_and_rejects_unknown_values() -> capnp::Result<()> {
+fn discovery_candidate_transports_are_explicit_and_unknown_values_rejected() -> capnp::Result<()> {
     use authority::discovery_capnp::{candidate_sink, Transport};
     use capnp::{message, serialize};
 
-    let mut msg = message::Builder::new_default();
-    {
-        let mut params = msg.init_root::<candidate_sink::submit_params::Builder>();
-        params.set_peer_id(b"peer");
-        params.init_destination().set_port(2025);
+    fn submit(transport: Transport) -> capnp::Result<Vec<u8>> {
+        let mut msg = message::Builder::new_default();
+        {
+            let mut params = msg.init_root::<candidate_sink::submit_params::Builder>();
+            params.set_peer_id(b"peer");
+            let mut candidates = params.init_candidates(1);
+            let mut candidate = candidates.reborrow().get(0);
+            candidate.set_transport(transport);
+            let mut destination = candidate.init_destination();
+            destination.set_ipv4(u32::from_be_bytes([192, 0, 2, 22]));
+            destination.set_port(2025);
+        }
+        let mut bytes = Vec::new();
+        serialize::write_message(&mut bytes, &msg)?;
+        Ok(bytes)
     }
-    let params = msg.get_root_as_reader::<candidate_sink::submit_params::Reader>()?;
-    // Existing submissions omit transport and retain the TCP interpretation.
-    assert_eq!(params.require_transport()?, Transport::Tcp);
 
-    let mut bytes = Vec::new();
-    serialize::write_message(&mut bytes, &msg)?;
-    bytes[16] = 2;
-    let unknown = serialize::read_message(&bytes[..], message::ReaderOptions::new())?;
+    let tcp = submit(Transport::Tcp)?;
+    let quic = submit(Transport::QuicV1)?;
+    assert_eq!(tcp.len(), quic.len());
+    let index = tcp
+        .iter()
+        .zip(&quic)
+        .position(|(a, b)| a != b && *a + 1 == *b)
+        .expect("transport field byte");
+    let mut raw = tcp;
+    raw[index] = 2;
+    let unknown = serialize::read_message(&raw[..], message::ReaderOptions::new())?;
     let params = unknown.get_root::<candidate_sink::submit_params::Reader>()?;
+    let candidates = params.get_candidates()?;
+    assert_eq!(candidates.len(), 1);
     assert_eq!(
-        params.require_transport().unwrap_err().kind,
+        candidates.get(0).require_transport().unwrap_err().kind,
         capnp::ErrorKind::Failed
     );
     assert!(Transport::try_from(2).is_err());
-
-    // Pre-change callers encoded zero data words and two pointer slots.
-    let legacy = [
-        0, 0, 0, 0, 3, 0, 0, 0, // one segment, three words
-        0, 0, 0, 0, 0, 0, 2, 0, // root: offset 0, data 0, pointers 2
-        0, 0, 0, 0, 0, 0, 0, 0, // peerId
-        0, 0, 0, 0, 0, 0, 0, 0, // destination
-    ];
-    let old = serialize::read_message(&legacy[..], message::ReaderOptions::new())?;
-    let params = old.get_root::<candidate_sink::submit_params::Reader>()?;
-    assert_eq!(params.require_transport()?, Transport::Tcp);
     Ok(())
 }
 

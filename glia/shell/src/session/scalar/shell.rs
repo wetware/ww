@@ -73,6 +73,12 @@ impl Shell {
             self.release();
         }
         let Some(input) = submission? else {
+            if let Some((at, query)) = self.endpoint.take_completion() {
+                let editor = self.endpoint.editor().ok_or(Fault::Disconnected)?;
+                let state = self.state.get_or_insert_with(|| Scalars::new(editor));
+                let reply = state.completion(editor, at);
+                self.endpoint.respond_completion(query, reply)?;
+            }
             return Ok(None);
         };
         let ticket = input.ticket();
@@ -107,7 +113,7 @@ impl Shell {
         self.state = None;
     }
 
-    /// Source for a started revision, including an abandoned initializer.
+    /// Source for a live published revision.
     pub fn source(&self, revision: u32) -> Option<&str> {
         self.state.as_ref()?.source(revision)
     }
