@@ -1,5 +1,5 @@
 //! One typed report per ticket. Send a bounded display with its disposition.
-use super::evaluate::{Stack, Value};
+use super::evaluate::{Stack, Stored};
 use super::{Failure, Scalars};
 use crate::transport::{Endpoint, Fault, FinishError};
 use crate::{Outcome, State, Submission, Ticket};
@@ -39,7 +39,7 @@ pub struct Report {
 /// Use a new owner after transport loss. Never retry an uncertain submission.
 pub struct Shell {
     endpoint: Endpoint,
-    state: Option<Scalars<Value>>,
+    state: Option<Scalars<Stored>>,
     pending: Option<Submission>,
 }
 
@@ -186,7 +186,7 @@ impl Drop for Active<'_> {
     }
 }
 
-impl Scalars<Value> {
+impl Scalars<Stored> {
     async fn run(
         &mut self,
         endpoint: &mut Endpoint,
@@ -221,13 +221,23 @@ impl Scalars<Value> {
         };
         service(endpoint).await;
         let editor = endpoint.editor().ok_or(Fault::Disconnected)?;
-        let Some(running) = prepared.begin_evaluation(editor) else {
+        let Some(mut running) = prepared.begin_evaluation(editor) else {
             return Ok(cancelled());
         };
 
         // From here even a failure consumes the phrase. The checker retains
         // shared refinements. Only the successful path can publish a name.
-        let mut execution = stack.execute(&running, ticket, endpoint, service).await;
+        let mut execution = stack
+            .execute(&running, ticket, endpoint, service)
+            .await
+            .and_then(|value| {
+                let staged = running
+                    .body
+                    .target
+                    .map(|_| running.stage(value))
+                    .transpose()?;
+                Ok((value.display(), staged))
+            });
         if execution.is_ok() {
             service(endpoint).await;
         }
@@ -235,13 +245,13 @@ impl Scalars<Value> {
         if editor.state() != State::Pending(ticket) {
             execution = Err(EvalError::Cancelled);
         }
-        let result = execution.and_then(|value| {
-            if running.body.target.is_some() {
+        let result = execution.and_then(|(display, staged)| {
+            if let Some(value) = staged {
                 running
                     .publish(editor, value)
                     .map_err(|_| EvalError::Cancelled)?;
             }
-            Ok(value.display())
+            Ok(display)
         });
         Ok(Report {
             ticket,

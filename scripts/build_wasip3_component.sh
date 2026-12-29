@@ -188,6 +188,13 @@ if [[ -n "$package" ]]; then
   cargo_args+=(--package "$package")
 fi
 
+if [[ "$artifact_stem" == glia_shell_cell ]]; then
+  # Apply the linker option only to the shell cdylib. The pinned linker
+  # cannot reduce a WasmGC adapter, so compose the core below instead.
+  cargo_args[1]=rustc
+  cargo_args+=(--lib -- -Clink-arg=--skip-wit-component)
+fi
+
 env \
   WASI_SDK_PATH="$WASI_SDK_PATH" \
   CARGO_TARGET_WASM32_WASIP3_LINKER="$component_ld" \
@@ -198,6 +205,17 @@ env \
 if [[ ! -s "$artifact" ]]; then
   echo "$name artifact is missing or empty: $artifact" >&2
   exit 1
+fi
+
+if [[ "$artifact_stem" == glia_shell_cell ]]; then
+  # Keep Cargo's linked core intact for incremental builds. Only the
+  # composed component passes through the normal checks and output copy.
+  staging="$(mktemp -d "$target_dir/shell.XXXXXXXX")"
+  trap 'rm -rf "$staging"' EXIT
+  "$wasm_tools" parse glia/shell-cell/heap.wat -o "$staging/heap.wasm"
+  cargo "+$NIGHTLY" run --locked --target-dir "$target_dir" -p glia-shell-compose -- \
+    "$artifact" "$staging/heap.wasm" "$staging/shell.wasm"
+  artifact="$staging/shell.wasm"
 fi
 
 "$wasm_tools" validate --features all "$artifact"

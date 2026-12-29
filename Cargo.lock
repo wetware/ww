@@ -3212,6 +3212,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "glia-shell-compose"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "wit-component 0.259.0",
+]
+
+[[package]]
 name = "glia-stage-fixture"
 version = "0.1.0"
 dependencies = [
