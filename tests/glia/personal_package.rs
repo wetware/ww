@@ -223,13 +223,19 @@ async fn install(
     trust: &[u8],
     kubo: &Kubo,
 ) -> Result<()> {
-    fs::write(home.join("release-keys"), trust)?;
+    use std::os::unix::fs::PermissionsExt;
+    // Keep both disposable trust paths private even under a group-writable umask.
+    fs::set_permissions(home, fs::Permissions::from_mode(0o700))?;
+    let trust_path = home.join("release-keys");
+    fs::write(&trust_path, trust)?;
+    fs::set_permissions(trust_path, fs::Permissions::from_mode(0o600))?;
     let result = generation
         .command(home, host, &kubo.url, &["install"])
         .await?;
     ensure!(result["release"] == generation.root.to_string());
     let keys = home.join(".ww/release-keys");
     fs::File::create_new(&keys)?.write_all(trust)?;
+    fs::set_permissions(keys, fs::Permissions::from_mode(0o600))?;
     generation.installed(home, host)
 }
 

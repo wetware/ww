@@ -924,7 +924,7 @@ fn owner_terminal_local_files(matches: clap::ArgMatches) -> Result<()> {
     let wasm = dir.path().join("hello.wasm");
     let host = LocalHost::from_arg_matches(&matches)?;
     let command = |path: &Path| RunArgs {
-        host,
+        host: host.clone(),
         argv: vec![path.to_str().unwrap().into()],
     };
 
