@@ -240,6 +240,11 @@ impl Running<'_, Stored> {
         }
     }
 
+    fn apply_target(&self, handle: Handle) -> Result<Target, EvalError> {
+        let closure = self.closure(handle)?;
+        self.direct_target(closure)
+    }
+
     fn callee(
         &self,
         handle: Handle,
@@ -596,6 +601,7 @@ impl Stack {
             let cost = match &operation.kind {
                 Kind::Load(_) | Kind::ImportLoad { .. } => 2,
                 Kind::Call(_) | Kind::ImportCall { .. } | Kind::PeerCall { .. } => 5,
+                Kind::Apply => 3,
                 _ => 1,
             };
             let site = &operation.origin;
@@ -675,6 +681,38 @@ impl Stack {
                         },
                         None,
                     )
+                }
+                Kind::Apply => {
+                    let tail = plan::call_at(&view.calls[frame.calls.clone()], pc)
+                        .ok_or(EvalError::InvalidBody)?
+                        .tail;
+                    let arg = self.integer(frame.base)?;
+                    let Value::Function(Some(handle)) = self.pop(frame.base)? else {
+                        return Err(EvalError::InvalidBody);
+                    };
+                    if !tail && self.callers.len() == CALLS {
+                        return Err(EvalError::CallLimit(site.clone()));
+                    }
+                    let target = running.apply_target(handle)?;
+                    let base = if tail {
+                        if self.values.len() != frame.base {
+                            return Err(EvalError::InvalidBody);
+                        }
+                        frame.base
+                    } else {
+                        let base = self.values.len();
+                        self.callers.push(frame);
+                        base
+                    };
+                    frame = Frame::new(
+                        target.body,
+                        target.operations,
+                        target.calls,
+                        base,
+                        Some((target.parameter, arg)),
+                        target.owner,
+                    );
+                    continue;
                 }
                 Kind::Call(reference) | Kind::ImportCall { reference, .. } => {
                     let Resolved::Prior(handle) = resolved else {

@@ -811,6 +811,21 @@ fn cancelled_before_start_module_preparation_leaves_no_initializer() {
 }
 
 #[test]
+fn module_function_body_selects_and_applies_a_module_function() {
+    let directory = module_directory();
+    std::fs::write(
+        directory.join("Mod.glia"),
+        "let f n = n + 1\nlet g n = n - 1\npub let pick n = (if n == 0 then f else g) n\n",
+    )
+    .unwrap();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(d.run("Mod::pick 0", 10_000).result, Ok(Scalar::I32(1)));
+    assert_eq!(d.run("Mod::pick 5", 10_000).result, Ok(Scalar::I32(4)));
+    assert_eq!(d.run("Mod::pick 1", 10_000).result, Ok(Scalar::I32(0)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
 fn imported_module_resolution_and_parse_errors_reject_before_start() {
     let directory = module_directory();
     std::fs::write(directory.join("Broken.glia"), "pub let value =").unwrap();

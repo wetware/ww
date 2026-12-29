@@ -202,6 +202,7 @@ fn copy_block(
             }
             Kind::Unit
             | Kind::I32(_)
+            | Kind::Apply
             | Kind::Arithmetic(_)
             | Kind::Compare(_)
             | Kind::BranchFalse(_)
