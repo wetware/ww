@@ -435,6 +435,11 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     span: span.clone(),
                 })
             };
+            if fact.constructor.is_some() || matches!(expr.kind(), Expression::Tuple(_)) {
+                self.algebraic
+                    .first_site
+                    .get_or_insert_with(|| span.clone());
+            }
             let op = match expr.kind() {
                 Expression::Name(_) | Expression::OptionNone if fact.constructor.is_some() => {
                     let id = fact.constructor.ok_or_else(inconsistent)?;
@@ -1146,6 +1151,12 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     })?;
                     let span = pattern.span();
                     self.charge(1)?;
+                    if fact.constructor.is_some() || matches!(pattern.kind(), PatternKind::Tuple(_))
+                    {
+                        self.algebraic
+                            .first_site
+                            .get_or_insert_with(|| span.clone());
+                    }
                     let leaf = match pattern.kind() {
                         PatternKind::Tuple(fields) => {
                             self.charge(fields.iter().len())?;

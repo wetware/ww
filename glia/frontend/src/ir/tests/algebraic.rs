@@ -243,3 +243,25 @@ fn nested_and_wide_tuples_use_separate_ordered_intervals() {
         );
     }
 }
+
+#[test]
+fn command_admission_does_not_depend_on_body_scheduling() {
+    for (source, token) in [
+        ("let unused () = (1,2,3) let main () = ()", "(1,2,3)"),
+        ("let main () = let _ = ((1,2,3), None) in ()", "(1,2,3)"),
+        ("type t { X } let unused () = X let main () = ()", "X"),
+        (
+            "let unused x = match x { case (a,b,c) -> a } let main () = ()",
+            "(a,b,c)",
+        ),
+    ] {
+        let a = analyze(source, Profile::Plain, Planning::Guarded);
+        let mut work = 100000;
+        let failure = command::core_wat(&a, &mut work, PLAN, EMIT).unwrap_err();
+        let LowerFailure::Specialization(specialize::Failure::Unsupported(site)) = failure else {
+            panic!("{failure:?}")
+        };
+        assert_eq!(&source[site.span.clone()], token);
+        assert_eq!(site.span.start, source.rfind(token).unwrap());
+    }
+}
