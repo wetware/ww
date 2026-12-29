@@ -894,6 +894,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn intern_body(
         &mut self,
         origin: BodyOrigin,

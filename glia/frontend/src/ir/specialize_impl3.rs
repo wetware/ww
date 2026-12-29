@@ -438,7 +438,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 let ValueKind::Managed(input_id) = input_kind else {
                     return Err(self.unsupported(&span));
                 };
-                let TypeKey::List(elem_key) = self.types.key(input_id).clone() else {
+                let TypeKey::List(elem_key) = self.types.key(input_id) else {
                     return Err(self.unsupported(&span));
                 };
                 let elem_kind = self.types.kind_of_id(elem_key);
@@ -446,7 +446,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 let ValueKind::Managed(result_id) = result_kind else {
                     return Err(self.unsupported(&span));
                 };
-                let TypeKey::List(out_key) = self.types.key(result_id).clone() else {
+                let TypeKey::List(out_key) = self.types.key(result_id) else {
                     return Err(self.unsupported(&span));
                 };
                 let out_elem = self.types.kind_of_id(out_key);
@@ -505,7 +505,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 let ValueKind::Managed(input_id) = input_kind else {
                     return Err(self.unsupported(&span));
                 };
-                let TypeKey::List(elem_key) = self.types.key(input_id).clone() else {
+                let TypeKey::List(elem_key) = self.types.key(input_id) else {
                     return Err(self.unsupported(&span));
                 };
                 let elem_kind = self.types.kind_of_id(elem_key);
@@ -571,6 +571,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn plan_pipe(
         &mut self,
         _draft: &mut Draft<'p>,
@@ -728,11 +729,8 @@ impl<'p, 'w> Planner<'p, 'w> {
         let input = self.kind_of_ty(stage.application.argument.ty, &draft.subst, &stage.span)?;
         let result = self.kind_of_ty(stage.application.result.ty, &draft.subst, &stage.span)?;
         let mut callable_id = stage.stage;
-        loop {
-            match program.node(callable_id).op {
-                Op::Group(next) | Op::Let(_, next) => callable_id = next,
-                _ => break,
-            }
+        while let Op::Group(next) | Op::Let(_, next) = program.node(callable_id).op {
+            callable_id = next;
         }
         let callable = program.node(callable_id);
         let target = match callable.op {

@@ -397,7 +397,7 @@ the generated command.
 ## Verification
 
 `cargo test --locked --offline -p glia-frontend --lib ir::tests` and
-`cargo test --locked --offline -p ww --test glia_compiler` check
+`cargo test --locked --offline -p ww --test glia_stage compiler::` check
 independent resource limits, malformed plans/control markers, alias cycles,
 failure injection, exact retries, read-cursor reuse, deterministic WAT,
 sharing and execution across scalar, byte, string and managed paths. The
