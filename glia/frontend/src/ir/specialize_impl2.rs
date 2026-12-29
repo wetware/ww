@@ -32,7 +32,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 self.verify_kind(judgment.ty, kind, &draft.subst, &span)?;
                 self.push_action(draft, Action::Value(node, kind))
             }
-            Op::Session(..) => self.push_action(draft, Action::Session { reference: node, call: None }),
+            Op::Session(..) | Op::StoredFunction(_) => self.push_action(draft, Action::Session { reference: node, call: None }),
             Op::Reference(instance) => self.plan_reference(draft, node, instance, id),
             Op::Pinned(_) | Op::Ordinary { .. } | Op::Callback(_) => Err(self.unsupported(&span)),
             Op::Group(child) => self.schedule(tasks, Task::Eval(child, in_tail)),

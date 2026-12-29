@@ -60,7 +60,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             match program.node(current).op {
                 Op::Group(child) => current = child,
                 Op::Session(..) => return Ok(Callable::Published(current)),
-                Op::If { .. } if self.root.entry.is_none() => {
+                Op::If { .. } | Op::StoredFunction(_) if self.root.entry.is_none() => {
                     return Ok(Callable::Selected(current));
                 }
                 Op::Callback(callback) => {
