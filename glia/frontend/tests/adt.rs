@@ -280,3 +280,34 @@ fn wildcard_payload_preserves_bootstrap_and_shadowed_some() {
         None
     );
 }
+
+#[test]
+fn scalar_admission_rejects_the_first_declaration_at_its_original_span() {
+    use glia_frontend::phrase::{plan, Failure as Admission, Limits};
+
+    let mut session = Session::<()>::default();
+    let limits = Limits {
+        bodies: 32,
+        pending: 64,
+        operations: 256,
+        calls: 32,
+        bytes: 1 << 16,
+    };
+    let src = "  type left { L right } type right { R }";
+    let parsed = parse_phrase(src).unwrap();
+    assert!(matches!(
+        session.prepare(&parsed, 17, &mut 100_000, |view, work| plan(view, work, limits)),
+        Err(Rejected::Admission(Admission::Unsupported(origin)))
+            if origin.source == 17 && &src[origin.span.clone()] == "type left { L right }"
+    ));
+    for (revision, constructor) in [(18, "L"), (19, "R")] {
+        let parsed = parse_phrase(constructor).unwrap();
+        let error = session
+            .prepare(&parsed, revision, &mut 100_000, |_, _| Ok::<_, ()>(()))
+            .err();
+        assert!(
+            matches!(error, Some(Rejected::Check(Failure::Unresolved(_)))),
+            "{constructor}: {error:?}"
+        );
+    }
+}

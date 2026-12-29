@@ -962,7 +962,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
             source: analysis.source(),
             revision: self.revision,
             graph: analysis.graph(),
-            entry: analysis.entry(),
+            entry: Some(analysis.entry()),
             definitions: self.definitions,
             top_level,
             nodes: self.nodes,
@@ -1527,37 +1527,10 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
         self.steps
             .try_reserve(count)
             .map_err(|_| Failure::Allocation)?;
-        let child = |x: Expr<'_>| analysis.file().owns(x) && x.index() < expr.index();
-        for (i, step) in observed.enumerate() {
-            match step.operand {
-                ArithmeticOperand::Expression(x)
-                    if i == 0 && child(x) && x.index() == first.index() => {}
-                ArithmeticOperand::Previous(j) if i.checked_sub(1) == Some(j) => {}
-                _ => return Err(inconsistent()),
-            }
-            match (step.operator, step.right) {
-                (ArithmeticOperator::Negate, None) => {}
-                (ArithmeticOperator::Infix(_), Some(rhs)) if child(rhs) => {}
-                _ => return Err(inconsistent()),
-            }
-            if step.result.ty != judgment.ty || step.result.evaluation != step.effect.row() {
-                return Err(inconsistent());
-            }
-            self.steps.push(Step {
-                owner: Id(expr.index()),
-                operator: step.operator,
-                operator_span: step.operator_span,
-                span: step.span,
-                right: step.right.map(|right| Id(right.index())),
-                result: step.result,
-                effect: step.effect,
-            });
+        for step in checked_steps(expr, first, judgment, observed, |x| analysis.file().owns(x)) {
+            self.steps.push(step.ok_or_else(inconsistent)?);
         }
         if count == 0 || self.steps.len() != end as usize {
-            return Err(inconsistent());
-        }
-        let last = self.steps.last().ok_or_else(inconsistent)?;
-        if last.result != judgment {
             return Err(inconsistent());
         }
         Ok(Op::Arithmetic {
@@ -1566,6 +1539,46 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
             end: self.steps.len() as u32,
         })
     }
+}
+
+/// Validate the same occurrence chain for a file or a prepared phrase.
+pub(super) fn checked_steps<'a>(
+    expr: Expr<'a>,
+    first: Expr<'a>,
+    judgment: Judgment,
+    observed: crate::analysis::ArithmeticSteps<'a>,
+    owns: impl Fn(Expr<'a>) -> bool + 'a,
+) -> impl Iterator<Item = Option<Step>> + 'a {
+    let count = observed.len();
+    let child = move |x: Expr<'a>| owns(x) && x.index() < expr.index();
+    observed.enumerate().map(move |(i, step)| {
+        if i + 1 == count && step.result != judgment {
+            return None;
+        }
+        match step.operand {
+            ArithmeticOperand::Expression(x)
+                if i == 0 && child(x) && x.index() == first.index() => {}
+            ArithmeticOperand::Previous(j) if i.checked_sub(1) == Some(j) => {}
+            _ => return None,
+        }
+        match (step.operator, step.right) {
+            (ArithmeticOperator::Negate, None) => {}
+            (ArithmeticOperator::Infix(_), Some(rhs)) if child(rhs) => {}
+            _ => return None,
+        }
+        if step.result.ty != judgment.ty || step.result.evaluation != step.effect.row() {
+            return None;
+        }
+        Some(Step {
+            owner: Id(expr.index()),
+            operator: step.operator,
+            operator_span: step.operator_span,
+            span: step.span,
+            right: step.right.map(|right| Id(right.index())),
+            result: step.result,
+            effect: step.effect,
+        })
+    })
 }
 
 fn checked_join<'a>(

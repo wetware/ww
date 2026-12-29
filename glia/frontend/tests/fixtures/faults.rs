@@ -2,6 +2,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 thread_local! {
+    pub(super) static REQUESTED: Cell<usize> = const { Cell::new(0) };
     // Signed byte delta for trials that start and end with no live buffers.
     pub(super) static PEAK: Cell<isize> = const { Cell::new(0) };
     pub(super) static DELTA: Cell<isize> = const { Cell::new(0) };
@@ -21,6 +22,7 @@ unsafe impl GlobalAlloc for Faults {
             let Some((count, fail)) = trial.get() else {
                 return false;
             };
+            REQUESTED.set(REQUESTED.get().saturating_add(layout.size()));
             trial.set(Some((count + 1, fail)));
             count + 1 == fail
         });
