@@ -480,7 +480,7 @@ fn a_wide_import_retains_only_the_requested_scheme_and_the_published_alias() {
     let mut session = State::default();
     let mut text = String::new();
     for index in 0..256 {
-        text.push_str(&format!("let item{index} = {index}\n"));
+        text.push_str(&format!("pub let item{index} = {index}\n"));
     }
     let parsed = parse_phrase("let saved = Wide::item255").unwrap();
     let (mut sources, prelude) = library_sources().unwrap();
@@ -531,7 +531,7 @@ fn unused_generalized_constraints_do_not_enter_the_session() {
                 Module::new(
                     n,
                     "M.glia",
-                    format!("let pick = 1\nlet id x = x\nlet call f = f ()\n{extra}"),
+                    format!("pub let pick = 1\npub let id x = x\npub let call f = f ()\n{extra}"),
                 )
                 .unwrap(),
             ))
@@ -554,5 +554,5 @@ fn unused_generalized_constraints_do_not_enter_the_session() {
             .unwrap();
         retained(&mut session)
     };
-    assert_eq!(measure("let unused x = call id"), measure(""));
+    assert_eq!(measure("pub let unused x = call id"), measure(""));
 }

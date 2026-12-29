@@ -288,3 +288,166 @@ operation IO::write_string : string -> unit !{output,suspend,fail(WriteError)}";
         ));
     }
 }
+
+#[test]
+fn linked_declaration_charges_the_selected_closure_and_hides_owner_only_layouts() {
+    use crate::source::{resolve_modules, Module, SourceLimits};
+    use crate::types::DeclarationId;
+
+    let mut sources = SourceTable::new(SourceLimits::new(16, 4096, 32768));
+    let command = sources
+        .push("let main () = let _ = Left::x in let _ = Right::x in ()")
+        .unwrap();
+    let sibling = sources
+        .push("let main () = let _ = Other::x in ()")
+        .unwrap();
+    let graph = resolve_modules(&mut sources, &[command, sibling], |name, _| {
+        let source = match name {
+            "Core" => {
+                "
+                type secret { Secret }
+                pub type opaque key { Key }
+                pub type wrap { Wrap key }
+                pub let x = Wrap Key
+            "
+            }
+            "Left" | "Right" => "pub let x = Core::x",
+            "Other" => "pub type t { T } pub let x = T",
+            _ => panic!("{name}"),
+        };
+        Ok::<_, ()>(Some(
+            Module::new(name, format!("lib/{name}.glia"), source).unwrap(),
+        ))
+    })
+    .unwrap();
+    let analysis = analyze_sources_with_graph(
+        &sources,
+        &graph,
+        SourceAnalysis {
+            command,
+            prelude: None,
+            revision: 1,
+            planning: Planning::Guarded,
+            retention: Retention::Conservative,
+            selection: SourceSelection::Empty,
+        },
+        &mut 1_000_000,
+    )
+    .unwrap();
+    let links = analysis.meta.as_ref().unwrap().linked.as_deref().unwrap();
+    assert_eq!(links.len(), 2);
+    let core = graph.module("Core").unwrap().slot();
+    let wrap = DeclarationId::new(core, 2).in_table(&sources);
+    let lookup = |id, work: &mut u32| linked_declaration(links, id, work);
+    let visible = lookup(wrap, &mut 100).unwrap().unwrap();
+    assert_eq!(visible.name, "wrap");
+    assert!(visible.equality.comparable);
+    assert!(!visible.public_equality.comparable);
+    for link in links {
+        let via = linked_declaration(std::slice::from_ref(link), wrap, &mut 100)
+            .unwrap()
+            .unwrap();
+        assert!(std::ptr::eq(via, visible));
+    }
+    let other = DeclarationId::new(graph.module("Other").unwrap().slot(), 0).in_table(&sources);
+    for id in [
+        wrap,
+        DeclarationId::new(core, 0).in_table(&sources),
+        DeclarationId::new(core, 1).in_table(&sources),
+        other,
+    ] {
+        let mut work = 100;
+        let result = lookup(id, &mut work).unwrap();
+        assert_eq!(result.is_some(), id == wrap);
+        let cost = 100 - work;
+        assert!(cost > 0);
+        assert!(matches!(lookup(id, &mut (cost - 1)), Err(Error::WorkLimit)));
+        let mut exact = cost;
+        assert_eq!(lookup(id, &mut exact).unwrap(), result);
+        assert_eq!(exact, 0);
+    }
+}
+
+#[test]
+fn foreign_binders_with_matching_indices_do_not_become_local_symbols() {
+    for planning in PLANNERS {
+        for source in [
+            "let f n = n + 1 let main () = let _ = f 1 in ()",
+            "let main () = let _ = (func n -> n + 1) 1 in ()",
+            "let main () = let (x, y) = (1, 2) in let _ = x + y in ()",
+        ] {
+            let check = || analyze_with_planning(source, 19, &mut 4096, planning).unwrap();
+            let mut a = check();
+            let foreign = check();
+            Program::build(&a, &mut 4096).unwrap();
+            let site = if let Some(parameter) =
+                a.tables.parameters.iter_mut().find(|f| f.binding.is_some())
+            {
+                &mut parameter.binding
+            } else {
+                &mut a
+                    .tables
+                    .patterns
+                    .iter_mut()
+                    .flatten()
+                    .find(|f| f.binding.is_some())
+                    .unwrap()
+                    .binding
+            };
+            let id = site.unwrap();
+            let other = foreign
+                .bindings()
+                .iter()
+                .find(|b| b.id.index == id.index)
+                .unwrap();
+            assert_ne!(other.id, id);
+            *site = Some(other.id);
+            assert!(
+                matches!(Program::build(&a,&mut 4096),Err(IrFailure::InconsistentAnalysis(origin)) if origin.span==other.span)
+            );
+        }
+    }
+}
+
+#[test]
+fn exchanged_import_references_do_not_retarget_a_call() {
+    use crate::source::{resolve_modules, Module, SourceTable};
+    let mut sources = SourceTable::new(crate::lookup::MODULE_LIMITS);
+    let command = sources
+        .push("let _ = Left::run 1 let _ = Right::run 2 let main () = ()")
+        .unwrap();
+    let graph = resolve_modules(&mut sources, &[command], |name, _| {
+        Ok::<_, ()>(Some(
+            Module::new(name, format!("{name}.glia"), "pub let run x = x + 1").unwrap(),
+        ))
+    })
+    .unwrap();
+    for planning in PLANNERS {
+        let mut a = analyze_sources_with_graph(
+            &sources,
+            &graph,
+            SourceAnalysis {
+                command,
+                revision: 99,
+                prelude: None,
+                planning,
+                retention: Retention::Conservative,
+                selection: SourceSelection::Empty,
+            },
+            &mut 16384,
+        )
+        .unwrap();
+        Program::build(&a, &mut 16384).unwrap();
+        let mut refs = a
+            .file
+            .expressions()
+            .filter(|e| matches!(e.kind(), Expression::Name(_)));
+        let first = refs.next().unwrap();
+        let second = refs.next().unwrap();
+        a.tables.facts[first.index()].as_mut().unwrap().reference =
+            a.fact(second).unwrap().reference;
+        assert!(
+            matches!(Program::build(&a,&mut 16384),Err(IrFailure::InconsistentAnalysis(origin)) if origin.source==command && origin.span==first.span())
+        );
+    }
+}

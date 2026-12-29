@@ -15,7 +15,7 @@ use crate::{Expr, ParsedPhrase, Phrase};
 use glia_lex::{lexical_observation, LexicalClass, LexicalToken};
 use std::ops::Range;
 
-/// Aggregate UTF-8 bytes retained for published names, including shadowed names.
+/// Aggregate bytes for published names and retained type declaration spans.
 pub const MAX_NAME_BYTES: usize = crate::SOURCE_BYTES;
 /// Bounded checking work for one read-only module export completion query.
 const MODULE_LOOKUP_WORK: u32 = 1 << 20;
@@ -55,6 +55,8 @@ struct Entry {
 }
 
 pub(super) struct History<'a> {
+    pub(super) types: &'a [Vec<types::TypeDeclaration>],
+    pub(super) imported: &'a [super::Families],
     entries: &'a [Entry],
     slots: &'a [u32],
     planned: &'a [Pending],
@@ -74,6 +76,9 @@ struct Pending {
 // Same publication order. The checker only needs the lexical entries.
 // Both slots are reserved before admission and filled under one exclusive borrow.
 struct Directory<V> {
+    some_shadowed: bool,
+    imported: Vec<super::Families>,
+    types: Vec<Vec<types::TypeDeclaration>>,
     entries: Vec<Entry>,
     current: Option<names::Index>,
     values: Vec<V>,
@@ -94,6 +99,9 @@ impl<V> Default for Session<V> {
         Self {
             graph: Graph::default(),
             directory: Directory {
+                some_shadowed: false,
+                imported: Vec::new(),
+                types: Vec::new(),
                 entries: Vec::new(),
                 current: None,
                 values: Vec::new(),
@@ -453,6 +461,21 @@ impl Tables {
 }
 
 impl<'s, V> Checked<'s, V> {
+    pub fn type_declarations(&self) -> &[types::TypeDeclaration] {
+        &self.tables.types
+    }
+
+    pub fn declaration(&self, id: types::DeclarationId) -> Option<&types::TypeDeclaration> {
+        let i = self
+            .directory
+            .types
+            .binary_search_by_key(&id.source(), |g| g[0].id.source())
+            .ok();
+        std::iter::once(&self.tables.types)
+            .chain(i.map(|i| &self.directory.types[i]))
+            .find_map(|g| g.get(id.ordinal() as usize).filter(|d| d.id == id))
+    }
+
     /// Borrowed for admission only. Build owned plans before returning.
     pub fn dependencies(&self) -> &'s [Analysis<'s>] {
         self.dependencies
@@ -487,7 +510,7 @@ impl<'s, V> Checked<'s, V> {
     }
 
     pub fn pattern(&self, pattern: crate::Pattern<'_>) -> Option<super::PatternFact> {
-        self.tables.pattern(&self.parsed.arena, pattern)
+        self.tables.pattern(self.parsed.arena(), pattern)
     }
 
     /// The first definition, including a discard when the target is absent.
@@ -625,6 +648,8 @@ pub struct Published<'a, V> {
 impl<V> Directory<V> {
     fn history(&self) -> History<'_> {
         History {
+            types: &self.types,
+            imported: &self.imported,
             entries: &self.entries,
             planned: &[],
             slots: self.current.as_ref().map_or(&[], names::Index::slots),
@@ -688,13 +713,26 @@ impl Drop for Active<'_> {
 pub struct Prepared<'a, V, A> {
     tx: types::Prepared<'a, A>,
     evaluation: Evaluation<'a, V>,
+    imported: Vec<super::Families>,
+    import_bytes: usize,
 }
 
 impl<'a, V, A> Prepared<'a, V, A> {
     /// Recheck the active ticket and cancellation immediately before start.
     pub fn begin_evaluation(self) -> (A, Evaluation<'a, V>) {
-        (self.tx.begin_evaluation(), self.evaluation)
+        let admitted = self.tx.begin_evaluation();
+        // Equality evidence follows the graph commit, even if execution
+        // subsequently fails. This never introduces a name into scope.
+        self.evaluation.directory.bytes += self.import_bytes;
+        self.evaluation.directory.imported.extend(self.imported);
+        (admitted, self.evaluation)
     }
+}
+
+struct PendingTypes {
+    declarations: Vec<types::TypeDeclaration>,
+    bytes: usize,
+    shadows_some: bool,
 }
 
 /// Drop on interruption, evaluation failure or an expression result.
@@ -702,12 +740,25 @@ impl<'a, V, A> Prepared<'a, V, A> {
 pub struct Evaluation<'a, V> {
     directory: &'a mut Directory<V>,
     pending: Vec<Pending>,
+    types: Option<PendingTypes>,
     _active: Active<'a>,
 }
 
 impl<V> Evaluation<'_, V> {
     pub fn target(&self) -> Option<BindingId> {
         self.pending.first().map(|b| b.entry.id)
+    }
+
+    /// Publish a complete type submission without installing a runtime value.
+    /// Dropping the evaluation before this call leaves the old namespace intact.
+    pub fn publish_types(self) -> bool {
+        let Some(group) = self.types else {
+            return false;
+        };
+        self.directory.bytes += group.bytes;
+        self.directory.some_shadowed |= group.shadows_some;
+        self.directory.types.push(group.declarations);
+        true
     }
 
     /// Publish once after successful evaluation. Return the value unchanged
@@ -816,6 +867,11 @@ impl<V> Session<V> {
         work: &'a mut u32,
         admit: impl FnOnce(&Checked<'_, V>, &mut u32) -> Result<A, E>,
     ) -> Result<Prepared<'a, V, A>, Rejected<E>> {
+        let parsed = if self.directory.some_shadowed {
+            parsed.ordinary.first().unwrap_or(parsed)
+        } else {
+            parsed
+        };
         let mut tx = self.graph.begin_with_planning(work, self.planning)?;
         let mut span = 0..0;
         let (tables, linked) = check::phrase_at(
@@ -832,9 +888,77 @@ impl<V> Session<V> {
                 span,
             }))
         })?;
+        // A checked source table is borrowed only until admission. Keep the
+        // shared declarations used by this graph under the same byte budget
+        // as local declarations. Each producer occurs once in dependencies.
+        let mut imported = Vec::new();
+        let mut available = MAX_NAME_BYTES - self.directory.bytes;
+        for producer in dependencies {
+            tx.charge(1)?;
+            let Some(group) = producer.meta.as_ref().and_then(|m| m.module_types.as_ref()) else {
+                continue;
+            };
+            let id = group[0].id;
+            tx.charge(self.directory.imported.len())?;
+            if self
+                .directory
+                .imported
+                .iter()
+                .any(|prior| prior[0].id == id)
+                || (tables.types.is_empty() && !tx.mentions_group(id)?)
+            {
+                continue;
+            }
+            tx.charge(group.len())?;
+            for decl in group.iter() {
+                available = available
+                    .checked_sub(decl.span.len())
+                    .ok_or(Error::SchemeLimit)?;
+            }
+            types::push(&mut imported, group.clone())?;
+        }
+        let import_bytes = MAX_NAME_BYTES - self.directory.bytes - available;
+        self.directory
+            .imported
+            .try_reserve(imported.len())
+            .map_err(|_| Error::Allocation)?;
+        let type_result = if !tables.types.is_empty() {
+            let group = &tables.types;
+            let mut bytes = 0;
+            let mut shadows_some = false;
+            for decl in group {
+                tx.charge(1 + decl.constructors.len())?;
+                bytes += decl.span.len();
+                shadows_some |= decl.constructor("Some").is_some();
+            }
+            if bytes > available {
+                return Err(Error::SchemeLimit.into());
+            }
+            self.directory
+                .types
+                .try_reserve(1)
+                .map_err(|_| Error::Allocation)?;
+            let judgment = Judgment {
+                ty: tx.alloc(types::Shape::Unit)?,
+                evaluation: tx.concrete(
+                    [],
+                    Origin {
+                        source: revision,
+                        span: 0..0,
+                    },
+                )?,
+            };
+            Some((bytes, judgment, shadows_some))
+        } else {
+            None
+        };
         let mut pending = Vec::new();
         let tx = tx.prepare(|graph, work| {
             let (judgment, effect) = match parsed.root() {
+                Phrase::Types(_) => {
+                    let judgment = type_result.as_ref().ok_or(Error::InvalidHandle)?.1;
+                    (judgment, judgment.evaluation.into())
+                }
                 Phrase::Expression(expr) => {
                     let fact = tables.facts[expr.index()].ok_or(Error::InvalidHandle)?;
                     (fact.judgment, fact.effect)
@@ -851,7 +975,7 @@ impl<V> Session<V> {
                             binding,
                             &tables,
                             &self.directory.history(),
-                            MAX_NAME_BYTES - self.directory.bytes,
+                            available,
                         )?);
                     }
                     let judgment = graph.initializer(binding.id)?.0;
@@ -872,7 +996,7 @@ impl<V> Session<V> {
                         .as_ref()
                         .map(|i| i.snapshot(work))
                         .transpose()?;
-                    let mut available = MAX_NAME_BYTES - self.directory.bytes;
+                    let mut remaining = available;
                     types::charge(work, group.len())?;
                     pending
                         .try_reserve_exact(group.len())
@@ -887,12 +1011,14 @@ impl<V> Session<V> {
                             .filter(|b| b.top_level && b.recursive)
                             .ok_or(Error::InvalidHandle)?;
                         let history = History {
+                            types: &self.directory.types,
+                            imported: &self.directory.imported,
                             entries: &self.directory.entries,
                             slots: index.as_ref().map_or(&[], names::Index::slots),
                             planned: &pending,
                         };
                         let item =
-                            Pending::reserve(work, name, binding, &tables, &history, available)?;
+                            Pending::reserve(work, name, binding, &tables, &history, remaining)?;
                         // Charge both the staged write and the eventual publication.
                         history.charge_write(item.position, work)?;
                         names::Index::publish(
@@ -900,7 +1026,7 @@ impl<V> Session<V> {
                             item.position,
                             self.directory.entries.len() + n,
                         );
-                        available -= name.len();
+                        remaining -= name.len();
                         pending.push(item);
                     }
                     let judgment = graph.initializer(pending[0].entry.id)?.0;
@@ -932,10 +1058,17 @@ impl<V> Session<V> {
         })?;
         self.active = true;
         Ok(Prepared {
+            imported,
+            import_bytes,
             tx,
             evaluation: Evaluation {
                 directory: &mut self.directory,
                 pending,
+                types: type_result.map(|(bytes, _, shadows_some)| PendingTypes {
+                    declarations: tables.types,
+                    bytes,
+                    shadows_some,
+                }),
                 _active: Active(&mut self.active),
             },
         })

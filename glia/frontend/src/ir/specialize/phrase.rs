@@ -103,6 +103,7 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
         Phrase::Definition(def) if !def.recursive => def.body,
         Phrase::Definition(def) => return Err(unsupported(def.span)),
         Phrase::Group(group) => return Err(unsupported(group.span())),
+        Phrase::Types(types) => return Err(unsupported(types[0].span.clone())),
     };
     let declaration = bindings::declaration(checked, &mut budget)?;
     let parameter = declaration.as_ref().and_then(|d| d.parameter);
@@ -227,6 +228,9 @@ fn build<'a, V>(
     for expr in root.arena_expressions() {
         budget.charge(1)?;
         let fact = checked.fact(expr).ok_or(Failure::InconsistentAnalysis)?;
+        if fact.constructor.is_some() {
+            return Err(unsupported(expr.span()));
+        }
         let op = match expr.kind() {
             Expression::Unit => Op::Unit,
             Expression::Integer(value) => Op::Integer(value),
@@ -309,6 +313,10 @@ fn build<'a, V>(
         )?;
     }
     let program = Program {
+        owner: 0,
+        modules: Vec::new(),
+        imports: std::collections::HashMap::new(),
+        positions: std::collections::HashMap::new(),
         source: "",
         revision,
         graph: checked.graph,

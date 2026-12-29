@@ -1,1 +1,1 @@
-let step x = Base::add x
+pub let step x = Base::add x

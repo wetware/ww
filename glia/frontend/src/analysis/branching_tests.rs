@@ -266,8 +266,9 @@ fn purity_checks_even_literal_unselected_branches() {
 #[test]
 fn equality_never_defaults_or_equates_function_effects() {
     for planner in [Planning::Guarded, Planning::Full] {
+        run("let same x y = x == y let main () = ()", planner).unwrap();
         for src in [
-            "let same x y = x == y let main () = ()",
+            "let f () = 0 let main () = let _ = f == f in ()",
             "let f () = 0 let g () = perform Test::read () let main () = let _ = f == g in ()",
         ] {
             let at = src.find("==").unwrap();

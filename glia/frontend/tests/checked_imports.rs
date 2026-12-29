@@ -124,9 +124,9 @@ fn command_retains_one_producer_per_module_and_follows_aliases_one_edge_at_a_tim
 fn large_interface_keeps_unused_initializers_and_bounds_lookup_work() {
     let mut text = String::new();
     for n in 0..256 {
-        text.push_str(&format!("let item{n} = {n}\n"));
+        text.push_str(&format!("pub let item{n} = {n}\n"));
     }
-    text.push_str("let _ = 10\nlet alias = item255\n");
+    text.push_str("let _ = 10\npub let alias = item255\n");
     let mut sources = SourceTable::new(MODULE_LIMITS);
     let slot = sources
         .push("let main () = let _ = Wide::alias in ()")
@@ -448,4 +448,114 @@ fn copied_effect_evidence_points_to_the_referenced_member() {
     assert_eq!(conflict.required.source, 82);
     assert_eq!(&source[conflict.required.span.clone()], "Output::emit");
     assert_eq!(conflict.pin().unwrap().origin.source, 82);
+}
+
+fn submit_import(
+    session: &mut Session<()>,
+    revision: u32,
+    text: &str,
+    library: &str,
+) -> Option<ImportRejected<()>> {
+    let mut sources = SourceTable::new(MODULE_LIMITS);
+    // Give Data slot 1, the same number as the first session revision.
+    sources.push_auxiliary("").unwrap();
+    let parsed = parse_phrase(text).unwrap();
+    let phrase = resolve_phrase(&mut sources, &parsed, |name, _| {
+        Ok::<_, ()>(Some(Module::new(name, "Data.glia", library).unwrap()))
+    })
+    .unwrap();
+    let mut work = 1 << 20;
+    let prepared = match session.prepare_with_imports(
+        &sources,
+        &phrase,
+        config(revision),
+        &[],
+        &mut work,
+        |_, _| Ok::<_, ()>(()),
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) => return Some(error),
+    };
+    let (_, evaluation) = prepared.begin_evaluation();
+    match parsed.root() {
+        Phrase::Definition(_) => {
+            evaluation.publish(()).unwrap();
+        }
+        Phrase::Types(_) => assert!(evaluation.publish_types()),
+        _ => (),
+    }
+    None
+}
+
+#[test]
+fn session_revisions_and_dependency_slots_are_distinct_owners() {
+    let mut session = Session::default();
+    let data = "pub type item { Item i32 }";
+    assert_eq!(
+        submit_import(&mut session, 1, "type local { Local i32 }", data),
+        None
+    );
+    assert!(matches!(
+        submit_import(
+            &mut session,
+            2,
+            "if true then Local 1 else Data::Item 1",
+            data
+        ),
+        Some(ImportRejected::Submission(Rejected::Check(
+            Failure::Mismatch { .. }
+        )))
+    ));
+}
+
+#[test]
+fn published_imports_keep_their_equality_and_original_owner() {
+    let mut session = Session::default();
+    let data = "pub type item { Item i32 }";
+    assert_eq!(
+        submit_import(&mut session, 10, "let saved = Data::Item 1", data),
+        None
+    );
+    assert_eq!(
+        submit_import(&mut session, 11, "saved == saved", data),
+        None
+    );
+    assert!(matches!(
+        submit_import(
+            &mut session,
+            12,
+            "saved == Data::Item 1",
+            "pub type replacement { Item i32 }"
+        ),
+        Some(ImportRejected::Submission(Rejected::Check(
+            Failure::Mismatch { .. }
+        )))
+    ));
+}
+
+#[test]
+fn retained_equality_preserves_opacity_and_qualified_visibility() {
+    let mut session = Session::default();
+    let data = "pub type opaque secret { Secret i32 } pub type item { Item secret }
+        pub let create n = Item (Secret n)";
+    assert_eq!(
+        submit_import(&mut session, 1, "let saved = Data::create 1", data),
+        None
+    );
+    assert!(matches!(
+        submit_import(&mut session, 2, "saved == saved", data),
+        Some(ImportRejected::Submission(Rejected::Check(
+            Failure::Unsupported(_)
+        )))
+    ));
+    assert!(matches!(
+        submit_import(&mut session, 3, "Item", data),
+        Some(ImportRejected::Submission(Rejected::Check(
+            Failure::Unresolved(_)
+        )))
+    ));
+    assert_eq!(
+        submit_import(&mut session, 4, "type holder { Hold Data::item }", data),
+        None
+    );
 }

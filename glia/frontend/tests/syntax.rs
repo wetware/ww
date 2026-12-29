@@ -195,7 +195,7 @@ fn diagnostics_locate_invalid_tokens_and_eof() {
         ("let main () = let y = 1", "", "in"),
         ("perform IO::", "", "identifier"),
         ("perform read", "", "operand"),
-        ("(1,2,3)", ",", ")"),
+        ("(1,2,)", ")", "operand"),
         ("(1,", "", "operand"),
         ("1 +\n  ", "", "operand"),
         ("(f x", "", ")"),
@@ -474,4 +474,161 @@ fn string_literals_preserve_bytes_and_token_boundaries() {
         parse_phrase(r#"-2147483648 "x""#).unwrap_err().kind,
         DiagnosticKind::LiteralOutOfRange
     );
+}
+
+#[test]
+fn variant_families_preserve_order_qualification_and_arity() {
+    use glia_frontend::{types::TypeVisibility, TypeExprKind};
+    let src = "pub let f = A type t<'a, 'b> { A B Net::item<'b, 'a> C ('a, t<'a, 'b>, i32) } pub type opaque port { Port i32 } let g = f";
+    let file = parse_file(src).unwrap();
+    let [t, port] = file.types() else { panic!() };
+    assert_eq!(t.visibility, TypeVisibility::Private);
+    assert_eq!(port.visibility, TypeVisibility::Opaque);
+    assert_eq!(t.parameters.len(), 2);
+    assert_eq!(t.parameters[0].value, "'a");
+    assert_eq!(&src[port.span.clone()], "pub type opaque port { Port i32 }");
+    let [a, b, c] = t.constructors.as_slice() else {
+        panic!()
+    };
+    assert!(a.payload.is_none());
+    let payload = b.payload.as_ref().unwrap();
+    assert_eq!(&src[payload.span.clone()], "Net::item<'b, 'a>");
+    let TypeExprKind::Named(name, 2) = &payload.nodes.last().unwrap().value else {
+        panic!()
+    };
+    assert_eq!(name.module.as_ref().unwrap().value, "Net");
+    assert_eq!(name.member.value, "item");
+    let payload = c.payload.as_ref().unwrap();
+    assert!(matches!(
+        payload.nodes.last().unwrap().value,
+        TypeExprKind::Tuple(3)
+    ));
+    assert!(file.definitions().next().unwrap().public);
+    assert!(!file.definitions().last().unwrap().public);
+    let parsed = parse_phrase("type x { X y } type y { Y x }").unwrap();
+    assert!(matches!(parsed.root(), Phrase::Types([_, _])));
+    for invalid in [
+        "type bad<> { Bad }",
+        "type bad<'a,> { Bad }",
+        "type bad { Bad i32 i32 }",
+        "type bad { Bad (i32,) }",
+        "type bad { lowercase }",
+        "type bad {}",
+        "let y = pub let x = 1 in x",
+    ] {
+        assert!(parse_file(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn destructuring_and_qualified_constructor_patterns() {
+    use glia_frontend::PatternKind as P;
+    for src in [
+        "let Box x = box in x",
+        "let (Box x) = box in x",
+        "let Net::Box x = box in x",
+        "let Box (x, y, z) = box in x",
+    ] {
+        let phrase = parse_phrase(src).unwrap();
+        let expr = expression(&phrase);
+        let p = match expr.kind() {
+            Destructure(p, _, _) => p,
+            Let(..) => expr.let_pattern().unwrap(),
+            _ => panic!("{src}"),
+        };
+        let P::Constructor(n, Some(child)) = p.kind() else {
+            panic!("{src}")
+        };
+        assert_eq!(n.member.value, "Box");
+        assert_eq!(n.module.is_some(), src.contains("::"));
+        if src.contains(',') {
+            let P::Tuple(fields) = child.kind() else {
+                panic!("{src}")
+            };
+            assert_eq!(fields.iter().len(), 3);
+        } else {
+            assert!(matches!(child.kind(), P::Bind(_)));
+        }
+    }
+    let phrase = parse_phrase("match (a,b,c,d) { case (F::Some (Wrap x),_,_,_) -> x }").unwrap();
+    let Match(subject, arms) = expression(&phrase).kind() else {
+        panic!()
+    };
+    let Tuple(fields) = subject.kind() else {
+        panic!()
+    };
+    assert_eq!(fields.iter().len(), 4);
+    let P::Tuple(patterns) = arms.iter().next().unwrap().0.kind() else {
+        panic!()
+    };
+    assert_eq!(patterns.iter().len(), 4);
+    let P::Constructor(n, Some(child)) = patterns.get(0).unwrap().kind() else {
+        panic!()
+    };
+    assert_eq!(n.module.as_ref().unwrap().value, "F");
+    assert_eq!(n.member.value, "Some");
+    assert!(matches!(child.kind(), P::Constructor(_, Some(_))));
+}
+
+#[test]
+fn nested_payloads_parse_and_drop_on_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let depth = 4096;
+            let src = format!(
+                "type t {{ T {}t{} }}",
+                "list<".repeat(depth),
+                ">".repeat(depth)
+            );
+            let parsed = parse_file(&src).unwrap();
+            let payload = parsed.types()[0].constructors[0].payload.as_ref().unwrap();
+            assert_eq!(payload.nodes.len(), depth + 1);
+            assert!(parse_file(&src[..src.len() - 3]).is_err());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn option_spellings_keep_application_and_match_boundaries() {
+    for src in [
+        "match None {case None -> () case Some n -> perform emit 7}",
+        "match Some { case Some -> () }",
+    ] {
+        let phrase = parse_phrase(src).unwrap();
+        let Match(subject, _) = expression(&phrase).kind() else {
+            panic!("{src}")
+        };
+        if src.contains("match None") {
+            assert!(matches!(subject.kind(), OptionNone));
+        } else {
+            assert!(matches!(subject.kind(), Name(n) if n.member.value == "Some"));
+        }
+    }
+    let file = parse_file("let x = None let y = let a = None in a").unwrap();
+    let mut defs = file.definitions();
+    assert!(matches!(defs.next().unwrap().body.kind(), OptionNone));
+    let Let(local, _) = defs.next().unwrap().body.kind() else {
+        panic!()
+    };
+    assert!(matches!(local.body.kind(), OptionNone));
+    let phrase = parse_phrase("f None Some 1").unwrap();
+    let Apply(_, args) = expression(&phrase).kind() else {
+        panic!()
+    };
+    let mut args = args.iter();
+    assert!(matches!(args.next().unwrap().kind(), OptionNone));
+    assert!(matches!(args.next().unwrap().kind(), OptionSome(_)));
+    assert!(args.next().is_none());
+    let phrase = parse_phrase("None 2").unwrap();
+    let Apply(callee, _) = expression(&phrase).kind() else {
+        panic!()
+    };
+    assert!(matches!(callee.kind(), OptionNone));
+    for src in ["M::Some", "M::None"] {
+        let phrase = parse_phrase(src).unwrap();
+        assert!(matches!(expression(&phrase).kind(), Name(n) if n.module.is_some()));
+    }
 }

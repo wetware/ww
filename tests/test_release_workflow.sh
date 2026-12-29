@@ -256,6 +256,20 @@ end
 
 release_path, fast_path, push_path = ARGV
 release_text, fast_text, push_text = ARGV.map { |path| File.read(path) }
+# Parse needs as YAML so a multiline list cannot hide a scheduling edge.
+def independent_lanes?(jobs)
+  %w[fast-p3 fast-glia].all? { |job| !jobs.fetch(job).key?('needs') }
+end
+
+jobs = YAML.safe_load(fast_text).fetch('jobs')
+abort 'P3 and Glia must start alongside the lockfile sweep' unless independent_lanes?(jobs)
+%w[fast-p3 fast-glia].each do |lane|
+  ['lockfiles', ['lockfiles']].each do |needs|
+    serialized = jobs.merge(lane => jobs.fetch(lane).merge('needs' => needs))
+    abort "accepted serialized #{lane}" if independent_lanes?(serialized)
+  end
+end
+
 error = concurrency_error(release_text, fast_text, push_text)
 abort error if error
 mutations = [
@@ -797,11 +811,10 @@ require(events(text) == {'workflow_dispatch'} and
 for event_name, expected_save in [('pull_request', False), ('push', True), ('workflow_dispatch', True)]:
     require(save_enabled(event_name) == expected_save,
             f'save-if must evaluate to {expected_save} for {event_name}')
-# Both jobs start from lockfiles and provision their own runner. Dispatch
+# Both jobs enforce locked resolution on their own runners. Dispatch
 # retains its existing P3 producer targets and skips the fast steps.
 non_dispatch = "github.event_name != 'workflow_dispatch'"
 def runner_steps(job):
-    verify_needs(fast_jobs, job, 'lockfiles')
     body = fast_jobs[job]
     require('continue-on-error:' not in body, f'{job} must propagate failures')
     steps = re.split(r'^    - ', body, flags=re.M)[1:]
@@ -821,13 +834,58 @@ def runner_steps(job):
 
     return steps
 
+# The required gate still needs the full sweep, even when the builds pass.
+def runs_sweep(body):
+    steps = re.split(r'^    - ', body, flags=re.M)[1:]
+    return (len(steps) == 2 and steps[0].startswith('uses: actions/checkout@')
+            and steps[1].splitlines()[0] == 'uses: ./.github/actions/check-lockfiles'
+            and all(re.findall(r'^      if: (.+)$', step, re.M) == [non_dispatch] for step in steps)
+            and 'continue-on-error:' not in body)
+
+sweep = fast_jobs['lockfiles']
+require(runs_sweep(sweep), 'required lockfile sweep must run on every push and PR')
+require(not runs_sweep(sweep.replace('check-lockfiles', 'noop')), 'accepted missing sweep')
+
+# These recipes put the Cargo options on the first command line. A flag
+# after -- belongs to libtest and cannot enforce dependency resolution.
+def locked_tests(source):
+    commands = re.findall(r'\bcargo test\b[^\n]*', source, re.M)
+    return bool(commands) and all('--locked' in cmd.split(' -- ', 1)[0].split() for cmd in commands)
+
+root = Path(sys.argv[4]).parent
+test_sources = {'fast-p3': fast_jobs['fast-p3']}
+for path in ('scripts/check_native_p3_fixture.sh', 'scripts/check_guest_session_cancel.sh',
+             'tests/fixtures/topic/probe.mk'):
+    test_sources[path] = (root / path).read_text()
+for name, source in test_sources.items():
+    require(locked_tests(source), f'unlocked Cargo test in {name}')
+    require(not locked_tests(source.replace('--locked', '', 1)), f'accepted unlocked test in {name}')
+require(not locked_tests('cargo test -- --locked'), 'accepted libtest flag as a Cargo option')
+
+# The guest builder and owner tests assemble argument arrays. The native
+# fixture shim also checks the guest builder's effective Cargo arguments.
+for path, prefix, invocation in (
+    ('scripts/build_wasip3_component.sh', 'cargo_args=(\n  "+$NIGHTLY"\n  build\n  --locked\n',
+     'cargo "${cargo_args[@]}"'),
+    ('tests/test_owner_policy.py', "cargo = ['cargo', 'test', '--locked']",
+     "[*cargo, '-p', 'ww', *target, '--',"),
+):
+    source = (root / path).read_text()
+    def locked_wrapper(body):
+        return prefix in body and invocation in body
+    require(locked_wrapper(source), f'check locked Cargo arguments in {path}')
+    require(not locked_wrapper(source.replace('--locked', '')), f'accepted unlocked wrapper in {path}')
+
 glia = runner_steps('fast-glia')
-require(len(glia) == 5 and glia[-1].startswith('name: ') and 'shell: bash' in glia[-1],
+require(len(glia) == 6 and glia[-1].startswith('name: ') and 'shell: bash' in glia[-1],
         'Glia must run after its prerequisites in one Bash step')
 require(re.findall(r'^      if: (.+)$', glia[-1], re.M) == [non_dispatch], 'incorrect Glia test condition')
-command = 'make -j1 test-glia-stage test-glia-installation'
-require(command in glia[-1] and fast.count('test-glia-stage') == fast.count('test-glia-installation') == 1,
-        'run both Glia targets together exactly once')
+require(glia[2].startswith('uses: Swatinem/rust-cache@') and glia[3].strip() ==
+        f"name: Initialize optional native CID inputs\n      if: {non_dispatch}\n"
+        "      run: bash scripts/ensure_p3_cid_inputs.sh",
+        'initialize native Glia CID inputs after restore and before compilation')
+require('make -j2 test-glia-ci' in glia[-1] and fast.count('test-glia-') == 1,
+        'run the Glia build graph exactly once with two workers')
 require('test-glia-' not in jobs['build-wasm'], 'manual producer coverage changed')
 p3 = runner_steps('fast-p3')
 review = f"({P3_FULL_COND}) && {p3_matrix_any('topic-confinement', 'serial')}"
@@ -850,15 +908,34 @@ makefile = Path(sys.argv[4]).read_text()
 glia_profile = r"""GLIA_TEST_PROFILE := --config 'profile.test.package."sha2:0.10".opt-level=3' \
                      --config 'profile.test.package.blake3.opt-level=3' \
                      --config 'profile.test.package.cranelift-codegen.opt-level=1'"""
-require(glia_profile + '\n' in makefile and makefile.count('GLIA_TEST_PROFILE') == 3,
-        'scope the shared compiler and hash optimizations to the two Glia test commands')
+require(glia_profile + '\n' in makefile and makefile.count('GLIA_TEST_PROFILE') == 4,
+        'scope the shared compiler and hash optimizations to Glia precompilation and both tests')
 
-# real_cell_stage is ignored by default. The two core_commands::emission
-# tests are ordinary tests. A filter can drop them while the stage marker
-# still passes, so check the entire rule, including any continuation lines.
+# Both parallel branches must join before the next phase. Only the guest
+# submake writes the shared P3 target while the stage tests run.
+def glia_build_graph(source):
+    return all(source.count('\n' + rule + '\n') == 1 for rule in (
+        'glia-test-binaries:\n\tcargo test --locked $(GLIA_TEST_PROFILE) -p ww '
+        '--test glia_stage --test cli_image_update --no-run',
+        'glia-ci-stage glia-ci-fhs: glia-stage-fixtures glia-test-binaries',
+        'glia-ci-fhs:\n\t@$(MAKE) -j1 glia-fhs-fixtures >&2',
+        'glia-fhs-fixtures: $(FHS_COMPONENTS)',
+        'test-glia-ci: glia-ci-stage glia-ci-fhs',
+        'test-glia-installation test-glia-ci:',
+    ))
+
+require(glia_build_graph(makefile), 'Glia must join both builds, then stage and serial FHS preparation')
+for old, new in ((' --no-run', ''), ('glia-stage-fixtures glia-test-binaries', 'glia-test-binaries'),
+                 ('-j1 glia-fhs-fixtures', '-j2 glia-fhs-fixtures'),
+                 ('test-glia-ci: glia-ci-stage glia-ci-fhs', 'test-glia-ci: glia-ci-fhs'),
+                 ('test-glia-ci: glia-ci-stage glia-ci-fhs', 'test-glia-ci: glia-ci-stage')):
+    require(not glia_build_graph(makefile.replace(old, new)), 'accepted broken Glia graph: ' + new)
+
+# Both goals share the full unfiltered suite, including ignored tests.
 def full_stage_suite(source):
-    rules = re.findall(r'^test-glia-stage[ \t]*:.*(?:\n\t.*)*', source, re.M)
-    return rules == ['test-glia-stage: glia-stage-fixtures\n'
+    rules = re.findall(r'^test-glia-stage\b.*(?:\n\t.*)*', source, re.M)
+    return rules == ['test-glia-stage: glia-stage-fixtures',
+                     'test-glia-stage glia-ci-stage:\n'
                      '\tcargo test --locked $(GLIA_TEST_PROFILE) -p ww --test glia_stage -- --include-ignored']
 
 require(full_stage_suite(makefile), 'test-glia-stage must run the full unfiltered glia_stage suite')
@@ -877,7 +954,7 @@ for required in ('$(FHS_COMPONENTS) glia-stage-fixtures', 'WW_TEST_REQUIRE_KUBO=
 script = run_block(glia[-1])
 require('set -euo pipefail' in script, 'Glia must propagate pipeline failures')
 stub = """make() {
-    [[ "$*" == "-j1 test-glia-stage test-glia-installation" ]] || return 2
+    [[ "$*" == "-j2 test-glia-ci" ]] || return 2
     printf '%s\\n' "$OUTPUT"
     return "$MAKE_STATUS"
 }
@@ -907,7 +984,6 @@ require(run_block(clean_step).splitlines() == [
 ], 'stdlib invalidation must only clean system in all standalone targets')
 require(test_step.startswith('name: Run standalone standard-library tests\n'), 'stdlib tests must follow invalidation')
 
-verify_needs(fast_jobs, 'fast-p3', 'lockfiles')
 # The dispatch caller executes both suites in the required WASM producer.
 # Direct PRs run three dependency-cluster shards; base pushes run one serial
 # producer; release dispatch is a validated no-op. Test waits for the aggregate.
@@ -1072,8 +1148,8 @@ require('continue-on-error:' not in p3_init, 'fast P3 preflight failures must fa
 p3_fixture = next(i for i, step in enumerate(p3_steps) if '      run: make test-p3-fixture\n' in step)
 require(p3_cache < p3_preflight[0] < p3_fixture,
         'fast P3 preflight must run after cache restoration and before the first native build in every shard')
-require(fast.count('ensure_p3_cid_inputs.sh') == 1 and 'ensure_p3_cid_inputs.sh' not in text,
-        'optional CID preflight must remain exclusive to Fast P3')
+require(fast.count('ensure_p3_cid_inputs.sh') == 2 and 'ensure_p3_cid_inputs.sh' not in text,
+        'optional CID preflight must remain exclusive to Fast P3 and Glia')
 p3_cache_steps = [step for step in p3_steps if 'WW_CWASM_DIR' in step]
 require({step.splitlines()[0] for step in p3_cache_steps} == {
     'name: Test owner admission and native CLI grants through stock PID0',

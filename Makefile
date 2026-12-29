@@ -408,12 +408,29 @@ GLIA_TEST_PROFILE := --config 'profile.test.package."sha2:0.10".opt-level=3' \
                      --config 'profile.test.package.blake3.opt-level=3' \
                      --config 'profile.test.package.cranelift-codegen.opt-level=1'
 
+# CI builds both harnesses beside the serial guest build. Once both are
+# ready, only the stage test and the independent FHS build can overlap.
+.PHONY: glia-test-binaries glia-ci-stage glia-ci-fhs glia-fhs-fixtures test-glia-ci
+glia-test-binaries:
+	cargo test --locked $(GLIA_TEST_PROFILE) -p ww --test glia_stage --test cli_image_update --no-run
+
+glia-ci-stage glia-ci-fhs: glia-stage-fixtures glia-test-binaries
+
+# Keep a single writer to P3_TARGET_DIR and guest output out of libtest's log.
+glia-ci-fhs:
+	@$(MAKE) -j1 glia-fhs-fixtures >&2
+
+glia-fhs-fixtures: $(FHS_COMPONENTS)
+
 test-glia-stage: glia-stage-fixtures
+test-glia-stage glia-ci-stage:
 	cargo test --locked $(GLIA_TEST_PROFILE) -p ww --test glia_stage -- --include-ignored
 
 .PHONY: test-glia-installation
 # The test stages its own signed inventories from these component outputs.
 test-glia-installation: $(FHS_COMPONENTS) glia-stage-fixtures
+test-glia-ci: glia-ci-stage glia-ci-fhs
+test-glia-installation test-glia-ci:
 	WW_TEST_REQUIRE_KUBO=1 cargo test --locked $(GLIA_TEST_PROFILE) \
 		-p ww --test cli_image_update -- \
 		--ignored --exact glia_installation::signed_tools_follow_the_running_host_root \

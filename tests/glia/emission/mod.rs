@@ -43,6 +43,7 @@ fn compile(source: &str) -> String {
 mod arithmetic;
 mod branching;
 mod echo;
+mod linked;
 mod managed;
 mod pipe;
 mod qualification;

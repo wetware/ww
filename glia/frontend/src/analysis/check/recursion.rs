@@ -133,6 +133,8 @@ impl<'f> Checker<'_, 'f, '_> {
             let body = self.fact(m.def.body).judgment;
             let site = self.origin(m.def.body.span());
             self.tx.unify(m.result, body.ty, site.clone())?;
+            // Recursive calls can constrain the result before its body is known.
+            self.equality()?;
             push(&mut equations, (m.latent, body.evaluation, site))?;
             if let Some(pin) = &m.def.pure {
                 self.tx.pure(body.evaluation, self.origin(pin.clone()))?;

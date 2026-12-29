@@ -1305,8 +1305,8 @@ fn pattern_failure_codes_and_guidance_are_distinct() {
                 span: 0..1,
             }),
             "check.duplicate_binder",
-            "name bound twice in one pattern",
-            "Rename or discard repeated pattern binders.",
+            "duplicate name in this scope",
+            "Use a distinct name for each declaration or pattern binder.",
         ),
     ] {
         let observation = failure.observation();

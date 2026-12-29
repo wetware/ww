@@ -168,7 +168,7 @@ fn reject_bad_shapes_leaks_and_refutable_bindings() {
         ));
         assert!(matches!(
             check("let main () = let Some x = Some () in x", planner),
-            Err(Failure::Parse { .. })
+            Err(Failure::RefutablePattern(_))
         ));
     }
 }
@@ -301,7 +301,6 @@ fn purity_checks_both_arms_and_callback_invocation() {
 #[test]
 fn syntax_and_interactive_boundaries() {
     for src in [
-        "Some",
         "match None {",
         "match x {case Some",
         "match x { case None -> 0",
@@ -315,8 +314,7 @@ fn syntax_and_interactive_boundaries() {
     for src in [
         "let record = 1",
         "match x {}",
-        "let (a,b,c) = p in a",
-        "let Some n = x in n",
+        "let (a,b,) = p in a",
         "match x { case -> 1 }",
     ] {
         assert!(
@@ -325,6 +323,9 @@ fn syntax_and_interactive_boundaries() {
         );
     }
     for src in [
+        "Some",
+        "let (a,b,c) = p in a",
+        "let Some n = x in n",
         "A::record",
         "Test::case",
         "Test::Some",

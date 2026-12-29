@@ -36,12 +36,18 @@ It replaces the lists with their lengths, so `links` infers
 `string -> i32`. The [list probe](#immutable-lists) keeps the original lists.
 
 Ordering constrains the left operand to i32 before checking the right.
-Equality checks both expressions. Either side can determine the scalar
-type. A mismatched right operand carries its own span. An unresolved
-comparison such as `let same x y = x == y` returns `Failure::Unsupported`
-at the operator. This checkpoint has no generalized equality constraints.
-It admits equality only for i32 and string. Operation signatures can
-also use `bool` under the caller's existing declaration selection.
+Equality unifies the operands and checks the stored fields of their type.
+A mismatched right operand carries its own span. An arrow or an inaccessible
+opaque representation excludes equality. Tuples, options, lists and maps
+require equality on their components or values. The checker computes each
+nominal family's required parameters to a fixed point. A parameter used
+only as a marker contributes no requirement.
+
+The scheme for `let same x y = x == y` carries a comparison requirement
+on the shared parameter. Instantiation copies the requirement. Refining
+a constrained variable checks the new shape before publication. Module
+interfaces use the frozen scheme slots to distinguish quantified variables
+from captured weak variables.
 
 Check the condition against `bool` before visiting either arm. Both arms
 start in the original lexical scope and share the transaction. Unify the
@@ -341,7 +347,7 @@ payload evaluation occurrence. Both use the same `Shape::Option` as
 its payload is nonexpansive. A match is expansive. Each arm binds one
 monomorphic instance of the subject. Arm bindings stay local.
 
-A local pair pattern opens a declaration mark per name at the same
+A local destructuring pattern opens a declaration mark per name at the same
 boundary before checking the single initializer. Match the complete
 pattern before freezing any field. Close the marks in reverse order.
 Each field of a nonexpansive initializer can generalize its local
@@ -361,10 +367,27 @@ exhaustive ground matches and local pair destructuring by selecting the
 first matching arm with private WasmGC layouts for managed values
 ([managed values](managed-values.md)).
 
+For nominal constructors, `Fact::constructor` and
+`PatternFact::constructor` identify the declaration and constructor ordinal.
+For an ambiguous capitalized local `let`, `Expr::let_pattern` supplies the
+possible pattern. A checked pattern fact selects the destructuring reading.
+Consumers use the checked facts even for names such as `Some` and `None`.
+
+A retained operation needs its defining source table or session alongside
+the ID. Slots and revisions can repeat across owners. In a session,
+`Checked::declaration` retrieves the published generation by ID after a
+later declaration reuses its name. For linked input, the compiler-private
+`analysis::linked_declaration` searches only the validated dependency
+closure of the selected root. Both paths through a diamond share the same
+declaration. Lookup charges each link and declaration group visited.
+Only the defining analysis supplies private or opaque layouts. Client
+comparisons use `public_equality`, including for public wrappers around
+opaque fields.
+
 The [coverage check](../../glia/frontend/src/analysis/check/patterns.rs)
 starts with one row per arm. Each column describes one remaining field.
-Decompose pairs together and split Boolean, Option and list columns by
-constructor. Carry binders into every compatible branch. A row of binders
+Decompose tuples together and split Boolean, Option, list and nominal
+columns by constructor. Never unfold a recursive family to enumerate its values. Carry binders into every compatible branch. A row of binders
 covers its domain. An empty matrix leaves a gap. This preserves correlations
 such as the missing `(Some _, None)` in `(None, _)` and `(_, Some _)`.
 Every split reduces the remaining constructor count along that path.

@@ -330,9 +330,10 @@ jobs:
     - name: Run fixture-independent Rust tests
       run: bash scripts/test_fast_rust.sh
 
+  # P3 and Glia resolve each build with --locked. Test still requires the
+  # complete lockfile sweep, including workspaces these jobs do not build.
   fast-p3:
     name: WASI P3 component tests (${{ matrix.shard }})
-    needs: lockfiles
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -694,7 +695,6 @@ jobs:
 
   fast-glia:
     name: Glia stages and signed installation
-    needs: lockfiles
     runs-on: ubuntu-latest
     env:
       CARGO_BUILD_JOBS: "2"
@@ -716,6 +716,10 @@ jobs:
         key: fast-glia
         save-if: ${{ github.event_name != 'pull_request' }}
 
+    - name: Initialize optional native CID inputs
+      if: github.event_name != 'workflow_dispatch'
+      run: bash scripts/ensure_p3_cid_inputs.sh
+
     - uses: ./.github/actions/setup-kubo
       if: github.event_name != 'workflow_dispatch'
 
@@ -724,8 +728,8 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        # Share the stage fixtures and finish each Host build before the next test.
-        make -j1 test-glia-stage test-glia-installation | tee "$RUNNER_TEMP/glia.log"
+        # Overlap independent builds. The signed test waits for the full stage suite.
+        make -j2 test-glia-ci | tee "$RUNNER_TEMP/glia.log"
         for case_name in real_cell_stage glia_installation::signed_tools_follow_the_running_host_root; do
           test "$(grep -Fxc "test $case_name ... ok" "$RUNNER_TEMP/glia.log")" -eq 1
         done

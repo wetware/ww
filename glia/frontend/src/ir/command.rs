@@ -7,9 +7,9 @@ use super::specialize::{
     Action, ByteAction, CallArgs, IfAction, PatternPlanKind, Plan, ShortCircuitAction, TempId,
 };
 pub use super::Failure as IrFailure;
+use super::Symbol;
 use super::{Machine, Node, Op, Program, TypeId, TypeKey, ValueKind};
 use crate::analysis::{Analysis, ProjectionField};
-use crate::types::BindingId;
 use crate::Comparison;
 use std::collections::HashMap;
 use std::fmt;
@@ -121,7 +121,7 @@ struct FunctionCtx {
     locals: Vec<Machine>,
     next_local: usize,
     body: String,
-    bindings: HashMap<BindingId, Storage>,
+    bindings: HashMap<Symbol, Storage>,
     temps: HashMap<TempId, Storage>,
     stack: Vec<ValueKind>,
     frames: Vec<Frame>,
@@ -398,7 +398,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
     fn bind_storage(
         &mut self,
         ctx: &mut FunctionCtx,
-        binding: BindingId,
+        binding: Symbol,
         kind: ValueKind,
     ) -> EmitResult<Storage> {
         if let Some(storage) = ctx.bindings.get(&binding).copied() {
@@ -414,7 +414,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
         Ok(storage)
     }
 
-    fn lookup_binding_storage(&self, ctx: &FunctionCtx, binding: BindingId) -> EmitResult<Storage> {
+    fn lookup_binding_storage(&self, ctx: &FunctionCtx, binding: Symbol) -> EmitResult<Storage> {
         ctx.bindings
             .get(&binding)
             .copied()
