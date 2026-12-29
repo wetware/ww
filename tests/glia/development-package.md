@@ -1,77 +1,109 @@
 # Disposable Glia package on macOS ARM64
 
-Run `make -j1 glia-dev-package` from a clean checkout. Use the repository Rust
-toolchain, nightly-2026-08-30 with `rust-src`, WASI SDK 34.0 (`WASI_SDK_PATH`),
-`wasm-tools` 1.258.0 (`WASM_TOOLS` or `PATH`) and Kubo 0.33.0 (`ipfs` on
-`PATH`). Keep the checkout and build outputs exclusive to this run.
+Run `make -j1 glia-dev-package`, `make -j1 glia-personal-package` or
+`make -j1 glia-production-package` from a clean checkout. Use the repository
+Rust toolchain, nightly-2026-08-30 with `rust-src`, WASI SDK 34.0
+(`WASI_SDK_PATH`), `wasm-tools` 1.258.0 (`WASM_TOOLS` or `PATH`) and Kubo
+0.33.0 (`ipfs` on `PATH`). Keep the checkout and build outputs exclusive to
+this run.
 
-The target builds the native release Host and the stock FHS. It uses the
-ordinary, unmetered outputs of `glia-stage-fixtures` for three extra paths.
+The stock `fhs-sources.json` now carries the production Glia inventory beside
+the stock components. The producer builds the real, unmetered compiler Cells
+and shell with `glia-fhs-tools` and stages the ordinary library sources.
 
-| Input under `target/glia/` | Signed FHS path |
+| Build input | Signed FHS path |
 | --- | --- |
-| `command-driver.wasm` | `bin/glia/driver.wasm` |
-| `frontend.wasm` | `bin/glia/frontend.wasm` |
-| `assembler.wasm` | `bin/glia/assembler.wasm` |
+| `target/glia/command-driver.wasm` | `bin/glia/driver.wasm` |
+| `target/glia/frontend.wasm` | `bin/glia/frontend.wasm` |
+| `target/glia/assembler.wasm` | `bin/glia/assembler.wasm` |
+| `target/glia/shell.wasm` | `bin/glia/shell.wasm` |
+| `glia/stdlib/Base.glia` | `lib/glia/stdlib/Base.glia` |
+| `glia/stdlib/Left.glia` | `lib/glia/stdlib/Left.glia` |
+| `glia/stdlib/Right.glia` | `lib/glia/stdlib/Right.glia` |
 
-The other outputs, including the `driver.wasm` probe, stay outside the package.
-The scalar frontend needs no source modules. The stock manifest stays unchanged.
+The `.glia` files are provisional library sources available before the final
+#1101 inventory lands. Mixed-case source paths remain ordinary FHS paths;
+path validation rejects case-insensitive collisions. Meter and probe outputs,
+including `target/glia/driver.wasm`, stay outside the package. The stock
+`boot/auth.wasm` is the ordinary owner policy.
 
-The harness builds two schema-2 packages with one fresh in-memory signer.
-It reimports and authenticates each CAR, then runs the real installer and
-image updater against an isolated offline Kubo. Temporary homes include
-only disposable state. The recovery test reconstructs a partial write from
-the retained journal and tests both completion and rollback without Kubo.
+The development harness builds a legacy package without Glia entries and a
+production package from the unmodified stock manifest, using one fresh
+in-memory signer. It reimports and authenticates each CAR, then runs the real
+installer and image updater against an isolated offline Kubo. Temporary homes
+include only disposable state. The recovery test reconstructs a partial write
+from the retained journal and tests completion and rollback without Kubo.
 
-A successful run prints the output directory under `target/glia/development-*`.
-Each of `stock/` and `glia/` contains the following files.
+A successful run prints output directories under `target/glia/development-*`.
+Each package directory contains:
 
-- `release.car` contains the canonical signed package.
-- `proof.json` contains the encoded `SignedReleaseProof`.
-- `fhs-inventory.json` copies the producer inventory.
-- `fhs-sources.json` records the build inputs.
+- `release.car` — the canonical signed package.
+- `proof.json` — the encoded `SignedReleaseProof`.
+- `fhs-inventory.json` — the producer inventory.
+- `fhs-sources.json` — the build inputs.
 
 The sibling `release-keys` contains only the disposable public verifier key.
 Keep this trust scoped to the isolated test. Within a run, pin the verifier
-independently of package data and authenticate each proof before use.
-A new run generates a new channel and signer. Compare the logged bytecode
-CIDs and SHA-256 values separately from the transport and descriptor CIDs.
+independently of package data and authenticate each proof before use. A new
+run generates a new channel and signer. Compare logged bytecode CIDs and
+SHA-256 values separately from transport and descriptor CIDs.
 
 An FHS-only update preserves the native installation locator. Keep the
-selected baseline proof separate. Establish the effective root and epoch
-on the running Host before admitting tools. This target starts no Wetware
+selected baseline proof separate. Establish the effective root and epoch on
+the running Host before admitting tools. `glia-dev-package` starts no Wetware
 service, activates no owner policy and issues no compiler or execution grants.
 Rebuild all artifacts together after compiler or Host changes.
 
+## Production-path disposable rehearsal
+
+`make -j1 glia-production-package` reuses the same packages and harness. It
+builds the release Host with the existing build-time opt-in pins matching the
+signed opt-in source policy and shell artifacts:
+
+- `WW_GLIA_SOURCE_POLICY_SHA256` equals the SHA-256 of
+  `target/glia/source-policy.wasm`.
+- `WW_GLIA_SHELL_SHA256` equals the SHA-256 of `target/glia/shell.wasm`.
+- `WW_GLIA_RUN_ACCEPTED=1` enables accepted program execution for the
+  disposable rehearsal only.
+
+The disposable compilation, shell and missing-tool denial packages retain the
+stock inventory but sign the existing opt-in source policy at
+`boot/auth.wasm`, matching the paired Host pin. The independent execution
+package keeps the stock owner policy without that pin, so it supplies general
+owner Runtime and has no standard-library directory; the compiled artifact
+runs there without source modules. The target qualifies installation, upgrades,
+interrupted recovery, rollback, altered-file refusal, installed shell startup,
+compiled execution of imported provisional library modules, execution of the
+compiled artifact without source modules, and bounded missing-frontend and
+missing-source-grant denial. These pins and observations are disposable
+development evidence. They do not publish, sign, activate a release or replace
+the private release integration profile.
+
 ## Opt in to disposable owner authentication
 
-Run `make -j1 glia-personal-package` only for isolated development. The
-owner policy can issue a user-bound Runtime with general execution authority.
-Do not install this package over an existing installation. The target uses
-private temporary homes and an offline Kubo. It leaves the stock manifest,
-the six-file target and the user's installed policy unchanged.
+Run `make -j1 glia-personal-package` only for isolated development. The owner
+policy can issue a user-bound Runtime with general execution authority. Do not
+install this package over an existing installation. The target uses private
+temporary homes and an offline Kubo. It leaves the stock manifest, the complete
+inventory and the user's installed policy unchanged.
 
-The target builds two schema-2 packages with the same Host, kernel, stock
-commands and three ordinary compiler Cells. Only `personal/` adds the
-matching `target/owner-policy.wasm` as signed `boot/auth.wasm`. The control
-in `glia/` has no policy. The operator override uses a separate test Cell
-that never enters either CAR. The output under `target/glia/personal-*`
-uses the same evidence files and independent public keyring described above.
+The target builds control and personal schema-2 packages with the same Host,
+stock inventory, tools, shell, library sources and owner policy at
+`boot/auth.wasm`. The operator override uses a separate test Cell that never
+enters either CAR. The output under `target/glia/personal-*` uses the same
+evidence files and independent public keyring described above.
 
 The test boots the installed binary on loopback. The normal client uses the
 same disposable private `~/.ww/identity` for pinning and owner login. It checks
 `ww auth check --port PORT` and `ww stat --port PORT`. A separate credential
-presented to the correctly pinned Host must receive no session. The test
-also checks a wrong pin, an operator override, invalid policy activation and
-an unmanaged policy collision.
+presented to the correctly pinned Host must receive no session. The test also
+checks a wrong pin, an operator override, invalid policy activation and an
+unmanaged policy collision.
 
-An explicit image update changes only the disposable baseline. The running
-six-file Host still has no user Terminal. Recovery completes the interrupted
-update offline. A fresh boot authenticates the owner. Rollback restores the
-six-file receipt and removes the managed policy. The running seven-file
-Host still serves a fresh owner login until stopped. The next boot disables
-the Terminal. These observations do not establish live grant retirement,
-supervised compiler admission or authorization to execute compiler output.
+An explicit image update changes only the disposable baseline. Recovery
+completes the interrupted update offline. Rollback restores the previous
+receipt and returns the next boot to the control policy. These observations do
+not establish live grant retirement or production execution authorization.
 
 ### Rebuild when compiler inputs change
 
@@ -84,9 +116,10 @@ git rev-parse --verify HEAD
 unset CARGO_TARGET_DIR P3_TARGET_DIR FHS_SOURCES WW_BUILD_GIT_SHA
 make -j1 glia-dev-package
 make -j1 glia-personal-package
+make -j1 glia-production-package
 ```
 
-Record each printed output directory. Compare exact compiler bytes within
-the same run. A new build can change tool CIDs, Host identity, package roots
-and verifier trust. Never substitute a later frontend into a signed package.
-Keep the effective root, epoch, native locator and signed baseline distinct.
+Record each printed output directory. Compare exact compiler bytes within the
+same run. A new build can change tool CIDs, Host identity, package roots and
+verifier trust. Never substitute a later frontend into a signed package. Keep
+the effective root, epoch, native locator and signed baseline distinct.

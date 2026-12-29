@@ -883,8 +883,8 @@ async fn interactive() -> Result<()> {
     let eight = &shell.descriptor;
     ensure!(
         six.hosts == eight.hosts
-            && six.deployment.files.len() == 8
-            && eight.deployment.files.len() == 9
+            && six.deployment.files.len() == production_file_count()
+            && eight.deployment.files.len() == production_file_count()
     );
     for file in six.deployment.artifacts() {
         // The shell image pins the source policy at boot/auth.wasm; the
@@ -895,6 +895,7 @@ async fn interactive() -> Result<()> {
         ensure!(eight.deployment.files.contains(file));
     }
     measure_tools(eight)?;
+    measure_library(eight)?;
     for (path, source) in [SOURCE_POLICY, SHELL] {
         let file = eight
             .deployment

@@ -36,6 +36,10 @@ the existing `select_executable` UnixFS selector in
 at the path or an unavailable or malformed directory fails the selection. The
 effective root is the epoch root after replacement and whiteout composition,
 so a replacement changes the directory CID and a whiteout can remove it.
+The stock `fhs-sources.json` stages the real Glia tools at `bin/glia/` and
+ordinary `.glia` sources at `lib/glia/stdlib/`. Ordinary FHS path validation
+keeps exact case and rejects case-insensitive collisions, so source module
+names such as `Base.glia` remain portable across installations.
 
 An ordinary Cell has a private empty root. Existing `fs_intercept` maps only
 `/ipfs/<cid>/...` to read-only `PinsetCache` reads; there is no existing
@@ -145,15 +149,22 @@ observation.
 The test compares each directory CID with the running Host's effective root.
 
 ```sh
-make kernel status p3-welcome discovery-cell glia-source-policy glia-stage-fixtures glia-stdlib-probe glia-shell
+make kernel status p3-welcome discovery-cell glia-source-policy glia-stage-fixtures glia-stdlib-probe
 WW_TEST_REQUIRE_KUBO=1 \
 WW_GLIA_SHELL_SHA256=$(shasum -a 256 target/glia/shell.wasm | cut -d' ' -f1) \
 WW_GLIA_SOURCE_POLICY_SHA256=$(shasum -a 256 target/glia/source-policy.wasm | cut -d' ' -f1) \
 cargo test --locked --config 'profile.test.package."blake3".opt-level=3' \
   --config 'profile.test.package."sha2:0.10".opt-level=3' \
-  -p ww --test cli_image_update -- --ignored --nocapture --test-threads=1 \
-  glia_stdlib_directory:: completion_qualified_modules
+  -p ww --test cli_image_update -- --ignored --exact --nocapture --test-threads=1 \
+  glia_stdlib_directory::installed_effective_stdlib_directory_enumerates_overlays_and_whiteouts
 ```
+
+The stock production-path rehearsal uses `make -j1 glia-production-package`.
+It builds the release Host with the matching stock owner-policy and shell
+digests and qualifies installation, compilation of imported library modules,
+execution without source modules, shell startup, denial, upgrades, recovery,
+rollback and artifact substitution refusal. See
+[development-package.md](../../tests/glia/development-package.md).
 
 ## Module checking and interfaces
 

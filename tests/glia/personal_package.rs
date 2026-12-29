@@ -429,8 +429,8 @@ async fn owner_package() -> Result<()> {
     let seven = &personal.descriptor;
     ensure!(
         six.hosts == seven.hosts
-            && six.deployment.files.len() == 8
-            && seven.deployment.files.len() == 8
+            && six.deployment.files.len() == production_file_count()
+            && seven.deployment.files.len() == production_file_count()
     );
     // Control and personal share the stock manifest's owner policy at
     // boot/auth.wasm, so the personal image contains every control file.
@@ -438,6 +438,7 @@ async fn owner_package() -> Result<()> {
         ensure!(seven.deployment.files.contains(file));
     }
     measure_tools(seven)?;
+    measure_library(seven)?;
     let policy = seven
         .deployment
         .artifacts()

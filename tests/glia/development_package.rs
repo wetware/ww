@@ -27,11 +27,36 @@ const SOURCE_POLICY: (&str, &str) = (POLICY.0, "target/glia/source-policy.wasm")
 const SHELL: (&str, &str) = ("bin/glia/shell.wasm", "target/glia/shell.wasm");
 
 // driver.wasm and tool.wasm in target/glia are probes.
-const TOOLS: [(&str, &str); 3] = [
+const TOOLS: [(&str, &str); 4] = [
     ("bin/glia/assembler.wasm", "target/glia/assembler.wasm"),
     ("bin/glia/driver.wasm", "target/glia/command-driver.wasm"),
     ("bin/glia/frontend.wasm", "target/glia/frontend.wasm"),
+    SHELL,
 ];
+
+const LIBRARY: [(&str, &str); 3] = [
+    ("lib/glia/stdlib/Base.glia", "glia/stdlib/Base.glia"),
+    ("lib/glia/stdlib/Left.glia", "glia/stdlib/Left.glia"),
+    ("lib/glia/stdlib/Right.glia", "glia/stdlib/Right.glia"),
+];
+
+fn glia_path(path: &str) -> bool {
+    path.starts_with("bin/glia/") || path.starts_with("lib/glia/stdlib/")
+}
+
+fn extra_paths() -> Vec<&'static str> {
+    let mut paths: Vec<_> = TOOLS
+        .iter()
+        .map(|&(path, _)| path)
+        .chain(LIBRARY.iter().map(|&(path, _)| path))
+        .collect();
+    paths.sort_unstable();
+    paths
+}
+
+pub(super) fn production_file_count() -> usize {
+    5 + TOOLS.len() + LIBRARY.len()
+}
 
 struct Generation {
     root: cid::Cid,
@@ -61,22 +86,14 @@ fn build(
     let files = manifest["files"]
         .as_array_mut()
         .context("missing stock FHS")?;
-    if image != Image::Stock {
-        let extra: &[(&str, &str)] = match image {
-            Image::Personal => &[POLICY],
-            Image::Shell => &[SOURCE_POLICY, SHELL],
-            _ => &[],
-        };
-        // Schema-2 FHS sources already carry boot/auth.wasm; replace our
-        // controlled copies instead of appending duplicate paths.
-        let controlled: Vec<(&str, &str)> =
-            TOOLS.into_iter().chain(extra.iter().copied()).collect();
-        for (path, _) in &controlled {
-            files.retain(|entry| entry["path"].as_str() != Some(*path));
-        }
-        for (path, source) in controlled {
-            files.push(json!({"path": path, "source": source}));
-        }
+    if image == Image::Stock {
+        // The legacy baseline preceded the stock production Glia inventory.
+        files.retain(|entry| !entry["path"].as_str().is_some_and(glia_path));
+    } else if image == Image::Shell {
+        // The opt-in shell profile pairs the stock inventory with the signed
+        // source policy at boot/auth.wasm.
+        files.retain(|entry| entry["path"].as_str() != Some(POLICY.0));
+        files.push(json!({"path": SOURCE_POLICY.0, "source": SOURCE_POLICY.1}));
         files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
     }
     let sources = output.join("fhs-sources.json");
@@ -187,11 +204,31 @@ fn measure(stock: &Descriptor, dev: &Descriptor) -> Result<()> {
             "fhs/boot/kernel.wasm"
         ]
     );
-    assert_eq!(dev.deployment.files.len(), 5 + TOOLS.len());
+    assert_eq!(dev.deployment.files.len(), production_file_count());
     for file in stock.deployment.artifacts() {
         assert!(dev.deployment.files.contains(file));
     }
-    measure_tools(dev)
+    measure_tools(dev)?;
+    measure_library(dev)
+}
+
+pub(super) fn measure_library(dev: &Descriptor) -> Result<()> {
+    for (path, source) in LIBRARY {
+        let file = dev
+            .deployment
+            .artifacts()
+            .find(|f| f.path.strip_prefix("fhs/") == Some(path))
+            .context("missing signed library module")?;
+        let bytes = fs::read(source)?;
+        ensure!(!bytes.is_empty(), "empty library module {path}");
+        file.verify(&bytes)?;
+        println!(
+            "/{path} {} bytes sha256={}",
+            file.size,
+            hex::encode(file.sha256)
+        );
+    }
+    Ok(())
 }
 
 fn measure_tools(dev: &Descriptor) -> Result<()> {
@@ -369,7 +406,8 @@ async fn disposable_package() -> Result<()> {
     let retained = root.join("image-update-retained.json");
     fs::copy(&retained, &journal)?;
     fs::write(&receipt, &before)?;
-    for (path, _) in &TOOLS[1..] {
+    let extras = extra_paths();
+    for path in &extras[1..] {
         fs::remove_file(root.join("fhs").join(path))?;
     }
     let check = stock
@@ -392,7 +430,7 @@ async fn disposable_package() -> Result<()> {
     assert_eq!(rollback["recovery"], "restored previous FHS baseline");
     assert!(rollback["release"].is_null());
     stock.installed(home, host)?;
-    for (path, _) in TOOLS {
+    for path in extra_paths() {
         assert!(!root.join("fhs").join(path).exists());
     }
     assert_eq!(fs::read(receipt)?, before);

@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
@@ -49,14 +49,20 @@ pub(super) enum Package {
     MissingFrontend,
     MissingAssembler,
     Shell,
+    Production,
+    ProductionMissingFrontend,
 }
 
 fn omitted_tool(package: Package) -> Option<&'static str> {
     match package {
         Package::MissingDriver => Some(DRIVER),
-        Package::MissingFrontend => Some(FRONTEND),
+        Package::MissingFrontend | Package::ProductionMissingFrontend => Some(FRONTEND),
         Package::MissingAssembler => Some(ASSEMBLER),
-        Package::Owner | Package::Source | Package::Shell | Package::StdlibProbe => None,
+        Package::Owner
+        | Package::Source
+        | Package::Shell
+        | Package::StdlibProbe
+        | Package::Production => None,
     }
 }
 
@@ -70,6 +76,10 @@ pub(super) async fn install_with(
     package: Package,
     extra: &[(&str, &Path)],
 ) -> Result<Descriptor> {
+    let production = matches!(
+        package,
+        Package::Production | Package::ProductionMissingFrontend
+    );
     let policy = match package {
         Package::Owner => "target/owner-policy.wasm",
         Package::Source
@@ -77,16 +87,29 @@ pub(super) async fn install_with(
         | Package::MissingFrontend
         | Package::MissingAssembler
         | Package::StdlibProbe
-        | Package::Shell => {
+        | Package::Shell
+        | Package::Production
+        | Package::ProductionMissingFrontend => {
             let path = "target/glia/source-policy.wasm";
             let hash = hex::encode(Sha256::digest(fs::read(path)?));
             ensure!(
                 option_env!("WW_GLIA_SOURCE_POLICY_SHA256") == Some(hash.as_str()),
-                "build the Host with the matching development policy digest"
+                "build the Host with the matching source policy digest"
             );
             path
         }
     };
+    if matches!(
+        package,
+        Package::Shell | Package::Production | Package::ProductionMissingFrontend
+    ) {
+        let path = "target/glia/shell.wasm";
+        let hash = hex::encode(Sha256::digest(fs::read(path)?));
+        ensure!(
+            option_env!("WW_GLIA_SHELL_SHA256") == Some(hash.as_str()),
+            "build the Host with the matching installed shell digest"
+        );
+    }
     if package == Package::Shell {
         let path = "target/glia/shell.wasm";
         let hash = hex::encode(Sha256::digest(fs::read(path)?));
@@ -99,7 +122,10 @@ pub(super) async fn install_with(
     let dir = tempfile::tempdir()?;
     let tree = dir.path().join("tree");
     let spool = dir.path().join("spool");
-    let host = Path::new(env!("CARGO_BIN_EXE_ww"));
+    let development_host = std::env::var_os("WW_GLIA_DEV_HOST").map(PathBuf::from);
+    let host = development_host
+        .as_deref()
+        .unwrap_or_else(|| Path::new(env!("CARGO_BIN_EXE_ww")));
     let native = tree.join(platform_path(platform())?);
     fs::create_dir_all(native.parent().unwrap())?;
     fs::copy(host, &native)?;
@@ -114,24 +140,38 @@ pub(super) async fn install_with(
     let files = manifest["files"]
         .as_array_mut()
         .context("missing stock FHS")?;
-    // Schema-2 FHS sources may already carry boot/auth.wasm; replace our
-    // controlled copies instead of appending duplicate paths.
-    for path in ["boot/auth.wasm", DRIVER, FRONTEND, ASSEMBLER, SHELL] {
-        files.retain(|entry| entry["path"].as_str() != Some(path));
-    }
-    for (path, source) in [
-        ("boot/auth.wasm", policy),
-        (DRIVER, "target/glia/command-driver.wasm"),
-        (FRONTEND, "target/glia/frontend.wasm"),
-        (ASSEMBLER, "target/glia/assembler.wasm"),
-    ] {
-        if omitted == Some(path) {
-            continue;
+    // Schema-2 FHS sources may already carry boot/auth.wasm and stock library
+    // sources; replace controlled entries so focused fixture cases keep their
+    // explicit module lists. Production keeps the stock manifest unchanged.
+    if production {
+        if let Some(path) = omitted {
+            files.retain(|entry| entry["path"].as_str() != Some(path));
         }
-        files.push(json!({"path":path, "source":source}));
-    }
-    if package == Package::Shell {
-        files.push(json!({"path": SHELL, "source": "target/glia/shell.wasm"}));
+        files.retain(|entry| entry["path"].as_str() != Some("boot/auth.wasm"));
+        files.push(json!({"path": "boot/auth.wasm", "source": policy}));
+    } else {
+        for path in ["boot/auth.wasm", DRIVER, FRONTEND, ASSEMBLER, SHELL] {
+            files.retain(|entry| entry["path"].as_str() != Some(path));
+        }
+        files.retain(|entry| {
+            !entry["path"]
+                .as_str()
+                .is_some_and(|path| path.starts_with("lib/glia/stdlib/"))
+        });
+        for (path, source) in [
+            ("boot/auth.wasm", policy),
+            (DRIVER, "target/glia/command-driver.wasm"),
+            (FRONTEND, "target/glia/frontend.wasm"),
+            (ASSEMBLER, "target/glia/assembler.wasm"),
+        ] {
+            if omitted == Some(path) {
+                continue;
+            }
+            files.push(json!({"path":path, "source":source}));
+        }
+        if package == Package::Shell {
+            files.push(json!({"path": SHELL, "source": "target/glia/shell.wasm"}));
+        }
     }
     for (path, source) in extra {
         files.retain(|entry| entry["path"].as_str() != Some(*path));
@@ -1559,4 +1599,79 @@ async fn wat_grant_denials() -> Result<()> {
         eprintln!("withheld WAT {package:?} preserved destination with bounded denial");
     }
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the stock production package, paired Host pins and isolated Kubo"]
+async fn production_stock_package() -> Result<()> {
+    let kubo = Kubo::start().context("set WW_TEST_REQUIRE_KUBO=1")?;
+    let source = tempfile::tempdir()?;
+    let source_home = source.path().canonicalize()?;
+    let descriptor = install_with(&source_home, &kubo, Package::Production, &[]).await?;
+    let work = source_home.join("work");
+    fs::create_dir(&work)?;
+    fs::write(
+        work.join("imports.glia"),
+        b"let answer = Left::step (Right::step 40)\n\
+          let main () =\n\
+            if answer == 42 then perform IO::write_string \"42\"\n\
+            else perform IO::write_string \"other\"\n",
+    )?;
+    let (mut host, port, _admin) =
+        boot_admin(&source_home, &kubo, &descriptor, Package::Production).await?;
+    let compiled = timeout(
+        LIMIT,
+        compile(&source_home, &port)
+            .args(["imports.glia", "-o", "imports.wasm"])
+            .output(),
+    )
+    .await??;
+    ensure!(
+        compiled.status.success() && compiled.stdout.is_empty() && compiled.stderr.is_empty(),
+        "stock compilation failed: {} {}",
+        compiled.status,
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let bytes = fs::read(work.join("imports.wasm"))?;
+    validate_component(&bytes)?;
+    eprintln!(
+        "stock package compiled imported modules bytes={} cid={}",
+        bytes.len(),
+        cell::routing_key::derive(&bytes)
+    );
+    host.kill().await?;
+
+    // Execute the compiled artifact on an installation without source modules.
+    let owner = tempfile::tempdir()?;
+    let owner_home = owner.path().canonicalize()?;
+    let owner_descriptor = install_with(&owner_home, &kubo, Package::Owner, &[]).await?;
+    ensure!(!owner_home.join(".ww/fhs/lib/glia/stdlib").try_exists()?);
+    let owner_work = owner_home.join("work");
+    fs::create_dir(&owner_work)?;
+    fs::write(owner_work.join("imports.wasm"), &bytes)?;
+    let (mut owner_host, owner_port, _) =
+        boot_admin(&owner_home, &kubo, &owner_descriptor, Package::Owner).await?;
+    let ran = timeout(
+        LIMIT,
+        cli(&owner_home)
+            .args(["run", "--port", &owner_port, "imports.wasm"])
+            .output(),
+    )
+    .await??;
+    ensure!(
+        ran.status.success() && ran.stdout == b"42" && ran.stderr.is_empty(),
+        "stock artifact execution failed: {} stdout={:?} stderr={}",
+        ran.status,
+        ran.stdout,
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    owner_host.kill().await?;
+    eprintln!("stock compiled artifact executed without source modules: stdout=42");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the stock production package with a missing frontend and paired Host pins"]
+async fn production_missing_frontend() -> Result<()> {
+    withheld(Package::ProductionMissingFrontend).await
 }
