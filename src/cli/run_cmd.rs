@@ -21,7 +21,7 @@ use execution::CommandIo;
 #[derive(clap::Args)]
 #[command(override_usage = "ww run [--host <HOST> | --port <PORT>] <SOURCE> [ARG]...")]
 pub(super) struct RunArgs {
-    /// Local Host port for commands authenticated through the user Terminal.
+    /// Host selection for commands authenticated through the user Terminal.
     #[command(flatten)]
     pub(super) host: LocalHost,
     /// Host command name (searched through WW_PATH), local component, UnixFS path or CID, followed by Cell arguments.

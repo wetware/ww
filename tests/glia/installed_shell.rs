@@ -107,6 +107,20 @@ impl Session {
         columns: u16,
         color: bool,
     ) -> Result<Self> {
+        let mut command = installed_cli(&running.installation);
+        command
+            .args(["glia", "shell", "--port"])
+            .arg(running.port.to_string());
+        Self::open_command(name, command, confirm_paste, columns, color)
+    }
+
+    fn open_command(
+        name: &'static str,
+        mut command: Command,
+        confirm_paste: bool,
+        columns: u16,
+        color: bool,
+    ) -> Result<Self> {
         let (mut master, mut slave) = terminal::open_pty();
         // Darwin adds 0x10000 to F_GETFL on the first write to a fresh
         // PTY slave. Prime and drain one byte before taking the baseline
@@ -133,7 +147,6 @@ impl Session {
         }
         let saved = attributes(&slave)?;
         let flags = flags(&slave)?;
-        let mut command = installed_cli(&running.installation);
         command.env("TERM", "xterm-256color");
         if color {
             command.env_remove("NO_COLOR");
@@ -141,8 +154,6 @@ impl Session {
             command.env("NO_COLOR", "1");
         }
         let child = command
-            .args(["glia", "shell", "--port"])
-            .arg(running.port.to_string())
             .stdin(slave.try_clone()?)
             .stdout(slave.try_clone()?)
             .stderr(slave.try_clone()?)
@@ -166,10 +177,7 @@ impl Session {
         }
         session.expect(PROMPT)?;
         ensure!(attributes(&session.slave)?.c_lflag & (libc::ICANON | libc::ECHO) == 0);
-        eprintln!(
-            "{name} installed ww glia shell --port {} ready",
-            running.port
-        );
+        eprintln!("{name} installed ww glia shell ready");
         Ok(session)
     }
 
@@ -918,4 +926,112 @@ async fn interactive() -> Result<()> {
     .await;
     running.child.kill().await?;
     result
+}
+
+#[tokio::test]
+#[ignore = "requires paired source and shell pins, accepted program execution and isolated Kubo"]
+async fn host_profile() -> Result<()> {
+    let host = std::env::var_os("WW_GLIA_DEV_HOST").context("provide the matching Host binary")?;
+    let host = Path::new(&host);
+    let output = tempfile::tempdir()?;
+    let kubo = Kubo::start().expect("requires WW_TEST_REQUIRE_KUBO=1");
+    let (_, shell, trust) = build_pair(output.path(), host, &kubo, Image::Glia, Image::Shell)?;
+    let installation = tempfile::tempdir()?;
+    let home = installation.path().canonicalize()?;
+    install(&shell, host, &home, &trust, &kubo).await?;
+    // Only the Host sees this malformed library module.
+    let overlay = output.path().join("overlay");
+    let library = overlay.join("lib/glia/stdlib");
+    fs::create_dir_all(&library)?;
+    fs::write(library.join("Broken.glia"), "let value = ")?;
+    let mut running = Running::boot(&home, &kubo, Some(&overlay)).await?;
+    let result = exercise_profile(&running).await;
+    running.child.kill().await?;
+    result
+}
+
+async fn exercise_profile(running: &Running) -> Result<()> {
+    // The client has neither a default identity nor an installed FHS.
+    let client = tempfile::tempdir()?;
+    let home = client.path().canonicalize()?;
+    fs::create_dir_all(home.join(".ww/hosts"))?;
+    let key = running.installation.join(".ww/identity");
+    fs::write(
+        home.join(".ww/hosts/office"),
+        format!(
+            "peer_id={}\naddress=/ip4/127.0.0.1/tcp/{}\ncredential={}\n",
+            running.pin,
+            running.port,
+            key.display()
+        ),
+    )?;
+    let cli = || {
+        let mut command = installed_cli(&running.installation);
+        command.env("HOME", &home).current_dir(&home);
+        command
+    };
+    fs::write(
+        home.join("hello.glia"),
+        include_bytes!("../../glia/frontend/tests/fixtures/emission/hello-world.glia"),
+    )?;
+    let compiled = timeout(
+        BOOT_TIMEOUT,
+        cli()
+            .args([
+                "glia",
+                "compile",
+                "--host",
+                "office",
+                "hello.glia",
+                "-o",
+                "hello.wasm",
+            ])
+            .output(),
+    )
+    .await??;
+    ensure!(
+        compiled.status.success() && compiled.stdout.is_empty(),
+        "compile: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    ensure!(wasmparser::Parser::is_component(&fs::read(
+        home.join("hello.wasm")
+    )?));
+    fs::remove_file(home.join("hello.wasm"))?;
+    let run = timeout(
+        BOOT_TIMEOUT,
+        cli()
+            .args(["run", "--host", "office", "hello.glia"])
+            .output(),
+    )
+    .await??;
+    ensure!(
+        run.status.success() && run.stdout == b"Hello, World!\n",
+        "run: {run:?}"
+    );
+    ensure!(!home.join("hello.wasm").try_exists()?);
+
+    fs::write(
+        home.join("probe.glia"),
+        "let main () = let _ = Broken::value in ()",
+    )?;
+    let probe = timeout(
+        BOOT_TIMEOUT,
+        cli()
+            .args(["glia", "compile", "--host", "office", "probe.glia"])
+            .output(),
+    )
+    .await??;
+    ensure!(
+        !probe.status.success()
+            && probe.stdout.is_empty()
+            && String::from_utf8_lossy(&probe.stderr).contains("lib/glia/stdlib/Broken.glia parse"),
+        "expected the Host library diagnostic: {probe:?}"
+    );
+
+    let mut command = cli();
+    command.args(["glia", "shell", "--host", "office"]);
+    let mut session = Session::open_command("office", command, true, 120, false)?;
+    session.phrase("21 * 2", ANSWER)?;
+    session.close()
 }

@@ -82,6 +82,26 @@ fn host_selection_parses_and_conflicts_with_port() {
     assert_eq!(guest_args.argv, ["hello", "--host", "office"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn glia_commands_share_host_selection() {
+    use crate::glia_cmd::Action;
+    for args in [
+        vec!["ww", "glia", "shell", "--host", "office"],
+        vec!["ww", "glia", "compile", "--host", "office", "hello.glia"],
+        vec!["ww", "run", "--host", "office", "hello.glia"],
+    ] {
+        let host = match crate::Cli::try_parse_from(&args).unwrap().command {
+            crate::Commands::Glia {
+                action: Action::Shell(host) | Action::Compile { host, .. },
+            } => host,
+            crate::Commands::Run(run) => run.host,
+            _ => panic!("expected Glia command"),
+        };
+        assert_eq!(host.host.as_deref(), Some("office"));
+    }
+}
+
 #[test]
 fn authentication_failures_are_distinct_from_transport_and_session_errors() {
     for (status, message) in [

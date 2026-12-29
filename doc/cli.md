@@ -56,7 +56,7 @@ library from `rust-src`.
 
 ## Host selection and profiles
 
-`ww auth check`, `ww stat`, and `ww run` select the same
+`ww auth check`, `ww stat`, `ww run`, `ww glia compile`, and `ww glia shell` select the same
 authenticated Host. Without `--host`, the CLI preserves the personal Host
 behavior: it derives the expected Host PeerID from `~/.ww/identity`, uses that
 key for login, and connects to `127.0.0.1` on `--port` (`2025` by default).
@@ -105,6 +105,26 @@ omit the destination PeerID or specify the same PeerID as `peer_id`. The CLI
 ignores malformed or mismatched Kubo hints. The native client uses TCP and
 QUIC. A relay hop in a multiaddr does not enable circuit relay transport.
 Isolated LAN and routing cluster tests do not establish WAN or NAT reachability.
+
+### Glia source and Host trust
+
+```sh
+ww glia compile --host office hello.glia -o hello.wasm
+ww run --host office hello.glia
+ww glia shell --host office
+```
+
+The client reads `hello.glia` locally and sends its contents to the selected
+Host. The shell sends submitted phrases to that Host. Choose a Host you trust
+with the source and the result. The Host supplies the compiler and resolves
+the standard library from its effective FHS. Checking the Host PeerID does
+not verify the compiler or library contents.
+
+`glia compile` returns the component to the client. The client writes
+`hello.wasm` locally. For a local Glia source, `ww run` uses one authenticated
+session to compile and run the result on the selected Host. The Host policy
+authorizes compilation and execution separately. A compilation grant alone
+does not permit execution.
 
 ## ww auth check
 

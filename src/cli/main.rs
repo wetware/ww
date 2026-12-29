@@ -259,7 +259,7 @@ enum Commands {
         action: auth_cmd::AuthAction,
     },
 
-    /// Show the local Host's listen addresses and connected peer count.
+    /// Show the selected Host's listen addresses and connected peer count.
     Stat(auth_cmd::LocalHost),
 
     /// Compile Glia programs or start an interactive shell.
@@ -272,7 +272,7 @@ enum Commands {
     /// Run a command Cell using a provisioned Executor on a running Host.
     ///
     /// A bare name selects a Host command. A local `.glia` path compiles with
-    /// the installed toolchain and runs the accepted bytes. Any other operand
+    /// the selected Host's toolchain and runs the accepted bytes. Any other operand
     /// (component path, UnixFS path or CID) resolves as a component. Arguments
     /// after the source go to the program unchanged, including flag-like
     /// arguments, and standard input belongs to the program. Compiler
