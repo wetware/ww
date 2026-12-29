@@ -52,16 +52,16 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 ctx.push_stack(*kind)?;
                 Ok(())
             }
-            Action::Bind(def, kind) => {
+            Action::Bind(binding, kind) => {
                 let actual = self.pop_expect(ctx, *kind)?;
                 if actual != *kind {
                     return Err(self.invalid(ctx));
                 }
-                if def.discard {
-                    self.drop_kind(ctx, *kind)
-                } else {
-                    let storage = self.bind_storage(ctx, def.binding, *kind)?;
+                if let Some(binding) = binding {
+                    let storage = self.bind_storage(ctx, *binding, *kind)?;
                     self.store_storage(ctx, storage)
+                } else {
+                    self.drop_kind(ctx, *kind)
                 }
             }
             Action::Discard(kind) => {
