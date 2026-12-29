@@ -74,6 +74,10 @@ impl ParsedPhrase {
         std::ptr::eq(expr.arena, &self.arena)
     }
 
+    pub(crate) fn expressions(&self) -> impl ExactSizeIterator<Item = Expr<'_>> {
+        (0..self.expression_count()).map(|i| self.arena.expr(ExprId(i)))
+    }
+
     pub fn root(&self) -> Phrase<'_> {
         match self.root {
             Root::Definition(id) => Phrase::Definition(self.arena.definition(id)),

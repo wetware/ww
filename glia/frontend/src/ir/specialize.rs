@@ -16,6 +16,7 @@ use budget::Usage;
 pub(crate) use super::value::{Scalar, TypeId, TypeTable};
 
 mod budget;
+pub mod phrase;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TempId(pub(crate) u32);

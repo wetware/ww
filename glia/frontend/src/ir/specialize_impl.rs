@@ -662,9 +662,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         None
     }
 
-    fn build(mut self) -> Result<Plan<'p>> {
-        self.index_definitions()?;
-        let program = self.program;
+    fn root_draft(&mut self) -> Result<Draft<'p>> {
         let wrapper_ctx = self.contexts.len() as u32;
         self.storage(size_of::<Context>() + 128)?;
         self.contexts
@@ -679,13 +677,20 @@ impl<'p, 'w> Planner<'p, 'w> {
             subst: Vec::new(),
             wrapper: true,
         });
-        let mut wrapper = Draft {
+        Ok(Draft {
             context: wrapper_ctx,
             body: None,
             subst: Vec::new(),
             actions: Vec::new(),
             captures: Vec::new(),
-        };
+        })
+    }
+
+    fn build(mut self) -> Result<Plan<'p>> {
+        self.index_definitions()?;
+        let program = self.program;
+        let mut wrapper = self.root_draft()?;
+        let wrapper_ctx = wrapper.context;
         let mut wrapper_tasks = std::mem::take(&mut self.tasks);
         self.active_tasks = 0;
         let root_count = program.roots().len();
@@ -719,8 +724,9 @@ impl<'p, 'w> Planner<'p, 'w> {
         }
         self.tasks = wrapper_tasks;
         let empty_span = program.source.len()..program.source.len();
+        let binding = program.entry.ok_or(Failure::InconsistentAnalysis)?;
         let entry_def = program
-            .definition(program.entry)
+            .definition(binding)
             .ok_or_else(|| self.unsupported(&empty_span))?;
         let DefinitionKind::Function(range) = entry_def.kind else {
             return Err(self.unsupported(&empty_span));
@@ -730,7 +736,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             return Err(self.unsupported(&empty_span));
         }
         let entry = self.intern_named_body_in(
-            program.entry,
+            binding,
             &[ValueKind::UNIT],
             ValueKind::UNIT,
             wrapper_ctx,

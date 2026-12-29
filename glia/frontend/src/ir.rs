@@ -112,7 +112,7 @@ pub(crate) struct Program<'a> {
     pub source: &'a str,
     pub revision: u32,
     pub graph: &'a Graph,
-    pub entry: BindingId,
+    pub entry: Option<BindingId>,
     definitions: Vec<Definition>,
     top_level: usize,
     nodes: Vec<Node<'a>>,
