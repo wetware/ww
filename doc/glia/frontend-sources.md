@@ -225,14 +225,42 @@ the checked closure only during admission. The caller must own any plan
 needed after admission. The frontend does not execute initializers.
 
 All producer definitions pass the existing interface and purity checks.
-Only referenced export schemes enter the session graph. A module type ID
-includes its source table identity, slot and declaration ordinal. A new
-table defines a distinct owner even if the module path and slot recur.
-The session retains shared declaration groups for imported nominal types
-when evaluation starts. Later comparisons use their public equality
-requirements. Retention does not make constructor names visible. Imported bindings
+Only referenced export schemes enter the session graph. Imported bindings
 do not enter the session directory or shift recursive publication targets.
-Dropping preparation before evaluation rolls back the transaction.
+
+### Module generations in a session
+
+Use `ModuleIdentity::slot()` to resolve diagnostics in the current source
+table. Use `ModuleIdentity::generation()` on each checked dependency for
+persistent ownership. A module type ID includes its generation and declaration
+ordinal. Command analyses keep source-table ownership. Session admissions
+reuse a committed generation when the module name, canonical library path,
+exact source bytes and ordered direct dependency generations match. Resolution
+and visibility checks still run for every phrase.
+
+A change to a transitive dependency creates new generations for its users.
+An unrelated file or a change to the directory CID alone has no effect.
+Even a whitespace edit creates a distinct generation. Restoring the exact
+closure recovers the original generation. Two sessions never share owners.
+To identify a definition across analyses, pair its generation with its
+position in `Analysis::definitions()`, counting private definitions, aliases,
+discards and each recursive group member. Resolve each `BindingId` in its
+own analysis. A definition can have multiple specializations.
+
+The session reserves storage before admission. Generations and imported
+declaration groups commit with graph refinements at `begin_evaluation`.
+Dropping preparation discards provisional entries and retires their IDs.
+Dropping evaluation keeps committed owners and refinements without publishing
+new bindings. Comparisons use `public_equality`. Retaining declarations
+does not make their constructors visible.
+
+A separate lifetime allowance uses `MODULE_LIMITS` for generation count
+and aggregate source bytes, including names and paths (64 generations,
+256 KiB). Direct edges connect distinct earlier generations, so at most
+2,016 edges can be retained. Comparisons consume submission work. At capacity
+a new generation fails with `SchemeLimit`. Existing generations remain
+available until teardown. The caller budgets runtime state separately.
+
 `ImportRejected::Module` uses the supplied source table.
 `ImportRejected::Submission` uses session revisions. Copied evidence uses
 the first qualified reference to each member. Shared constraints without

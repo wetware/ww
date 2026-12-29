@@ -129,7 +129,12 @@ pub(super) fn member<V>(
     )
 }
 
-fn function(graph: &Graph, ty: Ty, site: &Origin, budget: &mut Budget<'_>) -> Result<()> {
+pub(in crate::ir::specialize) fn function(
+    graph: &Graph,
+    ty: Ty,
+    site: &Origin,
+    budget: &mut Budget<'_>,
+) -> Result<()> {
     let unsupported = || Failure::Unsupported(site.clone());
     let (
         _,

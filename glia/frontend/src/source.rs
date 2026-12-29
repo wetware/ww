@@ -146,12 +146,22 @@ impl Module {
     }
 }
 
+/// Opaque owner of a checked module's declarations and definitions.
+/// Command owners belong to a source table. A session can recognize the
+/// same owner at different diagnostic slots in successive submissions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModuleGeneration {
+    pub(crate) owner: u64,
+    pub(crate) slot: u32,
+}
+
 /// Logical module identity bound to one local source slot.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ModuleIdentity {
     name: Arc<str>,
     path: Arc<str>,
     slot: u32,
+    pub(crate) generation: ModuleGeneration,
 }
 
 impl ModuleIdentity {
@@ -163,8 +173,14 @@ impl ModuleIdentity {
         self.path.as_ref()
     }
 
+    /// Diagnostic slot in the current source table.
     pub fn slot(&self) -> u32 {
         self.slot
+    }
+
+    /// During session admission this key is provisional until evaluation starts.
+    pub fn generation(&self) -> ModuleGeneration {
+        self.generation
     }
 }
 
@@ -215,9 +231,20 @@ impl SourceTable {
         self.id
     }
 
+    pub(crate) fn fresh_owner() -> u64 {
+        NEXT_SOURCE_TABLE_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn generation_of(&self, slot: u32) -> ModuleGeneration {
+        ModuleGeneration {
+            owner: self.id,
+            slot,
+        }
+    }
+
     pub fn new(limits: SourceLimits) -> Self {
         Self {
-            id: NEXT_SOURCE_TABLE_ID.fetch_add(1, Ordering::Relaxed),
+            id: Self::fresh_owner(),
             generation: 0,
             limits,
             entries: Vec::new(),
@@ -433,7 +460,7 @@ impl SourceTable {
         self.entries.get(slot as usize).map(|entry| &*entry.text)
     }
 
-    fn text_arc(&self, slot: u32) -> Option<Arc<str>> {
+    pub(crate) fn text_arc(&self, slot: u32) -> Option<Arc<str>> {
         self.entries
             .get(slot as usize)
             .map(|entry| Arc::clone(&entry.text))
@@ -813,7 +840,12 @@ fn commit_state<E>(state: ResolveState<'_>) -> Result<ModuleGraph, ResolveError<
                 .push_module(&resolved.module)
                 .map_err(ResolveError::Source)?;
             dependencies.insert(name.as_ref().to_owned(), resolved.dependencies);
-            modules.push(ModuleIdentity { name, path, slot });
+            modules.push(ModuleIdentity {
+                name,
+                path,
+                slot,
+                generation: table.generation_of(slot),
+            });
         }
         Ok::<_, ResolveError<E>>(())
     })();

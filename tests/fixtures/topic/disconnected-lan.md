@@ -246,6 +246,11 @@ after restoration (and after dual's retirement calls).
   whiteout masking and withdrawal) is recorded in
   [discovery-activation-evidence.txt](discovery-activation-evidence.txt) from
   [`tests/discovery_activation_linux.py`](../../discovery_activation_linux.py).
+  OrbStack virtual LAN evidence with two stock Hosts, separate pinned Kubo
+  0.33.0 instances, owner-session provider lookup, authenticated calls, denial,
+  opt-out and link recovery is in [stock-lan.md](stock-lan.md) and
+  [stock-lan-evidence.txt](stock-lan-evidence.txt); it is virtual LAN evidence
+  only and separate from physical #1050 acceptance.
 - **Fixture seams in new scenarios.** `closed` injects an advertised suffix
   into `NetworkState` without binding a listener to exercise immediate
   failure. `identity` and `lifecycle` use direct production `DiscoverySink`

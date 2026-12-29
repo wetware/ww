@@ -10,6 +10,7 @@ use crate::types::{BindingId, Graph, InstanceId, JoinOperand, Judgment, Origin, 
 mod bindings;
 mod imports;
 use crate::{Comparison, Expression, Phrase, Span};
+pub(super) use bindings::function as check_function;
 pub use bindings::{Call, Declaration, Dependency, Reference};
 pub use imports::{Block, Producer};
 use imports::{Input, Queue};
@@ -398,7 +399,14 @@ impl Output {
             }
             Action::If(action) => {
                 let (node, kind) = match action {
-                    IfAction::Begin(node, _) => {
+                    IfAction::Begin(node, result) => {
+                        // A selected handle may be returned directly. Publishing it
+                        // would require a callable target distinct from the binder.
+                        if matches!(result, super::BranchResult::Function)
+                            && !checked.is_submission_expression()
+                        {
+                            return Err(planner.unsupported(&node.span));
+                        }
                         let Op::If { prefix, join, .. } = node.op else {
                             return Err(Failure::InconsistentAnalysis);
                         };
@@ -657,6 +665,7 @@ fn build<'a, V>(
         )?;
     }
     let program = Program {
+        algebraic: Default::default(),
         owner: 0,
         modules: Vec::new(),
         imports: std::collections::HashMap::new(),

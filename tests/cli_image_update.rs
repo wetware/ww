@@ -392,6 +392,9 @@ async fn run(
 #[path = "glia/stdlib_directory.rs"]
 mod glia_stdlib_directory;
 
+#[path = "glia/installed_command_imports.rs"]
+mod glia_installed_command_imports;
+
 #[path = "glia/installed_cli.rs"]
 mod glia_cli;
 

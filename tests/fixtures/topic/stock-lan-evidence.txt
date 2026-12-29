@@ -1,0 +1,107 @@
+Stock Hosts on an OrbStack virtual LAN
+=====================================
+
+All five virtual LAN scenarios and the separate activation control passed.
+No blocked cases. Physical two-machine acceptance under #1050 remains open.
+See stock-lan.md for the procedure, controls and limits of this #1043 evidence.
+
+Run started 2026-12-29T15:41:37Z on Darwin 27.2.0 arm64
+OrbStack 2.3.2 (2030200), Docker Engine 29.10.2
+Host and FHS source 6d2ddeb3e3b707ba2e54ee47a4e6b0565912646f
+Stock FHS bafybeiclb3v4bs3caocx4qohwtixujbksigylazepoos54u3qnxqenyrhm
+ww-linux-builder:local sha256:206e3a8da2c9ee67557ff89e346478ff5a620135c08dcd70cc9371f06040a726
+ipfs/kubo:v0.33.0 sha256:a11e89f0f2a620acb3e8e1c49cdce81e80115194681924a5356f301cc6b66067
+Linux ww sha256 50722d8a3116cb1082dd4afc8cb9d16da119d20b9fc04aafc030ae0c7ffffb11
+Linux probe sha256 e58b3351dda5b7f98236d2ee52c3b97e09a9d05fd5851dad4ae774302b7dee27
+Raw JSON sha256 178a228fbb3b25a9061f9f84d663093d86b187941e614a252323d15e1d109efa
+Workspace logs: .context/stock-lan-orbstack-run.json and .log,
+.context/activation-orbstack.log
+
+Isolation and cold contact
+--------------------------
+
+The internal bridge probe received 3/3 datagrams each way on
+228.8.8.8:8822 with TTL 1. Both probe containers and both Hosts in each
+scenario had one connected IPv4 route and no published ports. Connections
+to 1.1.1.1:443, 8.8.8.8:53 and 192.0.2.1:80 returned ENETUNREACH.
+The Host checks ran before boot and after the scenario. Each Host used
+its own offline Kubo 0.33.0 with mDNS disabled, no bootstrap or peering,
+a tmpfs repo, a pinned stock root and a locally verified payload.
+
+A announced its CID with only its loopback owner probe connected. Neither
+side recorded peer-port traffic before B booted. Contact timing starts at
+the first observed B readiness and ends at the first successful poll for
+A/B peer counts >= 2/1 and peer traffic. Contact can precede readiness.
+Counters cover the interval from before B boot to the cold snapshot.
+
+All packet columns show A/B values. The tc filters count UDP/8822,
+incoming TCP/43144 SYN and other TCP/43144 packets separately, and
+incoming UDP/43145 (QUIC). Phase counters include background traffic.
+
+Mode     Contact ms    UDP/8822 TX   RX     SYN    TCP    QUIC
+dual     705.5         1/1           2/2    0/1    18/18  31/32
+tcp      358.3         1/1           2/2    1/1    47/21  0/0
+quic     324.0         1/1           2/2    0/0    0/0    35/34
+
+In each mode B found A's record, B announced its CID and A found B's
+record. Each lookup returned one matching peer and LAN address. Before
+service publication the remote peer did not support the challenge
+protocol. Service counts were 0/0. With explicit authorization both
+probe calls succeeded and counts reached 1/1. Unauthorized calls left
+counts unchanged. Cross-owner Terminal logins returned Denied without
+sessions. The probes used distinct transport identities. Peer counts
+reached 3/3 with a local probe, a remote Host and a remote probe per side.
+
+Link loss and recovery
+----------------------
+
+B lost its multicast socket after eth0 went down. Absence is an upper
+bound from command start through the first observation, before ss -K.
+Both sides then ran ss -K against the other IP. No established TCP
+socket between the Hosts remained. Peer counts started at 3/3.
+The up interval ends when B's socket returns, peer counts reach at least
+2/2 and multicast counters increase on B TX and A RX. It excludes later
+lookups and calls. All times are single-run observations in milliseconds.
+
+Mode     Down cmd   Absent by   Peers down   Up interval
+dual     55.7       107.4       2/2          572.9
+tcp      62.5       108.2       1/1          564.8
+quic     36.5       76.3        3/3          609.5
+
+Mode     Post-up phase   SYN    TCP    QUIC
+dual     setup           0/0    0/0    6/4
+dual     lookups         0/0    0/0    7/6
+dual     calls           1/1    40/41  0/0
+tcp      setup           1/0    21/22  0/0
+tcp      lookups         0/0    10/10  0/0
+tcp      calls           1/1    40/37  0/0
+quic     setup           0/0    0/0    9/6
+quic     lookups         0/0    0/0    6/5
+quic     calls           0/0    0/0    7/6
+
+TCP lost both remote peers on each side under controlled teardown and
+recorded a new SYN during recovery. QUIC retained the logical peer counts
+through the sampled interruption. Counts alone cannot identify individual
+surviving peers in dual mode. Traffic during calls does not identify a
+specific stream's transport. All modes returned one matching record each
+way after restoration and completed both authorized calls (counts 2/2).
+
+Opt-out and activation
+----------------------
+
+With --discover off on A and WW_DISCOVER=off on B, the 5 s observation
+showed zero packet deltas, no discovery sockets and zero peers. With
+local probes connected each Host counted one peer, B found no provider
+for A's CID and all measured packet deltas remained zero.
+
+Separate activation control, UDP/8822 TX/RX over 5 s after readiness
+  default               7/7
+  cli_off               0/0
+  env_off               0/0
+  whiteout_masked       0/0
+  whiteout_withdrawn    6/6
+
+Only the masked case changed the effective root. Withdrawal restored it.
+The LAN driver found no remaining scenario containers, networks or work
+directories. Online Kubo, remote content retrieval, lookup freshness,
+owner-session VatClient dials and physical LAN behavior remain untested.
