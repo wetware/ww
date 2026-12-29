@@ -105,7 +105,10 @@ pub(super) fn trace(engine: &Engine, text: &str) -> Vec<Event> {
                 copy.push_str(&format!("i32.const {slot} call {probe_index}\n"));
             }
         }
-        if let Some(target) = op.strip_prefix("call ").and_then(|t| t.parse::<usize>().ok()) {
+        if let Some(target) = op
+            .strip_prefix("call ")
+            .and_then(|t| t.parse::<usize>().ok())
+        {
             if target < imported_funcs {
                 copy.push_str(line);
                 copy.push('\n');
@@ -114,8 +117,8 @@ pub(super) fn trace(engine: &Engine, text: &str) -> Vec<Event> {
                     .iter()
                     .find_map(|(index, header)| (*index == target).then_some(header.as_str()))
                     .unwrap_or("");
-                let scalar_result = header.contains("(result i32)")
-                    && !header.contains("(result i32 i32)");
+                let scalar_result =
+                    header.contains("(result i32)") && !header.contains("(result i32 i32)");
                 let indent = &line[..line.len() - line.trim_start().len()];
                 if scalar_result {
                     copy.push_str(&format!("{indent}i32.const -3 call {probe_index}\n"));

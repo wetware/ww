@@ -4,8 +4,8 @@ use cell::{engine::wasm_engine, Builder, Program};
 use glia_frontend::{
     analysis::{
         analyze_with_ordinary, analyze_with_pinned, OperationDeclaration, OperationKind,
-        OrdinaryDeclaration, OrdinaryKind, PinnedDeclaration, PinnedKind, Prelude,
-        ProjectionField, Retention,
+        OrdinaryDeclaration, OrdinaryKind, PinnedDeclaration, PinnedKind, Prelude, ProjectionField,
+        Retention,
     },
     command::{core_wat, STAGE_LIMIT},
     types::{Origin, Planning},
@@ -55,10 +55,7 @@ fn list_declarations() -> Vec<PinnedDeclaration> {
     .collect()
 }
 
-fn contracts(
-    source: &str,
-    revision: u32,
-) -> Vec<OperationDeclaration> {
+fn contracts(source: &str, revision: u32) -> Vec<OperationDeclaration> {
     [
         ("IO::read_byte", OperationKind::ReadByte),
         ("IO::write_byte", OperationKind::WriteByte),

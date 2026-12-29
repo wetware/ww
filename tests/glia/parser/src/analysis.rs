@@ -48,7 +48,7 @@ pub fn run(src: &str, mode: u8) -> Sample {
         let prelude = Prelude {
             source,
             revision: 9,
-                    contracts: &[],
+            contracts: &[],
         };
         let planning = if full {
             Planning::Full

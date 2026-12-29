@@ -1,7 +1,5 @@
 //! Ordinary FHS standard-library source loading for one command compilation.
-use crate::prelude::{
-    operation_declarations, ordinary_declarations, OPERATIONS, ORDINARY_SOURCE,
-};
+use crate::prelude::{operation_declarations, ordinary_declarations, OPERATIONS, ORDINARY_SOURCE};
 use glia_frontend::analysis::{
     analyze_sources_with_graph_with_contracts, Retention, SourceAnalysis, SourceSelection,
 };

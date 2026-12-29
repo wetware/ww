@@ -454,7 +454,7 @@ mod tests {
             Prelude {
                 source: PRELUDE,
                 revision: 2,
-                            contracts: &[],
+                contracts: &[],
             },
             &mut work,
         )
@@ -503,7 +503,7 @@ mod tests {
             Prelude {
                 source: PRELUDE,
                 revision: 2,
-                            contracts: &[],
+                contracts: &[],
             },
             &mut work,
         )
