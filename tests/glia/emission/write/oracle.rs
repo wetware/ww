@@ -93,8 +93,7 @@ pub(super) fn trace(engine: &Engine, text: &str) -> Vec<Event> {
     let mut copy = String::new();
     for (index, line) in lines.iter().enumerate() {
         let op = line.trim();
-        if op.starts_with("local.set ") {
-            let slot = &op["local.set ".len()..];
+        if let Some(slot) = op.strip_prefix("local.set ") {
             let get = format!("local.get {slot}");
             let test = lines.get(index + 1..index + 4).is_some_and(|rest| {
                 rest[0].trim() == get
@@ -134,9 +133,7 @@ pub(super) fn trace(engine: &Engine, text: &str) -> Vec<Event> {
             copy.push('\n');
         }
         if op.starts_with("(import \"glia.data.v2\"") {
-            copy.push_str(&format!(
-                "(import \"test\" \"probe\" (func (param i32 i32) (result i32)))\n"
-            ));
+            copy.push_str("(import \"test\" \"probe\" (func (param i32 i32) (result i32)))\n");
         }
         let event = match op {
             "local.tee 0" => -1,

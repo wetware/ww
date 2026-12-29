@@ -292,7 +292,8 @@ fn run(
 #[test]
 fn executes_scalar_byte_string_and_managed_programs() {
     let engine = wasm_engine().unwrap();
-    let cases: &[(&str, &str, &str, &[u8], &[u8])] = &[
+    type Case<'a> = (&'a str, &'a str, &'a str, &'a [u8], &'a [u8]);
+    let cases: &[Case<'_>] = &[
         ("unit", "let main () = ()", "plain", b"", b""),
         (
             "scalar_call",
