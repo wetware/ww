@@ -669,3 +669,33 @@ fn selected_call_charges_once_and_only_transfers_after_its_argument() {
     }
     assert_ne!(nested.calls()[0].effect, nested.calls()[1].effect);
 }
+
+#[test]
+fn selecting_a_recursive_peer_uses_current_member_identities() {
+    let source =
+        "let rec a n = if n == 0 then 1 else (if n == 1 then a else b) (n - 1) and b n = a n";
+    let mut s = Session::default();
+    let old = submit(&mut s, 1, "let b x = x + 1");
+    let parsed = parse_phrase(source).unwrap();
+    let mut work = 100000;
+    let (p, _) = s
+        .prepare(&parsed, 2, &mut work, |v, w| plan(v, w, Limits::default()))
+        .unwrap()
+        .begin_evaluation();
+    let [a, b] = p.members() else { panic!() };
+    assert!(p.dependencies().is_empty());
+    assert_ne!(b.declaration.binding, old.definition().unwrap().binding);
+    let peers = p.operations()[a.operations.clone()]
+        .iter()
+        .filter_map(|op| match op.kind {
+            Kind::Load(r) if Some(r.binding) != a.declaration.parameter => Some(r.binding),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(peers, [a.declaration.binding, b.declaration.binding]);
+    let [call] = &p.calls()[a.calls.clone()] else {
+        panic!()
+    };
+    assert!(call.tail);
+    assert_eq!(p.operations()[call.operation].kind, Kind::Apply);
+}
