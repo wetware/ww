@@ -795,6 +795,45 @@ offers. Preserve operator policies and existing keys. Legacy command grants
 and obsolete command-specific settings were retired; they do not enroll users
 or authorize migration.
 
+#### Sharing a Host and rotating credentials
+
+Run a daemon under its own Unix account with its own `~/.ww/identity`.
+Sharing a machine gives another account no grants. The personal policy
+admits only the Host key. To admit other users, select a trusted replacement
+policy at `/boot/auth.wasm`. Keep the daemon key and all client keys outside
+the FHS.
+
+1. Give each user the trusted Host PeerID for their
+   [Host profile](cli.md#host-selection-and-profiles). Each user can select
+   their existing identity or create a login key with
+   `ww keygen --output ~/.ww/credentials/office`.
+2. Verify each user's public login key through your enrollment process.
+   Map the verified public key to the user's stable [UserId](#portable-user-identity)
+   in the policy. Choose the grants separately for each user. For example,
+   give Alice a Runtime and read/write access to a service. Give Bob only
+   the read method, including on references the service returns.
+   [The test policy](../tests/fixtures/policy-cell/src/policy.rs) illustrates
+   these decisions. Its fixture keys and file format are for tests only.
+3. Select policy code and any public mapping data through the
+   [effective FHS](images.md). A local mount can supply each file separately.
+   For a shared update, select a root CID containing the policy and map via
+   a signed IPNS record or the finalized head of the Solidity Atom contract.
+   Both [Stem sources](images.md#stem-coordination) select a deployment.
+   Check which local overlays take precedence over those files.
+4. Test each profile with `ww auth check --host office` and an operation
+   that requires a specific grant. Authentication alone does not grant
+   `Stat` or execution. To rotate a key, map the replacement to the same
+   `UserId`, remove the old mapping and activate the new generation.
+   Check that the old key receives a denial and the new key has the intended
+   grants. Changing a client profile alone cannot revoke a credential.
+
+An epoch change retires existing sessions and delegated references.
+Authenticate again when needed. Stagger clients across Hosts that follow
+the same Stem. If Terminal reports busy, wait before trying a new login.
+For a denial, check the selected key and active mapping. A disconnect
+leaves the outcome of an application call unknown. Check the outcome before
+repeating any operation.
+
 #### Stock delegation
 
 The policy is trusted code. Stock PID0 creates a separate `Membrane` and
