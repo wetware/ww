@@ -199,7 +199,13 @@ pub(super) fn build<'a>(root: &'a Analysis<'_>, work: &mut u32) -> Result<Progra
     let mut program = lower(root)?;
     let mut modules = reserve(deps.len())?;
     for a in deps.iter().rev() {
-        modules.push(lower(a)?);
+        let module = lower(a)?;
+        // Keep the original consumer-first diagnostic, although execution
+        // visits initializers in the opposite order.
+        if program.algebraic.first_site.is_none() {
+            program.algebraic.first_site = module.algebraic.first_site.clone();
+        }
+        modules.push(module);
     }
     modules.reverse();
     program.modules = modules;

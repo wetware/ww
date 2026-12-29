@@ -89,7 +89,7 @@ pub(crate) struct CallbackIr {
 #[derive(Default)]
 struct Algebraic<'a> {
     // Keep the command admission boundary until specialization can consume these nodes.
-    first_site: Option<Span>,
+    first_site: Option<Origin>,
     declarations: &'a [crate::types::TypeDeclaration],
     constructors: Vec<ConstructorUse>,
     fields: Vec<TupleField>,

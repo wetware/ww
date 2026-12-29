@@ -710,17 +710,17 @@ impl<'p, 'w> Planner<'p, 'w> {
 
     fn build(mut self) -> Result<Plan<'p>> {
         let program = self.root;
+        // A constructor or tuple in a deferred initializer or an unused
+        // function need not be scheduled. Reject before reachability.
+        if let Some(origin) = &program.algebraic.first_site {
+            return Err(Failure::Unsupported(origin.clone()));
+        }
         let mut wrapper = self.root_draft()?;
         let wrapper_ctx = wrapper.context;
         let mut wrapper_tasks = std::mem::take(&mut self.tasks);
         self.active_tasks = 0;
         for unit in program.modules.iter().chain(std::iter::once(program)) {
             self.program = unit;
-            // Checked syntax can occur in an unused function or a deferred
-            // polymorphic initializer. Neither is necessarily scheduled.
-            if let Some(span) = &unit.algebraic.first_site {
-                return Err(self.unsupported(span));
-            }
             self.index_definitions()?;
             self.initializers(&mut wrapper, &mut wrapper_tasks)?;
         }

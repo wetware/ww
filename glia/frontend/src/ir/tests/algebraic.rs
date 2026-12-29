@@ -3,7 +3,7 @@ use crate::{types::Shape, Expression};
 
 const TREE: &str = include_str!("../../../tests/fixtures/adt/tree.glia");
 const PLAN_SOURCE: &str = include_str!("../../../tests/fixtures/adt/plan.glia");
-const ITEM:&str="type item<'x,'y,'z> { Item ('x,'y,'z,'x) } let main () = let (Item (a,b,c,d)) = Item (1,true,(),2) in let _ = a + d in c";
+const ITEM: &str = "type item<'x,'y,'z> { Item ('x,'y,'z,'x) } let main () = let (Item (a,b,c,d)) = Item (1,true,(),2) in let _ = a + d in c";
 
 fn retry(a: &Analysis<'_>) {
     let mut work = u32::MAX;
@@ -181,8 +181,19 @@ fn public_constructors_and_opaque_payloads_stay_with_their_owners() {
     let mut previous = None;
     for planning in [Planning::Guarded, Planning::Full] {
         let mut table = SourceTable::new(MODULE_LIMITS);
-        let command=table.push("type box { Wrap i32 } let main () = match Lib::Wrap (Lib::create 42) { case Lib::Wrap x -> let _ = Lib::read x in () }").unwrap();
-        let graph=resolve_modules(&mut table,&[command],|name,_|Ok::<_,()>(Some(Module::new(name,"Lib.glia","pub type opaque secret { Secret i32 } pub type box { Wrap secret } pub let create n = Secret n pub let read p = match p { case Secret n -> n }").unwrap()))).unwrap();
+        let client = "type box { Wrap i32 }
+            let main () = match Lib::Wrap (Lib::create 42) {
+                case Lib::Wrap x -> let _ = Lib::read x in ()
+            }";
+        let library = "pub type opaque secret { Secret i32 }
+            pub type box { Wrap secret }
+            pub let create n = Secret n
+            pub let read p = match p { case Secret n -> n }";
+        let command = table.push(client).unwrap();
+        let graph = resolve_modules(&mut table, &[command], |name, _| {
+            Ok::<_, ()>(Some(Module::new(name, "Lib.glia", library).unwrap()))
+        })
+        .unwrap();
         let config = SourceAnalysis {
             command,
             prelude: None,
@@ -193,6 +204,12 @@ fn public_constructors_and_opaque_payloads_stay_with_their_owners() {
         };
         let a = analyze_sources_with_graph(&table, &graph, config, &mut (1 << 20)).unwrap();
         let ir = Program::build(&a, &mut 10000).unwrap();
+        let diagnostic = command::core_wat(&a, &mut 10000, PLAN, EMIT).unwrap_err();
+        let LowerFailure::Ir(Failure::Unsupported(site)) = diagnostic else {
+            panic!("{diagnostic:?}")
+        };
+        assert_eq!(site.source, command);
+        assert_eq!(table.resolve(&site), Some("Lib::Wrap"));
         let [lib] = ir.modules.as_slice() else {
             panic!()
         };
@@ -258,7 +275,7 @@ fn command_admission_does_not_depend_on_body_scheduling() {
         let a = analyze(source, Profile::Plain, Planning::Guarded);
         let mut work = 100000;
         let failure = command::core_wat(&a, &mut work, PLAN, EMIT).unwrap_err();
-        let LowerFailure::Specialization(specialize::Failure::Unsupported(site)) = failure else {
+        let LowerFailure::Ir(Failure::Unsupported(site)) = failure else {
             panic!("{failure:?}")
         };
         assert_eq!(&source[site.span.clone()], token);

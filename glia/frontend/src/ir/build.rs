@@ -436,9 +436,10 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                 })
             };
             if fact.constructor.is_some() || matches!(expr.kind(), Expression::Tuple(_)) {
-                self.algebraic
-                    .first_site
-                    .get_or_insert_with(|| span.clone());
+                self.algebraic.first_site.get_or_insert_with(|| Origin {
+                    source: revision,
+                    span: span.clone(),
+                });
             }
             let op = match expr.kind() {
                 Expression::Name(_) | Expression::OptionNone if fact.constructor.is_some() => {
@@ -1153,9 +1154,10 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     self.charge(1)?;
                     if fact.constructor.is_some() || matches!(pattern.kind(), PatternKind::Tuple(_))
                     {
-                        self.algebraic
-                            .first_site
-                            .get_or_insert_with(|| span.clone());
+                        self.algebraic.first_site.get_or_insert_with(|| Origin {
+                            source: revision,
+                            span: span.clone(),
+                        });
                     }
                     let leaf = match pattern.kind() {
                         PatternKind::Tuple(fields) => {
