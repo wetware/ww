@@ -265,6 +265,10 @@ fn nested_and_wide_tuples_use_separate_ordered_intervals() {
 fn command_admission_does_not_depend_on_body_scheduling() {
     for (source, token) in [
         ("let unused () = (1,2,3) let main () = ()", "(1,2,3)"),
+        (
+            "let unused () = (1,2,3) let main () = let _ = {} in ()",
+            "(1,2,3)",
+        ),
         ("let main () = let _ = ((1,2,3), None) in ()", "(1,2,3)"),
         ("type t { X } let unused () = X let main () = ()", "X"),
         (

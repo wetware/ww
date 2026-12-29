@@ -140,6 +140,7 @@ enum AliasUse {
 }
 
 struct Builder<'a, 's, 'w> {
+    first_site: &'w mut Option<Origin>,
     algebraic: super::Algebraic<'a>,
     analysis: &'a Analysis<'s>,
     work: &'w mut u32,
@@ -164,17 +165,33 @@ struct Builder<'a, 's, 'w> {
 
 impl<'a> Program<'a> {
     pub fn build(analysis: &'a Analysis<'_>, work: &mut u32) -> Result<Self, Failure> {
-        if analysis.dependencies().is_empty() {
-            Builder::new(analysis, work).build(None, &mut [])
+        // A later unsupported form must not mask an earlier checked form
+        // awaiting specialization. Keep the existing consumer-first order.
+        let mut first_site = None;
+        let result = if analysis.dependencies().is_empty() {
+            Builder::new(analysis, work, &mut first_site).build(None, &mut [])
         } else {
-            linked::build(analysis, work)
+            linked::build(analysis, work, &mut first_site)
+        };
+        match (result, first_site) {
+            (Ok(mut program), site) => {
+                program.algebraic.first_site = site;
+                Ok(program)
+            }
+            (Err(Failure::Unsupported(_)), Some(site)) => Err(Failure::Unsupported(site)),
+            (Err(error), _) => Err(error),
         }
     }
 }
 
 impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
-    fn new(analysis: &'a Analysis<'s>, work: &'w mut u32) -> Self {
+    fn new(
+        analysis: &'a Analysis<'s>,
+        work: &'w mut u32,
+        first_site: &'w mut Option<Origin>,
+    ) -> Self {
         Self {
+            first_site,
             analysis,
             work,
             revision: analysis.source_key(),
@@ -436,7 +453,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                 })
             };
             if fact.constructor.is_some() || matches!(expr.kind(), Expression::Tuple(_)) {
-                self.algebraic.first_site.get_or_insert_with(|| Origin {
+                self.first_site.get_or_insert_with(|| Origin {
                     source: revision,
                     span: span.clone(),
                 });
@@ -1154,7 +1171,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     self.charge(1)?;
                     if fact.constructor.is_some() || matches!(pattern.kind(), PatternKind::Tuple(_))
                     {
-                        self.algebraic.first_site.get_or_insert_with(|| Origin {
+                        self.first_site.get_or_insert_with(|| Origin {
                             source: revision,
                             span: span.clone(),
                         });
