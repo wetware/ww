@@ -99,10 +99,7 @@ fn ordinary_declaration_valid(
                 .source_text(ordinary.origin)
                 .is_some_and(|text| crate::source::scheme_matches(text, namespace, member))
     } else {
-        analysis.source_key() != super::sites::ORDINARY_REVISION
-            && super::sites::declarations()
-                .iter()
-                .any(|site| site.kind == ordinary.kind && site.origin == *ordinary.origin)
+        true
     }
 }
 
