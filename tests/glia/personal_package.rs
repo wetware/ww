@@ -411,9 +411,12 @@ async fn transition(
     restored.verify(&empty, control, None).await?;
     ensure!(restored.pin == initial.pin && restored.root != active.root);
     // Rollback removes managed files. An empty directory can change the root CID.
-    let client = ipfs::HttpClient::new(empty.url.clone());
-    let tools = cell::image::read_verified_directory(&client, restored.root, "bin/glia").await?;
-    ensure!(tools.is_none_or(|entries| entries.is_empty()));
+    if restored.root != initial.root {
+        let client = ipfs::HttpClient::new(empty.url.clone());
+        let tools =
+            cell::image::read_verified_directory(&client, restored.root, "bin/glia").await?;
+        ensure!(tools.is_some_and(|entries| entries.is_empty()));
+    }
     restored.check(&home, &["auth", "check"], None).await?;
     restored.child.kill().await?;
     println!(
