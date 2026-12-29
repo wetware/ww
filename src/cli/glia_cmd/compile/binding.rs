@@ -113,6 +113,13 @@ impl Build {
         for (i, arg) in args.iter().enumerate() {
             argv.set(i as u32, *arg);
         }
+        if role == FRONTEND {
+            if let Some(library) = &self.tools.library {
+                let value = format!("{}=/ipfs/{library}", super::STDLIB_ENV);
+                let mut env = request.get().init_env(1);
+                env.set(0, value.as_str());
+            }
+        }
         let (send, recv) = oneshot::channel();
         {
             let _live = self.generation().live()?;

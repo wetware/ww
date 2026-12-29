@@ -44,6 +44,10 @@ impl Development {
             cell::routing_key::derive(&bytes) == expected,
             "shell image mismatch"
         );
+        let library = policy
+            .installed
+            .standard_library_directory(&selected.generation)
+            .await?;
         let tool = stage_image(&selected.generation, &offer, bytes).await?;
         let public = libp2p::identity::ed25519::PublicKey::try_from_bytes(key.as_bytes())?;
         let peer = libp2p::identity::PublicKey::from(public).to_peer_id();
@@ -52,6 +56,7 @@ impl Development {
             generation: selected.generation,
             guard: policy.guard.clone(),
             peer,
+            library: library.map(|cid| format!("{}=/ipfs/{cid}", super::super::STDLIB_ENV)),
         }))
     }
 }
@@ -61,6 +66,7 @@ struct Shell {
     generation: Generation,
     guard: EpochGuard,
     peer: libp2p::PeerId,
+    library: Option<String>,
 }
 
 fn denied() -> capnp::Error {
@@ -106,6 +112,10 @@ impl executor::Server for Shell {
             self.guard.receiver.clone(),
             self.peer.to_bytes(),
         ));
+        if let Some(library) = &self.library {
+            let mut env = launch.get().init_env(1);
+            env.set(0, library.as_str());
+        }
         // The native Executor checks its issuance epoch again at admission
         // and handoff. Do not race a dispatched reply against notification.
         let pending = {

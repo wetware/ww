@@ -10,7 +10,16 @@ use glia_frontend::{
 
 #[path = "../../byte_prelude.rs"]
 mod sites;
-use sites::{OPERATIONS, ORDINARY_REVISION};
+use sites::ORDINARY_REVISION;
+
+#[allow(dead_code)]
+pub(super) const ORDINARY_SOURCE: &str = sites::ORDINARY_SOURCE;
+#[allow(dead_code)]
+pub(super) const OPERATIONS: Prelude<'static> = sites::OPERATIONS;
+#[allow(dead_code)]
+pub(super) fn ordinary_declarations(source: u32) -> [OrdinaryDeclaration; 3] {
+    sites::declarations_at(source)
+}
 
 #[allow(
     clippy::result_large_err,

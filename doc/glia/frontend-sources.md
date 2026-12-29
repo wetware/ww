@@ -1,124 +1,155 @@
-# Glia frontend multi-source consumption
+# Glia compiler source management and module resolution
 
-`glia-frontend` consumes the canonical `glia-library` source-evidence,
-non-module source-registration and `SourceRegistry` contracts defined in
-[source-evidence.md](source-evidence.md) and
-[source-registration.md](source-registration.md). The frontend does not encode
-evidence, assign synthetic snapshot coordinates, resolve module graphs or
-serialize `SourceId` handles. Each frontend source occurrence retains a
-half-open span in its own source; sources are never concatenated or spliced.
+`glia-frontend` owns one compiler-local source mechanism. It stores readable
+source text, resolves `Origin` spans for diagnostics and links ordinary source
+modules. It does not authenticate source bytes, serialize evidence, carry
+release descriptors or signed inventory identities through checking.
 
-## M1: Registered command sources
+## Source table
 
-`analysis::analyze_registered` checks one command over a caller-supplied
-`SourceRegistry`. `RegisteredAnalysis` selects the dense command slot, optional
-operation-prelude slot and optional ordinary or pinned declaration origins.
-Every source is consumed through the registry: command text is ranked as
-non-module `Entry` evidence, prelude text as `Prelude`, ordinary/projection
-declarations as `OrdinaryBootstrap`, pinned declarations as `PinnedScheme`,
-and module files as snapshot evidence. `CollectionScheme` evidence remains
-directly resolvable through the same registry views.
+`source::SourceTable` maps dense local `u32` slots to immutable source text and
+optional module metadata (`ModuleIdentity`: name, library-relative path and
+slot). Slots are local identities; they are not derived from content and have
+no authority meaning. Construction enforces explicit `SourceLimits` on entry
+count, per-entry bytes and aggregate bytes for ordinary and module entries;
+module metadata counts toward those limits. The command entry keeps an
+independent `SOURCE_BYTES` allowance and embedded bootstrap entries are exempt,
+so valid command input is not reduced by modules or bootstrap overhead. A
+missing slot, reversed or out-of-bounds span, or non-UTF-8 boundary resolves to
+`None`. Filesystem-backed module loaders receive the remaining text allowance
+and read at most one byte beyond it before allocating or copying source text.
 
-Validation order is deterministic:
+`Module::new` validates module names with ASCII identifier rules and
+library-relative paths with ordinary filesystem confinement (no leading `/`,
+backslash, NUL, `.` or `..` segments). `FhsLibrary` reads only
+`<root>/<Name>.glia` for a validated module name under the host-supplied
+known-CID standard-library directory, conventionally `/ipfs/<dir-cid>`.
+Standard-library directory identity is ordinary FHS content identity. A
+standard-library overlay changes the effective directory and therefore the
+selected source observed by compiler and shell using the same effective FHS.
 
-1. Resolve required registry slots and roles (`InvalidHandle` for missing or
-   wrong-kind registrations).
-2. Resolve declaration origins through the registry and validate half-open
-   in-bounds spans against their exact declaration spelling
-   (`namespace::member`).
-3. Parse the command and prelude source bytes using the same spans.
-4. Check declarations and validate post-check binding/origin provenance
-   (`InconsistentAnalysis` for mismatched provenance).
+### FHS path and authority
 
-`Origin.source` is the registered dense `SourceId` slot in registered
-analyses. Legacy entry points keep opaque revision origins and return `None`
-for all new source-evidence lookups. Legacy mixed origins (for example command
-revision 1, prelude revision 9 and declaration scheme origin 7) remain valid.
+The Host resolves `lib/glia/stdlib` from the effective composed FHS root with
+the existing `select_executable` UnixFS selector in
+`Installed::standard_library_directory`. Missing paths yield `None`; a file
+at the path or an unavailable or malformed directory fails the selection. The
+effective root is the epoch root after replacement and whiteout composition,
+so a replacement changes the directory CID and a whiteout can remove it.
 
-`Analysis` exposes exact source lookup without leaking registry tokens:
+An ordinary Cell has a private empty root. Existing `fs_intercept` maps only
+`/ipfs/<cid>/...` to read-only `PinsetCache` reads; there is no existing
+ordinary-Cell API that mounts an FHS subtree at `/lib/glia/stdlib`. `CidTree`
+is attached only by `Builder::kernel`. The Host therefore passes the effective
+directory CID as `WW_GLIA_STDLIB=/ipfs/<dir-cid>`. The compiler and shell
+spawn wrappers reject caller-supplied environment; the Host sets this value
+from the verified generation. Passing the effective root CID instead would
+expose the whole FHS rather than the library subtree. The Host verifies
+directory selection. The shared cache materializes subpaths through its
+configured pinner. The Host's `RetainedPinner` reads them with
+`cell::image::read_verified_path`, which verifies UnixFS directory and file
+blocks and reports an absent edge as `CompositionError::MissingPath`. The
+generic `HttpClient` pinner adapter delegates to Kubo `cat` without that
+per-file verification. A verified missing UnixFS edge maps to ordinary
+`NoEntry`; unavailable blocks, malformed data and cancellation remain distinct
+errors. No post-materialization path probe reclassifies unexpected absence as
+`NoEntry`. `FhsLibrary` accepts only
+an `/ipfs/<alphanumeric-cid>` root, validates module names with the lexer's
+identifier rules and opens only `<root>/<Name>.glia`. No listing, mutation,
+network, Glia authentication or snapshot lifecycle is added.
 
-- `registered_source(&Origin)` returns the validated `RegisteredSource`
-  snapshot record or non-module source for a registered slot and in-bounds span.
-- `source_origin(&Origin)` returns the owned deterministic `SourceOrigin`
-  summary: either an `EvidenceOrigin` snapshot identity or a `NonModuleOrigin`
-  kind/key/digest/length.
-- `source_evidence(&Origin)`, `evidence_origin(&Origin)` and `record(&Origin)`
-  expose exact snapshot evidence. `non_module(&Origin)` exposes exact
-  non-module evidence. `source_text(&Origin)` returns the exact slice for either.
+`/version` exposes `kernel_effective_root`. Developers can inspect the
+effective directory CID with the local Kubo node, for example
+`ipfs dag resolve /ipfs/<kernel_effective_root>/lib/glia/stdlib`.
 
-`Checked` and `Session` expose the same lookup family for the retained registry
-used by the current phrase.
+### Bootstrap declarations and missing libraries
 
-## M2: Per-module checking and interface linking
+`byte_prelude.rs` contains provider operation declarations
+`IO::read_byte`, `IO::write_byte` and `IO::write_string`, plus ordinary
+bootstrap declarations `Byte::of_i32`, `Byte::to_i32` and `Option::fold`.
+`Byte`/`Option` representation conversions and I/O operations are genuine
+first-command primitives. `Option::fold` remains a temporary bootstrap
+requirement until source-module lowering and shell evaluation can execute a
+library-supplied implementation under an explicit first-command profile
+revision. Pinned collection declarations (`List::map`, `List::fold`, `Map::get`,
+`Map::update`) and pair projections are checker/IR representation primitives
+selected explicitly by callers, not command-prelude fallbacks. No embedded
+ordinary source-module implementation exists.
 
-`analysis::analyze_module` checks one library module over the shared
-`SourceTable`. Each analysis owns an independent graph; no global cross-module
-inference graph exists. A module selection currently requires one registered
-source file per module; multi-file module analysis remains part of #1161.
+When the effective FHS has no standard-library directory, the Host supplies no
+`WW_GLIA_STDLIB` and the frontend uses only these bootstrap declarations for
+older-generation compatibility. An absent module file returns `None` from the
+loader and can resolve only a bootstrap primitive or report an unsupported
+name; it never supplies an embedded module implementation. Malformed or
+unreadable module files fail compilation with a source diagnostic. A source
+module that exists owns its namespace, so a missing member does not revive a
+bootstrap declaration with the same spelling. The legacy bootstrap path can
+retire once supported generations always carry the standard-library directory
+and the first-command bootstrap contract is revised.
 
-`Analysis::module_exports` builds a bounded, ordered `ModuleExports`
-observation. Exports retain their analysis-local `BindingId`, exact `Origin`
-and `EvidenceOrigin`, declaration span, kind, visibility, initializer and
-judgment. Discarded roots remain in the initializer list for purity checks.
-Duplicate export names and post-check provenance mismatches return
-`InconsistentAnalysis`.
+## Ordinary module resolution
 
-`ModuleInterface::new` revalidates exports against producer source bytes,
-canonical evidence, parsed declaration spans, names, kinds, exact binding
-judgment and origins. Linking validates the interface snapshot identity, every module file and every
-export origin and evidence against the consumer table before copying a scheme.
-The scheme transfer copies types, effect rows and declaration equalities into
-the consumer graph, sharing captured weak nodes and transitive shared equalities
-once across exports of the same module; source and consumer graphs share no
-inference handles. Transfer traversal is depth-limited and charged.
-Built-in namespaces, duplicate module names and malformed interfaces reject
-deterministically. Stale, foreign or mismatched evidence rejects with
-`InconsistentAnalysis`.
+`source::resolve_modules` scans supplied root sources for qualified references
+and loads only referenced source modules transitively. A loader returning
+`None` means no source module has that name; the checker then resolves a
+compiler primitive or reports an unresolved name. The resolver reports cycles,
+missing named entry modules and loader identity mismatches, and orders the
+resolved closure dependency-first. `ModuleGraph` records modules and direct
+dependencies, is bound to the source-table identity and generation, and never
+enumerates or validates an entire library directory. Foreign or stale graphs
+and unknown command roots reject before analysis rather than silently linking
+nothing. Whole-library validation belongs in CI.
 
-`analysis::analyze_with_modules` checks every module in `ResolvedGraph`
-dependency-first order. Direct dependencies link through validated
-`ModuleInterface` values; independent modules remain independent. Every
-non-entry module in the selected entry closure must have proved-empty
-evaluation rows for all top-level initializers. Function and closure
-construction with latent effects remains permitted because the initializer
-evaluation row is empty. An effectful imported initializer fails with
-`Failure::Unsupported` at its exact origin, source slot and binder span before
-IR, specialization or emission. Entry-module roots keep their source order and
-evaluation semantics; unused modules are checked and retain provenance without
-initialization.
+`resolve_module` loads one named entry module and its transitive dependencies.
+The checker's qualified-name resolution checks linked source modules first. A
+source module owns its namespace: a missing member does not fall back to a
+compiler implementation with a familiar spelling. Source modules named `Pair`,
+`Byte`, `Option`, `List` and `Map` are ordinary modules. Compiler primitives
+remain selected by their resolved declaration identities and origins when no
+source module exists.
 
-`analysis::analyze_registered_with_modules` provides the same validated linking
-for a registered command entry. Ordinary and pinned declaration prefixes stay
-separate from linked module imports; imports never extend those prefixes or
-appear in `Analysis::bindings`.
+## Module checking and interfaces
 
-## Retained shell sessions
+Each module analysis owns an independent inference graph over the shared
+`SourceTable`. `ModuleExports` records validated spans, origins, export kinds
+and initializer judgments. `ModuleInterface::new` copies that bounded
+observation into an explicit interface. `analyze_with_modules` and
+`analyze_sources_with_graph` check the resolved transitive closure in
+dependency-first order and link every direct dependency through a validated
+interface. Imported top-level initializers must have proved-empty evaluation
+rows; function values may retain latent effects. Duplicate export names
+report `DuplicateBinder` at the second binder and are checked for entry modules
+as well as requested exports. Foreign or absent source slots, interfaces from a
+different source table and provenance mismatches reject deterministically.
+Unresolved monomorphic exports (shared weak types or unresolved shared latent
+effect rows not generalized by the declaring module) are rejected at interface
+construction because independent consumer graphs cannot preserve their shared
+constraints. Export-boundary traversal visits each resolved type and row node
+once with bounded charged scratch.
 
-`Session::with_snapshot` retains an owned immutable `Snapshot` and its module
-dependency edges for all future phrases. Ordinary software upgrades do not
-mutate this retained snapshot; a different snapshot uses a separate session.
-`Session::prepare_source` registers each phrase as deterministic non-module
-`Entry` evidence (monotonic zero-padded `shell/` key), builds a bounded
-`SourceRegistry` through `glia-library`, and keeps published binding provenance
-with its exact `SourceOrigin`. Snapshot evidence records and non-module keys
-remain stable across phrases, so old bindings stay valid for new expressions
-while their evidence is retained. Published lookups validate stored provenance
-against the current registry and return `None` when evidence is stale, wrong
-kind, foreign or absent. `Session::registered_source`, `source_origin`,
-`source_evidence`, `evidence_origin` and `SourceRegistry` lookup also resolve
-retained rejected-phrase evidence.
+Analysis source access is limited to ordinary lookup: `source_text(&Origin)`
+returns the exact span and `source_ref(&Origin)` returns text with optional
+module metadata. Legacy entry points keep caller-supplied opaque revision
+origins and no source table.
 
-Retained evidence is provenance only. It confers no authority, grants no
-capability and does not implement Host snapshot-retirement machinery.
+Current visibility is public-for-every-top-level-declaration and module
+analysis is one file per module. Multi-file modules and explicit `pub`
+visibility remain ordinary module work without placeholder policy in this
+source contract.
 
-## Resource accounting and non-goals
+## Shell source retention
 
-Observation construction, interface validation, scheme transfer and registered
-session source-table growth charge work and use fallible reservations where
-the frontend owns storage. Table limits and overflow return resource failures
-distinct from invalid handles and source errors.
+The production shell uses the legacy frontend session checker. Shell `Store`
+retains source text only for live published definitions, which are needed for
+later diagnostics, closures and aliases. Expressions, failed initializers,
+unpublished cancellations and other non-live submissions release provisional
+source when the submission ends. The current submission supplies its own
+source for rendering. Shell recall history is a separate editor policy.
 
-Checked IR `RootDescriptor`, `Plan::init` migration, module initialization
-coordination, multi-file module checks, module/import syntax, collection
-lowering, transport framing, authority and public ABI changes remain separate
-work.
+## Current integration boundaries
+
+Command IR lowering does not yet lower calls to linked source-module exports,
+and scalar shell evaluation does not yet admit qualified imported calls. Both
+report their existing unsupported/inconsistent diagnostics. The FHS directory
+delivery, source loader, transitive resolver, source table and validated
+module interfaces are ready for those separate lowering owners.

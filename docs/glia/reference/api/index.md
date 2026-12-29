@@ -39,11 +39,11 @@ Importing an I/O module makes its operations available by name. The caller still
 
 ## Which source does an import use?
 
-The compiler selects one authenticated library inventory per build. A shell session keeps its selection across submissions. Under the same profile and inventory the two resolve the same standard modules.
+The compiler and shell read the standard library from the effective FHS. The effective CID of the standard-library directory identifies the selected library: `lib/glia/stdlib` by convention. Under the same effective FHS the compiler and shell resolve the same source modules. Different effective roots may supply different libraries.
 
-A module can span several files. The inventory identifies the sources that belong together. A local file with a familiar name cannot silently replace an installed standard module. If the selected sources disappear during a build, the build cannot finish by substituting files from the next generation.
+A standard-library overlay is an intended feature. Mount or compose an ordinary FHS layer at the library directory to replace a module; remove the overlay to recover the original library. There is no separate Glia library signature or inventory. A compiled application carries the library code it uses and needs no source library at runtime.
 
-To inspect a dependency, identify its profile, inventory and public declaration. The installed source view is read-only. You can inspect a module without obtaining the authority needed to execute a program that uses it. [Compare two selections](/docs/how-to/library/).
+To inspect a dependency, inspect the `.glia` source under the effective library directory. Importing a module confers no authority. [Compare two selections](/docs/how-to/library/).
 
 ## Reading these entries
 

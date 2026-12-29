@@ -3,6 +3,7 @@
 use super::{charge, index};
 use crate::analysis::{Analysis, Application, BindingKind, OperationId, Ordinary, OrdinaryKind};
 use crate::ir::{sites, ByteOperation, Failure, Id, Node, Op, Stage};
+use crate::source::scheme_matches;
 use crate::types::{BindingId, Error, Graph, Join, JoinOperand, JoinSource, Judgment, Origin};
 use crate::{Expr, Name, Parameter};
 
@@ -24,11 +25,21 @@ pub(super) fn append<T>(v: &mut Vec<T>, entry: T, work: &mut u32) -> Result<(), 
 
 pub(super) fn ordinary<'a>(a: &'a Analysis<'_>, id: BindingId) -> Option<Ordinary<'a>> {
     let d = a.ordinary(id)?;
-    (a.source_key() != sites::ORDINARY_REVISION
-        && sites::declarations()
-            .iter()
-            .any(|site| site.kind == d.kind && &site.origin == d.origin))
-    .then_some(d)
+    let valid = if let Some(sources) = a.sources() {
+        let (namespace, member) = d.kind.name();
+        d.origin.source != a.source_key()
+            && sources
+                .get(d.origin.source)
+                .is_some_and(|source| source.module.is_none())
+            && a.source_text(d.origin)
+                .is_some_and(|text| scheme_matches(text, namespace, member))
+    } else {
+        a.source_key() != sites::ORDINARY_REVISION
+            && sites::declarations()
+                .iter()
+                .any(|site| site.kind == d.kind && &site.origin == d.origin)
+    };
+    valid.then_some(d)
 }
 
 fn join<'a>(graph: &'a Graph, effect: JoinOperand, site: &Origin) -> Option<&'a Join> {
@@ -54,18 +65,36 @@ impl Operations {
     pub(super) fn select(a: &Analysis<'_>, site: Origin, work: &mut u32) -> Result<Self, Failure> {
         let invalid = || Failure::InconsistentAnalysis(site.clone());
         let prelude = a.prelude().ok_or_else(invalid)?;
-        let extended = prelude.revision == sites::OPERATIONS.revision;
-        let expected = if extended {
-            sites::OPERATIONS
+        let (extended, expected) = if let Some(sources) = a.sources() {
+            if prelude.revision == a.source_key()
+                || sources
+                    .get(prelude.revision)
+                    .is_none_or(|source| source.module.is_some())
+            {
+                return Err(Failure::Unsupported(site));
+            }
+            if prelude.source == sites::OPERATIONS.source {
+                (true, sites::OPERATIONS)
+            } else if prelude.source == sites::BYTE_OPERATIONS.source {
+                (false, sites::BYTE_OPERATIONS)
+            } else {
+                return Err(Failure::Unsupported(site));
+            }
         } else {
-            sites::BYTE_OPERATIONS
+            let extended = prelude.revision == sites::OPERATIONS.revision;
+            let expected = if extended {
+                sites::OPERATIONS
+            } else {
+                sites::BYTE_OPERATIONS
+            };
+            if prelude.revision != expected.revision
+                || a.source_key() == expected.revision
+                || prelude.source.len() != expected.source.len()
+            {
+                return Err(Failure::Unsupported(site));
+            }
+            (extended, expected)
         };
-        if prelude.revision != expected.revision
-            || a.source_key() == expected.revision
-            || prelude.source.len() != expected.source.len()
-        {
-            return Err(Failure::Unsupported(site));
-        }
         charge(work, expected.source.len())?;
         if prelude.source != expected.source {
             return Err(Failure::Unsupported(site));
@@ -81,7 +110,7 @@ impl Operations {
             read,
             write,
             write_string,
-            revision: expected.revision,
+            revision: prelude.revision,
         })
     }
 

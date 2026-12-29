@@ -159,7 +159,7 @@ fn owns_original_formal_body_and_both_call_joins_across_rejection() {
         );
         assert_eq!(call.judgment, running.body.judgment);
         assert_eq!(call.effect, running.body.effect);
-        assert_eq!(running.store.lookup(x).unwrap().1, &Token(1));
+        assert_eq!(running.store().lookup(x).unwrap().1, &Token(1));
         assert_eq!(running.publish(&e, Token(999)), Err(Token(999)));
         e.finish(input, Outcome::Consumed).unwrap();
     }
@@ -214,7 +214,7 @@ fn aliases_and_captures_keep_original_slots_after_shadow_and_history_eviction() 
 }
 
 #[test]
-fn cancellation_before_start_rolls_back_and_abandonment_after_start_keeps_only_source() {
+fn cancellation_before_start_and_abandonment_after_start_release_source() {
     let mut e = editor();
     let mut s = Scalars::new(&e);
     let x = bind(&mut e, &mut s, "let x = 21");
@@ -236,7 +236,8 @@ fn cancellation_before_start_rolls_back_and_abandonment_after_start_keeps_only_s
     assert_eq!(e.cancel(), Some(input.ticket()));
     assert_eq!(active.publish(&e, Token(3)), Err(Token(3)));
     e.finish(input, Outcome::Consumed).unwrap();
-    assert_eq!(s.source(3), Some("let x = ()"));
+    assert_eq!(s.source(3), None);
+    assert_eq!(s.store.revisions.len(), 1);
     assert!(s
         .store
         .lookup(Handle {
@@ -344,7 +345,7 @@ fn operator_order_and_unsupported_checked_forms_are_explicit() {
         );
         e.finish(input, Outcome::Rejected).unwrap();
     }
-    assert_eq!(s.store.revisions.len(), 1);
+    assert_eq!(s.store.revisions.len(), 0);
 }
 #[test]
 fn transport_can_interrupt_sealed_preparation_and_reuse_the_original_binding() {
@@ -397,7 +398,7 @@ fn transport_can_interrupt_sealed_preparation_and_reuse_the_original_binding() {
             let active = ready.begin_evaluation(cell.editor().unwrap()).unwrap();
             if n == 4 {
                 assert_eq!(active.body.shape, Shape::I32);
-                assert!(active.store.source(3).is_none());
+                assert!(active.store().source(3).is_none());
             } else {
                 active.publish(cell.editor().unwrap(), Token(n)).unwrap();
             }

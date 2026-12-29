@@ -191,6 +191,30 @@ impl Tables {
         member: &str,
         linked: Option<&[LinkedModule]>,
     ) -> Result<BindingId, Problem> {
+        // A resolved source module owns its namespace. Its missing members do
+        // not fall back to a compiler primitive with a familiar spelling.
+        if let Some(linked_modules) = linked {
+            for linked in linked_modules.iter() {
+                tx.charge(1)?;
+                if linked.module.len() != module.len() {
+                    continue;
+                }
+                tx.charge(module.len())?;
+                if linked.module != module {
+                    continue;
+                }
+                for export in &linked.exports {
+                    tx.charge(1)?;
+                    if export.name.len() == member.len() {
+                        tx.charge(member.len())?;
+                        if export.name == member {
+                            return Ok(export.binding);
+                        }
+                    }
+                }
+                return Err(Problem::Unsupported);
+            }
+        }
         // Compare each module name once, including on misses. The Pair path
         // keeps the original module check followed by one check per member.
         for namespace in ["Pair", "Byte", "Option"] {
@@ -231,28 +255,6 @@ impl Tables {
                         tx.charge(member.len())?;
                         if candidate == member {
                             return Ok(registered.id);
-                        }
-                    }
-                }
-                break;
-            }
-        }
-        if let Some(linked_modules) = linked {
-            for linked in linked_modules.iter() {
-                tx.charge(1)?;
-                if linked.module.len() != module.len() {
-                    continue;
-                }
-                tx.charge(module.len())?;
-                if linked.module != module {
-                    continue;
-                }
-                for export in &linked.exports {
-                    tx.charge(1)?;
-                    if export.name.len() == member.len() {
-                        tx.charge(member.len())?;
-                        if export.name == member {
-                            return Ok(export.binding);
                         }
                     }
                 }
