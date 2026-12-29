@@ -4,10 +4,9 @@ use glia_frontend::analysis::{
     analyze_sources_with_graph, Retention, SourceAnalysis, SourceSelection,
 };
 use glia_frontend::command;
-use glia_frontend::source::{resolve_modules, FhsLibrary, ResolveError, SourceLimits, SourceTable};
+use glia_frontend::lookup::MODULE_LIMITS;
+use glia_frontend::source::{resolve_modules, FhsLibrary, ResolveError, SourceTable};
 use glia_frontend::types::Planning;
-
-const LIMITS: SourceLimits = SourceLimits::new(64, 64 * 1024, 256 * 1024);
 
 pub(super) fn compile(
     library: &FhsLibrary,
@@ -17,7 +16,7 @@ pub(super) fn compile(
     plan: command::SpecializationLimits,
     emit: command::Limits,
 ) -> Result<String, Vec<u8>> {
-    let mut sources = SourceTable::new(LIMITS);
+    let mut sources = SourceTable::new(MODULE_LIMITS);
     let command = sources
         .push_command(source)
         .map_err(super::diagnostic::source)?;

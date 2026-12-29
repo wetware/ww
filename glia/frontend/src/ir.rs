@@ -20,6 +20,18 @@ pub mod command;
 mod family;
 #[path = "../../byte_prelude.rs"]
 mod sites;
+
+pub(crate) fn library_operations_source() -> &'static str {
+    sites::OPERATIONS.source
+}
+
+pub(crate) fn library_ordinary_source() -> &'static str {
+    sites::ORDINARY_SOURCE
+}
+
+pub(crate) fn library_declarations_at(source: u32) -> [OrdinaryDeclaration; 3] {
+    sites::declarations_at(source)
+}
 #[cfg(test)]
 use crate::faults;
 #[cfg(test)]

@@ -198,6 +198,7 @@ fn p3_wasi_access<'a, T: FilesystemHostState>(
 // ── CID path parsing ───────────────────────────────────────────────
 
 /// Parsed IPFS path: CID + optional subpath.
+#[derive(Clone)]
 pub(crate) struct IpfsCidPath {
     pub cid: cid::Cid,
     pub subpath: String,
@@ -238,11 +239,19 @@ pub(crate) struct CidDirectoryContext {
     path: String,
 }
 
+/// One read-only directory opened through the ordinary `/ipfs/<cid>` route.
+#[derive(Clone)]
+struct IpfsDirectoryContext {
+    path: IpfsCidPath,
+    entries: Arc<Vec<cache::DirectoryEntry>>,
+}
+
 /// Metadata follows resource-table ownership. Only preopened `/` descriptors
 /// can select the global IPFS route; returned directories stay in their namespace.
 #[derive(Default)]
 pub(crate) struct DescriptorContexts {
     directories: HashMap<u32, CidDirectoryContext>,
+    ipfs_directories: HashMap<u32, IpfsDirectoryContext>,
     roots: HashSet<u32>,
     writable: HashSet<u32>,
 }
@@ -250,6 +259,7 @@ pub(crate) struct DescriptorContexts {
 impl DescriptorContexts {
     fn remove(&mut self, id: u32) {
         self.directories.remove(&id);
+        self.ipfs_directories.remove(&id);
         self.roots.remove(&id);
         self.writable.remove(&id);
     }
@@ -259,6 +269,11 @@ enum OpenRoute {
     CidTree(CidDirectoryContext, String),
     Ipfs(IpfsCidPath),
     Wasi { writable: bool },
+}
+
+enum OpenedDirectory {
+    CidTree(CidDirectoryContext),
+    Ipfs(IpfsDirectoryContext),
 }
 
 impl IpfsFilesystemView<'_> {
@@ -277,6 +292,24 @@ impl IpfsFilesystemView<'_> {
         let id = descriptor.rep();
         if self.descriptors.writable.contains(&id) {
             return Ok(OpenRoute::Wasi { writable: true });
+        }
+        if let Some(context) = self.descriptors.ipfs_directories.get(&id) {
+            let subpath = if path.is_empty() {
+                context.path.subpath.clone()
+            } else {
+                if !is_confined_relative_path(path) {
+                    return Err(p3_types::ErrorCode::Invalid.into());
+                }
+                if context.path.subpath.is_empty() {
+                    path.to_owned()
+                } else {
+                    format!("{}/{}", context.path.subpath, path)
+                }
+            };
+            return Ok(OpenRoute::Ipfs(IpfsCidPath {
+                cid: context.path.cid,
+                subpath,
+            }));
         }
         let root = self.descriptors.roots.contains(&id);
         if let Some(context) = self.descriptors.directories.get(&id) {
@@ -986,6 +1019,69 @@ async fn materialize_ipfs_descriptor_in(
     open_materialized_file(transaction, filesystem_scope, resources, target_path, lease).await
 }
 
+async fn open_ipfs_directory_in(
+    resources: &Arc<cache::CellResources>,
+    filesystem_scope: &cache::FsScope,
+    logical: cache::LogicalIoPermit,
+    cache: Option<&cache::CacheMode>,
+    ipfs_path: &IpfsCidPath,
+) -> Result<
+    (
+        cache::FsResultEnvelope<Result<PreparedDescriptor, MaterializeError>>,
+        IpfsDirectoryContext,
+    ),
+    MaterializeError,
+> {
+    if !ipfs_path.subpath.is_empty() && !is_confined_relative_path(&ipfs_path.subpath) {
+        return Err(MaterializeError::Invalid);
+    }
+    let cache = cache.ok_or(MaterializeError::NoEntry)?;
+    let cancellation = filesystem_scope.cancellation();
+    check_filesystem_cancellation(&cancellation)?;
+    cache
+        .ensure_in(filesystem_scope, &logical, &ipfs_path.cid)
+        .await
+        .map_err(materialization_error)?;
+    let transaction = cache
+        .try_materialization_transaction(filesystem_scope, logical)
+        .map_err(materialization_error)?;
+    let entries = cache
+        .list_directory_in(
+            filesystem_scope,
+            &transaction,
+            ipfs_path.cid,
+            &ipfs_path.subpath,
+        )
+        .await
+        .map_err(materialization_error)?
+        .ok_or(MaterializeError::NotDirectory)?;
+    let staging = cache.staging_dir().to_owned();
+    let resources = Arc::clone(resources);
+    let filesystem_scope = filesystem_scope.clone();
+    let operation = transaction
+        .run_blocking(cache::FilesystemOperation::DescriptorOpen, move || {
+            check_filesystem_cancellation(&cancellation)?;
+            // WASI needs a native directory handle. Unlink the empty private
+            // directory immediately. All entries come from the verified listing.
+            let temporary = DirectoryTemporary {
+                directory: Some(tempfile::tempdir_in(staging).map_err(|_| MaterializeError::Io)?),
+                scope: &filesystem_scope,
+                #[cfg(test)]
+                cleanup_hook: None,
+            };
+            open_read_only_path(temporary.path(), None, resources, filesystem_scope.clone())
+        })
+        .await
+        .map_err(|_| MaterializeError::Io)?;
+    Ok((
+        operation,
+        IpfsDirectoryContext {
+            path: ipfs_path.clone(),
+            entries: Arc::new(entries),
+        },
+    ))
+}
+
 async fn open_materialized_file(
     transaction: cache::ForegroundTransaction,
     filesystem_scope: &cache::FsScope,
@@ -1238,6 +1334,29 @@ impl<T: FilesystemHostState> p3_types::HostDescriptorWithStore<T> for IpfsFilesy
                 return root_listing::read(store, context);
             }
         }
+        if let Some(context) = view
+            .descriptors
+            .ipfs_directories
+            .get(&descriptor.rep())
+            .cloned()
+        {
+            view.table.get(&descriptor)?;
+            let entries = context
+                .entries
+                .iter()
+                .map(|entry| p3_types::DirectoryEntry {
+                    name: entry.name.clone(),
+                    type_: match entry.kind {
+                        cache::DirectoryEntryKind::File => p3_types::DescriptorType::RegularFile,
+                        cache::DirectoryEntryKind::Directory => p3_types::DescriptorType::Directory,
+                        cache::DirectoryEntryKind::Symlink => {
+                            p3_types::DescriptorType::SymbolicLink
+                        }
+                    },
+                })
+                .collect();
+            return root_listing::stream(store, Box::pin(async move { Ok(entries) }));
+        }
         let wasi = p3_wasi_access(store.as_context_mut());
         <WasiFilesystem as p3_types::HostDescriptorWithStore<T>>::read_directory(wasi, descriptor)
     }
@@ -1385,7 +1504,7 @@ impl<T: FilesystemHostState> p3_types::HostDescriptorWithStore<T> for IpfsFilesy
         let logical = resources
             .try_logical_io()
             .map_err(|_| p3_types::ErrorCode::Busy)?;
-        let (operation, context) = match route {
+        let (operation, directory) = match route {
             OpenRoute::CidTree(mut context, target) => {
                 let mut traversal = context
                     .tree
@@ -1418,7 +1537,27 @@ impl<T: FilesystemHostState> p3_types::HostDescriptorWithStore<T> for IpfsFilesy
                 .await
                 .map_err(p3_types::ErrorCode::from)?;
                 context.path = resolved.path;
-                (operation, directory.then_some(context))
+                (
+                    operation,
+                    directory.then_some(OpenedDirectory::CidTree(context)),
+                )
+            }
+            OpenRoute::Ipfs(mut ipfs_path)
+                if open_flags.contains(p3_types::OpenFlags::DIRECTORY) || path.ends_with('/') =>
+            {
+                ipfs_path
+                    .subpath
+                    .truncate(ipfs_path.subpath.trim_end_matches('/').len());
+                let (operation, context) = open_ipfs_directory_in(
+                    &resources,
+                    &filesystem_scope,
+                    logical,
+                    cache.as_deref(),
+                    &ipfs_path,
+                )
+                .await
+                .map_err(p3_types::ErrorCode::from)?;
+                (operation, Some(OpenedDirectory::Ipfs(context)))
             }
             OpenRoute::Ipfs(ipfs_path) => {
                 let operation = materialize_ipfs_descriptor_in(
@@ -1449,8 +1588,16 @@ impl<T: FilesystemHostState> p3_types::HostDescriptorWithStore<T> for IpfsFilesy
                 }
                 let opened = opened.install(view.table)?;
                 view.descriptors.remove(opened.rep());
-                if let Some(context) = context {
-                    view.descriptors.directories.insert(opened.rep(), context);
+                match directory {
+                    Some(OpenedDirectory::CidTree(context)) => {
+                        view.descriptors.directories.insert(opened.rep(), context);
+                    }
+                    Some(OpenedDirectory::Ipfs(context)) => {
+                        view.descriptors
+                            .ipfs_directories
+                            .insert(opened.rep(), context);
+                    }
+                    None => {}
                 }
                 Ok(opened)
             })
@@ -1558,6 +1705,34 @@ impl<T: FilesystemHostState> p3_types::HostDescriptorWithStore<T> for IpfsFilesy
         path_flags: p3_types::PathFlags,
         path: String,
     ) -> P3FilesystemResult<p3_types::MetadataHashValue> {
+        // WASI libc requests a metadata hash for each readdir entry. Bind
+        // the name to the immutable directory path, never to its empty stub.
+        if let Some(result) = store.with(|mut access| {
+            let view = access.get();
+            let context = view.descriptors.ipfs_directories.get(&descriptor.rep())?;
+            Some((|| {
+                view.table.get(&descriptor)?;
+                if context
+                    .entries
+                    .binary_search_by(|entry| entry.name.cmp(&path))
+                    .is_err()
+                {
+                    return Err(p3_types::ErrorCode::NoEntry.into());
+                }
+                let mut hash = blake3::Hasher::new();
+                hash.update(&context.path.cid.to_bytes());
+                hash.update(context.path.subpath.as_bytes());
+                hash.update(b"/");
+                hash.update(path.as_bytes());
+                let bytes = hash.finalize();
+                Ok(p3_types::MetadataHashValue {
+                    lower: u64::from_le_bytes(bytes.as_bytes()[..8].try_into().unwrap()),
+                    upper: u64::from_le_bytes(bytes.as_bytes()[8..16].try_into().unwrap()),
+                })
+            })())
+        }) {
+            return result;
+        }
         <WasiFilesystem as p3_types::HostDescriptorWithStore<T>>::metadata_hash_at(
             &p3_wasi_accessor(store),
             descriptor,

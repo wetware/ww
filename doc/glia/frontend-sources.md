@@ -24,9 +24,9 @@ library-relative paths with ordinary filesystem confinement (no leading `/`,
 backslash, NUL, `.` or `..` segments). `FhsLibrary` reads only
 `<root>/<Name>.glia` for a validated module name under the host-supplied
 known-CID standard-library directory, conventionally `/ipfs/<dir-cid>`.
-Standard-library directory identity is ordinary FHS content identity. A
-standard-library overlay changes the effective directory and therefore the
-selected source observed by compiler and shell using the same effective FHS.
+`FhsLibrary::module_names` uses `std::fs::read_dir` and returns the sorted
+names of regular files with valid module names and the `.glia` suffix.
+Directory errors fail the whole listing. Listing does not parse source files.
 
 ### FHS path and authority
 
@@ -53,10 +53,19 @@ generic `HttpClient` pinner adapter delegates to Kubo `cat` without that
 per-file verification. A verified missing UnixFS edge maps to ordinary
 `NoEntry`; unavailable blocks, malformed data and cancellation remain distinct
 errors. No post-materialization path probe reclassifies unexpected absence as
-`NoEntry`. `FhsLibrary` accepts only
-an `/ipfs/<alphanumeric-cid>` root, validates module names with the lexer's
-identifier rules and opens only `<root>/<Name>.glia`. No listing, mutation,
-network, Glia authentication or snapshot lifecycle is added.
+`NoEntry`. `FhsLibrary::from_env` accepts only an
+`/ipfs/<alphanumeric-cid>` root.
+
+For read-only directory opens, `CacheMode::list_directory_in` calls the
+configured pinner under the existing filesystem transaction and cancellation
+scope. Pinners reject listing by default. `RetainedPinner` delegates to
+`cell::image::read_verified_directory`, which uses the Composer path walk,
+checks the selected UnixFS directory and classifies immediate links. Raw
+file contents remain opaque until opened. Cell retains the listing on the
+directory descriptor. WASI libc obtains each entry's metadata hash from
+the verified name and immutable path. Relative opens stay under the same CID.
+The route requires the existing cache and rejects writes and parent traversal.
+It adds no grants, authentication, separate inventory or Glia path rules.
 
 `/version` exposes `kernel_effective_root`. Developers can inspect the
 effective directory CID with the local Kubo node, for example
@@ -108,6 +117,39 @@ compiler implementation with a familiar spelling. Source modules named `Pair`,
 remain selected by their resolved declaration identities and origins when no
 source module exists.
 
+## Shared module lookup
+
+Shell evaluation and completion can use `glia_frontend::lookup`.
+`FhsLibrary::module_exports(name, work)` resolves the module and its dependencies
+with `resolve_module`. It calls `analyze_with_modules` with the command compiler's
+preludes and `MODULE_LIMITS`. It returns every checked `Visibility::Public` export
+in source order as `VisibleExport { name, kind, arity }` in
+`CheckedModuleExports { module, exports }`. Lookup neither runs initializers nor
+changes session state. Callers must filter by prefix before applying response
+limits to either list.
+
+`ModuleLookupError::Resolve` preserves resolver diagnostics.
+`ModuleLookupError::Check` retains the checker failure and its `SourceTable`
+for path and span lookup. `is_incomplete()` identifies source, parser and
+checker resource limits. Syntax errors, missing modules, cycles, language
+errors and provider I/O failures remain distinct from resource exhaustion.
+
+### Installed directory test
+
+Use the repository's P3 toolchain and Kubo 0.33.0. The signed test frontend
+reports the Host-supplied path, names, replacement export and masked file
+availability. It deliberately stops compilation after the observation.
+The test compares each directory CID with the running Host's effective root.
+
+```sh
+make kernel status p3-welcome glia-source-policy glia-stage-fixtures glia-stdlib-probe
+WW_TEST_REQUIRE_KUBO=1 \
+WW_GLIA_SOURCE_POLICY_SHA256=$(shasum -a 256 target/glia/source-policy.wasm | cut -d' ' -f1) \
+cargo test --locked --config 'profile.test.package."blake3".opt-level=3' \
+  --config 'profile.test.package."sha2:0.10".opt-level=3' \
+  -p ww --test cli_image_update -- glia_stdlib_directory:: --ignored --nocapture
+```
+
 ## Module checking and interfaces
 
 Each module analysis owns an independent inference graph over the shared
@@ -133,9 +175,10 @@ module metadata. Legacy entry points keep caller-supplied opaque revision
 origins and no source table.
 
 Current visibility is public-for-every-top-level-declaration and module
-analysis is one file per module. Multi-file modules and explicit `pub`
-visibility remain ordinary module work without placeholder policy in this
-source contract.
+analysis is one file per module. The shared lookup filters exports through
+`Visibility`, so future private declarations remain invisible without changing
+its interface. Multi-file modules and explicit `pub` visibility remain ordinary
+module work without placeholder policy in this source contract.
 
 ## Shell source retention
 
@@ -151,5 +194,6 @@ source for rendering. Shell recall history is a separate editor policy.
 Command IR lowering does not yet lower calls to linked source-module exports,
 and scalar shell evaluation does not yet admit qualified imported calls. Both
 report their existing unsupported/inconsistent diagnostics. The FHS directory
-delivery, source loader, transitive resolver, source table and validated
-module interfaces are ready for those separate lowering owners.
+delivery, ordinary directory enumeration, source loader, transitive resolver,
+source table, validated module interfaces and shared read-only module lookup
+are ready for those separate lowering, evaluation and completion owners.

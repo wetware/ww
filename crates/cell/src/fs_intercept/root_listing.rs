@@ -53,10 +53,6 @@ pub(super) fn read<T: 'static>(
 ) -> wasmtime::Result<DirectoryStream> {
     let scope = store.get().filesystem_scope.clone();
     let logical = store.get().filesystem_resources.try_logical_io();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut status = FutureReader::new(&mut store, async move {
-        wasmtime::error::Ok(rx.await.unwrap_or(Err(p3_types::ErrorCode::Interrupted)))
-    })?;
     let listing = Box::pin(async move {
         let logical = logical.map_err(|_| p3_types::ErrorCode::Busy)?;
         let mut traversal = context
@@ -83,6 +79,20 @@ pub(super) fn read<T: 'static>(
             })
             .collect())
     });
+    stream(store, listing)
+}
+
+pub(super) fn stream<T: 'static>(
+    mut store: Access<'_, T, IpfsFilesystem>,
+    listing: futures::future::BoxFuture<
+        'static,
+        Result<Vec<p3_types::DirectoryEntry>, p3_types::ErrorCode>,
+    >,
+) -> wasmtime::Result<DirectoryStream> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut status = FutureReader::new(&mut store, async move {
+        wasmtime::error::Ok(rx.await.unwrap_or(Err(p3_types::ErrorCode::Interrupted)))
+    })?;
     match StreamReader::new(
         &mut store,
         RootListing {
