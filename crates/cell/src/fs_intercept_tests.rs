@@ -1131,8 +1131,17 @@ async fn stale_directory_stub_cannot_publish_extra_guest_entries() {
     );
 }
 
-#[tokio::test]
-async fn root_preopen_readdir_streams_verified_names_and_types() {
+async fn read_directory_entries(
+    store: &mut Store<Harness>,
+    root: u32,
+) -> Vec<(String, p3_types::DescriptorType)> {
+    try_read_directory_entries(store, root).await.unwrap()
+}
+
+async fn try_read_directory_entries(
+    store: &mut Store<Harness>,
+    root: u32,
+) -> Result<Vec<(String, p3_types::DescriptorType)>, p3_types::ErrorCode> {
     use std::{
         pin::Pin,
         task::{Context, Poll},
@@ -1159,34 +1168,58 @@ async fn root_preopen_readdir_streams_verified_names_and_types() {
         }
     }
 
-    let (mut store, root, _) = harness().await;
-    std::fs::write(store.data().staging.path().join("private"), b"").unwrap();
+    struct Status(tokio::sync::mpsc::UnboundedSender<Result<(), p3_types::ErrorCode>>);
+    impl wasmtime::component::FutureConsumer<Harness> for Status {
+        type Item = Result<(), p3_types::ErrorCode>;
+        fn poll_consume(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            store: StoreContextMut<'_, Harness>,
+            mut source: Source<'_, Self::Item>,
+            _: bool,
+        ) -> Poll<wasmtime::Result<()>> {
+            let mut value = None;
+            source.read(store, &mut value)?;
+            self.0.send(value.unwrap()).unwrap();
+            Poll::Ready(Ok(()))
+        }
+    }
+
     let mut entries = store
         .run_concurrent(async |access| {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (done, mut status_rx) = tokio::sync::mpsc::unbounded_channel();
             access.with(|mut store| {
                 let view = Access::<Harness, IpfsFilesystem>::new(
                     store.as_context_mut(),
                     Harness::intercepted_filesystem,
                 );
-                let (entries, mut status) = <IpfsFilesystem as p3_types::HostDescriptorWithStore<
+                let (entries, status) = <IpfsFilesystem as p3_types::HostDescriptorWithStore<
                     Harness,
                 >>::read_directory(
                     view, Resource::new_borrow(root)
                 )
                 .unwrap();
                 entries.pipe(&mut store, Entries(tx)).unwrap();
-                status.close(&mut store).unwrap();
+                status.pipe(&mut store, Status(done)).unwrap();
             });
             let mut entries = Vec::new();
             while let Some(entry) = rx.recv().await {
                 entries.push((entry.name, entry.type_));
             }
-            entries
+            status_rx.recv().await.unwrap().map(|()| entries)
         })
         .await
-        .unwrap();
+        .unwrap()?;
     entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
+
+#[tokio::test]
+async fn root_preopen_readdir_streams_verified_names_and_types() {
+    let (mut store, root, _) = harness().await;
+    std::fs::write(store.data().staging.path().join("private"), b"").unwrap();
+    let entries = read_directory_entries(&mut store, root).await;
     use p3_types::DescriptorType::{Directory, RegularFile};
     assert!(
         matches!(entries.as_slice(), [(a, RegularFile), (b, Directory), (c, Directory)] if a == "child" && b == "nested" && c == "sibling")
@@ -1316,6 +1349,13 @@ impl cache::Pinner for VerifiedPinner {
     async fn fetch_path(&self, cid: &Cid, path: &str) -> Result<Vec<u8>> {
         crate::image::read_verified_path(&self.client, *cid, path).await
     }
+    async fn list_directory(
+        &self,
+        cid: &Cid,
+        path: &str,
+    ) -> Result<Option<Vec<cache::DirectoryEntry>>> {
+        crate::image::read_verified_directory(&self.client, *cid, path).await
+    }
     async fn size(&self, _: &Cid) -> Result<u64> {
         Ok(1 << 20)
     }
@@ -1394,6 +1434,21 @@ async fn shared_route_preserves_whiteout_removed_edge_as_no_entry() {
         .await
         .unwrap();
     assert_eq!(read_contents(&store, &file), "other");
+    let directory = open(
+        &mut store,
+        root,
+        &format!("ipfs/{effective}"),
+        p3_types::OpenFlags::DIRECTORY,
+        p3_types::DescriptorFlags::READ,
+    )
+    .await
+    .unwrap();
+    let entries = read_directory_entries(&mut store, directory.rep()).await;
+    use p3_types::DescriptorType::RegularFile;
+    assert!(
+        matches!(entries.as_slice(), [(name, RegularFile)] if name == "Other.glia"),
+        "{entries:?}"
+    );
 }
 
 enum FetchFailure {
@@ -1416,6 +1471,9 @@ impl cache::Pinner for FailingPinner {
         Err(self.failure())
     }
     async fn fetch_path(&self, _: &Cid, _: &str) -> Result<Vec<u8>> {
+        Err(self.failure())
+    }
+    async fn list_directory(&self, _: &Cid, _: &str) -> Result<Option<Vec<cache::DirectoryEntry>>> {
         Err(self.failure())
     }
     async fn size(&self, _: &Cid) -> Result<u64> {
@@ -1469,4 +1527,303 @@ async fn shared_route_keeps_unavailable_malformed_and_cancelled_reads_distinct()
         read_open(&mut store, root, &format!("ipfs/{malformed}/Byte.glia")).await,
         p3_types::ErrorCode::Io,
     );
+}
+
+#[tokio::test]
+async fn ordinary_directory_errors_keep_existing_classification() {
+    for (failure, expected) in [
+        (FetchFailure::Unavailable, p3_types::ErrorCode::Io),
+        (FetchFailure::Malformed, p3_types::ErrorCode::Io),
+        (FetchFailure::Cancelled, p3_types::ErrorCode::Interrupted),
+    ] {
+        let (mut store, root, _) = harness().await;
+        install_shared_pinner(&mut store, Arc::new(FailingPinner(failure))).await;
+        let cid = block_cid(0x70, b"directory block");
+        assert_error(
+            open(
+                &mut store,
+                root,
+                &format!("ipfs/{cid}"),
+                p3_types::OpenFlags::DIRECTORY,
+                p3_types::DescriptorFlags::READ,
+            )
+            .await,
+            expected,
+        );
+    }
+
+    let (mut store, root, _) = harness().await;
+    let client = store.data().blocks.client.clone();
+    let nested = store.data().blocks.nested;
+    install_shared_pinner(&mut store, Arc::new(VerifiedPinner { client })).await;
+    assert_error(
+        open(
+            &mut store,
+            root,
+            &format!("ipfs/{nested}/Missing"),
+            p3_types::OpenFlags::DIRECTORY,
+            p3_types::DescriptorFlags::READ,
+        )
+        .await,
+        p3_types::ErrorCode::NoEntry,
+    );
+}
+
+async fn hash_path(
+    store: &mut Store<Harness>,
+    base: u32,
+    path: &str,
+) -> Result<p3_types::MetadataHashValue, p3_types::ErrorCode> {
+    store
+        .run_concurrent(async |access| {
+            let access = access.with_getter::<IpfsFilesystem>(Harness::intercepted_filesystem);
+            <IpfsFilesystem as p3_types::HostDescriptorWithStore<Harness>>::metadata_hash_at(
+                &access,
+                Resource::new_borrow(base),
+                p3_types::PathFlags::empty(),
+                path.into(),
+            )
+            .await
+            .map_err(|error| error.downcast().expect("filesystem error"))
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cached_ipfs_directory_reads_require_logical_io_and_allow_retry() {
+    let (mut store, root, _) = harness_with_limits(cache::CellLimits::new(1).unwrap()).await;
+    let client = store.data().blocks.client.clone();
+    let cid = store.data().blocks.nested;
+    install_shared_pinner(&mut store, Arc::new(VerifiedPinner { client })).await;
+    let directory = open(
+        &mut store,
+        root,
+        &format!("ipfs/{cid}"),
+        p3_types::OpenFlags::DIRECTORY,
+        p3_types::DescriptorFlags::READ,
+    )
+    .await
+    .unwrap();
+    assert!(store
+        .data()
+        .descriptors
+        .ipfs_directories
+        .contains_key(&directory.rep()));
+    let held = store.data().resources.try_logical_io().unwrap();
+    assert!(matches!(
+        try_read_directory_entries(&mut store, directory.rep()).await,
+        Err(p3_types::ErrorCode::Busy)
+    ));
+    drop(held);
+    assert!(!read_directory_entries(&mut store, directory.rep())
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
+async fn shared_route_enumerates_ordinary_ipfs_directory_entries() {
+    let (mut store, root, _) = harness().await;
+    let client = store.data().blocks.client.clone();
+    let byte_text = b"let value = 1\n";
+    let other_text = b"let value = 2\n";
+    let byte_file = block_cid(0x55, byte_text);
+    let other_file = block_cid(0x55, other_text);
+    let (base, base_block) = directory(&[
+        ("Byte.glia", byte_file, byte_text.len() as u64),
+        ("Other.glia", other_file, other_text.len() as u64),
+    ]);
+    {
+        let mut blocks = store.data().blocks.blocks.lock().unwrap();
+        blocks.insert(byte_file, byte_text.to_vec());
+        blocks.insert(other_file, other_text.to_vec());
+        blocks.insert(base, base_block);
+    }
+    install_shared_pinner(&mut store, Arc::new(VerifiedPinner { client })).await;
+
+    let file = read_open(&mut store, root, &format!("ipfs/{base}/Byte.glia"))
+        .await
+        .unwrap();
+    assert_eq!(read_contents(&store, &file), "let value = 1\n");
+
+    let opened_directory = open(
+        &mut store,
+        root,
+        &format!("ipfs/{base}"),
+        p3_types::OpenFlags::DIRECTORY,
+        p3_types::DescriptorFlags::READ,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        get_type(&mut store, opened_directory.rep()).await.unwrap(),
+        p3_types::DescriptorType::Directory
+    ));
+    let entries = read_directory_entries(&mut store, opened_directory.rep()).await;
+    use p3_types::DescriptorType::RegularFile;
+    assert!(
+        matches!(entries.as_slice(), [(a, RegularFile), (b, RegularFile)] if a == "Byte.glia" && b == "Other.glia"),
+        "{entries:?}"
+    );
+    let relative = read_open(&mut store, opened_directory.rep(), "Byte.glia")
+        .await
+        .unwrap();
+    assert_eq!(read_contents(&store, &relative), "let value = 1\n");
+    hash_path(&mut store, opened_directory.rep(), "Byte.glia")
+        .await
+        .unwrap();
+    assert!(matches!(
+        hash_path(&mut store, opened_directory.rep(), "missing").await,
+        Err(p3_types::ErrorCode::NoEntry)
+    ));
+    assert_error(
+        open(
+            &mut store,
+            opened_directory.rep(),
+            "new.glia",
+            p3_types::OpenFlags::CREATE,
+            p3_types::DescriptorFlags::READ | p3_types::DescriptorFlags::WRITE,
+        )
+        .await,
+        p3_types::ErrorCode::NotPermitted,
+    );
+    assert_error(
+        open(
+            &mut store,
+            root,
+            &format!("ipfs/{byte_file}"),
+            p3_types::OpenFlags::DIRECTORY,
+            p3_types::DescriptorFlags::READ,
+        )
+        .await,
+        p3_types::ErrorCode::NotDirectory,
+    );
+
+    let (empty, empty_block) = directory(&[]);
+    store
+        .data()
+        .blocks
+        .blocks
+        .lock()
+        .unwrap()
+        .insert(empty, empty_block);
+    let empty_directory = open(
+        &mut store,
+        root,
+        &format!("ipfs/{empty}"),
+        p3_types::OpenFlags::DIRECTORY,
+        p3_types::DescriptorFlags::READ,
+    )
+    .await
+    .unwrap();
+    assert!(read_directory_entries(&mut store, empty_directory.rep())
+        .await
+        .is_empty());
+
+    store.data_mut().cache = None;
+    assert_error(
+        open(
+            &mut store,
+            root,
+            &format!("ipfs/{empty}"),
+            p3_types::OpenFlags::DIRECTORY,
+            p3_types::DescriptorFlags::READ,
+        )
+        .await,
+        p3_types::ErrorCode::NoEntry,
+    );
+}
+
+#[tokio::test]
+async fn ordinary_ipfs_directory_listing_preserves_unixfs_entry_types() {
+    let (mut store, root, _) = harness().await;
+    let client = store.data().blocks.client.clone();
+    let raw_text = b"raw";
+    let unix_text = b"let value = 1\n";
+    let raw = block_cid(0x55, raw_text);
+    let mut file_data = vec![8, 2, 0x12, unix_text.len() as u8];
+    file_data.extend_from_slice(unix_text);
+    file_data.extend_from_slice(&[0x18, unix_text.len() as u8]);
+    let file_block = ipld_dagpb::PbNode {
+        links: vec![],
+        data: Some(bytes::Bytes::from(file_data)),
+    }
+    .into_bytes();
+    let file = block_cid(0x70, &file_block);
+    let symlink_block = ipld_dagpb::PbNode {
+        links: vec![],
+        data: Some(bytes::Bytes::from_static(&[8, 4, 0x12, 1, b'x'])),
+    }
+    .into_bytes();
+    let symlink = block_cid(0x70, &symlink_block);
+    let (folder, folder_block) = directory(&[]);
+    let (base, base_block) = directory(&[
+        ("Alpha.glia", raw, raw_text.len() as u64),
+        ("Beta.glia", file, file_block.len() as u64),
+        ("Folder.glia", folder, folder_block.len() as u64),
+        ("Link.glia", symlink, symlink_block.len() as u64),
+    ]);
+    {
+        let mut blocks = store.data().blocks.blocks.lock().unwrap();
+        blocks.insert(raw, raw_text.to_vec());
+        blocks.insert(file, file_block);
+        blocks.insert(symlink, symlink_block);
+        blocks.insert(folder, folder_block);
+        blocks.insert(base, base_block);
+    }
+    install_shared_pinner(&mut store, Arc::new(VerifiedPinner { client })).await;
+    let opened_directory = open(
+        &mut store,
+        root,
+        &format!("ipfs/{base}"),
+        p3_types::OpenFlags::DIRECTORY,
+        p3_types::DescriptorFlags::READ,
+    )
+    .await
+    .unwrap();
+    let entries = read_directory_entries(&mut store, opened_directory.rep()).await;
+    use p3_types::DescriptorType::{Directory, RegularFile, SymbolicLink};
+    assert!(
+        matches!(
+            entries.as_slice(),
+            [(a, RegularFile), (b, RegularFile), (c, Directory), (d, SymbolicLink)]
+                if a == "Alpha.glia"
+                    && b == "Beta.glia"
+                    && c == "Folder.glia"
+                    && d == "Link.glia"
+        ),
+        "{entries:?}"
+    );
+    let nested = read_open(&mut store, opened_directory.rep(), "Folder.glia/")
+        .await
+        .unwrap();
+    assert!(read_directory_entries(&mut store, nested.rep())
+        .await
+        .is_empty());
+    assert_error(
+        read_open(&mut store, nested.rep(), "../Alpha.glia").await,
+        p3_types::ErrorCode::Invalid,
+    );
+    let file = read_open(&mut store, opened_directory.rep(), "Beta.glia")
+        .await
+        .unwrap();
+    assert_eq!(read_contents(&store, &file), "let value = 1\n");
+}
+
+#[tokio::test]
+async fn ordinary_directory_rejects_unsupported_raw_cids() {
+    let (store, _, _) = harness().await;
+    let image = &store.data().blocks;
+    let raw = Cid::new_v1(0x55, cid::multihash::Multihash::wrap(0, b"x").unwrap());
+    let (parent, block) = directory(&[("x", raw, 1)]);
+    image.blocks.lock().unwrap().insert(parent, block);
+    for cid in [raw, parent] {
+        let error = crate::image::read_verified_directory(&image.client, cid, "")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<crate::image::CompositionError>(),
+            Some(crate::image::CompositionError::UnsupportedProfile(_))
+        ));
+    }
 }

@@ -1013,6 +1013,68 @@ fn completion_shell_drain_answers_a_query() {
 }
 
 #[test]
+fn completion_shell_drain_preserves_a_qualified_range_mid_draft() {
+    let id = NonZeroU64::new(1).unwrap();
+    let mut client = Client::new(id, PasteFraming::Reliable);
+    let mut shell = Shell::new(id);
+    let hello = client.next_write().unwrap().expect("hello frame");
+    let mut input = hello.as_slice();
+    assert!(shell.receive(&mut input).unwrap().is_none());
+    let ready = shell.next_write().unwrap().expect("ready frame");
+    let mut input = ready.as_slice();
+    assert!(matches!(
+        client.receive(&mut input).unwrap(),
+        Some(Event::Ready)
+    ));
+    let draft = "let x = List::fo + 1";
+    let cursor = draft.find("List::fo").unwrap() + "List::fo".len();
+    client
+        .request(Action::Edit {
+            range: 0..0,
+            text: draft,
+        })
+        .unwrap();
+    let frame = client.next_write().unwrap().unwrap();
+    let mut input = frame.as_slice();
+    assert!(shell.receive(&mut input).unwrap().is_none());
+    let applied = shell.next_write().unwrap().unwrap();
+    let mut input = applied.as_slice();
+    assert!(matches!(
+        client.receive(&mut input).unwrap(),
+        Some(Event::Draft(Change::Applied))
+    ));
+
+    client
+        .request(Action::Complete {
+            at: cursor,
+            query: 1,
+        })
+        .unwrap();
+    let frame = client.next_write().unwrap().unwrap();
+    let mut input = frame.as_slice();
+    assert!(shell.receive(&mut input).unwrap().is_none());
+    assert_eq!(shell.draft(), Some(draft));
+    let candidate = shell.next_write().unwrap().expect("Candidates reply");
+    let mut input = candidate.as_slice();
+    let Some(Event::Candidates {
+        query,
+        range,
+        candidates,
+        truncated,
+    }) = client.receive(&mut input).unwrap()
+    else {
+        panic!("expected a Candidates event");
+    };
+    assert_eq!(query, 1);
+    assert_eq!(range, 14..16);
+    assert!(candidates.is_empty());
+    assert!(!truncated);
+    assert!(client.editing());
+    // The qualified query never submits, evaluates or alters the draft.
+    assert_eq!(shell.draft(), Some(draft));
+}
+
+#[test]
 fn a_stray_completion_reply_after_settlement_fails_closed() {
     let mut p = Pair::reliable();
     p.edit("let val");

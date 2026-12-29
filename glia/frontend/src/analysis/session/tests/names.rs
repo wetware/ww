@@ -279,7 +279,7 @@ fn recursive_group_stages_all_names_and_publishes_without_allocation() {
         assert_eq!(TRIAL.take().unwrap().0, 0);
         assert_eq!(result, Ok(first));
         check_history(&mut s, &["aa".into(), "az".into(), "ab".into()]);
-        let answer = s.completion("a", 1, CompletionLimits::default());
+        let answer = s.completion("a", 1, CompletionLimits::default(), None);
         assert_eq!(answer.candidates.len(), 3);
         assert!(answer.candidates.iter().all(|c| c.function && c.arity == 1));
     }

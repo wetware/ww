@@ -306,3 +306,223 @@ async fn completion_signals_truncation_and_never_auto_accepts() -> Result<()> {
     eprintln!("installed completion PTY: truncation signalled, no auto-accept");
     Ok(())
 }
+
+fn expect_no_module_match(session: &mut PtySession, draft: &str) -> Result<()> {
+    session.send(draft.as_bytes())?;
+    session.expect(&format!("# {draft}"))?;
+    session.send(b"\t")?;
+    session.expect(&format!("# {draft}"))?;
+    // The edit after the reply distinguishes the original prefix from a
+    // longer auto-accepted spelling that starts with the same bytes.
+    session.send(b"!")?;
+    session.expect(&format!("# {draft}!"))?;
+    session.send(b"\x15")?;
+    session.expect("# ")
+}
+
+fn module_many_source() -> String {
+    (0..41)
+        .map(|i| format!("let many_{i:02} = {i}\n"))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires signed source+shell installation, isolated Kubo and PTY"]
+async fn completion_qualified_modules_follow_replacement_and_whiteout() -> Result<()> {
+    use std::fs;
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let kubo = Kubo::start().context("set WW_TEST_REQUIRE_KUBO=1")?;
+    let stdlib = dir.path().join("stdlib");
+    fs::create_dir(&stdlib)?;
+    let alpha = stdlib.join("alpha.glia");
+    let beta = stdlib.join("beta.glia");
+    let many = stdlib.join("many.glia");
+    let output = stdlib.join("output.glia");
+    fs::write(&alpha, "let answer = 21\nlet double x = x * 2\n")?;
+    fs::write(&beta, "let beta_value = 7\n")?;
+    fs::write(&many, module_many_source())?;
+    let output_source =
+        "let greeting = perform IO::write_string \"not evaluated\"\nlet emit x = perform IO::write_string x\n";
+    fs::write(&output, output_source)?;
+    let descriptor = install_with(
+        &home,
+        &kubo,
+        Package::Shell,
+        &[
+            ("lib/glia/stdlib/alpha.glia", &alpha),
+            ("lib/glia/stdlib/beta.glia", &beta),
+            ("lib/glia/stdlib/many.glia", &many),
+            ("lib/glia/stdlib/output.glia", &output),
+        ],
+    )
+    .await?;
+    fs::create_dir(home.join("work"))?;
+
+    // Baseline: module-prefix replacement in the middle of a draft, export
+    // replacement, truncation without auto-accept, and no evaluation.
+    let (mut host, port, _admin) = boot_admin(&home, &kubo, &descriptor, Package::Shell).await?;
+    let mut session = PtySession::open("modules", &home, &port, false)?;
+
+    session.phrase("let previous = 21", "- : i32 = 21")?;
+    let queries_start = session.transcript.len();
+    session.send(b"let x = al + 1")?;
+    session.expect("# let x = al + 1")?;
+    session.send(&b"\x1b[D".repeat(4))?;
+    session.send(b"\t")?;
+    session.expect("# let x = alpha + 1")?;
+    session.send(b"\x15")?;
+    session.expect("# ")?;
+
+    session.send(b"let x = alpha::dou + 1")?;
+    session.expect("# let x = alpha::dou + 1")?;
+    session.send(&b"\x1b[D".repeat(4))?;
+    session.send(b"\t")?;
+    session.expect("# let x = alpha::double + 1")?;
+    session.send(b"\x15")?;
+    session.expect("# ")?;
+
+    // A module with an impure initializer exposes checked exports without
+    // running the initializer or evaluating the completion draft.
+    session.send(b"output::")?;
+    session.expect("# output::")?;
+    session.send(b"\t")?;
+    session.expect("greeting")?;
+    session.expect("(1/2)")?;
+    session.send(b"\t")?;
+    session.expect("emit")?;
+    session.expect("(2/2)")?;
+    session.expect("fn/1")?;
+    session.send(b"\x1b")?;
+    session.expect("# output::")?;
+    session.send(b"\x15")?;
+    session.expect("# ")?;
+
+    session.send(b"many::many_")?;
+    session.expect("# many::many_")?;
+    session.send(b"\t")?;
+    session.expect("(1/32)")?;
+    session.expect("…")?;
+    session.send(b"\x1b")?;
+    session.expect("# many::many_")?;
+    session.send(b"\x15")?;
+    session.expect("# ")?;
+
+    session.send(b"many::many_")?;
+    session.expect("# many::many_")?;
+    session.send(b"\t")?;
+    session.expect("(1/32)")?;
+    session.send(b"\r")?;
+    session.expect("# many::many_00")?;
+    session.send(b"\x15")?;
+    session.expect("# ")?;
+
+    // The last export is beyond the first response. Only it matches.
+    session.send(b"many::many_4")?;
+    session.expect("# many::many_4")?;
+    session.send(b"\t")?;
+    session.expect("# many::many_40")?;
+    session.send(b"\x15")?;
+    session.expect("# ")?;
+
+    // Include bytes already consumed by expect, including output before a
+    // candidate or redraw and output split across PTY reads.
+    let output: Vec<_> = session.transcript[queries_start..]
+        .iter()
+        .filter(|(input, _)| !input)
+        .flat_map(|(_, bytes)| bytes.iter().copied())
+        .collect();
+    let output = String::from_utf8_lossy(&output);
+    ensure!(
+        !output.contains("not evaluated") && !output.contains("- : "),
+        "completion ran an initializer or evaluated input: {output:?}"
+    );
+    session.phrase("previous + 1", "- : i32 = 22")?;
+    session.close()?;
+    host.kill().await?;
+
+    // Effective FHS replacement: overlay alpha.glia; its visible exports are
+    // the replacement source, while unshadowed beta.glia remains available.
+    let overlay = home.join("overlay");
+    fs::create_dir(&overlay)?;
+    let replacement = b"let replaced = 42\n";
+    fs::write(overlay.join("alpha.glia"), replacement)?;
+    let (mut host, port, _admin) = boot_admin_with(
+        &home,
+        &kubo,
+        &descriptor,
+        Package::Shell,
+        &[format!("{}:/lib/glia/stdlib", overlay.display())],
+        Some(ExpectedChange::Replaced(
+            "lib/glia/stdlib/alpha.glia",
+            replacement,
+        )),
+    )
+    .await?;
+    let mut session = PtySession::open("modules-replaced", &home, &port, false)?;
+
+    session.send(b"alpha::rep")?;
+    session.expect("# alpha::rep")?;
+    session.send(b"\t")?;
+    session.expect("# alpha::replaced")?;
+    session.send(b"\x15")?;
+    session.expect("# ")?;
+
+    session.send(b"let x = beta::beta")?;
+    session.expect("# let x = beta::beta")?;
+    session.send(b"\t")?;
+    session.expect("# let x = beta::beta_value")?;
+    session.send(b"\x15")?;
+    session.expect("# ")?;
+
+    expect_no_module_match(&mut session, "alpha::ans")?;
+
+    session.close()?;
+    host.kill().await?;
+
+    // Effective FHS whiteout: remove beta.glia; beta disappears while alpha
+    // remains available.
+    let whiteout = timeout(
+        LIMIT,
+        cli(&home)
+            .env("IPFS_API", &kubo.url)
+            .args(["image", "whiteout", "/lib/glia/stdlib/beta.glia"])
+            .output(),
+    )
+    .await??;
+    ensure!(
+        whiteout.status.success(),
+        "whiteout failed: {}",
+        String::from_utf8_lossy(&whiteout.stderr)
+    );
+    let whiteout = String::from_utf8(whiteout.stdout)?.trim().to_owned();
+    ensure!(!whiteout.is_empty(), "missing whiteout descriptor CID");
+    let (mut host, port, _admin) = boot_admin_with(
+        &home,
+        &kubo,
+        &descriptor,
+        Package::Shell,
+        &[format!("/ipfs/{whiteout}")],
+        Some(ExpectedChange::Removed("lib/glia/stdlib/beta.glia")),
+    )
+    .await?;
+    let mut session = PtySession::open("modules-whiteout", &home, &port, false)?;
+
+    expect_no_module_match(&mut session, "let x = be")?;
+
+    expect_no_module_match(&mut session, "beta::beta")?;
+
+    session.send(b"alpha::dou")?;
+    session.expect("# alpha::dou")?;
+    session.send(b"\t")?;
+    session.expect("# alpha::double")?;
+    session.send(b"\x15")?;
+    session.expect("# ")?;
+
+    session.close()?;
+    host.kill().await?;
+    eprintln!(
+        "installed module completion PTY: replacement ranges, truncation/no auto-accept, overlay replacement and FHS whiteout passed"
+    );
+    Ok(())
+}

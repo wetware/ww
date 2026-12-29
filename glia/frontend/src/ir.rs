@@ -12,6 +12,23 @@ mod build;
 pub mod command;
 #[path = "../../byte_prelude.rs"]
 mod sites;
+
+pub(crate) fn library_operations_source() -> &'static str {
+    sites::OPERATIONS.source
+}
+
+pub(crate) fn library_ordinary_source() -> &'static str {
+    sites::ORDINARY_SOURCE
+}
+
+pub(crate) fn library_declarations_at(source: u32) -> [OrdinaryDeclaration; 3] {
+    sites::declarations_at(source)
+}
+
+pub(crate) fn library_operation_declarations_at(source: u32) -> [OperationDeclaration; 3] {
+    sites::operation_declarations_at(source)
+}
+
 pub(crate) mod specialize;
 #[cfg(test)]
 mod tests;
