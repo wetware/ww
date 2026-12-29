@@ -15,7 +15,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         let program = self.program;
         let binding = self.canonical_binding(instance.binding)?;
         let span = node.span.clone();
-        if let Some(kind) = self.lookup_binding(draft.context, binding) {
+        if let Some(kind) = self.lookup_binding(draft.context, binding)? {
             if self.own_binding(draft.context, binding).is_none() {
                 self.add_capture(draft, binding, kind, &span)?;
             }

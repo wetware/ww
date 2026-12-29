@@ -27,6 +27,9 @@ impl<'p, 'w> Planner<'p, 'w> {
             tasks: Vec::new(),
             active_tasks: 0,
             unify_pending: Vec::new(),
+            type_tasks: Vec::new(),
+            type_results: Vec::new(),
+            type_vars: Vec::new(),
             action_count: 0,
         }
     }
@@ -99,99 +102,99 @@ impl<'p, 'w> Planner<'p, 'w> {
         subst: &[(Ty, ValueKind)],
         span: &Span,
     ) -> Result<TypeId> {
-        fn push<T>(values: &mut Vec<T>, value: T) -> Result<()> {
-            if values.len() == values.capacity() {
-                values.try_reserve(1).map_err(|_| Failure::Allocation)?;
-            }
-            values.push(value);
-            Ok(())
-        }
-        let mut tasks: Vec<TypeTask> = Vec::new();
-        push(&mut tasks, TypeTask::Resolve(ty))?;
-        let mut results: Vec<TypeId> = Vec::new();
-        while let Some(task) = tasks.pop() {
-            match task {
-                TypeTask::Resolve(ty) => {
-                    let (root, shape) = self
-                        .program
-                        .graph
-                        .resolve(ty, self.budget.work)
-                        .map_err(|error| self.graph_failure(error, span))?;
-                    if let Some((_, kind)) =
-                        subst.iter().rev().find(|(declared, _)| *declared == root)
-                    {
-                        let key = kind.key(&self.types);
+        let mut tasks = std::mem::take(&mut self.type_tasks);
+        let mut results = std::mem::take(&mut self.type_results);
+        tasks.clear();
+        results.clear();
+        let result = (|| -> Result<TypeId> {
+            self.budget.push(&mut tasks, TypeTask::Resolve(ty))?;
+            while let Some(task) = tasks.pop() {
+                match task {
+                    TypeTask::Resolve(ty) => {
+                        let (root, shape) = self
+                            .program
+                            .graph
+                            .resolve(ty, self.budget.work)
+                            .map_err(|error| self.graph_failure(error, span))?;
+                        if let Some((_, kind)) =
+                            subst.iter().rev().find(|(declared, _)| *declared == root)
+                        {
+                            let key = kind.key(&self.types);
+                            let id = self.intern_key_checked(key)?;
+                            self.budget.push(&mut results, id)?;
+                            continue;
+                        }
+                        match shape {
+                            Shape::Unit => {
+                                let id = self.intern_key_checked(TypeKey::Unit)?;
+                                self.budget.push(&mut results, id)?;
+                            }
+                            Shape::I32 => {
+                                let id = self.intern_key_checked(TypeKey::I32)?;
+                                self.budget.push(&mut results, id)?;
+                            }
+                            Shape::Bool => {
+                                let id = self.intern_key_checked(TypeKey::Bool)?;
+                                self.budget.push(&mut results, id)?;
+                            }
+                            Shape::Byte => {
+                                let id = self.intern_key_checked(TypeKey::Byte)?;
+                                self.budget.push(&mut results, id)?;
+                            }
+                            Shape::String => {
+                                let id = self.intern_key_checked(TypeKey::String)?;
+                                self.budget.push(&mut results, id)?;
+                            }
+                            Shape::Option(inner) => {
+                                self.budget.push(&mut tasks, TypeTask::Option)?;
+                                self.budget.push(&mut tasks, TypeTask::Resolve(inner))?;
+                            }
+                            Shape::List(inner) => {
+                                self.budget.push(&mut tasks, TypeTask::List)?;
+                                self.budget.push(&mut tasks, TypeTask::Resolve(inner))?;
+                            }
+                            Shape::Pair(left, right) => {
+                                self.budget.push(&mut tasks, TypeTask::Pair)?;
+                                self.budget.push(&mut tasks, TypeTask::Resolve(right))?;
+                                self.budget.push(&mut tasks, TypeTask::Resolve(left))?;
+                            }
+                            Shape::Variable | Shape::Map(_) | Shape::Arrow { .. } => {
+                                return Err(self.unsupported(span))
+                            }
+                        }
+                    }
+                    TypeTask::Option => {
+                        let inner = results.pop().ok_or(Failure::InconsistentAnalysis)?;
+                        let key = if self.types.key(inner) == TypeKey::Byte {
+                            TypeKey::OptionByte
+                        } else {
+                            TypeKey::Option(inner)
+                        };
                         let id = self.intern_key_checked(key)?;
-                        push(&mut results, id)?;
-                        continue;
+                        self.budget.push(&mut results, id)?;
                     }
-                    match shape {
-                        Shape::Unit => {
-                            let id = self.intern_key_checked(TypeKey::Unit)?;
-                            push(&mut results, id)?;
-                        }
-                        Shape::I32 => {
-                            let id = self.intern_key_checked(TypeKey::I32)?;
-                            push(&mut results, id)?;
-                        }
-                        Shape::Bool => {
-                            let id = self.intern_key_checked(TypeKey::Bool)?;
-                            push(&mut results, id)?;
-                        }
-                        Shape::Byte => {
-                            let id = self.intern_key_checked(TypeKey::Byte)?;
-                            push(&mut results, id)?;
-                        }
-                        Shape::String => {
-                            let id = self.intern_key_checked(TypeKey::String)?;
-                            push(&mut results, id)?;
-                        }
-                        Shape::Option(inner) => {
-                            push(&mut tasks, TypeTask::Option)?;
-                            push(&mut tasks, TypeTask::Resolve(inner))?;
-                        }
-                        Shape::List(inner) => {
-                            push(&mut tasks, TypeTask::List)?;
-                            push(&mut tasks, TypeTask::Resolve(inner))?;
-                        }
-                        Shape::Pair(left, right) => {
-                            push(&mut tasks, TypeTask::Pair)?;
-                            push(&mut tasks, TypeTask::Resolve(right))?;
-                            push(&mut tasks, TypeTask::Resolve(left))?;
-                        }
-                        Shape::Variable | Shape::Map(_) | Shape::Arrow { .. } => {
-                            return Err(self.unsupported(span))
-                        }
+                    TypeTask::List => {
+                        let inner = results.pop().ok_or(Failure::InconsistentAnalysis)?;
+                        let id = self.intern_key_checked(TypeKey::List(inner))?;
+                        self.budget.push(&mut results, id)?;
                     }
-                }
-                TypeTask::Option => {
-                    let inner = results.pop().ok_or(Failure::InconsistentAnalysis)?;
-                    let key = if self.types.key(inner) == TypeKey::Byte {
-                        TypeKey::OptionByte
-                    } else {
-                        TypeKey::Option(inner)
-                    };
-                    let id = self.intern_key_checked(key)?;
-                    push(&mut results, id)?;
-                }
-                TypeTask::List => {
-                    let inner = results.pop().ok_or(Failure::InconsistentAnalysis)?;
-                    let id = self.intern_key_checked(TypeKey::List(inner))?;
-                    push(&mut results, id)?;
-                }
-                TypeTask::Pair => {
-                    let right = results.pop().ok_or(Failure::InconsistentAnalysis)?;
-                    let left = results.pop().ok_or(Failure::InconsistentAnalysis)?;
-                    let id = self.intern_key_checked(TypeKey::Pair(left, right))?;
-                    push(&mut results, id)?;
+                    TypeTask::Pair => {
+                        let right = results.pop().ok_or(Failure::InconsistentAnalysis)?;
+                        let left = results.pop().ok_or(Failure::InconsistentAnalysis)?;
+                        let id = self.intern_key_checked(TypeKey::Pair(left, right))?;
+                        self.budget.push(&mut results, id)?;
+                    }
                 }
             }
-        }
-        let id = results.pop().ok_or(Failure::InconsistentAnalysis)?;
-        if !results.is_empty() || !tasks.is_empty() {
-            return Err(Failure::InconsistentAnalysis);
-        }
-        Ok(id)
+            let id = results.pop().ok_or(Failure::InconsistentAnalysis)?;
+            if !results.is_empty() || !tasks.is_empty() {
+                return Err(Failure::InconsistentAnalysis);
+            }
+            Ok(id)
+        })();
+        self.type_tasks = tasks;
+        self.type_results = results;
+        result
     }
 
     fn kind_of_ty(&mut self, ty: Ty, subst: &[(Ty, ValueKind)], span: &Span) -> Result<ValueKind> {
@@ -273,35 +276,35 @@ impl<'p, 'w> Planner<'p, 'w> {
         subst: &[(Ty, ValueKind)],
         span: &Span,
     ) -> Result<bool> {
-        fn push(values: &mut Vec<Ty>, value: Ty) -> Result<()> {
-            if values.len() == values.capacity() {
-                values.try_reserve(1).map_err(|_| Failure::Allocation)?;
-            }
-            values.push(value);
-            Ok(())
-        }
-        let mut stack: Vec<Ty> = Vec::new();
-        push(&mut stack, ty)?;
-        while let Some(ty) = stack.pop() {
-            let (root, shape) = self
-                .program
-                .graph
-                .resolve(ty, self.budget.work)
-                .map_err(|error| self.graph_failure(error, span))?;
-            if subst.iter().rev().any(|(declared, _)| *declared == root) {
-                continue;
-            }
-            match shape {
-                Shape::Variable => return Ok(true),
-                Shape::Option(inner) | Shape::List(inner) => push(&mut stack, inner)?,
-                Shape::Pair(left, right) => {
-                    push(&mut stack, left)?;
-                    push(&mut stack, right)?;
+        let mut stack = std::mem::take(&mut self.type_vars);
+        stack.clear();
+        let result = (|| -> Result<bool> {
+            self.budget.push(&mut stack, ty)?;
+            while let Some(ty) = stack.pop() {
+                let (root, shape) = self
+                    .program
+                    .graph
+                    .resolve(ty, self.budget.work)
+                    .map_err(|error| self.graph_failure(error, span))?;
+                if subst.iter().rev().any(|(declared, _)| *declared == root) {
+                    continue;
                 }
-                _ => {}
+                match shape {
+                    Shape::Variable => return Ok(true),
+                    Shape::Option(inner) | Shape::List(inner) => {
+                        self.budget.push(&mut stack, inner)?;
+                    }
+                    Shape::Pair(left, right) => {
+                        self.budget.push(&mut stack, left)?;
+                        self.budget.push(&mut stack, right)?;
+                    }
+                    _ => {}
+                }
             }
-        }
-        Ok(false)
+            Ok(false)
+        })();
+        self.type_vars = stack;
+        result
     }
 
     fn row_is_empty(&mut self, row: Row, span: &Span) -> Result<bool> {
@@ -340,24 +343,46 @@ impl<'p, 'w> Planner<'p, 'w> {
         Ok(())
     }
 
-    fn own_binding(&self, context: u32, binding: BindingId) -> Option<ValueKind> {
-        self.contexts[context as usize]
-            .bindings
-            .iter()
-            .find_map(|&(id, kind)| (id == binding).then_some(kind))
-    }
-
-    fn lookup_binding(&self, mut context: u32, binding: BindingId) -> Option<ValueKind> {
-        loop {
-            let ctx = &self.contexts[context as usize];
-            if let Some(kind) = ctx
+    fn own_binding_position(
+        &self,
+        context: u32,
+        binding: BindingId,
+    ) -> Option<(usize, ValueKind)> {
+        let context = self.contexts.get(context as usize)?;
+        if let Some(index) = &context.binding_index {
+            let position = *index.get(&binding)?;
+            let &(id, kind) = context.bindings.get(position)?;
+            debug_assert_eq!(id, binding);
+            Some((position, kind))
+        } else {
+            context
                 .bindings
                 .iter()
-                .find_map(|&(id, kind)| (id == binding).then_some(kind))
-            {
-                return Some(kind);
+                .enumerate()
+                .find_map(|(position, &(id, kind))| (id == binding).then_some((position, kind)))
+        }
+    }
+
+    fn own_binding(&self, context: u32, binding: BindingId) -> Option<ValueKind> {
+        self.own_binding_position(context, binding)
+            .map(|(_, kind)| kind)
+    }
+
+    fn lookup_binding(
+        &mut self,
+        mut context: u32,
+        binding: BindingId,
+    ) -> Result<Option<ValueKind>> {
+        loop {
+            self.charge(1)?;
+            let parent = self.contexts[context as usize].parent;
+            if let Some(kind) = self.own_binding(context, binding) {
+                return Ok(Some(kind));
             }
-            context = ctx.parent?;
+            let Some(next) = parent else {
+                return Ok(None);
+            };
+            context = next;
         }
     }
 
@@ -365,9 +390,31 @@ impl<'p, 'w> Planner<'p, 'w> {
         if self.own_binding(context, binding).is_some() {
             return Ok(());
         }
+        let len = self.contexts[context as usize].bindings.len();
+        let entry = size_of::<(BindingId, usize)>() + 16;
+        if len == 1 {
+            self.storage(entry * 2)?;
+        } else if len > 1 {
+            self.storage(entry)?;
+        }
         self.storage(size_of::<(BindingId, ValueKind)>() + 16)?;
         self.budget
-            .push(&mut self.contexts[context as usize].bindings, (binding, kind))
+            .push(&mut self.contexts[context as usize].bindings, (binding, kind))?;
+        if len == 1 {
+            let mut index = std::collections::HashMap::new();
+            index.try_reserve(2).map_err(|_| Failure::Allocation)?;
+            index.insert(self.contexts[context as usize].bindings[0].0, 0);
+            index.insert(binding, 1);
+            self.contexts[context as usize].binding_index = Some(index);
+        } else if len > 1 {
+            let index = self.contexts[context as usize]
+                .binding_index
+                .as_mut()
+                .ok_or(Failure::InconsistentAnalysis)?;
+            index.try_reserve(1).map_err(|_| Failure::Allocation)?;
+            index.insert(binding, len);
+        }
+        Ok(())
     }
 
     fn add_capture(
@@ -469,18 +516,10 @@ impl<'p, 'w> Planner<'p, 'w> {
                         }
                     }
                     None => {
-                        let mut found = None;
-                        let count = self.contexts[wrapper_ctx as usize].bindings.len();
-                        for position in 0..count {
-                            self.charge(1)?;
-                            let (binding, kind) =
-                                self.contexts[wrapper_ctx as usize].bindings[position];
-                            if binding == capture.binding {
-                                found = Some((position, kind));
-                                break;
-                            }
-                        }
-                        let Some((position, kind)) = found else {
+                        self.charge(1)?;
+                        let Some((position, kind)) =
+                            self.own_binding_position(wrapper_ctx, capture.binding)
+                        else {
                             return Err(self.unsupported(&span));
                         };
                         if position >= available || kind != capture.kind {
@@ -634,6 +673,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         self.contexts.push(Context {
             parent: None,
             bindings: Vec::new(),
+            binding_index: None,
             polies: Vec::new(),
             functions: Vec::new(),
             subst: Vec::new(),
@@ -956,6 +996,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         self.contexts.push(Context {
             parent: job.lexical_parent,
             bindings: Vec::new(),
+            binding_index: None,
             polies: Vec::new(),
             functions: Vec::new(),
             subst: context_subst,

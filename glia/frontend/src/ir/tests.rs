@@ -459,6 +459,10 @@ let main () =
   if a == 1 && f && t == "s" && s == 5 && bump 0 == 3 && n == 3
   then perform IO::write_string "ok" else ()"#;
     fault_sweep(mixed, Profile::List);
+    let alias = "let f = Byte::of_i32 let main () = let _ = f 1 in ()";
+    fault_sweep(alias, Profile::Byte);
+    let roots = "let a = 1 let b = 2 let c = 3 let main () = let _ = a in let _ = c in ()";
+    fault_sweep(roots, Profile::Plain);
 }
 
 fn assert_plan_boundaries(
@@ -559,18 +563,18 @@ fn assert_plan_boundaries(
 #[test]
 fn planner_limits_have_independent_boundaries() {
     let inc = "let inc x = x + 1 let main () = let v = inc 3 in ()";
-    assert_plan_boundaries("inc", inc, Profile::Plain, 2, 4, 8, 1, 3584);
+    assert_plan_boundaries("inc", inc, Profile::Plain, 2, 4, 8, 1, 3824);
     let conditional = "let main () = if true then () else ()";
-    assert_plan_boundaries("conditional", conditional, Profile::Plain, 1, 6, 6, 0, 2812);
+    assert_plan_boundaries("conditional", conditional, Profile::Plain, 1, 6, 6, 0, 2972);
     let nested = "let main () = if true then (if true then () else ()) else ()";
-    assert_plan_boundaries("nested", nested, Profile::Plain, 1, 9, 11, 0, 4220);
+    assert_plan_boundaries("nested", nested, Profile::Plain, 1, 9, 11, 0, 4380);
     let wide = "let main () = let xs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] in \
         let s = List::fold (func acc x -> acc + x) 0 xs in if s == 55 then () else ()";
-    assert_plan_boundaries("wide_list", wide, Profile::List, 2, 23, 41, 1, 11164);
+    assert_plan_boundaries("wide_list", wide, Profile::List, 2, 23, 41, 1, 11980);
     let captures = "let main () = let a = 1 in let f1 x = x + a in \
         let f2 x = f1 x in let f3 x = f2 x in let f4 x = f3 x in \
         let _ = f4 0 in ()";
-    assert_plan_boundaries("captures", captures, Profile::Plain, 5, 4, 16, 4, 9036);
+    assert_plan_boundaries("captures", captures, Profile::Plain, 5, 4, 16, 4, 9676);
 }
 
 fn assert_emitter_boundaries(
@@ -1277,12 +1281,194 @@ fn unused_ordinary_declarations_keep_fixed_costs() {
                 let expected = baseline.get_or_insert_with(|| cost);
                 assert_eq!(cost, *expected, "{planner:?} count={count} {source}");
                 let fixed = if source == "let main () = ()" {
-                    (7, 20, 215, 2064, 1, 16, 98)
+                    (7, 24, 215, 2224, 1, 16, 98)
                 } else {
-                    (47, 105, 514, 4756, 3, 48, 211)
+                    (47, 132, 514, 5044, 3, 48, 211)
                 };
                 assert_eq!(cost, fixed, "{planner:?} count={count} {source}");
             }
         }
     }
+}
+
+#[test]
+fn closed_callback_callers_propagate_failure_and_reject_captures() {
+    for source in [
+        "let visit n = let _ = perform IO::read_byte () in n\n\
+         let helper () = let _ = List::map visit [1] in ()\n\
+         let main () = let _ = helper () in perform IO::write_string \"after\"",
+        "let helper () = let _ = List::fold (func a n -> let _ = perform IO::read_byte () in a + n) 0 [1] in ()\n\
+         let main () = let _ = helper () in perform IO::write_string \"after\"",
+    ] {
+        let analysis = analyze(source, Profile::List, Planning::Guarded);
+        let mut work = 10_000_000;
+        let program = Program::build(&analysis, &mut work).unwrap();
+        let plan = Plan::build(&program, &mut work, PLAN).unwrap();
+        assert!(plan.needs_failure);
+        assert!(plan.bodies.iter().all(|body| body.fallible), "{source}");
+    }
+    let captured = "let main () = let k = 1 in let _ = List::map (func x -> x + k) [1] in ()";
+    let analysis = analyze(captured, Profile::List, Planning::Guarded);
+    let mut work = 10_000_000;
+    match Program::build(&analysis, &mut work) {
+        Err(Failure::Unsupported(_)) => {}
+        Ok(program) => assert!(matches!(
+            Plan::build(&program, &mut work, PLAN),
+            Err(specialize::Failure::Unsupported(_))
+        )),
+        Err(other) => panic!("unexpected build failure {other:?}"),
+    }
+}
+
+#[test]
+fn alias_membership_scales_linearly_with_calls() {
+    fn measure(n: usize, calls: usize) -> (u32, u32, u32, u32, usize) {
+        let mut source = String::from("let f0 = Byte::of_i32 ");
+        for index in 1..n {
+            source.push_str(&format!("let f{index} = f{} ", index - 1));
+        }
+        source.push_str("let main () = ");
+        for _ in 0..calls {
+            source.push_str(&format!("let _ = f{} 42 in ", n - 1));
+        }
+        source.push_str("()");
+        let mut work = 10_000_000u32;
+        let start = work;
+        let analysis = analyze_with_ordinary(
+            &source,
+            1,
+            Some(super::sites::OPERATIONS),
+            &super::sites::declarations(),
+            &mut work,
+            Planning::Guarded,
+            Retention::Conservative,
+        )
+        .unwrap();
+        let check = start - work;
+        let before = work;
+        let program = Program::build(&analysis, &mut work).unwrap();
+        let ir = before - work;
+        let before = work;
+        let plan = Plan::build(&program, &mut work, PLAN).unwrap();
+        let plan_work = before - work;
+        let before = work;
+        let wat = command::emit(&plan, &mut work, EMIT).unwrap();
+        let emit_work = before - work;
+        let requested = plan.usage.requested;
+        let mut exact_work = ir;
+        assert!(Program::build(&analysis, &mut exact_work).is_ok());
+        assert_eq!(exact_work, 0);
+        let mut below_work = ir - 1;
+        assert_eq!(
+            Program::build(&analysis, &mut below_work).err(),
+            Some(Failure::WorkLimit)
+        );
+        assert_eq!(below_work, 0);
+        let mut retry_work = 10_000_000;
+        assert!(Plan::build(
+            &program,
+            &mut retry_work,
+            SpecializationLimits {
+                bytes: requested,
+                ..PLAN
+            }
+        )
+        .is_ok());
+        let mut below_storage = 10_000_000;
+        assert_eq!(
+            Plan::build(
+                &program,
+                &mut below_storage,
+                SpecializationLimits {
+                    bytes: requested - 1,
+                    ..PLAN
+                }
+            )
+            .err(),
+            Some(specialize::Failure::StorageLimit)
+        );
+        let mut retry_storage = 10_000_000;
+        assert!(Plan::build(
+            &program,
+            &mut retry_storage,
+            SpecializationLimits {
+                bytes: requested,
+                ..PLAN
+            }
+        )
+        .is_ok());
+        let _ = wat;
+        (check, ir, plan_work, emit_work, requested)
+    }
+    assert_eq!(measure(2048, 1), (40044, 26124, 2115, 598, 100740));
+    assert_eq!(measure(2048, 64), (42816, 285177, 134100, 23089, 123924));
+}
+
+#[test]
+fn context_bindings_scale_linearly_with_distinct_roots() {
+    fn measure(n: usize) -> (u32, u32, u32, u32, usize) {
+        let mut source = String::new();
+        for index in 0..n {
+            source.push_str(&format!("let a{index} = 1 "));
+        }
+        source.push_str("let main () = ()");
+        let mut work = 10_000_000u32;
+        let start = work;
+        let analysis = analyze_with_planning(&source, 1, &mut work, Planning::Guarded).unwrap();
+        let check = start - work;
+        let before = work;
+        let program = Program::build(&analysis, &mut work).unwrap();
+        let ir = before - work;
+        let before = work;
+        let plan = Plan::build(&program, &mut work, PLAN).unwrap();
+        let plan_work = before - work;
+        let before = work;
+        let _ = command::emit(&plan, &mut work, EMIT).unwrap();
+        let emit_work = before - work;
+        let requested = plan.usage.requested;
+        let mut exact_work = ir;
+        assert!(Program::build(&analysis, &mut exact_work).is_ok());
+        assert_eq!(exact_work, 0);
+        let mut below_work = ir - 1;
+        assert_eq!(
+            Program::build(&analysis, &mut below_work).err(),
+            Some(Failure::WorkLimit)
+        );
+        let mut exact_storage = 10_000_000;
+        assert!(Plan::build(
+            &program,
+            &mut exact_storage,
+            SpecializationLimits {
+                bytes: requested,
+                ..PLAN
+            }
+        )
+        .is_ok());
+        let mut below_storage = 10_000_000;
+        assert_eq!(
+            Plan::build(
+                &program,
+                &mut below_storage,
+                SpecializationLimits {
+                    bytes: requested - 1,
+                    ..PLAN
+                }
+            )
+            .err(),
+            Some(specialize::Failure::StorageLimit)
+        );
+        let mut retry_storage = 10_000_000;
+        assert!(Plan::build(
+            &program,
+            &mut retry_storage,
+            SpecializationLimits {
+                bytes: requested,
+                ..PLAN
+            }
+        )
+        .is_ok());
+        (check, ir, plan_work, emit_work, requested)
+    }
+    assert_eq!(measure(3000), (18028, 20191, 63304, 395885, 1124508));
+    assert_eq!(measure(6000), (36028, 40383, 126592, 794885, 2246940));
 }

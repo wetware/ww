@@ -259,6 +259,7 @@ struct PolyDef {
 struct Context {
     parent: Option<u32>,
     bindings: Vec<(BindingId, ValueKind)>,
+    binding_index: Option<std::collections::HashMap<BindingId, usize>>,
     polies: Vec<PolyDef>,
     functions: Vec<BindingId>,
     subst: Vec<(Ty, ValueKind)>,
@@ -360,6 +361,9 @@ struct Planner<'p, 'w> {
     tasks: Vec<Task<'p>>,
     active_tasks: usize,
     unify_pending: Vec<(Ty, ValueKind)>,
+    type_tasks: Vec<TypeTask>,
+    type_results: Vec<TypeId>,
+    type_vars: Vec<Ty>,
     action_count: usize,
 }
 

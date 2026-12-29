@@ -1863,10 +1863,11 @@ adding equalities or joins. The checker pays for every selected scheme
 to 659/282 on R13, matching the table). With corrected lowerer and emitter
 accounting, unused ordinary declarations have zero per-declaration cost in the
 shared IR, planner and emitter: across 0, 2, 3 and 5 declarations both planners
-keep checked IR work 7/47, plan work 20/105, requested plan bytes 2,064/4,756,
+keep checked IR work 7/47, plan work 24/132, requested plan bytes 2,224/5,044,
 peak pending 1/3, emitter work 215/514 and minimum emitter scratch 16/48 bytes
-for R06/R13, with WAT sizes 98/211 bytes. Fixed lowering totals are 242 and 666
-work units. The [focused frontend tests](../../glia/frontend/src/ir/tests.rs)
+for R06/R13, with WAT sizes 98/211 bytes. Fixed lowering totals are 246 and 693
+work units. Alias membership and context bindings use indexed lookups with
+charged storage; type traversal worklists charge their pushes and storage. The [focused frontend tests](../../glia/frontend/src/ir/tests.rs)
 check contract validation, ordinary alias identity, exact planner/emitter
 limits, malformed plans and control markers, unused-declaration cost
 stability, work and allocation retry, read isolation and deterministic WAT

@@ -250,11 +250,12 @@ reads must drain this same cursor before a direct transfer.
 ## Bounds and failures
 
 The three lowering phases debit one work counter. The builder charges
-expression, definition, alias-resolution, join and pattern traversal. The
-planner charges actions, graph observations, indexed edge/action scans,
-queued capture/failure work and buffer growth; pending counts queued bodies
-plus scheduled tasks at both body and task enqueue sites, and worklist or task
-storage is charged before allocation. The emitter charges the definition scan,
+expression, definition, alias-resolution, join and pattern traversal, with
+indexed ordinary-alias membership. The planner charges actions, graph
+observations, indexed edge/action scans, indexed context-binding lookups, type
+traversal worklists, queued capture/failure work and buffer growth; pending
+counts queued bodies plus scheduled tasks at both body and task enqueue sites,
+and worklist or task storage is charged before allocation. The emitter charges the definition scan,
 binding/temporary table initialization, each function, action validation and
 emission, formatted output bytes and possible buffer copies. The first pass
 declares locals; the second installs bindings at their stores. An owner index

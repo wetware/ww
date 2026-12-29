@@ -733,6 +733,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             }
             _ => return Err(self.unsupported(error_span)),
         };
+        self.ensure_target_captures(draft, target, &callback_span)?;
         if require_closed {
             self.storage(size_of::<ClosedCheck>() + 16)?;
             self.budget.push(
@@ -742,8 +743,6 @@ impl<'p, 'w> Planner<'p, 'w> {
                     span: callback_span,
                 },
             )?;
-        } else {
-            self.ensure_target_captures(draft, target, &callback_span)?;
         }
         Ok((target, prefixes))
     }

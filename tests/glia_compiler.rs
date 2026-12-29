@@ -729,3 +729,160 @@ fn read_cursor_resets_between_invocations_and_is_shared_within_one() {
         assert_eq!(store.data().input_pos, 2);
     }
 }
+
+#[test]
+fn closed_collection_callback_failed_read_stops_helpers() {
+    let engine = wasm_engine().unwrap();
+    let mut failures = Vec::new();
+    for (name, source) in [
+        (
+            "map",
+            r#"let visit n = let _ = perform IO::read_byte () in n
+let helper () = let _ = List::map visit [1] in ()
+let main () = let _ = helper () in perform IO::write_string "after""#,
+        ),
+        (
+            "fold",
+            r#"let helper () = let _ = List::fold (func a n -> let _ = perform IO::read_byte () in a + n) 0 [1] in ()
+let main () = let _ = helper () in perform IO::write_string "after""#,
+        ),
+    ] {
+        let wat = compile(source, "list");
+        let (status, output, _, _) = run(&engine, &wat, b"M", false, true, false);
+        if status != 1 || !output.is_empty() {
+            failures.push(format!("{name}: status {status} output {output:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "failed-read closed callback helper regressions: {failures:?}"
+    );
+}
+
+#[test]
+fn closed_collection_callback_success_empty_write_and_nested_helpers() {
+    let engine = wasm_engine().unwrap();
+    let check = |name: &str,
+                 source: &str,
+                 input: &[u8],
+                 fail_write: bool,
+                 fail_read: bool,
+                 expected_status: i32,
+                 expected_output: &[u8]| {
+        let wat = compile(source, "list");
+        let (status, output, _, _) = run(&engine, &wat, input, fail_write, fail_read, false);
+        assert_eq!(status, expected_status, "{name}");
+        assert_eq!(output.as_slice(), expected_output, "{name}");
+    };
+
+    let read_map = r#"let visit n = let _ = perform IO::read_byte () in n
+let helper () = let _ = List::map visit [1] in ()
+let main () = let _ = helper () in perform IO::write_string "after""#;
+    let read_fold = r#"let helper () = let _ = List::fold (func a n -> let _ = perform IO::read_byte () in a + n) 0 [1] in ()
+let main () = let _ = helper () in perform IO::write_string "after""#;
+    check(
+        "read map success",
+        read_map,
+        b"M",
+        false,
+        false,
+        0,
+        b"after",
+    );
+    check(
+        "read fold success",
+        read_fold,
+        b"M",
+        false,
+        false,
+        0,
+        b"after",
+    );
+
+    let write_map = r#"let visit n = let _ = perform IO::write_string "cb" in n
+let helper () = let _ = List::map visit [1] in ()
+let main () = let _ = helper () in perform IO::write_string "after""#;
+    let write_fold = r#"let helper () = let _ = List::fold (func a n -> let _ = perform IO::write_string "cb" in a + n) 0 [1] in ()
+let main () = let _ = helper () in perform IO::write_string "after""#;
+    check(
+        "write map success",
+        write_map,
+        b"",
+        false,
+        false,
+        0,
+        b"cbafter",
+    );
+    check(
+        "write fold success",
+        write_fold,
+        b"",
+        false,
+        false,
+        0,
+        b"cbafter",
+    );
+    check("write map failure", write_map, b"", true, false, 1, b"");
+    check("write fold failure", write_fold, b"", true, false, 1, b"");
+
+    let empty_map = r#"let helper () = let _ = List::map (func n -> let _ = perform IO::read_byte () in n + 1) [] in ()
+let main () = let _ = helper () in perform IO::write_string "after""#;
+    let empty_fold = r#"let helper () = let _ = List::fold (func a n -> let _ = perform IO::read_byte () in a + n) 0 [] in ()
+let main () = let _ = helper () in perform IO::write_string "after""#;
+    check("empty map", empty_map, b"", false, true, 0, b"after");
+    check("empty fold", empty_fold, b"", false, true, 0, b"after");
+
+    let nested_map = r#"let visit n = let _ = perform IO::read_byte () in n
+let leaf () = let _ = List::map visit [1] in ()
+let middle () = let _ = leaf () in ()
+let main () = let _ = middle () in perform IO::write_string "after""#;
+    let nested_fold = r#"let leaf () = let _ = List::fold (func a n -> let _ = perform IO::read_byte () in a + n) 0 [1] in ()
+let middle () = let _ = leaf () in ()
+let main () = let _ = middle () in perform IO::write_string "after""#;
+    check(
+        "nested map success",
+        nested_map,
+        b"M",
+        false,
+        false,
+        0,
+        b"after",
+    );
+    check(
+        "nested fold success",
+        nested_fold,
+        b"M",
+        false,
+        false,
+        0,
+        b"after",
+    );
+    check("nested map failure", nested_map, b"M", false, true, 1, b"");
+    check(
+        "nested fold failure",
+        nested_fold,
+        b"M",
+        false,
+        true,
+        1,
+        b"",
+    );
+
+    let option_fold = r#"let visit n = let _ = perform IO::read_byte () in n
+let helper () = let _ = Option::fold 0 visit (Some 1) in ()
+let main () = let _ = helper () in perform IO::write_string "after""#;
+    let pipe = r#"let visit n = let _ = perform IO::read_byte () in n
+let helper () = let _ = 1 | visit in ()
+let main () = let _ = helper () in perform IO::write_string "after""#;
+    for (name, source) in [("option fold", option_fold), ("pipe", pipe)] {
+        let wat = compile(source, "byte");
+        let (status, output, _, _) = run(&engine, &wat, b"M", false, true, false);
+        assert_eq!((status, output.as_slice()), (1, b"".as_slice()), "{name}");
+        let (status, output, _, _) = run(&engine, &wat, b"M", false, false, false);
+        assert_eq!(
+            (status, output.as_slice()),
+            (0, b"after".as_slice()),
+            "{name}"
+        );
+    }
+}

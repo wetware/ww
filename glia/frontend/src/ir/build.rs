@@ -12,6 +12,7 @@ use crate::analysis::{
 use crate::syntax::PipeStages;
 use crate::types::{BindingId, Graph, Join, JoinOperand, JoinSource, Judgment, Origin, Row};
 use crate::{Expr, Expression, Parameter, Pattern, PatternKind, Span};
+use std::collections::HashSet;
 
 fn reserve<T>(count: usize) -> Result<Vec<T>, Failure> {
     let mut table = Vec::new();
@@ -114,7 +115,7 @@ struct Builder<'a, 's, 'w> {
     pinned_bindings: Vec<(BindingId, PinnedKind)>,
     allowed_pinned_callees: Vec<usize>,
     allowed_ordinary_callees: Vec<usize>,
-    used_ordinary_aliases: Vec<BindingId>,
+    used_ordinary_aliases: HashSet<BindingId>,
 }
 
 impl<'a> Program<'a> {
@@ -144,12 +145,27 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
             pinned_bindings: Vec::new(),
             allowed_pinned_callees: Vec::new(),
             allowed_ordinary_callees: Vec::new(),
-            used_ordinary_aliases: Vec::new(),
+            used_ordinary_aliases: HashSet::new(),
         }
     }
 
     fn charge(&mut self, units: usize) -> Result<(), Failure> {
         charge(self.work, units)
+    }
+
+    fn mark_ordinary_alias(&mut self, binding: BindingId) -> Result<(), Failure> {
+        if self.used_ordinary_aliases.contains(&binding) {
+            return Ok(());
+        }
+        charge(self.work, 1)?;
+        if self.used_ordinary_aliases.len() == self.used_ordinary_aliases.capacity() {
+            charge(self.work, self.used_ordinary_aliases.len())?;
+        }
+        self.used_ordinary_aliases
+            .try_reserve(1)
+            .map_err(|_| Failure::Allocation)?;
+        self.used_ordinary_aliases.insert(binding);
+        Ok(())
     }
 
     fn build(mut self) -> Result<Program<'a>, Failure> {
@@ -244,9 +260,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     };
                     match info.kind {
                         BindingKind::Alias(next) => {
-                            if !self.used_ordinary_aliases.contains(&current) {
-                                push(self.work, &mut self.used_ordinary_aliases, current)?;
-                            }
+                            self.mark_ordinary_alias(current)?;
                             Ok(Some(next))
                         }
                         _ => Ok(None),
