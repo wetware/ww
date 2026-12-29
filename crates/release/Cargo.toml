@@ -22,7 +22,7 @@ ipld-dagpb = "=0.2.2"
 libp2p-identity = { workspace = true, features = ["peerid"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-sha2 = "0.10"
+sha2 = { workspace = true }
 cell = { path = "../cell", optional = true }
 
 [dev-dependencies]
