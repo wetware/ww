@@ -48,8 +48,44 @@ pub struct ModuleInitializer {
     pub judgment: Judgment,
 }
 
+/// A module exposes names only from its own public declarations.
+/// Dependencies supply identity and equality through re-exported values.
+#[derive(Clone)]
+pub struct ModuleTypes {
+    pub(super) direct: Option<super::Families>,
+    dependencies: Option<std::sync::Arc<Vec<super::Families>>>,
+}
+
+impl ModuleTypes {
+    pub(super) fn groups(&self) -> impl Iterator<Item = &super::Families> {
+        self.direct
+            .iter()
+            .chain(self.dependencies.iter().flat_map(|groups| groups.iter()))
+    }
+
+    /// Importers can name opaque types, but cannot inspect their constructors.
+    pub fn public_types(
+        &self,
+    ) -> impl Iterator<Item = (&str, types::DeclarationId, usize, types::TypeVisibility)> {
+        self.direct
+            .iter()
+            .flat_map(|g| g.iter())
+            .filter(|d| d.visibility != types::TypeVisibility::Private)
+            .map(|d| (d.name.as_str(), d.id, d.arity(), d.visibility))
+    }
+
+    pub fn public_constructors(&self) -> impl Iterator<Item = &types::ConstructorDeclaration> {
+        self.direct
+            .iter()
+            .flat_map(|g| g.iter())
+            .filter(|d| d.visibility == types::TypeVisibility::Public)
+            .flat_map(|d| d.constructors.iter())
+    }
+}
+
 /// Ordered, bounded indexed export observation for one checked module.
 pub struct ModuleExports<'a> {
+    pub(super) types: ModuleTypes,
     module: ModuleIdentity,
     sources: &'a SourceTable,
     source: &'a Graph,
@@ -79,6 +115,10 @@ impl<'a> ModuleExports<'a> {
         self.exports.get(index)
     }
 
+    pub fn types(&self) -> &ModuleTypes {
+        &self.types
+    }
+
     pub fn exports(&self) -> &[ModuleExport] {
         &self.exports
     }
@@ -90,6 +130,7 @@ impl<'a> ModuleExports<'a> {
 
 /// Validated explicit module interface used for linking imports.
 pub struct ModuleInterface<'a> {
+    pub(super) types: ModuleTypes,
     module: ModuleIdentity,
     sources: &'a SourceTable,
     source: &'a Graph,
@@ -105,6 +146,10 @@ impl<'a> ModuleInterface<'a> {
 
     pub fn files(&self) -> &[ModuleFile] {
         &self.files
+    }
+
+    pub fn types(&self) -> &ModuleTypes {
+        &self.types
     }
 
     pub fn exports(&self) -> &[ModuleExport] {
@@ -134,6 +179,7 @@ pub(crate) struct LinkedExport {
 }
 
 pub(crate) struct LinkedModule {
+    pub(super) types: ModuleTypes,
     pub(super) module: String,
     pub(super) exports: Vec<LinkedExport>,
 }
@@ -145,6 +191,7 @@ pub(super) struct LinkedExportSpec {
 }
 
 pub(super) struct LinkedModuleSpec<'g> {
+    pub(super) types: ModuleTypes,
     pub(super) module: String,
     pub(super) source: &'g Graph,
     pub(super) session_sites: Option<(u32, &'g std::collections::BTreeMap<String, Span>)>,
@@ -286,7 +333,13 @@ impl<'s> Analysis<'s> {
                 return Err(inconsistent());
             }
             let kind = binding_kind(binding.kind);
-            if kind != classified_kind(&def, def.binder.value.is_some()) {
+            if kind
+                != classified_kind(
+                    &def,
+                    def.binder.value.is_some()
+                        && self.fact(def.body).is_none_or(|f| f.constructor.is_none()),
+                )
+            {
                 return Err(inconsistent());
             }
             let initializer = binding_initializer(binding.kind);
@@ -310,7 +363,7 @@ impl<'s> Analysis<'s> {
                 declaration: def.span.clone(),
                 judgment,
             });
-            if let Some(name) = root_name {
+            if let Some(name) = root_name.filter(|_| def.public) {
                 exports.push(ModuleExport {
                     name,
                     binding: binding.id,
@@ -332,7 +385,20 @@ impl<'s> Analysis<'s> {
         validate_unique_exports(&exports, work)?;
         let mut files = reserve(1)?;
         files.push(ModuleFile { slot });
+        let mut dependencies: Vec<super::Families> = Vec::new();
+        for link in meta.linked.as_deref().unwrap_or_default() {
+            for group in link.types.groups() {
+                charge(work, 1 + dependencies.len())?;
+                if !dependencies.iter().any(|g| g[0].id == group[0].id) {
+                    types::push(&mut dependencies, group.clone()).map_err(Failure::Resource)?;
+                }
+            }
+        }
         Ok(ModuleExports {
+            types: ModuleTypes {
+                dependencies: (!dependencies.is_empty()).then(|| std::sync::Arc::new(dependencies)),
+                direct: meta.module_types.clone(),
+            },
             module: module.clone(),
             sources,
             source: graph,
@@ -378,7 +444,17 @@ impl<'a> ModuleInterface<'a> {
             if traversal
                 .as_mut()
                 .expect("nonempty exports have traversal")
-                .has_unresolved_shared_scheme(exports.source, export.binding, work)
+                .invalid_export(exports.source, export.binding, work, |id, _| {
+                    Ok(id.source() != exports.module.slot()
+                        || exports
+                            .types
+                            .direct
+                            .as_ref()
+                            .and_then(|g| g.get(id.ordinal() as usize))
+                            .is_some_and(|d| {
+                                d.id == id && d.visibility != types::TypeVisibility::Private
+                            }))
+                })
                 .map_err(Failure::Resource)?
             {
                 return Err(Failure::Unsupported(export.origin.clone()));
@@ -404,6 +480,7 @@ impl<'a> ModuleInterface<'a> {
             .find(|root| !exports.source.row_is_empty(root.judgment.evaluation))
             .map(|root| root.origin.clone());
         Ok(Self {
+            types: exports.types.clone(),
             module: exports.module.clone(),
             sources: exports.sources,
             source: exports.source,
@@ -478,6 +555,7 @@ pub(super) fn build_link_specs<'g>(
             });
         }
         specs.push(LinkedModuleSpec {
+            types: interface.types.clone(),
             module: copy_string(module_name)?,
             source: interface.source,
             session_sites: None,
@@ -569,6 +647,7 @@ fn analyze_module_with_purity<'s>(
     let checked = (|| {
         let mut tx = graph.begin_with_planning(work, config.planning)?;
         let result = check::module_at(
+            sources,
             &mut tx,
             &parsed,
             source,
@@ -586,7 +665,7 @@ fn analyze_module_with_purity<'s>(
         tx.commit()?;
         Ok((result, stats))
     })();
-    let ((entry, tables, linked), stats) =
+    let ((entry, mut tables, linked), stats) =
         checked.map_err(|problem: Problem| problem.at(Origin { source: slot, span }))?;
     let analysis = Analysis {
         source,
@@ -594,6 +673,8 @@ fn analyze_module_with_purity<'s>(
         meta: Some(Box::new(AnalysisMeta {
             origin_source: slot,
             sources: Some(sources),
+            module_types: (!tables.types.is_empty())
+                .then(|| std::sync::Arc::new(std::mem::take(&mut tables.types))),
             module: Some(module.clone()),
             dependencies: Vec::new(),
             linked,
@@ -747,7 +828,9 @@ pub fn analyze_with_modules_with_contracts<'s>(
                 .is_some_and(|identity| identity.name() == entry_module.name())
         })
         .ok_or(Failure::InvalidHandle)?;
-    analyses[entry].module_exports(work)?;
+    // Lookup can observe the entry without a consumer to validate its interface.
+    let exports = analyses[entry].module_exports(work)?;
+    ModuleInterface::new(&exports, work)?;
     Ok(ModuleSet { analyses, entry })
 }
 

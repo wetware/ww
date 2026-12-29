@@ -94,8 +94,8 @@ fn different_producers_overlap_local_slots_and_preserve_order_and_failure() {
         let _ = Right::emit "b"
         let main () = Left::emit "c"
     "#;
-    let left = r#"let prefix = "L" let emit text = let _ = perform IO::write_string prefix in perform IO::write_string text"#;
-    let right = r#"let prefix = "R" let emit text = let _ = perform IO::write_string prefix in perform IO::write_string text"#;
+    let left = r#"let prefix = "L" pub let emit text = let _ = perform IO::write_string prefix in perform IO::write_string text"#;
+    let right = r#"let prefix = "R" pub let emit text = let _ = perform IO::write_string prefix in perform IO::write_string text"#;
     writes(
         source,
         &[("Left", left), ("Right", right)],
@@ -106,15 +106,18 @@ fn different_producers_overlap_local_slots_and_preserve_order_and_failure() {
 #[test]
 fn replacement_module_and_primitive_aliases_are_decided_by_identity() {
     let source = r#"let main () = if Option::fold 40 == 42 then perform IO::write_string "yes" else perform IO::write_string "no""#;
-    for (module, expected) in [("let fold x = x + 2", "yes"), ("let fold x = x - 2", "no")] {
+    for (module, expected) in [
+        ("pub let fold x = x + 2", "yes"),
+        ("pub let fold x = x - 2", "no"),
+    ] {
         writes(source, &[("Option", module)], &[expected.as_bytes()]);
     }
     let source = r#"let main () = Option::fold () (func b -> perform IO::write_string "some") (Bridge::make 42)"#;
     writes(
         source,
         &[
-            ("Base", "let convert = Byte::of_i32"),
-            ("Bridge", "let make = Base::convert"),
+            ("Base", "pub let convert = Byte::of_i32"),
+            ("Bridge", "pub let make = Base::convert"),
         ],
         &[b"some"],
     );
@@ -136,17 +139,17 @@ fn factory_uses_private_helper_and_captured_value_across_instantiations() {
     let factory = r#"
         let offset = 1
         let helper n = n + offset
-        let wrap x = Some x
-        let make n = wrap (helper n)
+        pub let wrap x = Some x
+        pub let make n = wrap (helper n)
     "#;
     writes(source, &[("Factory", factory)], &[b"answer", b"text"]);
 }
 
 #[test]
 fn discarded_and_unused_producer_initializers_precede_the_command_once() {
-    let base = "let seed x = x + 1 let _ = seed 10 let unused = seed 20 let offset = seed 0";
-    let left = "let left = Base::offset + 2";
-    let right = "let right = Base::offset + 3";
+    let base = "let seed x = x + 1 let _ = seed 10 let unused = seed 20 pub let offset = seed 0";
+    let left = "pub let left = Base::offset + 2";
+    let right = "pub let right = Base::offset + 3";
     let source = "let answer = Left::left + Right::right let main () = ()";
     let text = compile(source, &[("Base", base), ("Left", left), ("Right", right)]);
     assert_eq!(run(&text), 0);

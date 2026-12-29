@@ -72,7 +72,7 @@ mod tests {
     #[test]
     fn fhs_library_path_lowers_imports_and_preserves_bootstrap_entries() {
         let directory = tempfile::tempdir().unwrap();
-        std::fs::write(directory.path().join("Leaf.glia"), "let value = 1\n").unwrap();
+        std::fs::write(directory.path().join("Leaf.glia"), "pub let value = 1\n").unwrap();
         let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
 
         for source in [
@@ -102,7 +102,7 @@ mod tests {
     fn fhs_library_reports_missing_malformed_and_source_owned_names() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("Broken.glia"), "let value = ").unwrap();
-        std::fs::write(directory.path().join("Option.glia"), "let fold x = x\n").unwrap();
+        std::fs::write(directory.path().join("Option.glia"), "pub let fold x = x\n").unwrap();
         let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
 
         let mut work = WORK;
@@ -116,7 +116,11 @@ mod tests {
         )
         .unwrap();
         assert!(program.contains("i32.const 1"));
-        std::fs::write(directory.path().join("Option.glia"), "let other x = x\n").unwrap();
+        std::fs::write(
+            directory.path().join("Option.glia"),
+            "pub let other x = x\n",
+        )
+        .unwrap();
 
         let mut work = WORK;
         let missing = compile(
@@ -169,10 +173,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
         let base = directory.path().join("Base.glia");
-        std::fs::write(&base, "let convert = Byte::of_i32").unwrap();
+        std::fs::write(&base, "pub let convert = Byte::of_i32").unwrap();
         std::fs::write(
             directory.path().join("Bridge.glia"),
-            "let make = Base::convert",
+            "pub let make = Base::convert",
         )
         .unwrap();
         let compile = |source| {
@@ -190,7 +194,7 @@ mod tests {
         let unused = compile(alias).unwrap_err();
         assert!(unused.contains("IR Unsupported 13..26"), "{unused}");
         compile("let used = Bridge::make let main () = let _ = used 42 in ()").unwrap();
-        std::fs::write(&base, "let convert n = let f = Byte::of_i32 in n").unwrap();
+        std::fs::write(&base, "pub let convert n = let f = Byte::of_i32 in n").unwrap();
         let unused = compile(source).unwrap_err();
         assert!(
             unused.contains("Base.glia") && unused.contains("IR Unsupported"),
@@ -280,7 +284,7 @@ mod tests {
 
         std::fs::write(
             directory.path().join("IO.glia"),
-            "let print x = perform IO::write_string x\n",
+            "pub let print x = perform IO::write_string x\n",
         )
         .unwrap();
         let mut work = WORK;
@@ -302,7 +306,7 @@ mod tests {
         let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
         let metadata = "Leaf".len() + "lib/glia/stdlib/Leaf.glia".len();
         let exact = 64 * 1024 - metadata;
-        let mut text = "let value = 1\n".to_string();
+        let mut text = "pub let value = 1\n".to_string();
         text.push_str(&" ".repeat(exact - text.len()));
         assert_eq!(text.len(), exact);
         std::fs::write(directory.path().join("Leaf.glia"), &text).unwrap();

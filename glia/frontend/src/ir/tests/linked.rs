@@ -76,9 +76,9 @@ fn unused_exports_affect_checking_but_do_not_reserve_bodies_or_nodes() {
     for n in [0, 64, 512, 1024] {
         let mut text = String::new();
         for index in 0..n {
-            text.push_str(&format!("let item{index} x = x + 7\n"));
+            text.push_str(&format!("pub let item{index} x = x + 7\n"));
         }
-        text.push_str("let inner x = x + 2\nlet run x = inner x\n");
+        text.push_str("let inner x = x + 2\npub let run x = inner x\n");
         let mut sources = SourceTable::new(MODULE_LIMITS);
         let slot = sources
             .push("let main () = let _ = Wide::run 40 in ()")

@@ -114,8 +114,8 @@ async fn installed_effective_stdlib_directory_enumerates_overlays_and_whiteouts(
 
     let alpha = home.join("alpha.glia");
     let removed = home.join("removed.glia");
-    fs::write(&alpha, "let baseline = 1\n")?;
-    fs::write(&removed, "let removed = 1\n")?;
+    fs::write(&alpha, "pub let baseline = 1\n")?;
+    fs::write(&removed, "pub let removed = 1\n")?;
     let descriptor = install_with(
         &home,
         &kubo,
@@ -147,7 +147,7 @@ async fn installed_effective_stdlib_directory_enumerates_overlays_and_whiteouts(
     let overlay = dir.path().join("overlay");
     let stdlib = overlay.join("lib/glia/stdlib");
     fs::create_dir_all(&stdlib)?;
-    fs::write(stdlib.join("alpha.glia"), "let overlaid = 1\n")?;
+    fs::write(stdlib.join("alpha.glia"), "pub let overlaid = 1\n")?;
     fs::write(stdlib.join("added.glia"), "let added = 1\n")?;
     let overlay_mount = overlay
         .canonicalize()?
