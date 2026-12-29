@@ -7,7 +7,9 @@ pub mod transport;
 #[cfg(feature = "session")]
 mod session;
 #[cfg(feature = "session")]
-pub use session::scalar::{EvalError, Failure as AdmissionFailure, Report, Scalar, Shell};
+pub use session::scalar::{
+    EvalError, Failure as AdmissionFailure, ModuleErrorKind, Report, Scalar, Shell,
+};
 #[cfg(feature = "session")]
 pub use session::{Error, Session, State, Submission, Ticket};
 

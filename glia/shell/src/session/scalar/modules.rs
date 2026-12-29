@@ -8,7 +8,7 @@ use super::plan::Resolved;
 use super::{charge, Failure, Handle};
 use glia_frontend::analysis::session::Checked;
 use glia_frontend::phrase::{Call, Kind, Operation, Producer};
-use glia_frontend::source::ModuleGeneration;
+use glia_frontend::source::{ModuleGeneration, ModuleIdentity};
 use glia_frontend::types::{BindingId, Error, Graph, Origin, Shape, Ty};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -17,10 +17,11 @@ pub(super) struct ModuleKey {
     ordinal: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct ProducerInfo {
     key: ModuleKey,
     shape: Shape,
+    identity: ModuleIdentity,
 }
 
 pub(super) struct ModuleBody {
@@ -41,12 +42,13 @@ impl ModuleBody {
 
 pub(super) struct ModuleEntry {
     pub key: ModuleKey,
+    pub identity: ModuleIdentity,
     pub parameter: Option<BindingId>,
     pub discard: bool,
+    pub needs_root: bool,
     pub initialized: bool,
     pub value: Option<Stored>,
     pub body: Option<ModuleBody>,
-    pub root: Option<heap::Root>,
 }
 
 impl ModuleEntry {
@@ -88,6 +90,8 @@ impl ModuleCache {
 pub(super) struct ModuleAdmission {
     pub pending: Vec<ModuleEntry>,
     pub initializers: Vec<usize>,
+    pub roots: Vec<Option<heap::Root>>,
+    pub records: usize,
     pub retained: usize,
 }
 
@@ -155,6 +159,10 @@ fn producer_info<V>(
             ordinal: producer.ordinal,
         },
         shape,
+        identity: dependency
+            .module_identity()
+            .ok_or(Error::InvalidHandle)?
+            .clone(),
     })
 }
 
@@ -249,6 +257,8 @@ pub(super) fn admit(
             ModuleAdmission {
                 pending: Vec::new(),
                 initializers: Vec::new(),
+                roots: Vec::new(),
+                records: 0,
                 retained: 0,
             },
         ));
@@ -312,20 +322,17 @@ pub(super) fn admit(
         let producer = &producers[*producer_index];
         let parameter = producer.declaration.parameter;
         let initialized = parameter.is_some();
-        let root = if parameter.is_none() && !producer.discard && *shape == Shape::I32 {
-            Some(heap::Root::reserve().ok_or(Failure::Limit)?)
-        } else {
-            None
-        };
+        let needs_root = parameter.is_none() && !producer.discard && *shape == Shape::I32;
         let body = copy_block(producer, &handles, work)?;
         pending.push(ModuleEntry {
             key: *key,
+            identity: infos[*producer_index].identity.clone(),
             parameter,
             discard: producer.discard,
+            needs_root,
             initialized,
             value: None,
             body: Some(body),
-            root,
         });
     }
 
@@ -351,18 +358,44 @@ pub(super) fn admit(
         }
     }
 
+    let mut roots: Vec<Option<heap::Root>> = Vec::new();
+    roots
+        .try_reserve_exact(initializers.len())
+        .map_err(|_| Error::Allocation)?;
+    for &index in &initializers {
+        charge(work, 1)?;
+        let needs_root = if index < base {
+            modules.entry(index).ok_or(Error::InvalidHandle)?.needs_root
+        } else {
+            pending
+                .get(index - base)
+                .ok_or(Error::InvalidHandle)?
+                .needs_root
+        };
+        roots.push(if needs_root {
+            Some(heap::Root::reserve().ok_or(Failure::Limit)?)
+        } else {
+            None
+        });
+    }
+
     let mut retained = 0usize;
+    let mut records = 0usize;
     for entry in &pending {
         charge(work, 1)?;
         retained = retained
             .saturating_add(size_of::<ModuleEntry>())
             .saturating_add(entry.body_bytes());
+        records =
+            records.saturating_add(entry.body.as_ref().map_or(0, |body| body.operations.len()));
     }
     Ok((
         handles,
         ModuleAdmission {
             pending,
             initializers,
+            roots,
+            records,
             retained,
         },
     ))

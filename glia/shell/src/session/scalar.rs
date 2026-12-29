@@ -12,7 +12,7 @@ mod heap;
 mod modules;
 mod plan;
 mod shell;
-pub use shell::{EvalError, Report, Scalar, Shell};
+pub use shell::{EvalError, ModuleErrorKind, Report, Scalar, Shell};
 #[cfg(test)]
 mod tests;
 
@@ -358,13 +358,13 @@ fn admit<V>(
     let mut handles = Vec::new();
     let plan::PlanAdmission { admitted, modules } = plan::admit(view, store, work)?;
     let retained = view.target.is_some();
-    if retained {
-        if admitted.first_target() != view.target {
-            return Err(Error::InvalidHandle.into());
-        }
-        if admitted.records > MAX_RECORDS.saturating_sub(store.records) {
-            return Err(Failure::Limit);
-        }
+    if retained && admitted.first_target() != view.target {
+        return Err(Error::InvalidHandle.into());
+    }
+    let user_records = if retained { admitted.records } else { 0 };
+    let added_records = user_records.saturating_add(modules.records);
+    if added_records > MAX_RECORDS.saturating_sub(store.records) {
+        return Err(Failure::Limit);
     }
     let user_retained = if retained { admitted.retained } else { 0 };
     let added_retained = user_retained.saturating_add(modules.retained);
@@ -457,10 +457,16 @@ impl<'a, V> Prepared<'a, V> {
             evaluation,
         ) = self.checked.begin_evaluation();
         let store = self.store;
-        let module_retained = modules.retained;
-        let module_initializers = modules.initializers;
-        store.modules.commit(modules.pending);
-        store.retained += module_retained;
+        let modules::ModuleAdmission {
+            pending,
+            initializers,
+            roots,
+            records,
+            retained,
+        } = modules;
+        store.modules.commit(pending);
+        store.records += records;
+        store.retained += retained;
         let target = evaluation.target();
         let revision = if let Some(target) = target {
             debug_assert_eq!(plan.first_target(), Some(target));
@@ -481,7 +487,8 @@ impl<'a, V> Prepared<'a, V> {
         Some(Running {
             plan,
             handles,
-            module_initializers,
+            module_initializers: initializers,
+            module_roots: roots,
             evaluation,
             root,
             provisional: Provisional {
@@ -559,6 +566,7 @@ pub(crate) struct Running<'a, V> {
     root: Option<heap::Root>,
     handles: Vec<Handle>,
     module_initializers: Vec<usize>,
+    module_roots: Vec<Option<heap::Root>>,
     evaluation: session::Evaluation<'a, Handle>,
     provisional: Provisional<'a, V>,
 }

@@ -2,7 +2,7 @@
 //! checker lookup occurs here. Calls borrow exact user plans or module bodies.
 use super::modules::{ModuleBody, ModuleEntry};
 use super::plan::{self, Admitted, Resolved};
-use super::{EvalError, Failure, Handle, Running, Scalar};
+use super::{EvalError, Failure, Handle, ModuleErrorKind, Running, Scalar};
 use crate::transport::Endpoint;
 use crate::{State, Ticket};
 use glia_frontend::analysis::ArithmeticOperator;
@@ -101,6 +101,33 @@ impl Running<'_, Stored> {
         self.store()
             .modules
             .entry(index)
+            .ok_or(EvalError::InvalidBody)
+    }
+
+    fn error(&self, kind: ModuleErrorKind, body: BodyId, origin: &Origin) -> EvalError {
+        if let BodyId::Module(index) = body {
+            if let Some(entry) = self.store().modules.entry(index) {
+                return EvalError::Module {
+                    kind,
+                    module: entry.identity.clone(),
+                    span: origin.span.clone(),
+                };
+            }
+        }
+        match kind {
+            ModuleErrorKind::Fuel => EvalError::Fuel(origin.clone()),
+            ModuleErrorKind::CallLimit => EvalError::CallLimit(origin.clone()),
+            ModuleErrorKind::OperandLimit => EvalError::OperandLimit(origin.clone()),
+        }
+    }
+
+    pub(super) fn take_module_root(
+        &mut self,
+        at: usize,
+    ) -> Result<Option<super::heap::Root>, EvalError> {
+        self.module_roots
+            .get_mut(at)
+            .map(Option::take)
             .ok_or(EvalError::InvalidBody)
     }
 
@@ -310,6 +337,7 @@ impl Running<'_, Stored> {
         &mut self,
         index: usize,
         value: Value,
+        mut root: Option<super::heap::Root>,
     ) -> Result<(), EvalError> {
         let discard = {
             let entry = self
@@ -349,32 +377,12 @@ impl Running<'_, Stored> {
             Value::Function(None) => return Err(EvalError::InvalidBody),
             Value::I32(n, prior) => {
                 if !discard {
-                    let mut root = {
-                        let entry = self
-                            .provisional
-                            .store
-                            .modules
-                            .entry_mut(index)
-                            .ok_or(EvalError::InvalidBody)?;
-                        entry.root.take().ok_or(EvalError::InvalidBody)?
-                    };
+                    let mut root = root.take().ok_or(EvalError::InvalidBody)?;
                     let source = match prior {
                         None => None,
-                        Some(handle) => match self.integer_root(handle) {
-                            Ok(source) => Some(source),
-                            Err(error) => {
-                                if let Some(entry) = self.provisional.store.modules.entry_mut(index)
-                                {
-                                    entry.root = Some(root);
-                                }
-                                return Err(error);
-                            }
-                        },
+                        Some(handle) => Some(self.integer_root(handle)?),
                     };
                     if !root.initialize(n, source) {
-                        if let Some(entry) = self.provisional.store.modules.entry_mut(index) {
-                            entry.root = Some(root);
-                        }
                         return Err(EvalError::InvalidBody);
                     }
                     let entry = self
@@ -387,7 +395,7 @@ impl Running<'_, Stored> {
                 }
             }
         }
-        let body_bytes = {
+        let (body_bytes, body_records) = {
             let entry = self
                 .provisional
                 .store
@@ -396,11 +404,12 @@ impl Running<'_, Stored> {
                 .ok_or(EvalError::InvalidBody)?;
             entry.initialized = true;
             let bytes = entry.body.as_ref().map_or(0, ModuleBody::retained);
+            let records = entry.body.as_ref().map_or(0, |body| body.operations.len());
             entry.body = None;
-            entry.root = None;
-            bytes
+            (bytes, records)
         };
         self.provisional.store.retained -= body_bytes;
+        self.provisional.store.records -= body_records;
         Ok(())
     }
 }
@@ -475,6 +484,20 @@ impl Stack {
             .fuel
             .checked_sub(cost)
             .ok_or_else(|| EvalError::Fuel(site.clone()))?;
+        Ok(())
+    }
+
+    fn charge_site(
+        &mut self,
+        cost: u32,
+        site: &Origin,
+        running: &Running<'_, Stored>,
+        body: BodyId,
+    ) -> Result<(), EvalError> {
+        self.fuel = self
+            .fuel
+            .checked_sub(cost)
+            .ok_or_else(|| running.error(ModuleErrorKind::Fuel, body, site))?;
         Ok(())
     }
 
@@ -605,7 +628,7 @@ impl Stack {
                 _ => 1,
             };
             let site = &operation.origin;
-            self.charge(cost, site)?;
+            self.charge_site(cost, site, running, frame.body)?;
             frame.pc = pc + 1;
             let resolved = *view.refs.get(pc).ok_or(EvalError::InvalidBody)?;
             let value = match &operation.kind {
@@ -691,7 +714,7 @@ impl Stack {
                         return Err(EvalError::InvalidBody);
                     };
                     if !tail && self.callers.len() == CALLS {
-                        return Err(EvalError::CallLimit(site.clone()));
+                        return Err(running.error(ModuleErrorKind::CallLimit, frame.body, site));
                     }
                     let target = running.apply_target(handle)?;
                     let base = if tail {
@@ -725,7 +748,7 @@ impl Stack {
                         .tail;
                     let arg = self.integer(frame.base)?;
                     if !tail && self.callers.len() == CALLS {
-                        return Err(EvalError::CallLimit(site.clone()));
+                        return Err(running.error(ModuleErrorKind::CallLimit, frame.body, site));
                     }
                     let base = if tail {
                         if self.values.len() != frame.base {
@@ -762,7 +785,7 @@ impl Stack {
                     let body = plan.body(*member).ok_or(EvalError::InvalidBody)?;
                     let arg = self.integer(frame.base)?;
                     if !tail && self.callers.len() == CALLS {
-                        return Err(EvalError::CallLimit(site.clone()));
+                        return Err(running.error(ModuleErrorKind::CallLimit, frame.body, site));
                     }
                     let owner = frame.owner.ok_or(EvalError::InvalidBody)?;
                     let body_id = frame.body;
@@ -789,7 +812,7 @@ impl Stack {
                 _ => return Err(EvalError::InvalidBody),
             };
             if self.values.len() == OPERANDS {
-                return Err(EvalError::OperandLimit(site.clone()));
+                return Err(running.error(ModuleErrorKind::OperandLimit, frame.body, site));
             }
             self.values.push(value);
         }

@@ -1,7 +1,7 @@
 //! Cell-side display bounded by the reported frame. Compiler observations
 //! use the shared presentation crate; shell-owned values and failures keep the
 //! compact scalar display without fabricating compiler observations.
-use super::{EvalError, Failure, Report, Scalar};
+use super::{EvalError, Failure, ModuleErrorKind, Report, Scalar};
 use crate::transport::{Display, Fault, DISPLAY_BYTES, FRAME_BYTES};
 use glia_diagnostic::{Limits, Source};
 use glia_frontend::{
@@ -219,6 +219,20 @@ fn message(out: &mut Line, result: &Result<Scalar, EvalError>) -> fmt::Result {
         EvalError::Fuel(o) => (o, "evaluation fuel exhausted"),
         EvalError::CallLimit(o) => (o, "call depth limit reached"),
         EvalError::OperandLimit(o) => (o, "operand stack limit reached"),
+        EvalError::Module { kind, module, span } => {
+            let reason = match kind {
+                ModuleErrorKind::Fuel => "evaluation fuel exhausted",
+                ModuleErrorKind::CallLimit => "call depth limit reached",
+                ModuleErrorKind::OperandLimit => "operand stack limit reached",
+            };
+            return write!(
+                out,
+                "module {}, bytes {}..{}: {reason}",
+                module.path(),
+                span.start,
+                span.end
+            );
+        }
     };
     write!(out, "{}: {reason}", Site(site))
 }

@@ -49,10 +49,18 @@ mod storage {
 // contract for the immediate payload. The library itself runs under Wasmtime.
 #[cfg(not(target_arch = "wasm32"))]
 mod storage {
+    #[cfg(test)]
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(test)]
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+
     pub(crate) struct Root(Option<i32>);
 
     impl Root {
         pub(crate) fn reserve() -> Option<Self> {
+            #[cfg(test)]
+            LIVE.fetch_add(1, Ordering::Relaxed);
             Some(Self(None))
         }
 
@@ -66,6 +74,18 @@ mod storage {
 
         pub(crate) fn read(&self) -> Option<i32> {
             self.0
+        }
+
+        #[cfg(test)]
+        pub(crate) fn live_count() -> usize {
+            LIVE.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            #[cfg(test)]
+            LIVE.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }

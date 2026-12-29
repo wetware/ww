@@ -4,7 +4,9 @@ use super::{Failure, Scalars};
 use crate::transport::{Endpoint, Fault, FinishError};
 use crate::{Outcome, State, Submission, Ticket};
 use glia_frontend::analysis::{self, session::Rejected};
+use glia_frontend::source::ModuleIdentity;
 use glia_frontend::types::Origin;
+use glia_frontend::Span;
 use std::num::NonZeroU64;
 
 /// Scalar result for display. A function's executable identity remains private
@@ -16,6 +18,13 @@ pub enum Scalar {
     Function,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleErrorKind {
+    Fuel,
+    CallLimit,
+    OperandLimit,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum EvalError {
     Check(analysis::Failure),
@@ -24,6 +33,11 @@ pub enum EvalError {
     Fuel(Origin),
     CallLimit(Origin),
     OperandLimit(Origin),
+    Module {
+        kind: ModuleErrorKind,
+        module: ModuleIdentity,
+        span: Span,
+    },
     InvalidBody,
 }
 
@@ -238,7 +252,8 @@ impl Scalars<Stored> {
                 let value = stack
                     .execute_module(&running, index, ticket, endpoint, service)
                     .await?;
-                running.initialize_module(index, value)?;
+                let root = running.take_module_root(at)?;
+                running.initialize_module(index, value, root)?;
                 service(endpoint).await;
                 if endpoint.editor().map(|e| e.state()) != Some(State::Pending(ticket)) {
                     return Err(EvalError::Cancelled);

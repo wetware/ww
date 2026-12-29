@@ -666,7 +666,13 @@ fn imported_module_initialization_is_cached_replaced_and_restored() {
     std::fs::write(directory.join("Mod.glia"), replaced).unwrap();
     let failed = d.run("Mod::sum", 2);
     assert_eq!(failed.outcome, Outcome::Consumed);
-    assert!(matches!(failed.result, Err(EvalError::Fuel(_))));
+    assert!(matches!(
+        failed.result,
+        Err(EvalError::Module {
+            kind: ModuleErrorKind::Fuel,
+            ..
+        })
+    ));
     assert_eq!(d.run("Mod::sum", 10_000).result, Ok(Scalar::I32(6)));
     assert_eq!(d.run("Mod::make 4", 10_000).result, Ok(Scalar::I32(14)));
     assert_eq!(d.run("old 0", 10_000).result, Ok(Scalar::I32(1)));
@@ -712,7 +718,10 @@ fn non_tail_module_recursion_reaches_the_call_limit_and_preserves_handles() {
     assert_eq!(d.run("Mod::slow 10", 10_000).result, Ok(Scalar::I32(55)));
     assert!(matches!(
         d.run("Mod::slow 1000", 10_000).result,
-        Err(EvalError::CallLimit(_))
+        Err(EvalError::Module {
+            kind: ModuleErrorKind::CallLimit,
+            ..
+        })
     ));
     assert_eq!(d.run("Mod::slow 4", 10_000).result, Ok(Scalar::I32(10)));
     let _ = std::fs::remove_dir_all(&directory);
@@ -724,9 +733,17 @@ fn failed_module_initializer_preserves_user_bindings_and_retries() {
     std::fs::write(directory.join("Mod.glia"), "pub let sum = 1 + 2 + 3\n").unwrap();
     let mut d = RealDriver::new(&directory);
     assert_eq!(d.run("let keep = 7", 10_000).result, Ok(Scalar::I32(7)));
+    let roots = super::heap::Root::live_count();
     let failed = d.run("let broken = Mod::sum", 2);
     assert_eq!(failed.outcome, Outcome::Consumed);
-    assert!(matches!(failed.result, Err(EvalError::Fuel(_))));
+    assert!(matches!(
+        failed.result,
+        Err(EvalError::Module {
+            kind: ModuleErrorKind::Fuel,
+            ..
+        })
+    ));
+    assert_eq!(super::heap::Root::live_count(), roots);
     assert_eq!(d.run("keep", 2).result, Ok(Scalar::I32(7)));
     assert!(matches!(
         d.run("broken", 10_000).result,
@@ -736,6 +753,7 @@ fn failed_module_initializer_preserves_user_bindings_and_retries() {
         d.run("let value = Mod::sum", 10_000).result,
         Ok(Scalar::I32(6))
     );
+    assert_eq!(super::heap::Root::live_count(), roots + 2);
     assert_eq!(d.run("Mod::sum", 2).result, Ok(Scalar::I32(6)));
     assert_eq!(d.run("keep", 2).result, Ok(Scalar::I32(7)));
     let _ = std::fs::remove_dir_all(&directory);
@@ -858,7 +876,13 @@ fn successful_earlier_module_initializer_survives_later_initializer_failure() {
     assert_eq!(d.run("let keep = 7", 10_000).result, Ok(Scalar::I32(7)));
     let failed = d.run("let broken = Mod::second", 7);
     assert_eq!(failed.outcome, Outcome::Consumed);
-    assert!(matches!(failed.result, Err(EvalError::Fuel(_))));
+    assert!(matches!(
+        failed.result,
+        Err(EvalError::Module {
+            kind: ModuleErrorKind::Fuel,
+            ..
+        })
+    ));
     assert_eq!(d.run("keep", 2).result, Ok(Scalar::I32(7)));
     assert!(matches!(
         d.run("broken", 10_000).result,
@@ -943,6 +967,63 @@ fn imported_module_resolution_and_parse_errors_reject_before_start() {
         "{missing:?}"
     );
     assert_eq!(d.run("keep", 10_000).result, Ok(Scalar::I32(7)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn cached_module_errors_report_module_path_and_span() {
+    let directory = module_directory();
+    std::fs::write(
+        directory.join("Mod.glia"),
+        "pub let rec down n = if n == 0 then 0 else down (n - 1)\n",
+    )
+    .unwrap();
+    let mut d = RealDriver::new(&directory);
+    let report = d.run("Mod::down 10000", 50);
+    assert_eq!(report.outcome, Outcome::Consumed);
+    let (module, span) = match &report.result {
+        Err(EvalError::Module {
+            kind: ModuleErrorKind::Fuel,
+            module,
+            span,
+        }) => (module, span),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(module.path(), "lib/glia/stdlib/Mod.glia");
+    assert!(span.start < span.end);
+    let display = super::display::render(
+        &report,
+        report.ticket.revision(),
+        "Mod::down 10000",
+        |revision| d.state.diagnostic_source(revision),
+    )
+    .unwrap();
+    assert!(
+        display.text.contains("module lib/glia/stdlib/Mod.glia"),
+        "{}",
+        display.text
+    );
+    assert!(display.text.contains("bytes "), "{}", display.text);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn module_code_shares_the_retained_record_budget() {
+    let directory = module_directory();
+    std::fs::write(directory.join("Mod.glia"), "pub let offset = 21\n").unwrap();
+    let mut d = RealDriver::new(&directory);
+    let base = d.state.store.records;
+    d.state.store.records = MAX_RECORDS;
+    let full = d.run("Mod::offset", 10_000);
+    assert_eq!(full.outcome, Outcome::Rejected);
+    assert!(matches!(
+        full.result,
+        Err(EvalError::Admission(Failure::Limit))
+    ));
+    assert_eq!(d.state.store.records, MAX_RECORDS);
+    d.state.store.records = base;
+    assert_eq!(d.run("Mod::offset", 10_000).result, Ok(Scalar::I32(21)));
+    assert_eq!(d.state.store.records, base);
     let _ = std::fs::remove_dir_all(&directory);
 }
 
