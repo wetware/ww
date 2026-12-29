@@ -50,17 +50,19 @@ mod storage {
 #[cfg(not(target_arch = "wasm32"))]
 mod storage {
     #[cfg(test)]
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::cell::Cell;
 
     #[cfg(test)]
-    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+    }
 
     pub(crate) struct Root(Option<i32>);
 
     impl Root {
         pub(crate) fn reserve() -> Option<Self> {
             #[cfg(test)]
-            LIVE.fetch_add(1, Ordering::Relaxed);
+            LIVE.with(|live| live.set(live.get() + 1));
             Some(Self(None))
         }
 
@@ -78,14 +80,14 @@ mod storage {
 
         #[cfg(test)]
         pub(crate) fn live_count() -> usize {
-            LIVE.load(Ordering::Relaxed)
+            LIVE.with(Cell::get)
         }
     }
 
     impl Drop for Root {
         fn drop(&mut self) {
             #[cfg(test)]
-            LIVE.fetch_sub(1, Ordering::Relaxed);
+            LIVE.with(|live| live.set(live.get() - 1));
         }
     }
 }
