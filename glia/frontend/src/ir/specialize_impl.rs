@@ -664,9 +664,9 @@ impl<'p, 'w> Planner<'p, 'w> {
 
     fn root_draft(&mut self) -> Result<Draft<'p>> {
         let wrapper_ctx = self.contexts.len() as u32;
-        self.storage(size_of::<Context>() + 128)?;
+        self.storage(size_of::<Context>())?;
         self.contexts
-            .try_reserve(1)
+            .try_reserve_exact(1)
             .map_err(|_| Failure::Allocation)?;
         self.contexts.push(Context {
             parent: None,

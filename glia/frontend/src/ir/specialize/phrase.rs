@@ -49,6 +49,12 @@ impl Plan {
         self.effect
     }
 
+    /// Heap capacity held by this plan, excluding the inline Plan and the
+    /// session graph. The caller accounts for the containing storage.
+    pub fn retained_bytes(&self) -> usize {
+        self.operations.capacity() * size_of::<Operation>()
+    }
+
     /// Cumulative bytes requested during admission, including scratch space.
     pub fn requested_bytes(&self) -> usize {
         self.requested

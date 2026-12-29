@@ -370,6 +370,14 @@ impl<'p, 'w> Planner<'p, 'w> {
         subst: &[(Ty, ValueKind)],
         span: &Span,
     ) -> Result<()> {
+        // A ground scalar check does not need a structural type table.
+        if subst.is_empty() && expected == ValueKind::Scalar(Scalar::I32) {
+            let (_, shape) = self.program.graph.resolve(ty, self.budget.work)?;
+            return match shape {
+                Shape::I32 => Ok(()),
+                _ => Err(self.unsupported(span)),
+            };
+        }
         let actual = self.kind_of_ty(ty, subst, span)?;
         if actual != expected {
             return Err(self.unsupported(span));
