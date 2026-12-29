@@ -31,10 +31,18 @@ pub(crate) enum BodyOrigin {
     Value(BindingId),
 }
 
+// Static callback parameters specialize the body but do not cross the
+// Wasm signature. Forwarding a callback reuses its reserved body index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Argument {
+    Value(ValueKind),
+    Callback(u32),
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Key {
+struct Key {
     pub origin: BodyOrigin,
-    pub params: Vec<ValueKind>,
+    pub params: Vec<Argument>,
     pub result: ValueKind,
     pub lexical_parent: Option<u32>,
 }
@@ -90,7 +98,7 @@ pub(crate) enum Action<'p> {
     Value(&'p Node<'p>, ValueKind),
     Session {
         reference: &'p Node<'p>,
-        call: Option<&'p Node<'p>>,
+        call: Option<(&'p Node<'p>, bool)>,
     },
     Reference {
         binding: BindingId,
@@ -151,6 +159,7 @@ pub(crate) enum Action<'p> {
     },
     PipeCall {
         target: usize,
+        tail: bool,
         input: ValueKind,
         result: ValueKind,
     },
@@ -180,6 +189,7 @@ pub(crate) enum Action<'p> {
     },
     Call {
         target: usize,
+        tail: bool,
         args: CallArgs,
     },
 }
@@ -283,7 +293,7 @@ struct Draft<'p> {
 struct ParamSpec {
     binding: Option<BindingId>,
     declared: Ty,
-    actual: ValueKind,
+    actual: Argument,
 }
 
 struct Job {
@@ -336,15 +346,17 @@ struct ClosedCheck {
 
 #[derive(Clone, Copy)]
 enum Task<'p> {
-    Eval(Id),
+    // Only the expression whose value is returned inherits tail position.
+    // In particular, argument evaluation and initializers never inherit it.
+    Eval(Id, bool),
     Emit(Action<'p>),
-    Apply(&'p Node<'p>, Callable, CallArgs),
+    Apply(&'p Node<'p>, Callable, CallArgs, bool),
     BindDef(&'p Definition, ValueKind),
     Step(&'p [Step]),
     Combine(&'p Step),
-    PipeStage(Id, usize),
+    PipeStage(Id, usize, bool),
     PipeConstruct(Id),
-    PipeInvoke(Id, usize),
+    PipeInvoke(Id, usize, bool),
 }
 
 struct Planner<'p, 'w> {
@@ -355,6 +367,7 @@ struct Planner<'p, 'w> {
     temps: Vec<ValueKind>,
     bodies: Vec<Body<'p>>,
     body_cache: std::collections::HashMap<Key, usize>,
+    callbacks: std::collections::HashMap<(u32, BindingId), usize>,
     definition_map: std::collections::HashMap<BindingId, usize>,
     contexts: Vec<Context>,
     call_args: Vec<TempId>,

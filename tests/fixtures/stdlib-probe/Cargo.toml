@@ -1,0 +1,12 @@
+[package]
+name = "stdlib-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen.workspace = true
+glia-frontend = { path = "../../../glia/frontend" }

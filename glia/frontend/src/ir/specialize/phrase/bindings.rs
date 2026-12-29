@@ -36,6 +36,7 @@ pub struct Dependency {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Call {
     pub operation: usize,
+    pub tail: bool,
     pub reference_origin: Origin,
     pub callee: Judgment,
     pub argument: Judgment,

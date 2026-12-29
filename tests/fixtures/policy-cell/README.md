@@ -151,7 +151,6 @@ principal. An unknown key receives no session.
 Invalid Wasm, missing configuration, failed policy setup and the wrong
 bootstrap interface all fail before readiness. Other cases trigger policy exit with status 42 or 0
 while Alice holds a live session. PID0 exits with failure in both cases.
-Interactive EOF ends a healthy generation normally.
 
 ## Test PID0 capability graph
 
@@ -253,5 +252,9 @@ define no production configuration format.
   Native adapter tests cover missing fields, a disconnected service and
   a policy deadline.
 
-These tests omit native CLI identity management. Native launcher tests
-check the administrative owner, which the Process interface does not expose.
+These tests exercise native Host selection and independent login credentials
+through the CLI on one running Host, including explicit addresses, named
+profiles, bare PeerIDs, offline routing failures and wrong Host identities.
+See [the CLI reference](../../../doc/cli.md#host-selection-and-profiles).
+Native launcher tests check the administrative owner, which the Process
+interface does not expose.

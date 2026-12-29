@@ -268,6 +268,21 @@ where
     }
 }
 
+/// Type of one verified directory entry returned by a [`Pinner`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectoryEntryKind {
+    File,
+    Directory,
+    Symlink,
+}
+
+/// One immediate verified entry in an immutable UnixFS directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryEntry {
+    pub name: String,
+    pub kind: DirectoryEntryKind,
+}
+
 /// Abstraction over IPFS pin/unpin/fetch operations.
 ///
 /// The cache manages pins as its eviction mechanism: pinning ensures content
@@ -341,6 +356,22 @@ pub trait Pinner: Send + Sync {
     ) -> Result<()> {
         write.try_accept_create()?;
         write.observe_legacy_return(self.fetch_path_to_path(cid, subpath, dst).await)
+    }
+
+    /// List immediate verified entries for a directory CID or subpath.
+    /// Return unique names in ascending string order for descriptor lookups.
+    ///
+    /// Returns `Ok(None)` when the selected path is not a directory.
+    /// Implementations that cannot verify directory metadata use this default
+    /// rejection.
+    async fn list_directory(
+        &self,
+        cid: &Cid,
+        subpath: &str,
+    ) -> Result<Option<Vec<DirectoryEntry>>> {
+        Err(anyhow::anyhow!(
+            "directory listing not supported: /ipfs/{cid}/{subpath}"
+        ))
     }
 
     /// Get the size in bytes of the content addressed by a CID,

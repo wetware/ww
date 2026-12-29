@@ -4,16 +4,20 @@
 mod names;
 
 use super::{
-    check, Application, ArithmeticSteps, Binding, BindingKind, CollectionCall, Detail, Fact,
-    Failure, MapItems, PairConstruction, ParameterFact, PipeSteps, ShortCircuitSteps, Tables,
+    check, Application, ArithmeticSteps, Binding, BindingKind, CollectionCall, Detail, ExportKind,
+    Fact, Failure, MapItems, PairConstruction, ParameterFact, PipeSteps, ShortCircuitSteps, Tables,
 };
+use crate::lookup::{ModuleLookupError, VisibleExport};
+use crate::source::{FhsLibrary, ResolveError};
 use crate::types::{self, BindingId, Error, Graph, JoinOperand, Judgment, Origin, Planning};
 use crate::{Expr, ParsedPhrase, Phrase};
-use glia_lex::{lexical_observation, LexicalClass};
+use glia_lex::{lexical_observation, LexicalClass, LexicalToken};
 use std::ops::Range;
 
 /// Aggregate UTF-8 bytes retained for published names, including shadowed names.
 pub const MAX_NAME_BYTES: usize = crate::SOURCE_BYTES;
+/// Bounded checking work for one read-only module export completion query.
+const MODULE_LOOKUP_WORK: u32 = 1 << 20;
 
 /// A rejection by a downstream consumer is separate from a checking failure.
 #[derive(Debug, PartialEq, Eq)]
@@ -44,6 +48,7 @@ struct Entry {
 pub(super) struct History<'a> {
     entries: &'a [Entry],
     slots: &'a [u32],
+    planned: &'a [Pending],
 }
 
 impl History<'_> {
@@ -147,77 +152,265 @@ impl Completion {
     }
 }
 
+enum CompletionTarget<'a> {
+    Unqualified,
+    Module,
+    Exports(&'a str),
+}
+
+struct CompletionContext<'a> {
+    range: Range<usize>,
+    prefix: String,
+    target: CompletionTarget<'a>,
+}
+
+struct CandidateEntry<'a> {
+    name: &'a str,
+    function: bool,
+    arity: usize,
+}
+
+fn is_separator(token: &LexicalToken, source: &str) -> bool {
+    token.class == LexicalClass::Operator && &source[token.span.clone()] == "::"
+}
+
+fn completion_context<'a>(
+    source: &'a str,
+    cursor: usize,
+    limits: CompletionLimits,
+) -> Result<CompletionContext<'a>, Completion> {
+    // Callers pass a valid cursor. An out-of-range or mid-character
+    // position is suppressed at the floored boundary, never returned as
+    // a range that would panic on slicing.
+    if cursor > source.len() || !source.is_char_boundary(cursor) {
+        let safe = source.floor_char_boundary(cursor.min(source.len()));
+        return Err(Completion::suppressed(safe, false));
+    }
+    let observation = lexical_observation(
+        source,
+        limits.max_observation_bytes,
+        limits.max_observation_tokens,
+    );
+    if observation.truncated {
+        return Err(Completion::suppressed(cursor, true));
+    }
+    let tokens = &observation.tokens;
+    // A following delimiter is outside the replacement span. Preserve an
+    // existing identifier at its start, including the member in List::|map.
+    let next = tokens.partition_point(|token| token.span.start < cursor);
+    let previous = next
+        .checked_sub(1)
+        .filter(|&i| tokens[i].span.end >= cursor);
+    if let Some(token) = tokens.get(next).filter(|t| t.span.start == cursor) {
+        let at_boundary = previous.is_some_and(|i| {
+            (tokens[i].class == LexicalClass::Identifier || is_separator(&tokens[i], source))
+                && matches!(
+                    token.class,
+                    LexicalClass::Punctuation | LexicalClass::Operator
+                )
+        });
+        if !at_boundary {
+            return Err(Completion::suppressed(cursor, false));
+        }
+    }
+    if let Some(index) = previous {
+        let token = &tokens[index];
+        if token.class == LexicalClass::Identifier {
+            if index >= 1 && is_separator(&tokens[index - 1], source) {
+                if index >= 2 && tokens[index - 2].class == LexicalClass::Identifier {
+                    return Ok(CompletionContext {
+                        range: token.span.clone(),
+                        prefix: source[token.span.start..cursor].to_owned(),
+                        target: CompletionTarget::Exports(&source[tokens[index - 2].span.clone()]),
+                    });
+                }
+                return Err(Completion::suppressed(cursor, false));
+            }
+            return Ok(CompletionContext {
+                range: token.span.clone(),
+                prefix: source[token.span.start..cursor].to_owned(),
+                target: if tokens.get(next).is_some_and(|t| is_separator(t, source)) {
+                    CompletionTarget::Module
+                } else {
+                    CompletionTarget::Unqualified
+                },
+            });
+        }
+        if is_separator(token, source)
+            && cursor == token.span.end
+            && index >= 1
+            && tokens[index - 1].class == LexicalClass::Identifier
+        {
+            return Ok(CompletionContext {
+                range: cursor..cursor,
+                prefix: String::new(),
+                target: CompletionTarget::Exports(&source[tokens[index - 1].span.clone()]),
+            });
+        }
+        return Err(Completion::suppressed(cursor, false));
+    }
+    // No token contains the cursor. A cursor after `Module::`, including in
+    // whitespace after it, completes the module's exports at the cursor.
+    if let Some(index) = tokens.iter().rposition(|token| token.span.end <= cursor) {
+        if is_separator(&tokens[index], source) {
+            if index >= 1 && tokens[index - 1].class == LexicalClass::Identifier {
+                return Ok(CompletionContext {
+                    range: cursor..cursor,
+                    prefix: String::new(),
+                    target: CompletionTarget::Exports(&source[tokens[index - 1].span.clone()]),
+                });
+            }
+            return Err(Completion::suppressed(cursor, false));
+        }
+    }
+    Ok(CompletionContext {
+        range: cursor..cursor,
+        prefix: String::new(),
+        target: CompletionTarget::Unqualified,
+    })
+}
+
+fn project_candidates<'a>(
+    entries: impl IntoIterator<Item = CandidateEntry<'a>>,
+    prefix: &str,
+    limits: CompletionLimits,
+) -> (Vec<CompletionCandidate>, bool) {
+    let mut candidates: Vec<CompletionCandidate> = Vec::new();
+    let mut projected = 0usize;
+    let mut truncated = false;
+    for entry in entries {
+        if !entry.name.starts_with(prefix)
+            || candidates
+                .iter()
+                .any(|candidate: &CompletionCandidate| candidate.name.as_str() == entry.name)
+        {
+            continue;
+        }
+        if candidates.len() == limits.max_candidates {
+            truncated = true;
+            break;
+        }
+        // Conservative envelope for the bounded wire shape: 2 name-length
+        // bytes, 1 function flag, 2 arity bytes per candidate, plus the
+        // shared frame header and headroom. This is exact for one
+        // candidate and conservative above, deliberately decoupled from
+        // the concrete frame encoding.
+        let bytes = entry.name.len() + 20;
+        if projected.saturating_add(bytes) > limits.max_response_bytes {
+            truncated = true;
+            break;
+        }
+        projected += bytes;
+        candidates.push(CompletionCandidate {
+            name: entry.name.to_owned(),
+            function: entry.function,
+            arity: entry.arity,
+        });
+    }
+    (candidates, truncated)
+}
+
 impl<V> Session<V> {
     /// Authoritative read-only candidate discovery for the shell Cell. It
     /// never calls `prepare`, advances a revision, publishes a binding,
     /// replays an initializer or runs inference on the live graph. Every
     /// visible definition is eligible regardless of age; shadowing keeps the
-    /// newest publication, and bounds limit only the returned answer.
-    pub fn completion(&self, source: &str, cursor: usize, limits: CompletionLimits) -> Completion {
-        // Callers pass a valid cursor. An out-of-range or mid-character
-        // position is suppressed at the floored boundary, never returned as
-        // a range that would panic on slicing.
-        if cursor > source.len() || !source.is_char_boundary(cursor) {
-            let safe = source.floor_char_boundary(cursor.min(source.len()));
-            return Completion::suppressed(safe, false);
-        }
-        let observation = lexical_observation(
-            source,
-            limits.max_observation_bytes,
-            limits.max_observation_tokens,
-        );
-        if observation.truncated {
-            return Completion::suppressed(cursor, true);
-        }
-        let mut range = cursor..cursor;
-        let mut prefix = String::new();
-        for token in &observation.tokens {
-            if token.span.start < cursor && cursor <= token.span.end {
-                if token.class != LexicalClass::Identifier {
-                    return Completion::suppressed(cursor, false);
-                }
-                range = token.span.clone();
-                prefix = source[token.span.start..cursor].to_owned();
-            } else if token.span.start == cursor && cursor < token.span.end {
-                return Completion::suppressed(cursor, false);
+    /// newest publication, and bounds limit only the returned answer. An
+    /// optional effective standard-library lookup supplies visible module
+    /// names and checked public module exports; it never evaluates module
+    /// initializers.
+    pub fn completion(
+        &self,
+        source: &str,
+        cursor: usize,
+        limits: CompletionLimits,
+        library: Option<&FhsLibrary>,
+    ) -> Completion {
+        let context = match completion_context(source, cursor, limits) {
+            Ok(context) => context,
+            Err(suppressed) => return suppressed,
+        };
+        let (candidates, truncated) = match context.target {
+            CompletionTarget::Unqualified | CompletionTarget::Module => {
+                let bindings = match context.target {
+                    CompletionTarget::Module => &[][..],
+                    _ => self.directory.entries.as_slice(),
+                };
+                let bindings = bindings.iter().rev().map(|entry| CandidateEntry {
+                    name: &entry.name,
+                    function: entry.parameters.is_some(),
+                    arity: entry.parameters.as_ref().map_or(0, Vec::len),
+                });
+                let mut lookup_truncated = false;
+                let modules = match library {
+                    Some(library) => match library.module_names() {
+                        Ok(names) => Some(names),
+                        Err(_) => {
+                            // An unreadable library can hide matching module
+                            // names; keep the answer incomplete so a sole
+                            // binding candidate never auto-accepts.
+                            lookup_truncated = true;
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                let module_entries =
+                    modules
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|name| CandidateEntry {
+                            name,
+                            function: false,
+                            arity: 0,
+                        });
+                let (candidates, truncated) =
+                    project_candidates(bindings.chain(module_entries), &context.prefix, limits);
+                (candidates, truncated || lookup_truncated)
             }
-        }
-
-        let mut candidates: Vec<CompletionCandidate> = Vec::new();
-        let mut projected = 0usize;
-        let mut truncated = false;
-        for entry in self.directory.entries.iter().rev() {
-            if !entry.name.starts_with(&prefix)
-                || candidates
-                    .iter()
-                    .any(|candidate: &CompletionCandidate| candidate.name == entry.name)
-            {
-                continue;
+            CompletionTarget::Exports(module) => {
+                let mut lookup_truncated = false;
+                let checked = match library {
+                    Some(library) => {
+                        let mut work = MODULE_LOOKUP_WORK;
+                        match library.module_exports(module, &mut work) {
+                            Ok(checked) => Some(checked),
+                            Err(ModuleLookupError::Resolve(ResolveError::MissingModule(
+                                missing,
+                            ))) if missing.as_str() == module => {
+                                // A readable library definitively lacks this
+                                // module. An unreadable directory could hide
+                                // it, so keep that answer incomplete.
+                                if library.module_names().is_err() {
+                                    lookup_truncated = true;
+                                }
+                                None
+                            }
+                            Err(error) => {
+                                lookup_truncated = error.is_incomplete();
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let exports = match &checked {
+                    Some(checked) => checked.exports.as_slice(),
+                    None => &[] as &[VisibleExport],
+                };
+                let entries = exports.iter().map(|export| CandidateEntry {
+                    name: &export.name,
+                    function: matches!(export.kind, ExportKind::Function),
+                    arity: export.arity,
+                });
+                let (candidates, truncated) = project_candidates(entries, &context.prefix, limits);
+                (candidates, truncated || lookup_truncated)
             }
-            if candidates.len() == limits.max_candidates {
-                truncated = true;
-                break;
-            }
-            // Conservative envelope for the bounded wire shape: 2 name-length
-            // bytes, 1 function flag, 2 arity bytes per candidate, plus the
-            // shared frame header and headroom. This is exact for one
-            // candidate and conservative above, deliberately decoupled from
-            // the concrete frame encoding.
-            let bytes = entry.name.len() + 20;
-            if projected.saturating_add(bytes) > limits.max_response_bytes {
-                truncated = true;
-                break;
-            }
-            projected += bytes;
-            candidates.push(CompletionCandidate {
-                name: entry.name.clone(),
-                function: entry.parameters.is_some(),
-                arity: entry.parameters.as_ref().map_or(0, Vec::len),
-            });
-        }
+        };
         Completion {
-            range,
-            prefix,
+            range: context.range,
+            prefix: context.prefix,
             candidates,
             truncated,
         }
@@ -232,15 +425,19 @@ pub struct Checked<'a, V> {
     pub graph: &'a Graph,
     pub judgment: Judgment,
     pub effect: JoinOperand,
-    /// Only a named top-level definition can publish a value.
+    /// First named top-level target. See `target_at` for additional members.
     pub target: Option<BindingId>,
     tables: &'a Tables,
     directory: &'a Directory<V>,
+    pending: &'a [Pending],
 }
 
 impl Tables {
     fn definition(&self) -> Option<&Binding> {
-        self.bindings.last().filter(|b| b.top_level)
+        self.bindings
+            .first()
+            .filter(|b| b.recursive && b.top_level)
+            .or_else(|| self.bindings.last().filter(|b| b.top_level))
     }
 }
 
@@ -256,9 +453,21 @@ impl<V> Checked<'_, V> {
         self.tables.pattern(&self.parsed.arena, pattern)
     }
 
-    /// Includes a discarded top-level definition even when target is absent.
+    /// The first definition, including a discard when the target is absent.
     pub fn definition(&self) -> Option<&Binding> {
         self.tables.definition()
+    }
+
+    /// Named publication targets, in source order. The first is also `target`.
+    pub fn target_at(&self, ordinal: usize) -> Option<BindingId> {
+        self.pending.get(ordinal).map(|p| p.entry.id)
+    }
+
+    /// Recursive members have consecutive graph slots reserved before any
+    /// formals. Validate the complete identity before returning a position.
+    pub fn target_position(&self, id: BindingId) -> Option<usize> {
+        let ordinal = id.index.checked_sub(self.target?.index)? as usize;
+        (self.target_at(ordinal)? == id).then_some(ordinal)
     }
 
     pub fn effect(&self, expr: Expr<'_>) -> Option<JoinOperand> {
@@ -370,28 +579,30 @@ impl<V> Directory<V> {
     fn history(&self) -> History<'_> {
         History {
             entries: &self.entries,
+            planned: &[],
             slots: self.current.as_ref().map_or(&[], names::Index::slots),
         }
     }
+}
 
+impl Pending {
     fn reserve(
-        &mut self,
         work: &mut u32,
         name: &str,
         binding: &Binding,
         tables: &Tables,
+        history: &History<'_>,
+        available: usize,
     ) -> Result<Pending, Error> {
         let parameters = match binding.kind {
             BindingKind::Function { parameters } => Some(&tables.parameters[parameters.range()]),
             _ => None,
         };
         types::charge(work, 1 + name.len() + parameters.map_or(0, <[_]>::len))?;
-        if name.len() > MAX_NAME_BYTES - self.bytes {
+        if name.len() > available {
             return Err(Error::SchemeLimit);
         }
-        let position = self.history().plan(name, work)?;
-        self.entries.try_reserve(1).map_err(|_| Error::Allocation)?;
-        self.values.try_reserve(1).map_err(|_| Error::Allocation)?;
+        let position = history.plan(name, work)?;
         let mut owned = String::new();
         owned
             .try_reserve_exact(name.len())
@@ -443,30 +654,46 @@ impl<'a, V, A> Prepared<'a, V, A> {
 /// Already committed refinements remain in the graph.
 pub struct Evaluation<'a, V> {
     directory: &'a mut Directory<V>,
-    pending: Option<Pending>,
+    pending: Vec<Pending>,
     _active: Active<'a>,
 }
 
 impl<V> Evaluation<'_, V> {
     pub fn target(&self) -> Option<BindingId> {
-        self.pending.as_ref().map(|b| b.entry.id)
+        self.pending.first().map(|b| b.entry.id)
     }
 
     /// Publish once after successful evaluation. Return the value unchanged
-    /// for an expression or discard. No allocation or user callback intervenes.
+    /// for an expression, discard or multi-member group. No allocation or
+    /// user callback intervenes. Use `publish_group` for multiple members.
     pub fn publish(self, value: V) -> Result<BindingId, V> {
-        let Some(Pending { entry, position }) = self.pending else {
-            return Err(value);
+        self.publish_group(value, Vec::new())
+            .map_err(|(value, _)| value)
+    }
+
+    /// Publish all targets in source order under the same exclusive guard.
+    /// A count mismatch returns every value without modifying the directory.
+    pub fn publish_group(self, first: V, rest: Vec<V>) -> Result<BindingId, (V, Vec<V>)> {
+        let Some(id) = self.target() else {
+            return Err((first, rest));
         };
-        let id = entry.id;
-        names::Index::publish(
-            &mut self.directory.current,
-            position,
-            self.directory.entries.len(),
-        );
-        self.directory.bytes += entry.name.len();
-        self.directory.entries.push(entry);
-        self.directory.values.push(value);
+        if rest.len() != self.pending.len() - 1 {
+            return Err((first, rest));
+        }
+        for (Pending { entry, position }, value) in self
+            .pending
+            .into_iter()
+            .zip(std::iter::once(first).chain(rest))
+        {
+            names::Index::publish(
+                &mut self.directory.current,
+                position,
+                self.directory.entries.len(),
+            );
+            self.directory.bytes += entry.name.len();
+            self.directory.entries.push(entry);
+            self.directory.values.push(value);
+        }
         Ok(id)
     }
 }
@@ -505,7 +732,7 @@ impl<V> Session<V> {
                 span,
             }))
         })?;
-        let mut pending = None;
+        let mut pending = Vec::new();
         let tx = tx.prepare(|graph, work| {
             let (judgment, effect) = match parsed.root() {
                 Phrase::Expression(expr) => {
@@ -515,7 +742,17 @@ impl<V> Session<V> {
                 Phrase::Definition(def) => {
                     let binding = tables.definition().ok_or(Error::InvalidHandle)?;
                     if let Some(name) = &def.binder.value {
-                        pending = Some(self.directory.reserve(work, name, binding, &tables)?);
+                        pending
+                            .try_reserve_exact(1)
+                            .map_err(|_| Error::Allocation)?;
+                        pending.push(Pending::reserve(
+                            work,
+                            name,
+                            binding,
+                            &tables,
+                            &self.directory.history(),
+                            MAX_NAME_BYTES - self.directory.bytes,
+                        )?);
                     }
                     let judgment = graph.initializer(binding.id)?.0;
                     let effect = match binding.kind {
@@ -528,14 +765,64 @@ impl<V> Session<V> {
                     };
                     (judgment, effect)
                 }
+                Phrase::Group(group) => {
+                    let mut index = self
+                        .directory
+                        .current
+                        .as_ref()
+                        .map(|i| i.snapshot(work))
+                        .transpose()?;
+                    let mut available = MAX_NAME_BYTES - self.directory.bytes;
+                    types::charge(work, group.len())?;
+                    pending
+                        .try_reserve_exact(group.len())
+                        .map_err(|_| Error::Allocation)?;
+                    // Plan against a private index so later names see earlier
+                    // insertions and shadows. Dropping preparation discards all.
+                    for (n, def) in group.definitions().enumerate() {
+                        let name = def.binder.value.as_deref().ok_or(Error::InvalidHandle)?;
+                        let binding = tables
+                            .bindings
+                            .get(n)
+                            .filter(|b| b.top_level && b.recursive)
+                            .ok_or(Error::InvalidHandle)?;
+                        let history = History {
+                            entries: &self.directory.entries,
+                            slots: index.as_ref().map_or(&[], names::Index::slots),
+                            planned: &pending,
+                        };
+                        let item =
+                            Pending::reserve(work, name, binding, &tables, &history, available)?;
+                        // Charge both the staged write and the eventual publication.
+                        history.charge_write(item.position, work)?;
+                        names::Index::publish(
+                            &mut index,
+                            item.position,
+                            self.directory.entries.len() + n,
+                        );
+                        available -= name.len();
+                        pending.push(item);
+                    }
+                    let judgment = graph.initializer(pending[0].entry.id)?.0;
+                    (judgment, judgment.evaluation.into())
+                }
             };
+            self.directory
+                .entries
+                .try_reserve(pending.len())
+                .map_err(|_| Error::Allocation)?;
+            self.directory
+                .values
+                .try_reserve(pending.len())
+                .map_err(|_| Error::Allocation)?;
             let view = Checked {
                 parsed,
                 revision,
                 graph,
                 judgment,
                 effect,
-                target: pending.as_ref().map(|b| b.entry.id),
+                target: pending.first().map(|b| b.entry.id),
+                pending: &pending,
                 tables: &tables,
                 directory: &self.directory,
             };

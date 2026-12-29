@@ -92,16 +92,28 @@ impl Plan {
 /// evaluation and never reads the caller's opaque runtime values.
 pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Result<Plan, Failure> {
     let mut budget = Budget::new(work, limits);
+    let unsupported = |span| {
+        Failure::Unsupported(Origin {
+            source: checked.revision,
+            span,
+        })
+    };
+    let body = match checked.parsed.root() {
+        Phrase::Expression(expr) => expr,
+        Phrase::Definition(def) if !def.recursive => def.body,
+        Phrase::Definition(def) => return Err(unsupported(def.span)),
+        Phrase::Group(group) => return Err(unsupported(group.span())),
+    };
     let declaration = bindings::declaration(checked, &mut budget)?;
     let parameter = declaration.as_ref().and_then(|d| d.parameter);
     let mut prior = Vec::new();
-    let (program, root) = build(checked, &mut budget, parameter, &mut prior)?;
+    let (program, root) = build(checked, &mut budget, body, parameter, &mut prior)?;
     let dependencies = bindings::dependencies(checked, prior, &mut budget)?;
     let mut planner = Planner::new(&program, budget.work, limits);
     planner.budget.usage = budget.usage;
     let mut draft = planner.root_draft()?;
     let mut tasks = Vec::new();
-    planner.schedule(&mut tasks, Task::Eval(root))?;
+    planner.schedule(&mut tasks, Task::Eval(root, parameter.is_some()))?;
     planner.drain(&mut draft, &mut tasks)?;
 
     let mut operations = Vec::new();
@@ -132,9 +144,9 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
                     original: program.graph.original(instance.binding)?,
                     instance: instance.id,
                 };
-                let node = call.unwrap_or(reference);
+                let node = call.map_or(reference, |(node, _)| node);
                 let origin = planner.origin(&node.span);
-                let kind = if let Some(call) = call {
+                let kind = if let Some((call, tail)) = call {
                     let Op::Apply { start, len: 1, .. } = call.op else {
                         return Err(Failure::InconsistentAnalysis);
                     };
@@ -153,6 +165,7 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
                         &mut calls,
                         Call {
                             operation: operations.len(),
+                            tail,
                             reference_origin: instance.origin.clone(),
                             callee: stage.callee,
                             argument: stage.argument,
@@ -197,6 +210,7 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
 fn build<'a, V>(
     checked: &'a Checked<'_, V>,
     budget: &mut Budget<'_>,
+    root: crate::Expr<'a>,
     parameter: Option<BindingId>,
     prior: &mut Vec<bindings::Prior<'a>>,
 ) -> Result<(Program<'a>, Id), Failure> {
@@ -207,14 +221,10 @@ fn build<'a, V>(
             span,
         })
     };
-    let root = match checked.parsed.root() {
-        Phrase::Expression(expr) => expr,
-        Phrase::Definition(def) => def.body,
-    };
     let mut nodes = Vec::new();
     let mut stages = Vec::new();
     let mut steps = Vec::new();
-    for expr in checked.parsed.expressions() {
+    for expr in root.arena_expressions() {
         budget.charge(1)?;
         let fact = checked.fact(expr).ok_or(Failure::InconsistentAnalysis)?;
         let op = match expr.kind() {

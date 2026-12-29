@@ -202,6 +202,10 @@ pub struct Binding {
     pub parent: Option<BindingId>,
     pub kind: BindingKind,
     pub allocation: Allocation,
+    /// This binding belongs to an explicit `let rec` group.
+    pub recursive: bool,
+    /// First member of the recursive group that introduced this binding.
+    pub group: Option<BindingId>,
     top_level: bool,
 }
 
@@ -321,6 +325,10 @@ enum Detail {
     },
     Pipe(usize),
     ShortCircuit,
+    LetGroup {
+        start: usize,
+        len: usize,
+    },
 }
 
 /// Join construction is independent of capture planning and scheme replay.
@@ -354,6 +362,8 @@ struct Tables {
     effect_sites: Vec<EffectSite>,
     // Recognized collection calls ordered by source expression index.
     collection_entries: Vec<CollectionEntry>,
+    // Local recursive group member bindings in source order.
+    group_bindings: Vec<BindingId>,
 }
 
 impl Tables {
@@ -717,6 +727,30 @@ impl<'s> Analysis<'s> {
             return None;
         }
         self.tables.facts[expr.index()].as_ref()
+    }
+
+    /// Local `let rec` group members in source order.
+    pub fn let_group_bindings(&self, expr: Expr<'_>) -> Option<&[BindingId]> {
+        if !self.file.owns(expr) {
+            return None;
+        }
+        let fact = self.tables.facts[expr.index()].as_ref()?;
+        let Detail::LetGroup { start, len } = fact.detail else {
+            return None;
+        };
+        self.tables.group_bindings.get(start..start + len)
+    }
+
+    /// All members of the recursive group that introduced this binding.
+    pub fn recursive_group(&self, id: BindingId) -> Option<impl Iterator<Item = BindingId> + '_> {
+        let group = self.binding(id)?.group?;
+        Some(
+            self.tables
+                .bindings
+                .iter()
+                .filter(move |binding| binding.group == Some(group))
+                .map(|binding| binding.id),
+        )
     }
 }
 

@@ -403,3 +403,46 @@ fn repeated_uses_retain_each_alias_edge_once() {
     assert_eq!(result.dependencies().len(), 64);
     assert_eq!(result.dependencies.capacity(), 64);
 }
+
+#[test]
+fn recursive_group_is_rejected_as_one_submission() {
+    use crate::analysis::session::Rejected;
+    let mut session = Session::<()>::default();
+    let text = "let rec f x = g x and g x = x + 1";
+    let parsed = parse_phrase(text).unwrap();
+    let Phrase::Group(group) = parsed.root() else {
+        panic!()
+    };
+    assert!(matches!(
+        session.prepare(&parsed, 1, &mut 100000, |v,w| plan(v,w,Limits::default())),
+        Err(Rejected::Admission(Failure::Unsupported(Origin { source:1, span }))) if span == group.span()
+    ));
+    for (revision, name) in [(2, "f"), (3, "g")] {
+        assert!(matches!(
+            session.prepare(
+                &parse_phrase(name).unwrap(),
+                revision,
+                &mut 100000,
+                |v, w| plan(v, w, Limits::default())
+            ),
+            Err(Rejected::Check(_))
+        ));
+    }
+}
+
+#[test]
+fn only_the_returned_call_is_in_tail_position() {
+    let mut session = Session::default();
+    submit(&mut session, 1, "let next n = n + 1");
+    let body = submit(&mut session, 2, "let twice n = next (next n)");
+    assert_eq!(
+        body.calls()
+            .iter()
+            .map(|call| call.tail)
+            .collect::<Vec<_>>(),
+        [false, true]
+    );
+    let value = submit(&mut session, 3, "let answer = twice 40");
+    assert!(!value.calls()[0].tail);
+    assert!(!submit(&mut session, 4, "twice 40").calls()[0].tail);
+}

@@ -1,6 +1,6 @@
 use crate::{Binder, Comparison, Identifier, Operator, Parameter, ShortCircuitOperator, Span, Spanned};
 use crate::parser::{self, Failure, Parsed, Token};
-use crate::syntax::arena::{Arena, Def, DefId, ExprId, MapField, NameId, Node, Pat, PatId, Root};
+use crate::syntax::arena::{Arena, Def, DefId, ExprId, GroupId, MapField, NameId, Node, Pat, PatId, Root};
 
 grammar<'input>(source: &'input str, arena: &mut Arena);
 
@@ -31,6 +31,8 @@ extern {
         "}" => Token::Symbol("}"),
         ":" => Token::Symbol(":"),
         "let" => Token::Symbol("let"),
+        "rec" => Token::Symbol("rec"),
+        "and" => Token::Symbol("and"),
         "in" => Token::Symbol("in"),
         "func" => Token::Symbol("func"),
         "perform" => Token::Symbol("perform"),
@@ -53,8 +55,8 @@ extern {
 
 // One start symbol shares the expression tables between files and phrases.
 pub Input: Parsed = {
-    "file" <defs:List<Definition>> => Parsed::File(defs),
-    "phrase" <d:Definition> => Parsed::Phrase(Root::Definition(d)),
+    "file" <groups:List<Group>> =>? parser::file(arena, groups).map_err(Into::into),
+    "phrase" <g:Group> => Parsed::Phrase(parser::phrase_group(arena, g)),
     "phrase" <x:Expr> => Parsed::Phrase(Root::Expression(x)),
 };
 
@@ -75,12 +77,21 @@ Params: (Vec<Parameter>, Option<Span>) = {
     => (Vec::new(), None),
     <Nonempty<Param>> <Pure?>,
 };
-Definition: DefId =
-    <l:@L> "let" <binder:Bind> <params:Params> "=" <body:Expr> =>? {
+DefinitionBody: DefId =
+    <l:@L> <binder:Bind> <params:Params> "=" <body:Expr> =>? {
         let (parameters, pure) = params;
         let span = l..arena[body].span.end;
-        arena.define(Def { span, binder, parameters, pure, body }).map_err(Into::into)
+        arena.define(Def { span, binder, parameters, pure, body, recursive: false }).map_err(Into::into)
     };
+Group: GroupId = {
+    <l:@L> "let" <d:DefinitionBody> =>? arena.group(l, d, false).map_err(Into::into),
+    RecursiveGroup,
+};
+RecursiveGroup: GroupId = {
+    <l:@L> "let" "rec" <d:DefinitionBody> =>? arena.group(l, d, true).map_err(Into::into),
+    <g:RecursiveGroup> <l:@L> "and" <d:DefinitionBody> =>?
+        arena.extend_group(g, l, d).map(|()| g).map_err(Into::into),
+};
 
 PairPattern: PatId = <l:@L> "(" <x:Pattern> "," <y:Pattern> ")" <r:@R> =>?
     arena.pattern(l..r, Pat::Pair(x, y)).map_err(Into::into);
@@ -105,8 +116,8 @@ Expr: ExprId = {
         arena.push(l..r, Node::Match(v, arms)).map_err(Into::into),
     <l:@L> "let" <p:PairPattern> "=" <rhs:Expr> "in" <body:Expr> =>?
         arena.push(l..arena[body].span.end, Node::Destructure(p, rhs, body)).map_err(Into::into),
-    <l:@L> <d:Definition> "in" <body:Expr> =>?
-        arena.push(l..arena[body].span.end, Node::Let(d, body)).map_err(Into::into),
+    <l:@L> <g:Group> "in" <body:Expr> =>?
+        parser::local_group(arena, l, g, body).map_err(Into::into),
     <l:@L> "func" <params:Nonempty<Param>> "->" <body:Expr> =>?
         arena.push(l..arena[body].span.end, Node::Func(params, body)).map_err(Into::into),
     <l:@L> "if" <c:Expr> "then" <t:Expr> "else" <f:Expr> =>?

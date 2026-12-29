@@ -34,6 +34,23 @@ values use nullable WasmGC references; strings remain two i32 range operands
 and byte/optional byte values remain unboxed i32s with the private `None`
 sentinel 256.
 
+## Recursive functions
+
+The planner reserves a body before planning its calls. A recursive edge
+reuses that body when the declaration, defining context, concrete argument
+and result representations and static callback targets agree. The planner
+can pass a statically resolved callback to a recursive function. Computed
+closures and polymorphic recursion remain outside this profile.
+
+A private call in result position emits `return_call` when the result
+representation matches. Result position extends through grouping, the
+body of a local binding, selected branches and the final pipeline stage.
+The callee leaves the failure flag set for the nearest remaining caller or
+command wrapper. Calls with pending work use `call`. For example,
+`n + sum (n - 1)` keeps the addition pending and consumes a Wasm frame.
+Deep ordinary recursion can exhaust the Wasm stack. Tail calls still
+consume fuel and can allocate managed values.
+
 ## Byte output
 
 The typed [emitter](../../glia/frontend/src/ir/command_emit.rs) uses one i32

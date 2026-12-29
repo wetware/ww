@@ -377,7 +377,6 @@ impl Host {
                 Arc::new(cache),
                 resources,
             ),
-            kernel::Stdio::Closed,
             terminate_rx,
             kernel::LaunchAdmission {
                 constructed,
