@@ -206,6 +206,18 @@ fn groups_call_recursive_producers_and_preserve_unused_values_and_discards() {
         ]
     );
     let down = target(&p.operations()[1]);
+    assert_eq!(p.producers()[down].ordinal, 3);
+    assert_eq!(
+        p.initializers()
+            .iter()
+            .map(|&id| p.producers()[id].ordinal)
+            .collect::<Vec<_>>(),
+        [0, 1, 4]
+    );
+    assert!(p
+        .producers()
+        .iter()
+        .all(|slot| slot.generation == p.producers()[down].generation));
     let body = &p.producers()[down].body;
     assert_eq!(target(body.operations.last().unwrap()), down);
     assert_eq!(body.controls.len(), 2);
@@ -361,4 +373,66 @@ fn cumulative_limits_and_every_allocation_are_retryable() {
             Ok(good)
         },
     );
+}
+
+#[test]
+fn producer_identity_survives_reordering_but_follows_dependency_replacement() {
+    let mut session = Session::default();
+    let first = prepare(
+        &mut session,
+        1,
+        "Left::step (Right::step 40)",
+        DIAMOND,
+        Planning::Full,
+        admit,
+    );
+    let next = prepare(
+        &mut session,
+        2,
+        "Right::step (Left::step 40)",
+        DIAMOND,
+        Planning::Guarded,
+        admit,
+    );
+    let mut modules = DIAMOND.to_vec();
+    modules[0].1 = "let offset = 2\nlet helper x = x + offset\npub let add x = helper x";
+    let changed = prepare(
+        &mut session,
+        3,
+        "Right::step (Left::step 40)",
+        &modules,
+        Planning::Guarded,
+        admit,
+    );
+    let fresh = prepare(
+        &mut Session::default(),
+        1,
+        "Left::step (Right::step 40)",
+        DIAMOND,
+        Planning::Full,
+        admit,
+    );
+    let left = |p: &Plan, i| {
+        let index = target(&p.operations()[i]);
+        let producer = &p.producers()[index];
+        (producer.generation, producer.ordinal)
+    };
+    assert_eq!(left(&first, 2), left(&next, 1));
+    assert_ne!(left(&first, 2).0, left(&next, 2).0);
+    assert_ne!(first.producers()[0].table, next.producers()[0].table);
+    for p in first.producers() {
+        assert_eq!(
+            next.producers()
+                .iter()
+                .filter(|q| (p.generation, p.ordinal) == (q.generation, q.ordinal))
+                .count(),
+            1
+        );
+        for other in [&changed, &fresh] {
+            assert!(other
+                .producers()
+                .iter()
+                .all(|q| p.generation != q.generation));
+        }
+    }
 }
