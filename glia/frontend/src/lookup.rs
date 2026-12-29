@@ -1,0 +1,157 @@
+//! Shared read-only module lookup built on the existing FHS source loader,
+//! resolver and checked module exports. No evaluation, initializer execution,
+//! session mutation or separate inventory exists here.
+use crate::analysis::{
+    analyze_with_modules_with_contracts, ExportKind, Failure, ModuleAnalysisConfig,
+    ModuleSelection, Retention, SourceSelection, Visibility,
+};
+use crate::ir::{
+    library_declarations_at, library_operation_declarations_at, library_operations_source,
+    library_ordinary_source,
+};
+use crate::source::{resolve_module, FhsLibrary, ResolveError, SourceLimits, SourceTable};
+use crate::types::{Error, Planning};
+use std::fmt;
+
+/// Source bounds used by the command compiler and this shared module lookup.
+pub const MODULE_LIMITS: SourceLimits = SourceLimits::new(64, 64 * 1024, 256 * 1024);
+
+/// One checked public export. `arity` counts declared parameters for a
+/// function and is zero for values and aliases.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisibleExport {
+    pub name: String,
+    pub kind: ExportKind,
+    pub arity: usize,
+}
+
+/// Checked visible exports for one named standard-library module in source
+/// order. The list is never prefix-truncated: callers must filter their
+/// completion prefix before applying response bounds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedModuleExports {
+    pub module: String,
+    pub exports: Vec<VisibleExport>,
+}
+
+/// Existing parse or check failure with the compiler-local source table kept
+/// alive so callers can map origin slots to module paths and spans.
+#[derive(Debug)]
+pub struct ModuleCheckError {
+    pub failure: Failure,
+    pub sources: SourceTable,
+}
+
+/// Failure to resolve or check one module through the shared lookup.
+#[derive(Debug)]
+pub enum ModuleLookupError {
+    Resolve(ResolveError<String>),
+    Check(ModuleCheckError),
+}
+
+impl ModuleLookupError {
+    /// True when an explicit source or checker resource bound stopped lookup.
+    /// Callers can report an incomplete/truncated answer instead of treating
+    /// this as a language rejection. Language, resolution and transport
+    /// diagnostics return false.
+    pub fn is_incomplete(&self) -> bool {
+        match self {
+            Self::Resolve(ResolveError::Source(_)) => true,
+            Self::Resolve(ResolveError::Parse { diagnostic, .. }) => matches!(
+                diagnostic.kind,
+                crate::DiagnosticKind::SourceLimit
+                    | crate::DiagnosticKind::TokenLimit
+                    | crate::DiagnosticKind::AllocationFailure
+            ),
+            Self::Resolve(_) => false,
+            Self::Check(error) => error.failure.is_resource(),
+        }
+    }
+}
+
+impl fmt::Display for ModuleLookupError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Resolve(error) => error.fmt(formatter),
+            Self::Check(error) => write!(formatter, "module check failed: {:?}", error.failure),
+        }
+    }
+}
+
+impl FhsLibrary {
+    /// Resolve one named module and its transitive dependencies, check them
+    /// without running initializers, and return the entry module's visible
+    /// public exports in source order. Every failure preserves the existing
+    /// resolver or checker diagnostic data and module source paths. Callers
+    /// must filter their completion prefix before applying response bounds.
+    /// A checker resource bound returns an error with
+    /// [`ModuleLookupError::is_incomplete`] true.
+    #[allow(
+        clippy::result_large_err,
+        reason = "preserve the existing checker failure and owning source table without boxing diagnostic state"
+    )]
+    pub fn module_exports(
+        &self,
+        module: &str,
+        work: &mut u32,
+    ) -> Result<CheckedModuleExports, ModuleLookupError> {
+        let mut sources = SourceTable::new(MODULE_LIMITS);
+        let operations_slot = sources
+            .push_auxiliary(library_operations_source())
+            .map_err(|error| ModuleLookupError::Resolve(ResolveError::Source(error)))?;
+        let ordinary_slot = sources
+            .push_auxiliary(library_ordinary_source())
+            .map_err(|error| ModuleLookupError::Resolve(ResolveError::Source(error)))?;
+        let declarations = library_declarations_at(ordinary_slot);
+        let contracts = library_operation_declarations_at(operations_slot);
+        let mut resource = None;
+        let graph = resolve_module(&mut sources, module, |name, limit| {
+            self.load_for_lookup(name, limit, &mut resource)
+        })
+        .map_err(|error| {
+            ModuleLookupError::Resolve(resource.map_or(error, ResolveError::Source))
+        })?;
+        let result = (|| -> Result<CheckedModuleExports, Failure> {
+            let set = analyze_with_modules_with_contracts(
+                &sources,
+                &graph,
+                ModuleSelection {
+                    entry: module,
+                    config: ModuleAnalysisConfig {
+                        revision: 1,
+                        planning: Planning::Guarded,
+                        retention: Retention::Conservative,
+                        prelude: Some(operations_slot),
+                        selection: SourceSelection::Ordinary(&declarations),
+                    },
+                },
+                &contracts,
+                work,
+            )?;
+            let entry = set.entry();
+            let checked = entry.module_exports(work)?;
+            let mut exports = Vec::new();
+            exports
+                .try_reserve_exact(checked.exports().len())
+                .map_err(|_| Failure::Resource(Error::Allocation))?;
+            for export in checked.exports() {
+                if export.visibility != Visibility::Public {
+                    continue;
+                }
+                let arity = entry
+                    .parameters(export.binding)
+                    .map_or(0, |parameters| parameters.len());
+                exports.push(VisibleExport {
+                    name: export.name.clone(),
+                    kind: export.kind,
+                    arity,
+                });
+            }
+            Ok(CheckedModuleExports {
+                module: module.to_owned(),
+                exports,
+            })
+        })();
+        result.map_err(|failure| ModuleLookupError::Check(ModuleCheckError { failure, sources }))
+    }
+}

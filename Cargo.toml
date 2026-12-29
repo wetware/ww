@@ -27,6 +27,7 @@ members = [
     "glia/shell",
     "glia/shell-cell",
     "glia/stdio",
+    "tests/fixtures/stdlib-probe",
     "tests/glia/parser",
     "tests/glia/stage",
     "examples/chess",
