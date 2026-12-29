@@ -96,6 +96,10 @@ pub(crate) enum CallArgs {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Action<'p> {
     Value(&'p Node<'p>, ValueKind),
+    Session {
+        reference: &'p Node<'p>,
+        call: Option<(&'p Node<'p>, bool)>,
+    },
     Reference {
         binding: BindingId,
         kind: ValueKind,

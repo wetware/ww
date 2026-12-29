@@ -1581,7 +1581,7 @@ pub(super) fn checked_steps<'a>(
     })
 }
 
-fn checked_join<'a>(
+pub(super) fn checked_join<'a>(
     graph: &'a Graph,
     effect: JoinOperand,
     site: &Origin,

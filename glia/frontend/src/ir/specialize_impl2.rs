@@ -31,6 +31,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 self.verify_kind(judgment.ty, kind, &draft.subst, &span)?;
                 self.push_action(draft, Action::Value(node, kind))
             }
+            Op::Session(_) => self.push_action(draft, Action::Session { reference: node, call: None }),
             Op::Reference(instance) => self.plan_reference(draft, node, instance, id),
             Op::Pinned(_) | Op::Ordinary { .. } | Op::Callback(_) => Err(self.unsupported(&span)),
             Op::Group(child) => self.schedule(tasks, Task::Eval(child, in_tail)),
@@ -367,10 +368,11 @@ impl<'p, 'w> Planner<'p, 'w> {
         span: &Span,
     ) -> Result<()> {
         // Only the command retains its type table for subsequent emission.
-        if self.program.entry.is_none() && subst.is_empty() && expected == ValueKind::Scalar(Scalar::I32) {
+        if self.program.entry.is_none() && subst.is_empty() {
             let (_, shape) = self.program.graph.resolve(ty, self.budget.work)?;
-            return match shape {
-                Shape::I32 => Ok(()),
+            return match (expected, shape) {
+                (ValueKind::Scalar(Scalar::I32), Shape::I32)
+                | (ValueKind::UNIT, Shape::Unit) => Ok(()),
                 _ => Err(self.unsupported(span)),
             };
         }
@@ -427,6 +429,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         span: &Span,
     ) -> Result<usize> {
         match callable {
+            Callable::Published(_) => Err(Failure::InconsistentAnalysis),
             Callable::Named(binding) => {
                 self.intern_named_body_in(binding, params, result, context, span)
             }
@@ -575,11 +578,14 @@ impl<'p, 'w> Planner<'p, 'w> {
         if stages.len() == 1 && !self.static_argument(callable, stages[0].argument, span)? {
             // Validate representation at the application site before scheduling
             // the operand, including unsupported function-valued arguments.
-            self.kind_of_ty(
-                program.node(stages[0].argument).judgment.ty,
-                &draft.subst,
-                span,
-            )?;
+            let argument = program.node(stages[0].argument).judgment.ty;
+            if matches!(callable, Callable::Published(_)) {
+                let kind = ValueKind::Scalar(Scalar::I32);
+                self.verify_kind(argument, kind, &draft.subst, span)?;
+                self.verify_kind(node.judgment.ty, kind, &draft.subst, span)?;
+            } else {
+                self.kind_of_ty(argument, &draft.subst, span)?;
+            }
             self.schedule(tasks, Task::Apply(node, callable, CallArgs::Stack, tail))?;
             return self.schedule(tasks, Task::Eval(stages[0].argument, false));
         }
@@ -617,6 +623,14 @@ impl<'p, 'w> Planner<'p, 'w> {
     ) -> Result<()> {
         let program = self.program;
         let span = node.span.clone();
+        // The ordinary argument scheduler has already evaluated the argument.
+        // A retained body is addressed by binding, never by a new body index.
+        if let Callable::Published(id) = callable {
+            return self.push_action(draft, Action::Session {
+                reference: program.node(id),
+                call: Some((node, tail)),
+            });
+        }
         let Op::Apply { start, len, .. } = node.op else {
             return Err(Failure::InconsistentAnalysis);
         };

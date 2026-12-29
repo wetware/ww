@@ -310,4 +310,16 @@ fn scalar_admission_rejects_the_first_declaration_at_its_original_span() {
             "{constructor}: {error:?}"
         );
     }
+
+    let mut work = 100_000;
+    let prepared = session
+        .prepare(&parsed, 20, &mut work, |_, _| Ok::<_, ()>(()))
+        .unwrap();
+    assert!(prepared.begin_evaluation().1.publish_types());
+    let name = parse_phrase("  R").unwrap();
+    assert!(matches!(
+        session.prepare(&name, 21, &mut 100_000, |view, work| plan(view, work, limits)),
+        Err(Rejected::Admission(Admission::Unsupported(origin)))
+            if origin.source == 21 && origin.span == (2..3)
+    ));
 }

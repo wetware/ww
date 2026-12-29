@@ -297,6 +297,9 @@ pub(crate) enum Op<'a> {
     Bool(bool),
     String(&'a str),
     Reference(&'a Instance),
+    /// A formal or a previously published session binding. The session owns
+    /// its value and any retained body, never the current syntax arena.
+    Session(&'a Instance),
     Pinned(&'a Instance),
     Ordinary {
         instance: &'a Instance,
