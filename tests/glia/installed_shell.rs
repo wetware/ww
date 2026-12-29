@@ -931,6 +931,20 @@ async fn interactive() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires paired source and shell pins, accepted program execution and isolated Kubo"]
 async fn host_profile() -> Result<()> {
+    ensure!(option_env!("WW_GLIA_RUN_ACCEPTED") == Some("1"));
+    ensure!(option_env!("WW_GLIA_PROGRAM_CID").is_none());
+    installed_profile(true).await
+}
+
+#[tokio::test]
+#[ignore = "requires paired source and shell pins without execution authorization and isolated Kubo"]
+async fn compile_only_profile() -> Result<()> {
+    ensure!(option_env!("WW_GLIA_RUN_ACCEPTED").is_none());
+    ensure!(option_env!("WW_GLIA_PROGRAM_CID").is_none());
+    installed_profile(false).await
+}
+
+async fn installed_profile(allow_execution: bool) -> Result<()> {
     let host = std::env::var_os("WW_GLIA_DEV_HOST").context("provide the matching Host binary")?;
     let host = Path::new(&host);
     let output = tempfile::tempdir()?;
@@ -945,12 +959,12 @@ async fn host_profile() -> Result<()> {
     fs::create_dir_all(&library)?;
     fs::write(library.join("Broken.glia"), "let value = ")?;
     let mut running = Running::boot(&home, &kubo, Some(&overlay)).await?;
-    let result = exercise_profile(&running).await;
+    let result = exercise_profile(&running, allow_execution).await;
     running.child.kill().await?;
     result
 }
 
-async fn exercise_profile(running: &Running) -> Result<()> {
+async fn exercise_profile(running: &Running, allow_execution: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     // The client has neither a default identity nor an installed FHS.
@@ -1001,10 +1015,12 @@ async fn exercise_profile(running: &Running) -> Result<()> {
         "compile: {}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    ensure!(wasmparser::Parser::is_component(&fs::read(
-        home.join("hello.wasm")
-    )?));
-    fs::remove_file(home.join("hello.wasm"))?;
+    let artifact = home.join("hello.wasm");
+    let bytes = fs::read(&artifact)?;
+    ensure!(wasmparser::Parser::is_component(&bytes));
+    if allow_execution {
+        fs::remove_file(&artifact)?;
+    }
     let run = timeout(
         BOOT_TIMEOUT,
         cli()
@@ -1012,6 +1028,17 @@ async fn exercise_profile(running: &Running) -> Result<()> {
             .output(),
     )
     .await??;
+    if !allow_execution {
+        ensure!(
+            !run.status.success()
+                && run.stdout.is_empty()
+                && String::from_utf8_lossy(&run.stderr)
+                    .contains("launch denied: session lacks execution authority"),
+            "expected execution denial after successful compilation: {run:?}"
+        );
+        ensure!(fs::read(artifact)? == bytes);
+        return Ok(());
+    }
     ensure!(
         run.status.success() && run.stdout == b"Hello, World!\n",
         "run: {run:?}"
