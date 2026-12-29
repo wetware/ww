@@ -106,28 +106,47 @@ pub struct ParsedPhrase {
     // Zero or one alternative. An ambiguous argument can refer to either
     // the bootstrap Some atom or an ordinary constructor from a prior phrase.
     pub(crate) ordinary: Vec<ParsedPhrase>,
-    pub(crate) arena: Arena,
-    pub(crate) root: Root,
+    arena: Box<[Arena; 1]>,
+    root: Root,
 }
 
 impl ParsedPhrase {
+    pub(crate) fn new(arena: Arena, root: Root) -> Result<Self, crate::Failure> {
+        // Keep the arena out of the submission returned on a refused ticket.
+        // Reserve fallibly on stable Rust before moving the arena into the box.
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(1)
+            .map_err(|_| crate::Failure::Allocation(0))?;
+        storage.push(arena);
+        Ok(Self {
+            arena: storage.try_into().expect("exactly one phrase arena"),
+            root,
+            ordinary: Vec::new(),
+        })
+    }
+
+    pub(crate) fn arena(&self) -> &Arena {
+        &self.arena[0]
+    }
+
     pub fn types(&self) -> &[TypeSyntax] {
-        &self.arena.types
+        &self.arena().types
     }
 
     pub(crate) fn expression_count(&self) -> usize {
-        self.arena.expressions.len()
+        self.arena().expressions.len()
     }
 
     pub(crate) fn owns(&self, expr: Expr<'_>) -> bool {
-        std::ptr::eq(expr.arena, &self.arena)
+        std::ptr::eq(expr.arena, self.arena())
     }
 
     pub fn root(&self) -> Phrase<'_> {
         match self.root {
             Root::Types => Phrase::Types(self.types()),
-            Root::Definition(id) => Phrase::Definition(self.arena.definition(id)),
-            Root::Expression(id) => Phrase::Expression(self.arena.expr(id)),
+            Root::Definition(id) => Phrase::Definition(self.arena().definition(id)),
+            Root::Expression(id) => Phrase::Expression(self.arena().expr(id)),
         }
     }
 }
@@ -648,6 +667,20 @@ mod tests {
     }
 
     #[test]
+    fn phrase_arena_reservation_reports_failure_and_retries() {
+        use crate::faults::TRIAL;
+
+        let mut arena = Arena::default();
+        let root = Root::Expression(nested(&mut arena, 1).unwrap());
+        TRIAL.set(Some((0, 1)));
+        let refused = ParsedPhrase::new(arena, root);
+        TRIAL.take();
+        assert!(matches!(refused, Err(crate::Failure::Allocation(0))));
+        let retry = crate::parse_phrase("let x = () in x").unwrap();
+        assert!(matches!(retry.root(), Phrase::Expression(_)));
+    }
+
+    #[test]
     fn deep_traversal_and_drop_on_a_small_stack() {
         const DEPTH: usize = 20_000;
         std::thread::Builder::new()
@@ -655,11 +688,7 @@ mod tests {
             .spawn(|| {
                 let mut arena = Arena::default();
                 let root = Root::Expression(nested(&mut arena, DEPTH).unwrap());
-                let phrase = ParsedPhrase {
-                    arena,
-                    root,
-                    ordinary: Vec::new(),
-                };
+                let phrase = ParsedPhrase::new(arena, root).unwrap();
                 let Phrase::Expression(mut expr) = phrase.root() else {
                     panic!()
                 };

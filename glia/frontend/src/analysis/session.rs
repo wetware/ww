@@ -273,7 +273,7 @@ impl<V> Checked<'_, V> {
     }
 
     pub fn pattern(&self, pattern: crate::Pattern<'_>) -> Option<super::PatternFact> {
-        self.tables.pattern(&self.parsed.arena, pattern)
+        self.tables.pattern(self.parsed.arena(), pattern)
     }
 
     /// Includes a discarded top-level definition even when target is absent.

@@ -119,31 +119,21 @@ pub fn parse_phrase_with_status(source: &str) -> Result<ParsedPhrase, ParseFailu
     let (arena, Parsed::Phrase(root)) = parse(source, Token::Phrase, false)? else {
         unreachable!()
     };
-    let mut ordinary = Vec::new();
-    if arena.ambiguous_some() {
-        ordinary.try_reserve_exact(1).map_err(|_| {
-            ParseFailure::from_parser(
-                source,
-                true,
-                ParseError::User {
-                    error: Failure::Allocation(0),
-                },
-            )
-        })?;
+    let failure = |error| ParseFailure::from_parser(source, true, ParseError::User { error });
+    let mut phrase = ParsedPhrase::new(arena, root).map_err(failure)?;
+    if phrase.arena().ambiguous_some() {
+        phrase
+            .ordinary
+            .try_reserve_exact(1)
+            .map_err(|_| failure(Failure::Allocation(0)))?;
         let (arena, Parsed::Phrase(root)) = parse(source, Token::Phrase, true)? else {
             unreachable!()
         };
-        ordinary.push(ParsedPhrase {
-            arena,
-            root,
-            ordinary: Vec::new(),
-        });
+        phrase
+            .ordinary
+            .push(ParsedPhrase::new(arena, root).map_err(failure)?);
     }
-    Ok(ParsedPhrase {
-        arena,
-        root,
-        ordinary,
-    })
+    Ok(phrase)
 }
 
 fn parse(

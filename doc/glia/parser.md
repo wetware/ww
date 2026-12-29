@@ -78,8 +78,12 @@ the file parser releases the bootstrap parse before applying ordinary
 precedence when the file declares `Some`. A phrase can depend on an earlier
 submission. Its parser retains both readings only for ambiguous applications.
 The checker borrows the applicable reading without parsing again.
+Each reading owns a separately allocated arena. A failed reservation
+returns `AllocationFailure` before the caller receives the phrase.
+
 The pinned `wasm32-wasip3` build reports 28-byte file/phrase symbols and
-132-byte prelude symbols. A definition now occupies 60 bytes. A type header
+132-byte prelude symbols. A `ParsedPhrase` occupies 24 bytes and its
+arena header occupies 68 bytes. A definition now occupies 60 bytes. A type header
 occupies 56 bytes, a constructor 48 bytes and a spanned type term 52 bytes.
 These sizes exclude separately allocated buffers. The historical bounds
 below omit the new tables, ambiguous local binders and alternative phrase

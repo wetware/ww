@@ -476,7 +476,7 @@ pub(super) fn phrase_at(
         },
         (
             parsed.expression_count(),
-            parsed.arena.pattern_count as usize,
+            parsed.arena().pattern_count as usize,
         ),
         origin_source,
         span,
