@@ -239,6 +239,10 @@ impl Scalars<Stored> {
                     .execute_module(&running, index, ticket, endpoint, service)
                     .await?;
                 running.initialize_module(index, value)?;
+                service(endpoint).await;
+                if endpoint.editor().map(|e| e.state()) != Some(State::Pending(ticket)) {
+                    return Err(EvalError::Cancelled);
+                }
             }
             let value = stack.execute(&running, ticket, endpoint, service).await?;
             let display = value.display();

@@ -847,6 +847,30 @@ fn module_function_body_selects_and_applies_a_module_function() {
 }
 
 #[test]
+fn successful_earlier_module_initializer_survives_later_initializer_failure() {
+    let directory = module_directory();
+    std::fs::write(
+        directory.join("Mod.glia"),
+        "pub let first = 1 + 2 + 3\npub let second = 1 + 2 + 3\n",
+    )
+    .unwrap();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(d.run("let keep = 7", 10_000).result, Ok(Scalar::I32(7)));
+    let failed = d.run("let broken = Mod::second", 7);
+    assert_eq!(failed.outcome, Outcome::Consumed);
+    assert!(matches!(failed.result, Err(EvalError::Fuel(_))));
+    assert_eq!(d.run("keep", 2).result, Ok(Scalar::I32(7)));
+    assert!(matches!(
+        d.run("broken", 10_000).result,
+        Err(EvalError::Check(_))
+    ));
+    assert_eq!(d.run("Mod::second", 10_000).result, Ok(Scalar::I32(6)));
+    assert_eq!(d.run("Mod::second", 2).result, Ok(Scalar::I32(6)));
+    assert_eq!(d.run("Mod::first", 2).result, Ok(Scalar::I32(6)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
 fn imported_module_resolution_and_parse_errors_reject_before_start() {
     let directory = module_directory();
     std::fs::write(directory.join("Broken.glia"), "pub let value =").unwrap();
