@@ -97,7 +97,6 @@ First-party async guests suspend on host-visible P3 operations:
 
 - the granted transport input, output, and completion resources;
 - monotonic-clock waits;
-- PID0 standard input;
 - filesystem operations supplied by WASI P3.
 
 These operations can resume through Component Model P3 without a Wetware
@@ -119,10 +118,7 @@ They must not change the host transport authority model.
 
 PID0 uses the same root-Future model. Its application branch grafts host
 capabilities and installs the standard composition during `initialize`. During `run`, PID0
-waits for P3 standard input when `WW_TTY` is set. A daemon PID0 awaits forever.
-
-The standard-input wait is asynchronous. Input resumes the application branch,
-and EOF completes an interactive PID0 successfully. Production PID0 uses
+awaits forever; the Host owns termination and generation replacement. Production PID0 uses
 `system::prepare_session`, so it exports no guest bootstrap capability after initialization.
 The host `HttpListener` serves `/status` through a separate status Cell. Route
 availability does not prove PID0 guest-server progress.

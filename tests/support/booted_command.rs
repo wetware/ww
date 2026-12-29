@@ -307,7 +307,6 @@ async fn exercise_booted_host() {
         .stderr(Stdio::from(fs::File::create(&log).unwrap()))
         .env("HOME", &home)
         .env_remove("WW_FHS_ROOT")
-        .env_remove("WW_TTY")
         .env("WW_CWASM_DIR", dir.join("cache"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())

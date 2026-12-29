@@ -9,7 +9,6 @@
 use std::sync::Mutex;
 
 use system::{system_capnp, Guest};
-use wit_bindgen::StreamResult;
 
 mod discovery;
 mod policy;
@@ -176,23 +175,6 @@ fn combine_supervisors(
     }
 }
 
-async fn wait_for_tty_exit() {
-    if std::env::var("WW_TTY").is_err() {
-        return std::future::pending().await;
-    }
-    let (mut stdin, _completion) = kernel_runtime::wasi::cli::stdin::read_via_stream();
-    loop {
-        let (status, bytes) = stdin.read(Vec::with_capacity(4096)).await;
-        match status {
-            StreamResult::Complete(_) if !bytes.is_empty() => {
-                log::info!("terminal input received");
-            }
-            StreamResult::Complete(_) => continue,
-            StreamResult::Dropped | StreamResult::Cancelled => return,
-        }
-    }
-}
-
 static SESSION: Mutex<Option<system::PreparedSession>> = Mutex::new(None);
 
 struct Kernel;
@@ -203,19 +185,14 @@ impl kernel_runtime::exports::wetware::kernel_runtime::boot::Guest for Kernel {
         let session = system::prepare_session(move |membrane: Membrane| async move {
             let policy = install_services(&membrane).await?;
             Ok(async move {
-                use futures::FutureExt;
                 if let Some(supervisor) = policy {
-                    futures::select_biased! {
-                        error = supervisor.fuse() => {
-                            log::error!("{error}");
-                            return Err(error);
-                        }
-                        () = wait_for_tty_exit().fuse() => (),
-                    }
-                } else {
-                    wait_for_tty_exit().await;
+                    let error = supervisor.await;
+                    log::error!("{error}");
+                    return Err(error);
                 }
-                Ok(())
+                // A daemon PID0 awaits forever. The Host owns termination
+                // and generation replacement.
+                std::future::pending().await
             })
         })
         .await

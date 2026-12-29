@@ -259,7 +259,7 @@ enum Commands {
         action: auth_cmd::AuthAction,
     },
 
-    /// Show the local Host's listen addresses and connected peer count.
+    /// Show the selected Host's listen addresses and connected peer count.
     Stat(auth_cmd::LocalHost),
 
     /// Compile Glia programs or start an interactive shell.
@@ -272,7 +272,7 @@ enum Commands {
     /// Run a command Cell using a provisioned Executor on a running Host.
     ///
     /// A bare name selects a Host command. A local `.glia` path compiles with
-    /// the installed toolchain and runs the accepted bytes. Any other operand
+    /// the selected Host's toolchain and runs the accepted bytes. Any other operand
     /// (component path, UnixFS path or CID) resolves as a component. Arguments
     /// after the source go to the program unchanged, including flag-like
     /// arguments, and standard input belongs to the program. Compiler
@@ -2037,7 +2037,6 @@ system::export!({iface_name}Guest);
         };
 
         let signing_key = std::sync::Arc::new(sk);
-        let interactive = ww::kernel::is_interactive();
         let mut kernel_bootstrap = ww::kernel::Bootstrap::new(
             network_state.clone(),
             swarm_cmd_tx.clone(),
@@ -2071,7 +2070,6 @@ system::export!({iface_name}Guest);
             kernel_ready_gate,
             kernel_bootstrap,
             inputs,
-            ww::kernel::Stdio::Host,
         );
 
         let exit_code = 'generations: loop {
@@ -2125,15 +2123,6 @@ system::export!({iface_name}Guest);
                         live_seq = new_epoch,
                         "Kernel result superseded by newer generation"
                     );
-                    if interactive {
-                        tracing::info!(
-                            event_code =
-                                ww::rpc::graft::KernelEventCode::InteractiveReplaced as u16,
-                            epoch = old_epoch,
-                            "Interactive PID0 generation was replaced; restart ww boot"
-                        );
-                        break 'generations 0;
-                    }
                     tracing::info!(
                         event_code = ww::rpc::graft::KernelEventCode::GenerationReplaced as u16,
                         old_epoch,
