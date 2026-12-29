@@ -158,3 +158,57 @@ fn uppercase_function_without_a_constructor_remains_a_definition() {
         None
     );
 }
+
+#[test]
+fn admission_resolves_the_original_constructor_after_redefinition() {
+    use glia_frontend::{types::TypeTemplateKind, Expression, Phrase};
+
+    let mut session = Session::<()>::default();
+    let mut publish = |source, revision| {
+        let parsed = parse_phrase(source).unwrap();
+        let mut work = 100_000;
+        let prepared = session
+            .prepare(&parsed, revision, &mut work, |view, _| {
+                let declaration = &view.type_declarations()[0];
+                let id = declaration.constructor("Tag").unwrap().id;
+                assert_eq!(view.declaration(id.declaration()), Some(declaration));
+                Ok::<_, ()>(id)
+            })
+            .unwrap();
+        let (id, evaluation) = prepared.begin_evaluation();
+        assert!(evaluation.publish_types());
+        id
+    };
+    let old = publish("type packet { Empty Tag i32 }", 1);
+    let current = publish("type packet { Tag bool Empty }", 2);
+    assert_ne!(old.declaration(), current.declaration());
+    assert_ne!(old.ordinal(), current.ordinal());
+
+    let parsed = parse_phrase("match Tag true { case Empty -> false case Tag b -> b }").unwrap();
+    let mut work = 100_000;
+    let prepared = session
+        .prepare(&parsed, 3, &mut work, |view, _| {
+            let Phrase::Expression(expr) = view.parsed.root() else {
+                panic!()
+            };
+            let Expression::Match(subject, arms) = expr.kind() else {
+                panic!()
+            };
+            assert_eq!(view.fact(subject).unwrap().constructor, Some(current));
+            let (pattern, _) = arms.iter().next_back().unwrap();
+            assert_eq!(view.pattern(pattern).unwrap().constructor, Some(current));
+            for (id, other, expected) in [
+                (old, current, TypeTemplateKind::I32),
+                (current, old, TypeTemplateKind::Bool),
+            ] {
+                let family = view.declaration(id.declaration()).unwrap();
+                assert!(family.constructor_by_id(other).is_none());
+                let ctor = family.constructor_by_id(id).unwrap();
+                let payload = ctor.payload.as_ref().unwrap();
+                assert_eq!(payload.nodes().last().unwrap().1, expected);
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    drop(prepared);
+}

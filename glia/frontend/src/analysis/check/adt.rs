@@ -77,16 +77,9 @@ impl Checker<'_, '_, '_> {
                     return Ok(Some(&decl.equality));
                 }
             }
-            for link in context.linked().unwrap_or_default() {
-                crate::types::charge(work, 1)?;
-                for group in link.types.groups() {
-                    crate::types::charge(work, 1)?;
-                    if let Some(decl) = group.get(id.ordinal() as usize).filter(|d| d.id == id) {
-                        return Ok(Some(&decl.public_equality));
-                    }
-                }
-            }
-            Ok(None)
+            let links = context.linked().unwrap_or_default();
+            let imported = crate::analysis::linked_declaration(links, id, work)?;
+            Ok(imported.map(|decl| &decl.public_equality))
         })? {
             return Err(Problem::Unsupported);
         }

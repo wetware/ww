@@ -520,6 +520,31 @@ pub struct Imported<'a> {
     pub origin: &'a Origin,
 }
 
+/// Resolve an already checked nominal ID in one owner's validated dependency
+/// closure. Use only links from the source table that issued the ID. Link
+/// construction checks that every interface belongs to that same table.
+/// This does not make transitive names visible. Only the defining analysis
+/// can supply a private or opaque representation. Clients use public_equality
+/// for visible declarations, including those with opaque fields.
+pub(crate) fn linked_declaration<'a>(
+    links: &'a [modules::LinkedModule],
+    id: crate::types::DeclarationId,
+    work: &mut u32,
+) -> Result<Option<&'a crate::types::TypeDeclaration>, Error> {
+    for link in links {
+        crate::types::charge(work, 1)?;
+        for group in link.types.groups() {
+            crate::types::charge(work, 1)?;
+            if let Some(decl) = group.get(id.ordinal() as usize).filter(|d| d.id == id) {
+                return Ok(
+                    (decl.visibility == crate::types::TypeVisibility::Public).then_some(decl)
+                );
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) struct AnalysisMeta<'s> {
     module_types: Option<Families>,
     pub(crate) origin_source: u32,

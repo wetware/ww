@@ -7,7 +7,9 @@ mod resolve;
 mod tests;
 use crate::Span;
 
-/// Compiler-owned nominal declaration identity. `source` is the owning source
+/// Nominal identity within one source table or session. Retained operations
+/// must keep the defining owner with the ID. Separate tables and sessions can
+/// use the same numbers. `source` is the owning source
 /// slot or shell revision; `ordinal` is the declaration's source order among
 /// type declarations in that source. A later source redefinition gets a new
 /// identity because its source revision is distinct.

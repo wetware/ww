@@ -347,7 +347,7 @@ payload evaluation occurrence. Both use the same `Shape::Option` as
 its payload is nonexpansive. A match is expansive. Each arm binds one
 monomorphic instance of the subject. Arm bindings stay local.
 
-A local pair pattern opens a declaration mark per name at the same
+A local destructuring pattern opens a declaration mark per name at the same
 boundary before checking the single initializer. Match the complete
 pattern before freezing any field. Close the marks in reverse order.
 Each field of a nonexpansive initializer can generalize its local
@@ -366,6 +366,23 @@ when several calls share one physical row. The shared plan and emitter lower
 exhaustive ground matches and local pair destructuring by selecting the
 first matching arm with private WasmGC layouts for managed values
 ([managed values](managed-values.md)).
+
+For nominal constructors, `Fact::constructor` and
+`PatternFact::constructor` identify the declaration and constructor ordinal.
+For an ambiguous capitalized local `let`, `Expr::let_pattern` supplies the
+possible pattern. A checked pattern fact selects the destructuring reading.
+Consumers use the checked facts even for names such as `Some` and `None`.
+
+A retained operation needs its defining source table or session alongside
+the ID. Slots and revisions can repeat across owners. In a session,
+`Checked::declaration` retrieves the published generation by ID after a
+later declaration reuses its name. For linked input, the compiler-private
+`analysis::linked_declaration` searches only the validated dependency
+closure of the selected root. Both paths through a diamond share the same
+declaration. Lookup charges each link and declaration group visited.
+Only the defining analysis supplies private or opaque layouts. Client
+comparisons use `public_equality`, including for public wrappers around
+opaque fields.
 
 The [coverage check](../../glia/frontend/src/analysis/check/patterns.rs)
 starts with one row per arm. Each column describes one remaining field.
