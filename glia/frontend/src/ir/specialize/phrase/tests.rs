@@ -116,6 +116,15 @@ fn exact(session: &mut Session<()>, revision: u32, text: &str) {
                 let retry = attempt(cost, exact)?;
                 assert_eq!(retry.operations(), good.operations());
                 assert_eq!(retry.calls(), good.calls());
+                assert_eq!(retry.controls(), good.controls());
+                assert_eq!(retry.members().len(), good.members().len());
+                for (left, right) in retry.members().iter().zip(good.members()) {
+                    assert_eq!(left.operations, right.operations);
+                    assert_eq!(left.calls, right.calls);
+                    assert_eq!(left.declaration.binding, right.declaration.binding);
+                    assert_eq!(left.declaration.origin, right.declaration.origin);
+                    assert_eq!(left.declaration.parameter, right.declaration.parameter);
+                }
                 assert_eq!(retry.dependencies(), good.dependencies());
             }
             Ok::<_, Failure>(())
@@ -518,4 +527,24 @@ fn only_the_returned_call_is_in_tail_position() {
     let value = submit(&mut session, 3, "let answer = twice 40");
     assert!(!value.calls()[0].tail);
     assert!(!submit(&mut session, 4, "twice 40").calls()[0].tail);
+}
+
+#[test]
+fn boolean_results_remain_transient_in_every_group_member() {
+    use crate::analysis::session::Rejected;
+    for text in [
+        "((1 == 2))",
+        "let rec first n = n + 1 and second n = n == 0",
+    ] {
+        let mut session = Session::<()>::default();
+        let parsed = parse_phrase(text).unwrap();
+        assert!(matches!(
+            session.prepare(&parsed, 1, &mut 100000, |v, w| plan(
+                v,
+                w,
+                Limits::default()
+            )),
+            Err(Rejected::Admission(Failure::Unsupported(_)))
+        ));
+    }
 }
