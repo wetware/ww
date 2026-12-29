@@ -775,13 +775,29 @@ fn function_valued_conditionals_select_published_unary_functions() {
     );
     d.succeeds("(if 1 == 1 then f else g) 41", Scalar::I32(42));
     d.succeeds("(if 1 == 2 then f else g) 41", Scalar::I32(43));
-    let rejected = d.run("let h = if 1 == 1 then f else g");
-    assert_eq!(rejected.outcome, Outcome::Rejected);
-    assert!(matches!(
-        rejected.result,
-        Err(EvalError::Admission(AdmissionFailure::Unsupported(_)))
-    ));
-    d.succeeds("f 41", Scalar::I32(42));
+    d.succeeds("let h = if 1 == 1 then f else g", Scalar::Function);
+    d.succeeds("h 41", Scalar::I32(42));
+    d.succeeds("let saved = h", Scalar::Function);
+    d.succeeds("let f x = x + 100", Scalar::Function);
+    d.succeeds("let h x = x + 100", Scalar::Function);
+    d.succeeds("saved 41", Scalar::I32(42));
+    d.succeeds("h 41", Scalar::I32(141));
+    d.succeeds("f 41", Scalar::I32(141));
+}
+
+#[test]
+fn conditional_selection_of_recursive_peer_uses_group_handles() {
+    let mut d = Driver::new();
+    d.succeeds(
+        "let rec a n = if n == 0 then 10 else (if n == 1 then a else b) (n - 1) and b n = a n + 1",
+        Scalar::Function,
+    );
+    d.succeeds("a 1", Scalar::I32(10));
+    d.succeeds("a 2", Scalar::I32(11));
+    d.succeeds("b 2", Scalar::I32(12));
+    d.succeeds("let old = b", Scalar::Function);
+    d.succeeds("let rec a n = n + 1 and b n = n + 2", Scalar::Function);
+    d.succeeds("old 2", Scalar::I32(12));
 }
 
 #[test]
