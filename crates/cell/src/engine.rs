@@ -157,6 +157,22 @@ impl WasmtimeCacheMetrics {
         self.factory.snapshot()
     }
 
+    /// Return the snapshot and the number of successful canonical calls
+    /// unaccounted for by a cache hit or store. Only meaningful with a cache.
+    /// Wasmtime publishes hits and stores before returning. Read successes
+    /// first so a concurrent store cannot look like a persistence failure.
+    /// In-flight operations can temporarily mask a gap.
+    pub fn snapshot_with_persistence_gap(&self) -> (WasmtimeCacheSnapshot, Option<u64>) {
+        let successes = self.factory.compilation.snapshot().success;
+        let cache = self.snapshot();
+        let gap = (cache.state == WasmtimeCacheState::Enabled).then(|| {
+            successes
+                .saturating_sub(cache.hits)
+                .saturating_sub(cache.stores)
+        });
+        (cache, gap)
+    }
+
     /// Completed operations across the same process-wide factory lifetime.
     pub fn lifecycle_snapshot(&self) -> WasmtimeLifecycleSnapshot {
         WasmtimeLifecycleSnapshot {
@@ -527,6 +543,35 @@ mod tests {
     }
 
     #[test]
+    fn cache_write_failure_after_initialization_leaves_a_persistence_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = Arc::new(EngineFactory::from_settings(Ok(Some(CacheSettings {
+            directory: dir.path().to_path_buf(),
+            max_bytes: DEFAULT_CWASM_CACHE_MAX_BYTES,
+        }))));
+        let metrics = WasmtimeCacheMetrics {
+            factory: factory.clone(),
+        };
+        let engine = factory.engine().unwrap();
+        let wasm = component_bytes();
+        // Obstruct the first write after startup, even when testing as root.
+        let modules = dir.path().join("modules");
+        std::fs::write(&modules, b"blocked").unwrap();
+        assert!(factory.compile_component(&engine, b"invalid").is_err());
+        assert_eq!(metrics.snapshot_with_persistence_gap().1, Some(0));
+        factory.compile_component(&engine, &wasm).unwrap();
+        let (snapshot, gap) = metrics.snapshot_with_persistence_gap();
+        assert_eq!(snapshot.state, WasmtimeCacheState::Enabled);
+        assert_eq!((snapshot.hits, snapshot.stores, gap), (0, 0, Some(1)));
+
+        std::fs::remove_file(modules).unwrap();
+        factory.compile_component(&engine, &wasm).unwrap();
+        factory.compile_component(&engine, &wasm).unwrap();
+        let (snapshot, gap) = metrics.snapshot_with_persistence_gap();
+        assert_eq!((snapshot.hits, snapshot.stores, gap), (1, 1, Some(1)));
+    }
+
+    #[test]
     fn canonical_engine_rejects_artifacts_with_the_previous_version() {
         let factory = EngineFactory::from_settings(Ok(None));
         let current = factory.engine().unwrap();
@@ -618,6 +663,7 @@ mod tests {
             }
         });
         drop(factory);
+        assert_eq!(metrics.snapshot_with_persistence_gap().1, None);
         let snapshot = metrics.lifecycle_snapshot();
         assert_eq!(metrics.snapshot().component_compilations, 8);
         assert_eq!(snapshot.compilation.success, 4);

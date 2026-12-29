@@ -259,8 +259,23 @@ restarts. Scraping reads atomic counters without metric registry locks; it does
 not compile components or scan the cache directory. The snapshot reads counters
 separately and is not a transaction across concurrent compilations. Disabled and
 fallback cache states legitimately report zero hits and stores. A later write
-failure can leave the initialization state `enabled`;
-[#609](https://github.com/wetware/ww/issues/609) owns reporting those failures.
+failure can leave the initialization state `enabled`.
+
+On the admin endpoint, `GET /version` reports `wasmtime_cache_persistence_gap`.
+Disabled and fallback caches report `null`. For an enabled cache the Host
+subtracts hits and successful stores from successful canonical component calls,
+with a floor of zero. A normal miss followed by a store leaves the gap unchanged.
+An invalid component does not add a success. The calculation assumes that the
+Host uses the canonical compilation path for all accesses to this cache.
+Concurrent calls can temporarily mask a gap. Check again after compilation stops.
+
+A positive gap indicates that some successful calls lack a recorded hit or store
+since startup. Check free space and write access to `WW_CWASM_DIR`. The response
+does not include the path. Compression failures and competing writes can also
+leave a gap. This value cannot identify a specific I/O error or show whether a
+past failure persists. [#609](https://github.com/wetware/ww/issues/609) tracks
+direct failure reporting. A failed store leaves the compiled component usable
+and does not change readiness or health.
 
 ### ExecutorPool outcomes
 
