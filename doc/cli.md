@@ -56,7 +56,7 @@ library from `rust-src`.
 
 ## Host selection and profiles
 
-`ww auth check`, `ww stat`, `ww run`, and Glia shell/compile select the same
+`ww auth check`, `ww stat`, and `ww run` select the same
 authenticated Host. Without `--host`, the CLI preserves the personal Host
 behavior: it derives the expected Host PeerID from `~/.ww/identity`, uses that
 key for login, and connects to `127.0.0.1` on `--port` (`2025` by default).
@@ -92,13 +92,19 @@ hints: the CLI verifies the expected Host PeerID before presenting the signer.
 There is no fallback to localhost, another credential, or another routing
 mechanism after a failure.
 
-Host profiles reject unsafe names, symlinks, non-regular files, unexpected
-ownership, and group/world-writable profile files or profile directories
-(`~/.ww` and `~/.ww/hosts`). A profile credential may be absolute or start
-with `~/`. A configured multiaddr must contain exactly one terminal
-`/p2p/<peer-id>`; profile address hints may omit `/p2p` or include a matching
-terminal `/p2p`. Profile discovery does not require a profile-management
-command.
+Named profiles require Unix ownership and permission checks. The CLI rejects
+symlinks at `$HOME`, `.ww`, `hosts`, and the profile file. The current user must
+own `~/.ww`, `~/.ww/hosts`, and the regular, single-link profile file. None
+of these three paths may allow group or other writes. Use up to 64 ASCII
+letters, digits, hyphens, underscores or dots for the name. A leading dot
+and consecutive dots are invalid. Use an absolute credential path or a
+relative path after `~/`.
+
+An explicit multiaddr must end in `/p2p/<peer-id>`. A profile address can
+omit the destination PeerID or specify the same PeerID as `peer_id`. The CLI
+ignores malformed or mismatched Kubo hints. The native client uses TCP and
+QUIC. A relay hop in a multiaddr does not enable circuit relay transport.
+Isolated LAN and routing cluster tests do not establish WAN or NAT reachability.
 
 ## ww auth check
 

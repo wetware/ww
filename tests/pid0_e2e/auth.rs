@@ -1217,8 +1217,7 @@ async fn rust_pid0_policy_cli_resolves_peer_id_and_profile_through_kubo() -> Res
         stdout.contains(&pin.to_string()),
         "multi-address profile output: {stdout:?}"
     );
-    node.close_stdin();
-    ensure!(node.wait(EXIT_TIMEOUT).await.success(), "{}", node.logs());
+    stop_node(node).await;
     Ok(())
 }
 

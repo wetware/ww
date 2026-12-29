@@ -2,7 +2,6 @@
 use anyhow::{bail, ensure, Context, Result};
 use libp2p::multiaddr::Protocol;
 use libp2p::{Multiaddr, PeerId};
-use std::fs::OpenOptions;
 use std::io::Read;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
@@ -117,28 +116,29 @@ pub(super) fn load_credential(home: &Path, credential: &Path) -> Result<libp2p::
 }
 
 pub(super) fn parse_explicit_multiaddr(value: &str) -> Result<(PeerId, Multiaddr)> {
-    let address: Multiaddr = value
+    let mut address: Multiaddr = value
         .parse()
         .with_context(|| format!("invalid Host multiaddr {value:?}"))?;
-    let protocols: Vec<Protocol> = address.iter().collect();
-    let Some(Protocol::P2p(peer_id)) = protocols.last() else {
+    let Some(Protocol::P2p(peer_id)) = address.pop() else {
         bail!("--host multiaddr must end with /p2p/<peer-id>");
     };
-    let peer_id = *peer_id;
-    ensure!(
-        protocols
-            .iter()
-            .filter(|protocol| matches!(protocol, Protocol::P2p(_)))
-            .count()
-            == 1,
-        "--host multiaddr must contain exactly one /p2p component"
-    );
-    let dial_address: Multiaddr = protocols[..protocols.len() - 1].iter().cloned().collect();
-    ensure!(
-        dial_address.iter().next().is_some(),
-        "--host multiaddr must include a transport address before /p2p"
-    );
-    Ok((peer_id, dial_address))
+    validate_transport(&address)?;
+    Ok((peer_id, address))
+}
+
+// The destination has been stripped. Only relay hops can identify other peers.
+fn validate_transport(address: &Multiaddr) -> Result<()> {
+    ensure!(!address.is_empty(), "missing transport address before /p2p");
+    let mut protocols = address.iter();
+    while let Some(protocol) = protocols.next() {
+        if matches!(protocol, Protocol::P2p(_)) {
+            ensure!(
+                matches!(protocols.next(), Some(Protocol::P2pCircuit)),
+                "intermediate /p2p must precede /p2p-circuit"
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn validate_profile_name(name: &str) -> Result<()> {
@@ -165,12 +165,9 @@ pub(super) fn load_profile(home: &Path, name: &str) -> Result<Profile> {
         home.is_absolute(),
         "HOME must be absolute to locate ~/.ww/hosts"
     );
-    let ww_dir = home.join(".ww");
-    let hosts_dir = ww_dir.join("hosts");
-    validate_profile_dir(&ww_dir)?;
-    validate_profile_dir(&hosts_dir)?;
-    let path = hosts_dir.join(name);
-    let mut file = open_profile_file(&path)?;
+    let path = home.join(".ww/hosts").join(name);
+    let mut file = open_profile_file(home, name)
+        .with_context(|| format!("open Host profile {}", path.display()))?;
     let mut content = String::new();
     file.by_ref()
         .take(MAX_PROFILE_BYTES as u64 + 1)
@@ -185,22 +182,32 @@ pub(super) fn load_profile(home: &Path, name: &str) -> Result<Profile> {
         .with_context(|| format!("invalid Host profile {}", path.display()))
 }
 
-fn validate_profile_dir(path: &Path) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("inspect Host profile directory {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        // SAFETY: geteuid takes no pointers.
-        let uid = unsafe { libc::geteuid() };
-        validate_profile_dir_metadata(&metadata, path, uid)?;
+#[cfg(unix)]
+fn open_profile_file(home: &Path, name: &str) -> Result<std::fs::File> {
+    use nix::fcntl::{open, openat, OFlag};
+    use nix::sys::stat::Mode;
+    use std::fs::File;
+
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
+    let directory = flags | OFlag::O_DIRECTORY;
+    // Keep each checked directory open until the next component is open.
+    let mut parent = File::from(open(home, directory, Mode::empty())?);
+    let mut path = home.to_owned();
+    // SAFETY: geteuid takes no pointers.
+    let uid = unsafe { libc::geteuid() };
+    for component in [".ww", "hosts"] {
+        path.push(component);
+        parent = File::from(openat(&parent, component, directory, Mode::empty())?);
+        validate_profile_dir_metadata(&parent.metadata()?, &path, uid)?;
     }
-    #[cfg(not(unix))]
-    ensure!(
-        metadata.is_dir() && !metadata.file_type().is_symlink(),
-        "Host profile directory {} must be a real directory",
-        path.display()
-    );
-    Ok(())
+    let file = File::from(openat(&parent, name, flags, Mode::empty())?);
+    validate_profile_file_metadata(&file.metadata()?, &path.join(name), uid)?;
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_profile_file(_: &Path, _: &str) -> Result<std::fs::File> {
+    bail!("Host profile ownership and permission checks require Unix")
 }
 
 #[cfg(unix)]
@@ -219,32 +226,6 @@ fn validate_profile_dir_metadata(
         path.display()
     );
     Ok(())
-}
-
-fn open_profile_file(path: &Path) -> Result<std::fs::File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
-    }
-    let file = options
-        .open(path)
-        .with_context(|| format!("open Host profile {}", path.display()))?;
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file(),
-        "Host profile {} must be a regular file",
-        path.display()
-    );
-    #[cfg(unix)]
-    {
-        // SAFETY: geteuid takes no pointers.
-        let uid = unsafe { libc::geteuid() };
-        validate_profile_file_metadata(&metadata, path, uid)?;
-    }
-    Ok(file)
 }
 
 #[cfg(unix)]
@@ -316,7 +297,7 @@ pub(super) fn parse_profile(content: &str, home: &Path) -> Result<Profile> {
     let peer_id = peer_id.context("missing required peer_id")?;
     let mut addresses = Vec::with_capacity(raw_addresses.len());
     for (line_number, raw) in raw_addresses {
-        let address = parse_profile_address(&raw, &peer_id)
+        let address = parse_pinned_address(&raw, &peer_id)
             .with_context(|| format!("line {line_number}: invalid Host profile address"))?;
         addresses.push(address);
     }
@@ -332,9 +313,11 @@ fn parse_credential_path(value: &str, home: &Path, line_number: usize) -> Result
         !value.is_empty(),
         "line {line_number}: credential cannot be empty"
     );
-    let path = if value == "~" {
-        home.to_path_buf()
-    } else if let Some(rest) = value.strip_prefix("~/") {
+    let path = if let Some(rest) = value.strip_prefix("~/") {
+        ensure!(
+            !rest.is_empty() && !rest.starts_with('/'),
+            "line {line_number}: expected a relative credential path after ~/"
+        );
         home.join(rest)
     } else {
         PathBuf::from(value)
@@ -346,40 +329,18 @@ fn parse_credential_path(value: &str, home: &Path, line_number: usize) -> Result
     Ok(path)
 }
 
-fn parse_profile_address(value: &str, peer_id: &PeerId) -> Result<Multiaddr> {
-    let address: Multiaddr = value
+fn parse_pinned_address(value: &str, peer_id: &PeerId) -> Result<Multiaddr> {
+    let mut address: Multiaddr = value
         .parse()
         .with_context(|| format!("invalid multiaddr {value:?}"))?;
-    let protocols: Vec<Protocol> = address.iter().collect();
-    let p2p_positions: Vec<usize> = protocols
-        .iter()
-        .enumerate()
-        .filter_map(|(index, protocol)| matches!(protocol, Protocol::P2p(_)).then_some(index))
-        .collect();
-    ensure!(
-        p2p_positions.len() <= 1,
-        "multiaddr must contain at most one /p2p component"
-    );
-    if let Some(&position) = p2p_positions.first() {
+    if let Some(Protocol::P2p(address_peer)) = address.iter().last() {
         ensure!(
-            position == protocols.len() - 1,
-            "/p2p must be the terminal component"
+            address_peer == *peer_id,
+            "address /p2p/{address_peer} does not match Host PeerID {peer_id}"
         );
-        let Protocol::P2p(address_peer) = &protocols[position] else {
-            unreachable!("position identifies a P2p component");
-        };
-        ensure!(
-            address_peer == peer_id,
-            "address /p2p/{address_peer} does not match profile peer_id {peer_id}"
-        );
-        let dial_address: Multiaddr = protocols[..position].iter().cloned().collect();
-        ensure!(
-            dial_address.iter().next().is_some(),
-            "address must include a transport address before /p2p"
-        );
-        return Ok(dial_address);
+        address.pop();
     }
-    ensure!(address.iter().next().is_some(), "address cannot be empty");
+    validate_transport(&address)?;
     Ok(address)
 }
 
@@ -388,43 +349,17 @@ pub(super) async fn resolve_peer(ipfs_url: &str, peer_id: &PeerId) -> Result<Vec
     let raw = client.find_peer(peer_id).await.with_context(|| {
         format!("cannot resolve Host PeerID {peer_id} through Kubo at {ipfs_url}")
     })?;
+    discovered_addresses(raw, peer_id)
+}
+
+fn discovered_addresses(raw: Vec<String>, peer_id: &PeerId) -> Result<Vec<Multiaddr>> {
     let mut addresses = Vec::new();
-    for raw_address in raw {
-        let address: Multiaddr = raw_address
-            .parse()
-            .with_context(|| format!("Kubo returned invalid Host address {raw_address:?}"))?;
-        let protocols: Vec<Protocol> = address.iter().collect();
-        let p2p_positions: Vec<usize> = protocols
-            .iter()
-            .enumerate()
-            .filter_map(|(index, protocol)| matches!(protocol, Protocol::P2p(_)).then_some(index))
-            .collect();
-        ensure!(
-            p2p_positions.len() <= 1,
-            "Kubo returned address with multiple /p2p components: {raw_address:?}"
-        );
-        let dial_address = if let Some(&position) = p2p_positions.first() {
-            ensure!(
-                position == protocols.len() - 1,
-                "Kubo returned address with non-terminal /p2p: {raw_address:?}"
-            );
-            let Protocol::P2p(address_peer) = &protocols[position] else {
-                unreachable!("position identifies a P2p component");
-            };
-            ensure!(
-                address_peer == peer_id,
-                "Kubo returned address for different peer {address_peer}: {raw_address:?}"
-            );
-            protocols[..position].iter().cloned().collect()
-        } else {
-            address
-        };
-        ensure!(
-            dial_address.iter().next().is_some(),
-            "Kubo returned address without transport component: {raw_address:?}"
-        );
-        if !addresses.contains(&dial_address) {
-            addresses.push(dial_address);
+    for hint in raw {
+        // A malformed or misdirected hint must not discard other candidates.
+        if let Ok(address) = parse_pinned_address(&hint, peer_id) {
+            if !addresses.contains(&address) {
+                addresses.push(address);
+            }
         }
     }
     ensure!(
@@ -501,6 +436,9 @@ mod tests {
             ),
             format!("peer_id={target}\naddress=/ip4/127.0.0.1/tcp/2025\naddress\n"),
             "peer_id=not-a-peer\n".to_string(),
+            format!("peer_id={target}\ncredential=~\n"),
+            format!("peer_id={target}\ncredential=~/\n"),
+            format!("peer_id={target}\ncredential=~//tmp/key\n"),
             format!("peer_id={target}\ncredential=relative/key\n"),
             format!("peer_id={target}\naddress=\n"),
         ] {
@@ -545,6 +483,27 @@ mod tests {
         ] {
             assert!(parse_explicit_multiaddr(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn relay_and_untrusted_hints_preserve_the_destination_pin() {
+        let target = peer(4);
+        let relay = peer(5);
+        let direct = "/ip4/127.0.0.1/tcp/2025";
+        let circuit = format!("{direct}/p2p/{relay}/p2p-circuit");
+        let explicit = format!("{circuit}/p2p/{target}");
+        let (pin, route) = parse_explicit_multiaddr(&explicit).unwrap();
+        assert_eq!(pin, target);
+        assert_eq!(route.to_string(), circuit);
+        assert_eq!(parse_pinned_address(&circuit, &pin).unwrap(), route);
+        let bad = vec!["invalid".into(), format!("{direct}/p2p/{relay}")];
+        assert!(discovered_addresses(bad.clone(), &pin).is_err());
+        let mut hints = bad;
+        hints.extend([explicit, direct.into(), format!("{direct}/p2p/{target}")]);
+        assert_eq!(
+            discovered_addresses(hints, &pin).unwrap(),
+            vec![route, direct.parse().unwrap()]
+        );
     }
 
     #[test]
@@ -607,7 +566,17 @@ mod tests {
         symlink(&moved, home.join(".ww/hosts")).unwrap();
         assert!(load_profile(&home, "office").is_err());
 
-        let _ = directory;
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::rename(&moved, &dir).unwrap();
+        let other = home.join("ww-real");
+        std::fs::rename(home.join(".ww"), &other).unwrap();
+        symlink(&other, home.join(".ww")).unwrap();
+        assert!(load_profile(&home, "office").is_err());
+        std::fs::remove_file(home.join(".ww")).unwrap();
+        std::fs::rename(other, home.join(".ww")).unwrap();
+        let alias = directory.path().join("alias");
+        symlink(&home, &alias).unwrap();
+        assert!(load_profile(&alias, "office").is_err());
     }
 
     #[test]
