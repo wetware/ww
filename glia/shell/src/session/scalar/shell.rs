@@ -4,7 +4,9 @@ use super::{Failure, Scalars};
 use crate::transport::{Endpoint, Fault, FinishError};
 use crate::{Outcome, State, Submission, Ticket};
 use glia_frontend::analysis::{self, session::Rejected};
+use glia_frontend::source::ModuleIdentity;
 use glia_frontend::types::Origin;
+use glia_frontend::Span;
 use std::num::NonZeroU64;
 
 /// Scalar result for display. A function's executable identity remains private
@@ -16,6 +18,13 @@ pub enum Scalar {
     Function,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleErrorKind {
+    Fuel,
+    CallLimit,
+    OperandLimit,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum EvalError {
     Check(analysis::Failure),
@@ -24,6 +33,11 @@ pub enum EvalError {
     Fuel(Origin),
     CallLimit(Origin),
     OperandLimit(Origin),
+    Module {
+        kind: ModuleErrorKind,
+        module: ModuleIdentity,
+        span: Span,
+    },
     InvalidBody,
 }
 
@@ -156,7 +170,7 @@ impl Shell {
                 &result,
                 input.ticket().revision(),
                 input.source(),
-                |revision| state.source(revision),
+                |revision| state.diagnostic_source(revision),
             )?
         };
         shell
@@ -187,7 +201,7 @@ impl Drop for Active<'_> {
 }
 
 impl Scalars<Stored> {
-    async fn run(
+    pub(super) async fn run(
         &mut self,
         endpoint: &mut Endpoint,
         input: &Submission,
@@ -215,7 +229,7 @@ impl Scalars<Stored> {
             Err(Rejected::Check(e)) => return Ok(rejected(EvalError::Check(e))),
             Err(Rejected::Admission(e)) => return Ok(rejected(EvalError::Admission(e))),
         };
-        let stack = match Stack::reserve(fuel) {
+        let mut stack = match Stack::reserve(fuel) {
             Ok(stack) => stack,
             Err(e) => return Ok(rejected(EvalError::Admission(e))),
         };
@@ -227,17 +241,34 @@ impl Scalars<Stored> {
 
         // From here even a failure consumes the phrase. The checker retains
         // shared refinements. Only the successful path can publish a name.
-        let mut execution = stack
-            .execute(&running, ticket, endpoint, service)
-            .await
-            .and_then(|value| {
-                let staged = if running.revision().is_some() {
-                    Some(running.stage(value)?)
-                } else {
-                    None
-                };
-                Ok((value.display(), staged))
-            });
+        let mut execution = async {
+            for at in 0..running.module_initializer_count() {
+                let index = running
+                    .module_initializer(at)
+                    .ok_or(EvalError::InvalidBody)?;
+                if !running.module_pending(index)? {
+                    continue;
+                }
+                let value = stack
+                    .execute_module(&running, index, ticket, endpoint, service)
+                    .await?;
+                let root = running.take_module_root(at)?;
+                running.initialize_module(index, value, root)?;
+                service(endpoint).await;
+                if endpoint.editor().map(|e| e.state()) != Some(State::Pending(ticket)) {
+                    return Err(EvalError::Cancelled);
+                }
+            }
+            let value = stack.execute(&running, ticket, endpoint, service).await?;
+            let display = value.display();
+            let staged = if running.revision().is_some() {
+                Some(running.stage(value)?)
+            } else {
+                None
+            };
+            Ok::<_, EvalError>((display, staged))
+        }
+        .await;
         if execution.is_ok() {
             service(endpoint).await;
         }

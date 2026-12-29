@@ -49,10 +49,20 @@ mod storage {
 // contract for the immediate payload. The library itself runs under Wasmtime.
 #[cfg(not(target_arch = "wasm32"))]
 mod storage {
+    #[cfg(test)]
+    use std::cell::Cell;
+
+    #[cfg(test)]
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+    }
+
     pub(crate) struct Root(Option<i32>);
 
     impl Root {
         pub(crate) fn reserve() -> Option<Self> {
+            #[cfg(test)]
+            LIVE.with(|live| live.set(live.get() + 1));
             Some(Self(None))
         }
 
@@ -66,6 +76,18 @@ mod storage {
 
         pub(crate) fn read(&self) -> Option<i32> {
             self.0
+        }
+
+        #[cfg(test)]
+        pub(crate) fn live_count() -> usize {
+            LIVE.with(Cell::get)
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            #[cfg(test)]
+            LIVE.with(|live| live.set(live.get() - 1));
         }
     }
 }

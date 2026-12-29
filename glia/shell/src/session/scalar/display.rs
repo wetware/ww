@@ -1,7 +1,7 @@
 //! Cell-side display bounded by the reported frame. Compiler observations
 //! use the shared presentation crate; shell-owned values and failures keep the
 //! compact scalar display without fabricating compiler observations.
-use super::{EvalError, Failure, Report, Scalar};
+use super::{EvalError, Failure, ModuleErrorKind, Report, Scalar};
 use crate::transport::{Display, Fault, DISPLAY_BYTES, FRAME_BYTES};
 use glia_diagnostic::{Limits, Source};
 use glia_frontend::{
@@ -137,11 +137,8 @@ fn render_observation<'a>(
         .try_reserve_exact(revisions.len())
         .map_err(|_| Fault::Allocation)?;
     for &source_revision in revisions.as_slice() {
-        let text = if source_revision == revision {
-            Some(current_source)
-        } else {
-            retained(source_revision)
-        };
+        let text = retained(source_revision)
+            .or_else(|| (source_revision == revision).then_some(current_source));
         if let Some(text) = text {
             sources.push(Source::new(source_revision, text));
         }
@@ -215,12 +212,27 @@ fn message(out: &mut Line, result: &Result<Scalar, EvalError>) -> fmt::Result {
         EvalError::Admission(Failure::Limit) => {
             return out.write_str("shell storage limit reached")
         }
+        EvalError::Admission(Failure::Module(message)) => return out.write_str(message),
         EvalError::Admission(Failure::Unsupported(o)) => (o, "unsupported in the scalar shell"),
         EvalError::Cancelled => return out.write_str("interrupted"),
         EvalError::InvalidBody => return out.write_str("invalid checked body"),
         EvalError::Fuel(o) => (o, "evaluation fuel exhausted"),
         EvalError::CallLimit(o) => (o, "call depth limit reached"),
         EvalError::OperandLimit(o) => (o, "operand stack limit reached"),
+        EvalError::Module { kind, module, span } => {
+            let reason = match kind {
+                ModuleErrorKind::Fuel => "evaluation fuel exhausted",
+                ModuleErrorKind::CallLimit => "call depth limit reached",
+                ModuleErrorKind::OperandLimit => "operand stack limit reached",
+            };
+            return write!(
+                out,
+                "module {}, bytes {}..{}: {reason}",
+                module.path(),
+                span.start,
+                span.end
+            );
+        }
     };
     write!(out, "{}: {reason}", Site(site))
 }

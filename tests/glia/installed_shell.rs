@@ -959,6 +959,7 @@ async fn installed_profile(allow_execution: bool) -> Result<()> {
     let library = overlay.join("lib/glia/stdlib");
     fs::create_dir_all(&library)?;
     fs::write(library.join("Broken.glia"), "let value = ")?;
+    fs::write(library.join("answer.glia"), "pub let value = 42\n")?;
     let mut running = Running::boot(&home, &kubo, Some(&overlay)).await?;
     let result = exercise_profile(&running, allow_execution).await;
     running.child.kill().await?;
@@ -1068,5 +1069,8 @@ async fn exercise_profile(running: &Running, allow_execution: bool) -> Result<()
     command.args(["glia", "shell", "--host", "office"]);
     let mut session = Session::open_command("office", command, true, 120, false)?;
     session.phrase("21 * 2", ANSWER)?;
+    session.phrase("let saved = answer::value", ANSWER)?;
+    session.phrase("answer::value", ANSWER)?;
+    session.phrase("saved", ANSWER)?;
     session.close()
 }
