@@ -908,8 +908,8 @@ makefile = Path(sys.argv[4]).read_text()
 glia_profile = r"""GLIA_TEST_PROFILE := --config 'profile.test.package."sha2:0.10".opt-level=3' \
                      --config 'profile.test.package.blake3.opt-level=3' \
                      --config 'profile.test.package.cranelift-codegen.opt-level=1'"""
-require(glia_profile + '\n' in makefile and makefile.count('GLIA_TEST_PROFILE') == 4,
-        'scope the shared compiler and hash optimizations to Glia precompilation and both tests')
+require(glia_profile + '\n' in makefile and makefile.count('GLIA_TEST_PROFILE') == 5,
+        'scope the shared compiler and hash optimizations to Glia precompilation, tests and production rehearsal')
 
 # Both parallel branches must join before the next phase. Only the guest
 # submake writes the shared P3 target while the stage tests run.
@@ -919,7 +919,7 @@ def glia_build_graph(source):
         '--test glia_stage --test cli_image_update --no-run',
         'glia-ci-stage glia-ci-fhs: glia-stage-fixtures glia-test-binaries',
         'glia-ci-fhs:\n\t@$(MAKE) -j1 glia-fhs-fixtures >&2',
-        'glia-fhs-fixtures: $(FHS_COMPONENTS)',
+        'glia-fhs-fixtures: $(filter-out glia-fhs-tools,$(FHS_COMPONENTS))',
         'test-glia-ci: glia-ci-stage glia-ci-fhs',
         'test-glia-installation test-glia-ci:',
     ))
@@ -927,6 +927,7 @@ def glia_build_graph(source):
 require(glia_build_graph(makefile), 'Glia must join both builds, then stage and serial FHS preparation')
 for old, new in ((' --no-run', ''), ('glia-stage-fixtures glia-test-binaries', 'glia-test-binaries'),
                  ('-j1 glia-fhs-fixtures', '-j2 glia-fhs-fixtures'),
+                 ('$(filter-out glia-fhs-tools,$(FHS_COMPONENTS))', '$(FHS_COMPONENTS)'),
                  ('test-glia-ci: glia-ci-stage glia-ci-fhs', 'test-glia-ci: glia-ci-fhs'),
                  ('test-glia-ci: glia-ci-stage glia-ci-fhs', 'test-glia-ci: glia-ci-stage')):
     require(not glia_build_graph(makefile.replace(old, new)), 'accepted broken Glia graph: ' + new)

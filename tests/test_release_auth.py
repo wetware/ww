@@ -601,7 +601,7 @@ exit 0
     def test_inventory_rejects_unsafe_paths_and_sizes_before_download(self):
         files = ['fhs/bin/status.wasm', 'fhs/boot/auth.wasm',
                  'fhs/boot/kernel.wasm']
-        for name in ['fhs/bin/.hidden', 'fhs/bin/alias.', 'fhs/bin/Uppercase', 'fhs/bin/' + 'a' * 248]:
+        for name in ['fhs/bin/.hidden', 'fhs/bin/alias.', 'fhs/bin/' + 'a' * 248]:
             with self.subTest(path=name):
                 path = self.release / name
                 path.write_bytes(b'file')
@@ -614,6 +614,25 @@ exit 0
                 self.assertIn('Invalid authenticated artifact size', self.run_installer().stderr)
         self.assertNotIn('/fhs/', self.transport.read_text())
         self.assertFalse(self.verifier_calls.exists())
+
+    def test_inventory_accepts_mixed_case_and_rejects_case_collisions(self):
+        files = ['fhs/bin/status.wasm', 'fhs/boot/auth.wasm',
+                 'fhs/boot/kernel.wasm']
+        mixed = 'fhs/lib/glia/stdlib/Map.glia'
+        path = self.release / mixed
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'pub let value = 1\n')
+        self.automatic_descriptor(RELEASE_NAME, inventory=sorted(files + [mixed]))
+        result = self.run_installer()
+        self.assertNotIn('Unsafe FHS path', result.stderr)
+        for name, data in [('fhs/lib/A/one', b'one'), ('fhs/lib/a/two', b'two')]:
+            target = self.release / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        self.automatic_descriptor(
+            RELEASE_NAME,
+            inventory=sorted(files + [mixed, 'fhs/lib/A/one', 'fhs/lib/a/two']))
+        self.assertIn('Unsafe FHS path', self.run_installer().stderr)
 
     def test_full_installer_terminal_captures(self):
         # The signed fixture supplies Kubo transport and the native verifier.

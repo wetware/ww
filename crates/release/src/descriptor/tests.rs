@@ -1014,7 +1014,7 @@ fn signed_inventory_rejects_ambiguous_names_and_unlisted_links() {
         "fhs/../identity",
         "fhs/share//guide",
         "/fhs/share",
-        "fhs/share/Guide",
+        "fhs/boot/Kernel.wasm",
         "fhs/bin",
     ] {
         let mut bad = d.clone();

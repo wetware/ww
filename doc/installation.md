@@ -454,10 +454,12 @@ signed release, including the release you started from.
 ## Build and container contract
 
 `make fhs` builds the components listed in `fhs-sources.json`, including
-`boot/discovery.wasm` from `std/discovery/bin/discovery.wasm`, and stages
-`target/fhs` through one validator. `make fhs-discovery` stages the same inputs
-from the equivalent `std/discovery/fhs-sources.json` manifest under
-`target/fhs-discovery/` with a separate inventory. The producer remaps
+`boot/discovery.wasm` from `std/discovery/bin/discovery.wasm`, the real Glia
+tools under `bin/glia/` and the ordinary library sources under
+`lib/glia/stdlib/`, and stages `target/fhs` through one validator.
+`make fhs-discovery` stages the reduced discovery-only
+`std/discovery/fhs-sources.json` manifest under `target/fhs-discovery/` with a
+separate inventory. The producer remaps
 checkout, Cargo cache and pinned Rust sysroot paths so release WASM does not
 embed builder-specific absolute paths.
 `make package-check` verifies exact producer bytes and rejects invalid payloads.

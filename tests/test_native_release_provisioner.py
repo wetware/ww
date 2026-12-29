@@ -119,18 +119,20 @@ class CopiedFhs(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve()
-        expected = {'fhs/boot/kernel.wasm': b'KERNEL_PAYLOAD',
-                    'fhs/bin/status.wasm': b'STATUS_PAYLOAD'}
         self.record = {'producer_evidence': {},
                        'a': {'revision': '87cdb530fccedf0b0190f2f4feb7ffe579f29a71'},
                        'b': {'revision': 'b' * 40}}
+        payloads = {
+            'fhs/boot/kernel.wasm': b'KERNEL_PAYLOAD',
+            'fhs/bin/status.wasm': b'STATUS_PAYLOAD',
+            'fhs/boot/auth.wasm': b'AUTH_PAYLOAD',
+            'fhs/boot/discovery.wasm': b'DISCOVERY_PAYLOAD',
+            'fhs/bin/welcome.wasm': b'WELCOME_PAYLOAD',
+        }
         for label in ('a', 'b'):
-            if label == 'b':
-                expected['fhs/boot/auth.wasm'] = b'AUTH_PAYLOAD'
-                expected['fhs/boot/discovery.wasm'] = b'DISCOVERY_PAYLOAD'
-                expected['fhs/bin/welcome.wasm'] = b'WELCOME_PAYLOAD'
             receipts = {}
-            for name, value in expected.items():
+            for name in provision.fhs_sources(self.record[label]['revision']):
+                value = payloads.get(name, b'FHS_PAYLOAD:' + name.encode())
                 path = self.root / label / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(value)
@@ -167,6 +169,29 @@ class CopiedFhs(unittest.TestCase):
         (self.root / 'b/fhs/boot/discovery.wasm').unlink()
         with self.assertRaisesRegex(RuntimeError, 'original FHS member set differs'):
             self.verify()
+
+    def test_candidate_receipt_cannot_drop_authenticated_glia_inventory(self):
+        expected = self.record['producer_evidence']['b']['fhs']
+        for name in (
+            'fhs/bin/glia/assembler.wasm',
+            'fhs/bin/glia/driver.wasm',
+            'fhs/bin/glia/frontend.wasm',
+            'fhs/bin/glia/shell.wasm',
+            'fhs/lib/glia/stdlib/Base.glia',
+            'fhs/lib/glia/stdlib/Left.glia',
+            'fhs/lib/glia/stdlib/Right.glia',
+        ):
+            with self.subTest(name=name):
+                path = self.root / 'b' / name
+                saved = path.read_bytes()
+                receipt = expected.pop(name)
+                path.unlink()
+                try:
+                    with self.assertRaisesRegex(RuntimeError, 'original FHS member set differs'):
+                        self.verify()
+                finally:
+                    path.write_bytes(saved)
+                    expected[name] = receipt
 
     def test_same_size_tampering_is_refused_by_digest(self):
         (self.root / 'b/fhs/boot/kernel.wasm').write_bytes(b'TAMPER_PAYLOAD')
