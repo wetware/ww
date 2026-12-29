@@ -271,7 +271,7 @@ Concurrent calls can temporarily inflate or mask a gap because the counters
 are sampled independently. Check again after compilation stops.
 
 A positive gap indicates that some successful calls lack a recorded hit or store
-since startup. Check free space and write access to `WW_CWASM_DIR`. The response
+since startup. Check free space and write access to the [selected cache directory](cli.md#installed-compilation-cache). The response
 does not include the path. Compression failures and competing writes can also
 leave a gap. This value cannot identify a specific I/O error or show whether a
 past failure persists. [#609](https://github.com/wetware/ww/issues/609) tracks

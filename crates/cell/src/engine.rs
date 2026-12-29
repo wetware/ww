@@ -24,6 +24,8 @@ const WASMTIME_ARTIFACT_VERSION: &str = "ww-48.0.11-07f22883c4acbdbbb406f720a0b7
 
 /// Directory for Wasmtime's persistent compilation cache.
 pub const CWASM_DIR_ENV: &str = "WW_CWASM_DIR";
+/// Set to 1 to disable both explicit and automatic persistent caching.
+pub const CWASM_DISABLE_ENV: &str = "WW_CWASM_DISABLE";
 /// Wasmtime cache cleanup threshold, in bytes.
 pub const CWASM_CACHE_MAX_BYTES_ENV: &str = "WW_CWASM_CACHE_MAX_BYTES";
 /// Conservative default below the production PVC capacity.
@@ -189,8 +191,31 @@ struct CacheSettings {
 }
 
 impl CacheSettings {
-    fn from_env() -> Result<Option<Self>, String> {
-        let Some(directory) = std::env::var_os(CWASM_DIR_ENV).map(PathBuf::from) else {
+    fn directory(
+        disable: Option<&std::ffi::OsStr>,
+        explicit: Option<PathBuf>,
+        default: fn() -> Result<Option<PathBuf>, String>,
+    ) -> Result<Option<PathBuf>, String> {
+        match disable {
+            Some(value) if value == "1" => return Ok(None),
+            Some(value) if value != "0" => {
+                return Err(format!("{CWASM_DISABLE_ENV} must be 0 or 1"))
+            }
+            _ => {}
+        }
+        match explicit {
+            Some(directory) => Ok(Some(directory)),
+            None => default(),
+        }
+    }
+
+    fn from_env(default: fn() -> Result<Option<PathBuf>, String>) -> Result<Option<Self>, String> {
+        let Some(directory) = Self::directory(
+            std::env::var_os(CWASM_DISABLE_ENV).as_deref(),
+            std::env::var_os(CWASM_DIR_ENV).map(PathBuf::from),
+            default,
+        )?
+        else {
             return Ok(None);
         };
 
@@ -227,10 +252,6 @@ struct EngineFactory {
 }
 
 impl EngineFactory {
-    fn from_env() -> Self {
-        Self::from_settings(CacheSettings::from_env())
-    }
-
     fn from_settings(settings: Result<Option<CacheSettings>, String>) -> Self {
         match settings {
             Ok(None) => {
@@ -351,9 +372,24 @@ impl EngineFactory {
     }
 }
 
+static FACTORY: OnceLock<Arc<EngineFactory>> = OnceLock::new();
+
+/// Select the installed CLI's storage policy before the first engine.
+/// Library, bootstrap and release callers retain the explicit-only default.
+pub fn init_installed_cache(default: fn() -> Result<Option<PathBuf>, String>) {
+    FACTORY.get_or_init(|| {
+        Arc::new(EngineFactory::from_settings(CacheSettings::from_env(
+            default,
+        )))
+    });
+}
+
 fn engine_factory() -> &'static Arc<EngineFactory> {
-    static FACTORY: OnceLock<Arc<EngineFactory>> = OnceLock::new();
-    FACTORY.get_or_init(|| Arc::new(EngineFactory::from_env()))
+    FACTORY.get_or_init(|| {
+        Arc::new(EngineFactory::from_settings(CacheSettings::from_env(
+            || Ok(None),
+        )))
+    })
 }
 
 /// Build the canonical Wasmtime `Config` for wetware cells.
@@ -498,6 +534,30 @@ mod tests {
         let engine = factory.engine().expect("engine");
         Component::new(&engine, "(component (type (func async)))")
             .expect("production engine must accept component-model async");
+    }
+
+    #[test]
+    fn cache_selection_is_lazy_and_disable_takes_precedence() {
+        let unused = || panic!("must not create a default cache");
+        let explicit = Some(PathBuf::from("operator"));
+        assert_eq!(
+            CacheSettings::directory(None, explicit.clone(), unused).unwrap(),
+            explicit
+        );
+        assert!(
+            CacheSettings::directory(Some("1".as_ref()), explicit, unused)
+                .unwrap()
+                .is_none()
+        );
+        assert!(CacheSettings::directory(Some("1".as_ref()), None, unused)
+            .unwrap()
+            .is_none());
+        assert!(CacheSettings::directory(Some("bad".as_ref()), None, unused).is_err());
+        assert_eq!(
+            CacheSettings::directory(None, None, || Ok(Some("auto".into()))).unwrap(),
+            Some("auto".into())
+        );
+        assert!(CacheSettings::directory(None, None, || Err("unsafe".into())).is_err());
     }
 
     #[test]
