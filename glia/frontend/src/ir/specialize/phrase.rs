@@ -316,7 +316,7 @@ fn lower<V>(
         )?;
         planner.drain(&mut draft, &mut tasks)?;
         for action in draft.actions.drain(..) {
-            output.append(input, &mut planner, body, action)?;
+            output.append(input, &mut planner, action)?;
         }
         if !output.pending.is_empty() {
             return Err(Failure::InconsistentAnalysis);
@@ -362,7 +362,6 @@ impl Output {
         &mut self,
         checked: &Input<'_, V>,
         planner: &mut Planner<'p, '_>,
-        body: Id,
         action: Action<'p>,
     ) -> Result<(), Failure> {
         let program = planner.program;
@@ -403,21 +402,7 @@ impl Output {
             }
             Action::If(action) => {
                 let (node, kind) = match action {
-                    IfAction::Begin(node, result) => {
-                        // A selected handle may be returned directly. Publishing it
-                        // would require a callable target distinct from the binder.
-                        if matches!(result, super::BranchResult::Function)
-                            && !checked.is_submission_expression()
-                            && matches!(
-                                program
-                                    .graph
-                                    .resolve(program.node(body).judgment.ty, planner.budget.work)?
-                                    .1,
-                                crate::types::Shape::Arrow { .. }
-                            )
-                        {
-                            return Err(planner.unsupported(&node.span));
-                        }
+                    IfAction::Begin(node, _) => {
                         let Op::If { prefix, join, .. } = node.op else {
                             return Err(Failure::InconsistentAnalysis);
                         };
@@ -470,16 +455,22 @@ impl Output {
                 }
             }
             Action::Session { reference, call } => {
+                let operand = |instance: &crate::types::Instance| -> Result<Reference, Failure> {
+                    Ok(Reference {
+                        binding: instance.binding,
+                        original: program.graph.original(instance.binding)?,
+                        instance: instance.id,
+                    })
+                };
                 let (kind, reference_origin) = match reference.op {
-                    Op::If { .. } if call.is_some() => {
+                    Op::If { .. } | Op::StoredFunction(_) if call.is_some() => {
                         (Kind::Apply, planner.origin(&reference.span))
                     }
+                    Op::StoredFunction(instance) => {
+                        (Kind::Load(operand(instance)?), instance.origin.clone())
+                    }
                     Op::Session(instance, producer) => {
-                        let operand = Reference {
-                            binding: instance.binding,
-                            original: program.graph.original(instance.binding)?,
-                            instance: instance.id,
-                        };
+                        let operand = operand(instance)?;
                         let kind = match (call.is_some(), producer) {
                             (true, Some(producer)) => Kind::ImportCall {
                                 reference: operand,
