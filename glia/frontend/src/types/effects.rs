@@ -795,13 +795,18 @@ impl Transaction<'_> {
         rows.try_reserve_exact(count)
             .map_err(|_| Error::Allocation)?;
         rows.resize(count, (None, 0usize));
+        let is_input = self.parameter_rows(parameters)?;
         for &(latent, body, _) in equations {
-            rows[(latent.index - base) as usize].0 = Some(body);
+            // Unifying an unconstrained parameter with a partial application
+            // can share the arrow itself without recording an equality.
+            // Keep that input symbolic. The final equation still constrains it.
+            if !is_input(latent) {
+                rows[(latent.index - base) as usize].0 = Some(body);
+            }
         }
         let offset = |r: Row| r.index.checked_sub(base).map(|i| i as usize);
         let edges = self.constraints().len() - first_equality;
         if edges != 0 {
-            let is_input = self.parameter_rows(parameters)?;
             loop {
                 self.charge(count + edges)?;
                 let mut changed = false;

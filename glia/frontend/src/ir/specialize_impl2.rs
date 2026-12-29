@@ -458,7 +458,8 @@ impl<'p, 'w> Planner<'p, 'w> {
             if let Op::Reference(instance) = node.op {
                 // A top-level function always resolves in the same lexical
                 // environment, including any transitive global captures.
-                if self.definition_map.get(&instance.binding).is_some_and(|&index| {
+                let target = self.canonical_binding(instance.binding)?;
+                if self.definition_map.get(&target).is_some_and(|&index| {
                     index < self.program.roots().len()
                         && matches!(self.program.definitions[index].kind, DefinitionKind::Function(_))
                 }) {
