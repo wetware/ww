@@ -19,6 +19,7 @@ use crate::transport::{Candidate, CompletionReply};
 use body::Body;
 use glia_frontend::analysis::session::CompletionLimits;
 use glia_frontend::analysis::session::{self, Rejected};
+use glia_frontend::source::FhsLibrary;
 use glia_frontend::types::{BindingId, Error, Origin};
 use glia_frontend::SOURCE_BYTES;
 
@@ -103,6 +104,8 @@ pub(crate) struct Scalars<V> {
     owner: u32,
     checker: session::Session<Handle>,
     store: Store<V>,
+    /// Host-supplied effective standard-library directory, when present.
+    library: Option<FhsLibrary>,
 }
 
 impl<V> Scalars<V> {
@@ -115,6 +118,7 @@ impl<V> Scalars<V> {
                 bytes: 0,
                 records: 0,
             },
+            library: FhsLibrary::from_env().ok().flatten(),
         }
     }
 
@@ -123,12 +127,16 @@ impl<V> Scalars<V> {
     }
 
     /// Answer one read-only completion query from the authoritative frontend
-    /// directory. It never prepares, evaluates, publishes or advances an
+    /// directory and effective standard-library lookup. It never prepares,
+    /// evaluates, publishes, runs a module initializer or advances an
     /// evaluation revision.
     pub(crate) fn completion(&self, editor: &Session, at: usize) -> CompletionReply {
-        let result = self
-            .checker
-            .completion(editor.draft(), at, CompletionLimits::default());
+        let result = self.checker.completion(
+            editor.draft(),
+            at,
+            CompletionLimits::default(),
+            self.library.as_ref(),
+        );
         let mut truncated = result.truncated;
         let mut candidates = Vec::with_capacity(result.candidates.len());
         for candidate in result.candidates {

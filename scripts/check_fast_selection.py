@@ -12,6 +12,8 @@ import sys
 DEFERRED_TARGETS = {
     # The parser resource probe runs only via make test-glia-parser.
     "glia-parser-probe": {"bin:glia-parser-probe"},
+    # The installed directory test runs the WASI component built by make glia-stdlib-probe.
+    "stdlib-probe": {"cdylib:stdlib_probe"},
     # Chain integration uses Anvil; the library shares its dependency graph.
     "atom": {
         "lib:atom", "test:integration", "test:membrane_integration", "test:reorg_naive",
@@ -44,8 +46,8 @@ DEFERRED_TARGETS = {
     },
 }
 
-# Standalone test workspaces under tests/fixtures. The two-Host checkpoint
-# uses a disposable Kubo daemon and runs on demand.
+# Test manifests under tests/fixtures. The stdlib probe belongs to the root
+# workspace. Its installed test runs on demand with a disposable Kubo daemon.
 NATIVE = "p3::tests::p3_"
 SESSION = "p3::session_tests::p3_guest_session_"
 TOPIC = "topic-fanout"  # Standalone native and P3 tests, outside the cell library.
@@ -59,6 +61,7 @@ FIXTURE_TIERS = {
     "routing-key-probe": "full",
     "stream-lifecycle-probe": "full",
     "remote-executor": "manual",
+    "stdlib-probe": "manual",
     "tidepool/http": "manual",
     "policy-cell": POLICY,
     "topic": TOPIC,
