@@ -877,12 +877,15 @@ for path, prefix, invocation in (
     require(not locked_wrapper(source.replace('--locked', '')), f'accepted unlocked wrapper in {path}')
 
 glia = runner_steps('fast-glia')
-require(len(glia) == 5 and glia[-1].startswith('name: ') and 'shell: bash' in glia[-1],
+require(len(glia) == 6 and glia[-1].startswith('name: ') and 'shell: bash' in glia[-1],
         'Glia must run after its prerequisites in one Bash step')
 require(re.findall(r'^      if: (.+)$', glia[-1], re.M) == [non_dispatch], 'incorrect Glia test condition')
-command = 'make -j1 test-glia-stage test-glia-installation'
-require(command in glia[-1] and fast.count('test-glia-stage') == fast.count('test-glia-installation') == 1,
-        'run both Glia targets together exactly once')
+require(glia[2].startswith('uses: Swatinem/rust-cache@') and glia[3].strip() ==
+        f"name: Initialize optional native CID inputs\n      if: {non_dispatch}\n"
+        "      run: bash scripts/ensure_p3_cid_inputs.sh",
+        'initialize native Glia CID inputs after restore and before compilation')
+require('make -j2 test-glia-ci' in glia[-1] and fast.count('test-glia-') == 1,
+        'run the Glia build graph exactly once with two workers')
 require('test-glia-' not in jobs['build-wasm'], 'manual producer coverage changed')
 p3 = runner_steps('fast-p3')
 review = f"({P3_FULL_COND}) && {p3_matrix_any('topic-confinement', 'serial')}"
@@ -905,15 +908,34 @@ makefile = Path(sys.argv[4]).read_text()
 glia_profile = r"""GLIA_TEST_PROFILE := --config 'profile.test.package."sha2:0.10".opt-level=3' \
                      --config 'profile.test.package.blake3.opt-level=3' \
                      --config 'profile.test.package.cranelift-codegen.opt-level=1'"""
-require(glia_profile + '\n' in makefile and makefile.count('GLIA_TEST_PROFILE') == 3,
-        'scope the shared compiler and hash optimizations to the two Glia test commands')
+require(glia_profile + '\n' in makefile and makefile.count('GLIA_TEST_PROFILE') == 4,
+        'scope the shared compiler and hash optimizations to Glia precompilation and both tests')
 
-# real_cell_stage is ignored by default. The two core_commands::emission
-# tests are ordinary tests. A filter can drop them while the stage marker
-# still passes, so check the entire rule, including any continuation lines.
+# Both parallel branches must join before the next phase. Only the guest
+# submake writes the shared P3 target while the stage tests run.
+def glia_build_graph(source):
+    return all(source.count('\n' + rule + '\n') == 1 for rule in (
+        'glia-test-binaries:\n\tcargo test --locked $(GLIA_TEST_PROFILE) -p ww '
+        '--test glia_stage --test cli_image_update --no-run',
+        'glia-ci-stage glia-ci-fhs: glia-stage-fixtures glia-test-binaries',
+        'glia-ci-fhs:\n\t@$(MAKE) -j1 glia-fhs-fixtures >&2',
+        'glia-fhs-fixtures: $(FHS_COMPONENTS)',
+        'test-glia-ci: glia-ci-stage glia-ci-fhs',
+        'test-glia-installation test-glia-ci:',
+    ))
+
+require(glia_build_graph(makefile), 'Glia must join both builds, then stage and serial FHS preparation')
+for old, new in ((' --no-run', ''), ('glia-stage-fixtures glia-test-binaries', 'glia-test-binaries'),
+                 ('-j1 glia-fhs-fixtures', '-j2 glia-fhs-fixtures'),
+                 ('test-glia-ci: glia-ci-stage glia-ci-fhs', 'test-glia-ci: glia-ci-fhs'),
+                 ('test-glia-ci: glia-ci-stage glia-ci-fhs', 'test-glia-ci: glia-ci-stage')):
+    require(not glia_build_graph(makefile.replace(old, new)), 'accepted broken Glia graph: ' + new)
+
+# Both goals share the full unfiltered suite, including ignored tests.
 def full_stage_suite(source):
-    rules = re.findall(r'^test-glia-stage[ \t]*:.*(?:\n\t.*)*', source, re.M)
-    return rules == ['test-glia-stage: glia-stage-fixtures\n'
+    rules = re.findall(r'^test-glia-stage\b.*(?:\n\t.*)*', source, re.M)
+    return rules == ['test-glia-stage: glia-stage-fixtures',
+                     'test-glia-stage glia-ci-stage:\n'
                      '\tcargo test --locked $(GLIA_TEST_PROFILE) -p ww --test glia_stage -- --include-ignored']
 
 require(full_stage_suite(makefile), 'test-glia-stage must run the full unfiltered glia_stage suite')
@@ -932,7 +954,7 @@ for required in ('$(FHS_COMPONENTS) glia-stage-fixtures', 'WW_TEST_REQUIRE_KUBO=
 script = run_block(glia[-1])
 require('set -euo pipefail' in script, 'Glia must propagate pipeline failures')
 stub = """make() {
-    [[ "$*" == "-j1 test-glia-stage test-glia-installation" ]] || return 2
+    [[ "$*" == "-j2 test-glia-ci" ]] || return 2
     printf '%s\\n' "$OUTPUT"
     return "$MAKE_STATUS"
 }
@@ -1126,8 +1148,8 @@ require('continue-on-error:' not in p3_init, 'fast P3 preflight failures must fa
 p3_fixture = next(i for i, step in enumerate(p3_steps) if '      run: make test-p3-fixture\n' in step)
 require(p3_cache < p3_preflight[0] < p3_fixture,
         'fast P3 preflight must run after cache restoration and before the first native build in every shard')
-require(fast.count('ensure_p3_cid_inputs.sh') == 1 and 'ensure_p3_cid_inputs.sh' not in text,
-        'optional CID preflight must remain exclusive to Fast P3')
+require(fast.count('ensure_p3_cid_inputs.sh') == 2 and 'ensure_p3_cid_inputs.sh' not in text,
+        'optional CID preflight must remain exclusive to Fast P3 and Glia')
 p3_cache_steps = [step for step in p3_steps if 'WW_CWASM_DIR' in step]
 require({step.splitlines()[0] for step in p3_cache_steps} == {
     'name: Test owner admission and native CLI grants through stock PID0',
