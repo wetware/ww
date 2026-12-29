@@ -127,6 +127,9 @@ struct Use {
     bases: Bases,
     instance: Instance,
     equalities: Range<usize>,
+    /// Created before the target binding had a replay plan. A recursive
+    /// self or sibling use remains monomorphic after the group is generalized.
+    monomorphic: bool,
 }
 
 #[derive(Default)]
@@ -444,6 +447,129 @@ impl Transaction<'_> {
         })
     }
 
+    /// Reserve a monomorphic recursive binding before its body is checked.
+    /// The binding keeps this identity and is completed by `freeze_group`.
+    pub(crate) fn declare_recursive(
+        &mut self,
+        ty: Ty,
+        evaluation: Row,
+        origin: impl Into<Origin>,
+    ) -> Result<BindingId, Error> {
+        self.attempt(|tx| {
+            tx.step()?;
+            tx.node(ty)?;
+            tx.row(evaluation)?;
+            tx.bind(Judgment { ty, evaluation }, origin.into(), None, None, 0..0)
+        })
+    }
+
+    fn capture_outer_types(
+        &mut self,
+        count: usize,
+        types: &mut Visits,
+        rows: &mut Visits,
+    ) -> Result<(), Error> {
+        // Re-resolve every older node *after* RHS checking. A new root may
+        // now represent an exterior variable, with entirely new children.
+        let before = self.remaining();
+        let result = (0..count).try_for_each(|index| {
+            self.stats.planning += 1;
+            let outer = Ty {
+                index: index as u32,
+                birth: self.graph.nodes[index].birth,
+            };
+            self.walk(outer, Visit::Captured, types, rows)?;
+            Ok::<_, Error>(())
+        });
+        self.stats.older_work += before - self.remaining();
+        result
+    }
+
+    // Outer and parameter rows stay symbolic even if arrow unification equates
+    // them with a recursive call. Reuse capture discovery so nested arrows
+    // and shared products follow exactly the ordinary scheme traversal.
+    pub(super) fn recursive_inputs(
+        &mut self,
+        outer_types: usize,
+        first_equality: usize,
+        parameters: impl Iterator<Item = Ty>,
+    ) -> Result<impl Fn(Row) -> bool, Error> {
+        let mut types = Visits {
+            first: 0,
+            slots: self.scratch(self.graph.nodes.len(), Visit::Unseen)?,
+        };
+        let mut rows = Visits {
+            first: 0,
+            slots: self.scratch(self.graph.rows.len(), Visit::Unseen)?,
+        };
+        self.capture_outer_types(outer_types, &mut types, &mut rows)?;
+        for ty in parameters {
+            self.walk(ty, Visit::Captured, &mut types, &mut rows)?;
+        }
+        self.operands(0, &mut rows, Visit::Captured)?;
+        // A replayed higher-order function can give a callback a fresh
+        // latent row. Follow equalities in both directions before replacing
+        // recursive aliases. An input equal to a union does not identify
+        // the union's individual operands.
+        let edges = self.constraints().len() - first_equality;
+        loop {
+            self.charge(edges)?;
+            let mut changed = false;
+            for edge in &self.constraints()[first_equality..] {
+                for (a, b) in [(edge.left, edge.right), (edge.right, edge.left)] {
+                    if rows.slots[a.index as usize] == Visit::Captured && self.row(b)?.unknown() {
+                        changed |= rows.mark(b.index, Visit::Captured);
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        Ok(move |row: Row| rows.slots[row.index as usize] == Visit::Captured)
+    }
+
+    /// Complete one recursive group against a shared declaration boundary.
+    /// Every member retains its reserved identity and receives its own frozen
+    /// plan from the same group-local type and row variables.
+    pub(crate) fn freeze_group(
+        &mut self,
+        start: Declaration,
+        entries: impl IntoIterator<Item = (BindingId, Initializer, Judgment, Origin)>,
+    ) -> Result<(), Error> {
+        self.attempt(|tx| {
+            tx.step()?;
+            if start.birth != tx.birth || start.depth != tx.depth {
+                return Err(Error::InvalidHandle);
+            }
+            tx.depth -= 1;
+            for (id, kind, rhs, origin) in entries {
+                if !matches!(kind, Initializer::Function) {
+                    return Err(Error::InvalidHandle);
+                }
+                tx.node(rhs.ty)?;
+                tx.row(rhs.evaluation)?;
+                let joins = start.joins..tx.graph.schemes.joins.len() as u32;
+                let plan = tx.plan(&start, rhs)?;
+                let binding = tx
+                    .graph
+                    .schemes
+                    .bindings
+                    .get_mut(id.index as usize)
+                    .filter(|binding| binding.id == id)
+                    .ok_or(Error::InvalidHandle)?;
+                if binding.alias_of.is_some() || binding.original != id {
+                    return Err(Error::InvalidHandle);
+                }
+                binding.joins = joins;
+                binding.judgment = rhs;
+                binding.origin = origin;
+                binding.plan = Some(plan);
+            }
+            Ok(())
+        })
+    }
+
     /// A direct reference inherits the original plan or shared weak type.
     pub fn alias(
         &mut self,
@@ -590,20 +716,7 @@ impl Transaction<'_> {
         };
         self.stats.planning_rows += rows.slots.len() as u32;
         if !local {
-            // Re-resolve every older node *after* RHS checking. A new root may
-            // now represent an exterior variable, with entirely new children.
-            let before = self.remaining();
-            let result = (0..start.types).try_for_each(|index| {
-                self.stats.planning += 1;
-                let outer = Ty {
-                    index: index as u32,
-                    birth: self.graph.nodes[index].birth,
-                };
-                self.walk(outer, Visit::Captured, &mut types, &mut rows)?;
-                Ok::<_, Error>(())
-            });
-            self.stats.older_work += before - self.remaining();
-            result?;
+            self.capture_outer_types(start.types, &mut types, &mut rows)?;
             // Old rows reference only old operands. Follow additional
             // captures under refined arrows before marking local roots.
             rows.slots[..start.rows].fill(Visit::Captured);
@@ -755,6 +868,7 @@ impl Transaction<'_> {
                 birth: tx.birth,
             };
             let original = store.binding(store.binding(binding)?.original)?;
+            let monomorphic = original.plan.is_none();
             let eq = tx.graph.constraints.len();
             let bases = Bases::new(tx.graph);
             let ty = match original.plan.clone() {
@@ -785,6 +899,7 @@ impl Transaction<'_> {
                     bases,
                     instance: instance.clone(),
                     equalities: eq..tx.graph.constraints.len(),
+                    monomorphic,
                 },
             )?;
             tx.stats.uses += 1;

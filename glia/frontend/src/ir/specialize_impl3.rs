@@ -49,6 +49,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 Action::Call {
                     target,
                     args: CallArgs::Empty,
+                    tail: false,
                 },
             );
         }
@@ -68,12 +69,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         self.push_action(draft, Action::Reference { binding, kind })
     }
 
-    fn resolve_callable(
-        &mut self,
-        callee: Id,
-        _context: u32,
-        span: &Span,
-    ) -> Result<Callable> {
+    fn resolve_callable(&mut self, callee: Id, context: u32, span: &Span) -> Result<Callable> {
         let program = self.program;
         let mut current = callee;
         loop {
@@ -93,8 +89,8 @@ impl<'p, 'w> Planner<'p, 'w> {
                         }
                         return Err(self.unsupported(span));
                     }
-                    if program.ordinary_kind(binding).is_some() {
-                        return Err(self.unsupported(span));
+                    if self.callback_parameter(context, binding)?.is_some() {
+                        return Ok(Callable::Named(binding));
                     }
                     return Err(self.unsupported(span));
                 }
@@ -109,10 +105,11 @@ impl<'p, 'w> Planner<'p, 'w> {
         draft: &mut Draft<'p>,
         tasks: &mut Vec<Task<'p>>,
         node: &'p Node<'p>,
-        subject: Id,
-        arms_start: u32,
-        arms_len: u32,
+        in_tail: bool,
     ) -> Result<()> {
+        let Op::Match { subject, arms_start, arms_len } = node.op else {
+            return Err(Failure::InconsistentAnalysis);
+        };
         let program = self.program;
         let span = node.span.clone();
         let subject_kind =
@@ -154,7 +151,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                     result: result_kind,
                 }),
             )?;
-            self.schedule(tasks, Task::Eval(body))?;
+            self.schedule(tasks, Task::Eval(body, in_tail))?;
             self.schedule(
                 tasks,
                 Task::Emit(Action::MatchArmStart {
@@ -174,18 +171,20 @@ impl<'p, 'w> Planner<'p, 'w> {
             }),
         )?;
         self.schedule(tasks, Task::Emit(Action::TempStore(subject_temp)))?;
-        self.schedule(tasks, Task::Eval(subject))
+        self.schedule(tasks, Task::Eval(subject, false))
     }
 
     fn plan_destructure(
         &mut self,
         draft: &mut Draft<'p>,
         tasks: &mut Vec<Task<'p>>,
-        pattern: u32,
-        value: Id,
-        body: Id,
-        span: &Span,
+        node: &'p Node<'p>,
+        in_tail: bool,
     ) -> Result<()> {
+        let Op::Destructure { pattern, value, body } = node.op else {
+            return Err(Failure::InconsistentAnalysis);
+        };
+        let span = &node.span;
         let program = self.program;
         let value_kind =
             self.kind_of_ty(program.node(value).judgment.ty, &draft.subst, span)?;
@@ -197,7 +196,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             return Err(self.unsupported(&program.pattern(pattern).span));
         }
         let subject = self.alloc_temp(value_kind)?;
-        self.schedule(tasks, Task::Eval(body))?;
+        self.schedule(tasks, Task::Eval(body, in_tail))?;
         self.schedule(
             tasks,
             Task::Emit(Action::PatternBind {
@@ -207,7 +206,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             }),
         )?;
         self.schedule(tasks, Task::Emit(Action::TempStore(subject)))?;
-        self.schedule(tasks, Task::Eval(value))
+        self.schedule(tasks, Task::Eval(value, false))
     }
 
     fn irrefutable(&mut self, pattern: PatternId) -> Result<bool> {
@@ -452,7 +451,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                     return Err(self.unsupported(&span));
                 };
                 let out_elem = self.types.kind_of_id(out_key);
-                let elem_params = [elem_kind];
+                let elem_params = [Argument::Value(elem_kind)];
                 let (target, prefixes) = self.plan_callback_target(
                     draft,
                     callback_arg,
@@ -479,7 +478,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                     }),
                 )?;
                 self.schedule(tasks, Task::Emit(Action::TempStore(cur)))?;
-                self.schedule(tasks, Task::Eval(list_arg))?;
+                self.schedule(tasks, Task::Eval(list_arg, false))?;
                 self.push_prefix_discards(draft, tasks, &prefixes)
             }
             PinnedKind::ListFold => {
@@ -511,7 +510,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                     return Err(self.unsupported(&span));
                 };
                 let elem_kind = self.types.kind_of_id(elem_key);
-                let fold_params = [acc_kind, elem_kind];
+                let fold_params = [Argument::Value(acc_kind), Argument::Value(elem_kind)];
                 let (target, prefixes) = self.plan_callback_target(
                     draft,
                     callback_arg,
@@ -535,9 +534,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                     }),
                 )?;
                 self.schedule(tasks, Task::Emit(Action::TempStore(cur)))?;
-                self.schedule(tasks, Task::Eval(list_arg))?;
+                self.schedule(tasks, Task::Eval(list_arg, false))?;
                 self.schedule(tasks, Task::Emit(Action::TempStore(acc)))?;
-                self.schedule(tasks, Task::Eval(seed_arg))?;
+                self.schedule(tasks, Task::Eval(seed_arg, false))?;
                 self.push_prefix_discards(draft, tasks, &prefixes)
             }
             _ => Err(self.unsupported(&span)),
@@ -567,7 +566,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 )?;
                 self.schedule(tasks, Task::Emit(Action::BeginRhs(step)))?;
                 self.schedule(tasks, Task::Combine(step))?;
-                self.schedule(tasks, Task::Eval(rhs))
+                self.schedule(tasks, Task::Eval(rhs, false))
             }
             _ => Err(Failure::InconsistentAnalysis),
         }
@@ -583,6 +582,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         first: Id,
         start: u32,
         end: u32,
+        in_tail: bool,
     ) -> Result<()> {
         let program = self.program;
         let stages = program
@@ -625,8 +625,8 @@ impl<'p, 'w> Planner<'p, 'w> {
             return Err(Failure::InconsistentAnalysis);
         }
         let _ = node;
-        self.schedule(tasks, Task::PipeStage(node_id, 0))?;
-        self.schedule(tasks, Task::Eval(first))
+        self.schedule(tasks, Task::PipeStage(node_id, 0, in_tail))?;
+        self.schedule(tasks, Task::Eval(first, false))
     }
 
     fn plan_pipe_stage(
@@ -635,6 +635,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         tasks: &mut Vec<Task<'p>>,
         node: Id,
         index: usize,
+        in_tail: bool,
     ) -> Result<()> {
         let program = self.program;
         let Op::Pipe { start, end, .. } = program.node(node).op else {
@@ -650,7 +651,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             .ok_or(Failure::InconsistentAnalysis)?;
         let input = self.kind_of_ty(stage.application.argument.ty, &draft.subst, &stage.span)?;
         self.push_action(draft, Action::PipeSuspend { input })?;
-        self.schedule(tasks, Task::PipeInvoke(node, index))?;
+        self.schedule(tasks, Task::PipeInvoke(node, index, in_tail))?;
         self.schedule(tasks, Task::PipeConstruct(stage.stage))
     }
 
@@ -668,11 +669,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 let def = program.local(local);
                 match def.kind {
                     DefinitionKind::Function(_) => {
-                        self.storage(size_of::<BindingId>() + 8)?;
-                        self.budget.push(
-                            &mut self.contexts[draft.context as usize].functions,
-                            def.binding,
-                        )?;
+                        self.bind_local_functions(draft.context, local)?;
                         self.schedule(tasks, Task::PipeConstruct(tail))
                     }
                     DefinitionKind::Alias(_) => {
@@ -701,7 +698,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                         let kind = self.kind_of_ty(body.judgment.ty, &draft.subst, &def.span)?;
                         self.schedule(tasks, Task::PipeConstruct(tail))?;
                         self.schedule(tasks, Task::BindDef(def, kind))?;
-                        self.schedule(tasks, Task::Eval(def.body))
+                        self.schedule(tasks, Task::Eval(def.body, false))
                     }
                 }
             }
@@ -716,6 +713,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         tasks: &mut Vec<Task<'p>>,
         node_id: Id,
         index: usize,
+        in_tail: bool,
     ) -> Result<()> {
         let program = self.program;
         let Op::Pipe { start, end, .. } = program.node(node_id).op else {
@@ -739,15 +737,9 @@ impl<'p, 'w> Planner<'p, 'w> {
         let target = match callable.op {
             Op::Reference(instance) => {
                 let binding = self.canonical_binding(instance.binding)?;
-                let definition = program
-                    .definition(binding)
-                    .ok_or_else(|| self.unsupported(&stage.span))?;
-                if !matches!(definition.kind, DefinitionKind::Function(_)) {
-                    return Err(self.unsupported(&stage.span));
-                }
                 self.intern_named_body_in(
                     binding,
-                    &[input],
+                    &[Argument::Value(input)],
                     result,
                     draft.context,
                     &stage.span,
@@ -757,9 +749,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                 let target = self.intern_literal_body(
                     callable_id,
                     callback,
-                    &[input],
+                    &[Argument::Value(input)],
                     result,
-                    draft.context,
+                    Some(draft.context),
                     &stage.span,
                 )?;
                 self.storage(size_of::<ClosedCheck>() + 16)?;
@@ -780,12 +772,13 @@ impl<'p, 'w> Planner<'p, 'w> {
             draft,
             Action::PipeCall {
                 target,
+                tail: in_tail && index + 1 == count,
                 input,
                 result,
             },
         )?;
         if index + 1 < count {
-            self.schedule(tasks, Task::PipeStage(node_id, index + 1))?;
+            self.schedule(tasks, Task::PipeStage(node_id, index + 1, in_tail))?;
         }
         Ok(())
     }
