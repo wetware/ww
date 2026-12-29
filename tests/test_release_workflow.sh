@@ -862,6 +862,20 @@ for name, source in test_sources.items():
     require(not locked_tests(source.replace('--locked', '', 1)), f'accepted unlocked test in {name}')
 require(not locked_tests('cargo test -- --locked'), 'accepted libtest flag as a Cargo option')
 
+# The guest builder and owner tests assemble argument arrays. The native
+# fixture shim also checks the guest builder's effective Cargo arguments.
+for path, prefix, invocation in (
+    ('scripts/build_wasip3_component.sh', 'cargo_args=(\n  "+$NIGHTLY"\n  build\n  --locked\n',
+     'cargo "${cargo_args[@]}"'),
+    ('tests/test_owner_policy.py', "cargo = ['cargo', 'test', '--locked']",
+     "[*cargo, '-p', 'ww', *target, '--',"),
+):
+    source = (root / path).read_text()
+    def locked_wrapper(body):
+        return prefix in body and invocation in body
+    require(locked_wrapper(source), f'check locked Cargo arguments in {path}')
+    require(not locked_wrapper(source.replace('--locked', '')), f'accepted unlocked wrapper in {path}')
+
 glia = runner_steps('fast-glia')
 require(len(glia) == 5 and glia[-1].startswith('name: ') and 'shell: bash' in glia[-1],
         'Glia must run after its prerequisites in one Bash step')
