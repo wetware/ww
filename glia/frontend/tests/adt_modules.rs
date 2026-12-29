@@ -253,3 +253,14 @@ fn visibility_applies_to_the_whole_recursive_group() {
         );
     }
 }
+
+#[test]
+fn nested_let_pattern_discovers_its_qualified_constructor() {
+    check(
+        &[("Data", "pub type item { Item i32 }")],
+        "type wrapper<'a> { Wrap 'a }
+         let unpack v = let Wrap Data::Item n = v in n + 1
+         let main () = ()",
+    )
+    .unwrap();
+}

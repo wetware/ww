@@ -819,7 +819,9 @@ pub fn analyze_with_modules_with_contracts<'s>(
                 .is_some_and(|identity| identity.name() == entry_module.name())
         })
         .ok_or(Failure::InvalidHandle)?;
-    analyses[entry].module_exports(work)?;
+    // Lookup can observe the entry without a consumer to validate its interface.
+    let exports = analyses[entry].module_exports(work)?;
+    ModuleInterface::new(&exports, work)?;
     Ok(ModuleSet { analyses, entry })
 }
 

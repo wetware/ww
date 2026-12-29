@@ -242,3 +242,29 @@ fn recursive_tree_search_generalizes_the_element() {
             let _ = contains true (Leaf true) in ()";
     assert_eq!(check(source), None);
 }
+
+#[test]
+fn nested_uppercase_let_patterns_resolve_by_constructor() {
+    let source = "type inner<'a> { Inner 'a } type outer<'a> { Outer inner<'a> }";
+    for body in [
+        "let Outer Inner x = Outer (Inner ()) in x",
+        "let Outer Inner (x,y) = Outer (Inner ((),1)) in x",
+        "let Foo Upper x = x in Foo 1 ()",
+    ] {
+        assert_eq!(
+            check(&format!("{source} let main () = {body}")),
+            None,
+            "{body}"
+        );
+    }
+    assert_eq!(
+        check("type t { Leaf } type u { Node t } let main () = let Node Leaf = Node Leaf in ()"),
+        None
+    );
+    assert!(matches!(
+        check(
+            "type t { Leaf Empty } type u { Node t } let main () = let Node Leaf = Node Leaf in ()"
+        ),
+        Some(Failure::RefutablePattern(_))
+    ));
+}

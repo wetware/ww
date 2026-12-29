@@ -464,6 +464,55 @@ fn upper_definition(
     })
 }
 
+// A sequence of uppercase parameters can also be nested constructors.
+// Build the pattern inside out without recursing on source depth.
+fn upper_pattern<'a>(
+    arena: &mut Arena,
+    id: &Identifier,
+    params: &[crate::Parameter],
+    mut payload: Option<PatId>,
+    end: usize,
+) -> Result<Option<PatId>, Error<'a>> {
+    let upper = |s: &str| s.starts_with(|c: char| c.is_ascii_uppercase());
+    // Check the whole prefix before allocating nodes for an alternative.
+    for (i, param) in params.iter().enumerate() {
+        let crate::Parameter::Bind(b) = param else {
+            return Ok(None);
+        };
+        if (payload.is_some() || i + 1 < params.len()) && !b.value.as_deref().is_some_and(upper) {
+            return Ok(None);
+        }
+    }
+    for param in params.iter().rev() {
+        let crate::Parameter::Bind(b) = param else {
+            unreachable!()
+        };
+        let value = b
+            .value
+            .as_ref()
+            .map(|n| identifier(b.span.clone(), n))
+            .transpose()?;
+        payload = Some(match value {
+            Some(part) if upper(&part.value) => {
+                let name = arena.name(name(part, None))?;
+                arena.constructor_pattern(b.span.start..end, name, payload)?
+            }
+            _ => arena.pattern(
+                b.span.clone(),
+                Pat::Bind(crate::Binder {
+                    span: b.span.clone(),
+                    value: value.map(|v| v.value),
+                }),
+            )?,
+        });
+    }
+    let name = arena.name(name(identifier(id.span.clone(), &id.value)?, None))?;
+    Ok(Some(arena.pattern(
+        id.span.start..end,
+        Pat::Constructor(name, payload),
+    )?))
+}
+
 // Keep the ordinary definition available when no constructor is in scope.
 // The two readings share both expressions and the same source spans.
 fn upper_local<'a>(
@@ -475,30 +524,14 @@ fn upper_local<'a>(
     body: ExprId,
 ) -> Result<ExprId, Error<'a>> {
     let span = start..arena[body].span.end;
-    let pattern = match (params.0.as_slice(), &params.1) {
-        ([], None) | ([crate::Parameter::Bind(_)], None) => {
-            let payload = if let [crate::Parameter::Bind(b)] = params.0.as_slice() {
-                let value = b
-                    .value
-                    .as_ref()
-                    .map(|n| identifier(b.span.clone(), n).map(|id| id.value))
-                    .transpose()?;
-                let binder = crate::Binder {
-                    span: b.span.clone(),
-                    value,
-                };
-                Some(arena.pattern(b.span.clone(), Pat::Bind(binder))?)
-            } else {
-                None
-            };
-            let end = match params.0.first() {
-                Some(crate::Parameter::Bind(b)) => b.span.end,
-                _ => id.span.end,
-            };
-            let name = arena.name(name(identifier(id.span.clone(), &id.value)?, None))?;
-            Some(arena.pattern(id.span.start..end, Pat::Constructor(name, payload))?)
-        }
-        _ => None,
+    let pattern = if params.1.is_none() {
+        let end = match params.0.last() {
+            Some(crate::Parameter::Bind(b)) => b.span.end,
+            _ => id.span.end,
+        };
+        upper_pattern(arena, &id, &params.0, None, end)?
+    } else {
+        None
     };
     let def = upper_definition(arena, start, id, params, rhs)?;
     let node = match pattern {

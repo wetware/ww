@@ -211,10 +211,6 @@ ProductPattern: PatId = <l:@L> "(" <items:Comma<Pattern>> ")" <r:@R> =>? {
         _ => arena.pattern(l..r,Pat::Tuple(items)).map_err(Into::into),
     }
 };
-ConstructorName: NameId = {
-    <id:Upper> =>? arena.name(parser::name(id,None)).map_err(Into::into),
-    ExplicitConstructor,
-};
 ExplicitConstructor: NameId = {
     <l:@L> "Some" <r:@R> =>?
         arena.name(parser::name(parser::identifier(l..r,"Some")?,None)).map_err(Into::into),
@@ -227,7 +223,10 @@ Destructure: PatId = {
     ProductPattern,
     <l:@L> <id:ExplicitConstructor> <payload:Pattern?> <r:@R> =>?
         arena.constructor_pattern(l..r, id, payload).map_err(Into::into),
-    <l:@L> <id:Upper> <payload:ProductPattern> <r:@R> =>? {
+    <l:@L> <id:Upper> <params:Nonempty<Param>> <payload:PatternTail> <r:@R> =>?
+        parser::upper_pattern(arena, &id, &params, Some(payload), r)?
+            .ok_or_else(|| Failure::Syntax(l..r, "a constructor pattern").into()),
+    <l:@L> <id:Upper> <payload:PatternTail> <r:@R> =>? {
         let name = arena.name(parser::name(id,None))?;
         arena.constructor_pattern(l..r, name, Some(payload)).map_err(Into::into)
     },
@@ -237,13 +236,21 @@ PatternBinder: Binder = {
     <l:@L> "_" <r:@R> => Binder { span: l..r, value: None },
 };
 Pattern: PatId = {
+    <b:PatternBinder> =>? arena.pattern(b.span.clone(), Pat::Bind(b)).map_err(Into::into),
+    <l:@L> <id:Upper> <payload:Pattern?> <r:@R> =>? {
+        let name = arena.name(parser::name(id,None))?;
+        arena.constructor_pattern(l..r, name, payload).map_err(Into::into)
+    },
+    PatternTail,
+};
+// These forms cannot be ordinary parameters.
+PatternTail: PatId = {
     <l:@L> "[" "]" <r:@R> =>? arena.pattern(l..r, Pat::EmptyList).map_err(Into::into),
     <l:@L> "[" <heads:Comma<Pattern>> <tail:("," ".." <Bind>)?> "]" <r:@R> =>? {
         let rest = tail.map(|b| arena.pattern(b.span.clone(),Pat::Bind(b))).transpose()?;
         arena.list_pattern(l..r,heads,rest).map_err(Into::into)
     },
-    <b:PatternBinder> =>? arena.pattern(b.span.clone(), Pat::Bind(b)).map_err(Into::into),
-    <l:@L> <id:ConstructorName> <payload:Pattern?> <r:@R> =>?
+    <l:@L> <id:ExplicitConstructor> <payload:Pattern?> <r:@R> =>?
         arena.constructor_pattern(l..r, id, payload).map_err(Into::into),
     <l:@L> "true" <r:@R> =>? arena.pattern(l..r, Pat::Bool(true)).map_err(Into::into),
     <l:@L> "false" <r:@R> =>? arena.pattern(l..r, Pat::Bool(false)).map_err(Into::into),

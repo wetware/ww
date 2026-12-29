@@ -139,7 +139,8 @@ and must be unique within one pattern. Evaluate the initializer once.
 All fields become visible in the body together.
 A capitalized local binder such as `let Box x = v in e` denotes a
 constructor pattern when `Box` names a constructor in scope. Otherwise
-the checker treats `Box` as a local function. Parentheses around the
+the checker treats `Box` as a local function. The same rule applies to
+nested patterns such as `let Outer Inner x = v in e`. Parentheses around the
 pattern require the constructor reading. Top-level definitions still
 require a single binder.
 

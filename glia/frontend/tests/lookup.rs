@@ -231,3 +231,19 @@ fn module_exports_preserves_parse_check_and_resolution_diagnostics() {
         Some("lib/glia/stdlib/Impure.glia")
     );
 }
+
+#[test]
+fn module_exports_rejects_an_escaping_private_type() {
+    let (_directory, library) = library(&[(
+        "Private.glia",
+        "type secret { Secret } pub let expose = Secret",
+    )]);
+    let Err(ModuleLookupError::Check(error)) = library.module_exports("Private", &mut (1 << 20))
+    else {
+        panic!("expected invalid public interface");
+    };
+    let Failure::Unsupported(origin) = error.failure else {
+        panic!("expected a private type escape");
+    };
+    assert_eq!(error.sources.resolve(&origin), Some("expose"));
+}
