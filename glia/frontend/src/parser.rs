@@ -292,6 +292,8 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
                 Token::Module(token.value)
             } else if keyword
                 && (token.value == "None"
+                    // A wildcard can start a pattern, but never an expression atom.
+                    || next.value == "_"
                     || (next.starts_atom()
                         && !(next.value == "{"
                             && lexer::next(source, next.span.end).value == "case")))

@@ -268,3 +268,15 @@ fn nested_uppercase_let_patterns_resolve_by_constructor() {
         Some(Failure::RefutablePattern(_))
     ));
 }
+
+#[test]
+fn wildcard_payload_preserves_bootstrap_and_shadowed_some() {
+    assert!(matches!(
+        check("let main () = let Some _ = None in ()"),
+        Some(Failure::RefutablePattern(_))
+    ));
+    assert_eq!(
+        check("type one { Some i32 } let main () = let Some _ = Some 1 in ()"),
+        None
+    );
+}
