@@ -154,6 +154,19 @@ fn schedule<'a>(tasks: &mut Vec<Task<'a>>, task: Task<'a>, work: &mut u32) -> Re
 }
 
 impl Body {
+    // Initializer inputs die with the frame. Only delayed bodies need
+    // lexical references after publication.
+    pub(super) fn captures(&self) -> impl Iterator<Item = Handle> + '_ {
+        let delayed = matches!(
+            self.definition.as_ref().map(|d| &d.initializer),
+            Some(Initializer::Function { .. })
+        );
+        self.code.iter().filter_map(move |record| match record.op {
+            Op::Reference { prior, .. } if delayed => prior,
+            _ => None,
+        })
+    }
+
     pub(super) fn admit<V>(view: &View<'_>, store: &Store<V>, work: &mut u32) -> Result<Self> {
         let site = |span: Span| Origin {
             source: view.revision,

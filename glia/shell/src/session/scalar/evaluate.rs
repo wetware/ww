@@ -16,7 +16,7 @@ const QUANTUM: usize = 64;
 #[derive(Clone, Copy)]
 pub(super) enum Value {
     Unit,
-    I32(i32),
+    I32(i32, Option<Handle>),
     Function(Option<Handle>),
 }
 
@@ -24,9 +24,57 @@ impl Value {
     pub(super) fn display(self) -> Scalar {
         match self {
             Self::Unit => Scalar::Unit,
-            Self::I32(n) => Scalar::I32(n),
+            Self::I32(n, _) => Scalar::I32(n),
             Self::Function(_) => Scalar::Function,
         }
+    }
+}
+
+pub(super) enum Stored {
+    Unit,
+    Integer(super::heap::Root),
+    Function(Handle),
+}
+
+impl Running<'_, Stored> {
+    fn load(&self, handle: Handle) -> Result<Value, EvalError> {
+        Ok(
+            match self.store().lookup(handle).ok_or(EvalError::InvalidBody)?.1 {
+                Stored::Unit => Value::Unit,
+                Stored::Function(target) => Value::Function(Some(*target)),
+                Stored::Integer(root) => {
+                    Value::I32(root.read().ok_or(EvalError::InvalidBody)?, Some(handle))
+                }
+            },
+        )
+    }
+
+    pub(super) fn stage(&mut self, value: Value) -> Result<Stored, EvalError> {
+        let index = self.revision().ok_or(EvalError::InvalidBody)?;
+        Ok(match value {
+            Value::Unit => Stored::Unit,
+            Value::Function(Some(target)) => {
+                if target.index != index {
+                    self.provisional.store.revisions[index].alias = Some(target);
+                }
+                Stored::Function(target)
+            }
+            Value::Function(None) => return Err(EvalError::InvalidBody),
+            Value::I32(n, prior) => {
+                let mut root = self.root.take().ok_or(EvalError::InvalidBody)?;
+                let source = match prior {
+                    None => None,
+                    Some(handle) => match self.store().lookup(handle) {
+                        Some((_, Stored::Integer(src))) => Some(src),
+                        _ => return Err(EvalError::InvalidBody),
+                    },
+                };
+                if !root.initialize(n, source) {
+                    return Err(EvalError::InvalidBody);
+                }
+                Stored::Integer(root)
+            }
+        })
     }
 }
 
@@ -77,14 +125,14 @@ impl<'a> Stack<'a> {
 
     fn integer(&mut self, base: usize) -> Result<i32, EvalError> {
         match self.pop(base)? {
-            Value::I32(i) => Ok(i),
+            Value::I32(i, _) => Ok(i),
             _ => Err(EvalError::InvalidBody),
         }
     }
 
     pub(super) async fn execute(
         mut self,
-        running: &'a Running<'_, Value>,
+        running: &'a Running<'_, Stored>,
         ticket: Ticket,
         endpoint: &mut Endpoint,
         service: &mut impl AsyncFnMut(&mut Endpoint),
@@ -132,7 +180,7 @@ impl<'a> Stack<'a> {
             let site = &record.site;
             self.charge(1, site)?;
             let value = match &record.op {
-                Op::Integer(i) => Value::I32(*i),
+                Op::Integer(i) => Value::I32(*i, None),
                 Op::Unit => Value::Unit,
                 Op::Group => continue,
                 Op::Reference {
@@ -140,36 +188,33 @@ impl<'a> Stack<'a> {
                 } => {
                     self.charge(1, site)?;
                     match prior {
-                        Some(handle) if handle.id == instance.binding => {
-                            *running
-                                .store()
-                                .lookup(*handle)
-                                .ok_or(EvalError::InvalidBody)?
-                                .1
-                        }
+                        Some(handle) if handle.id == instance.binding => running.load(*handle)?,
                         None => {
                             let (id, arg) = frame.parameter.ok_or(EvalError::InvalidBody)?;
                             if instance.binding != id {
                                 return Err(EvalError::InvalidBody);
                             }
-                            Value::I32(arg)
+                            Value::I32(arg, None)
                         }
                         _ => return Err(EvalError::InvalidBody),
                     }
                 }
                 Op::Arithmetic { operator, .. } => {
                     let right = self.integer(frame.base)?;
-                    Value::I32(match operator {
-                        ArithmeticOperator::Negate => right.wrapping_neg(),
-                        ArithmeticOperator::Infix(op) => {
-                            let left = self.integer(frame.base)?;
-                            match op {
-                                Operator::Add => left.wrapping_add(right),
-                                Operator::Subtract => left.wrapping_sub(right),
-                                Operator::Multiply => left.wrapping_mul(right),
+                    Value::I32(
+                        match operator {
+                            ArithmeticOperator::Negate => right.wrapping_neg(),
+                            ArithmeticOperator::Infix(op) => {
+                                let left = self.integer(frame.base)?;
+                                match op {
+                                    Operator::Add => left.wrapping_add(right),
+                                    Operator::Subtract => left.wrapping_sub(right),
+                                    Operator::Multiply => left.wrapping_mul(right),
+                                }
                             }
-                        }
-                    })
+                        },
+                        None,
+                    )
                 }
                 Op::Apply { .. } => {
                     self.charge(2, site)?;

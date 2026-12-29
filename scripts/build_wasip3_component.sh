@@ -170,9 +170,8 @@ encoded_flags="-Clink-arg=--wasm-ld-path=$wasm_ld"$'\x1f'"-Lnative=$p3_lib"
 encoded_flags+=$'\x1f'"--remap-path-prefix=$repo_root=/wetware"
 encoded_flags+=$'\x1f'"--remap-path-prefix=$cargo_home_path=/cargo"
 encoded_flags+=$'\x1f'"--remap-path-prefix=$rust_sysroot=/rust"
+cargo_command=build
 cargo_args=(
-  "+$NIGHTLY"
-  build
   --locked
   --manifest-path "$manifest"
   -Z "build-std=std,panic_abort"
@@ -188,16 +187,34 @@ if [[ -n "$package" ]]; then
   cargo_args+=(--package "$package")
 fi
 
+if [[ "$artifact_stem" == glia_shell_cell ]]; then
+  # Apply the linker option only to the shell cdylib. The pinned linker
+  # cannot reduce a WasmGC adapter, so compose the core below instead.
+  cargo_command=rustc
+  cargo_args+=(--lib -- -Clink-arg=--skip-wit-component)
+fi
+
 env \
   WASI_SDK_PATH="$WASI_SDK_PATH" \
   CARGO_TARGET_WASM32_WASIP3_LINKER="$component_ld" \
   CARGO_ENCODED_RUSTFLAGS="$encoded_flags" \
   CARGO_TARGET_DIR="$target_dir" \
-  cargo "${cargo_args[@]}"
+  cargo "+$NIGHTLY" "$cargo_command" "${cargo_args[@]}"
 
 if [[ ! -s "$artifact" ]]; then
   echo "$name artifact is missing or empty: $artifact" >&2
   exit 1
+fi
+
+if [[ "$artifact_stem" == glia_shell_cell ]]; then
+  # Keep Cargo's linked core intact for incremental builds. Only the
+  # composed component passes through the normal checks and output copy.
+  staging="$(mktemp -d "$target_dir/shell.XXXXXXXX")"
+  trap 'rm -rf "$staging"' EXIT
+  "$wasm_tools" parse glia/shell-cell/heap.wat -o "$staging/heap.wasm"
+  cargo "+$NIGHTLY" run --locked --target-dir "$target_dir" -p glia-shell-compose -- \
+    "$artifact" "$staging/heap.wasm" "$staging/shell.wasm"
+  artifact="$staging/shell.wasm"
 fi
 
 "$wasm_tools" validate --features all "$artifact"

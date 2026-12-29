@@ -650,3 +650,42 @@ fn discarded_function_does_not_panic_or_retain_source() {
     retained.succeeds("x", Scalar::I32(21));
     retained.succeeds("21", Scalar::I32(21));
 }
+
+#[test]
+fn releases_captures_only_after_the_last_function_alias_is_displaced() {
+    let mut d = Driver::new();
+    d.succeeds("let x = 21", Scalar::I32(21));
+    d.succeeds("let saved = x", Scalar::I32(21));
+    d.succeeds("let add n = x + n", Scalar::Function);
+    d.succeeds("let old = add", Scalar::Function);
+    d.succeeds("let twice n = old n + old n", Scalar::Function);
+    d.succeeds("let x = 99", Scalar::I32(99));
+    d.succeeds("let add n = n * 2", Scalar::Function);
+    d.succeeds("let old = add", Scalar::Function);
+    d.succeeds("twice 0", Scalar::I32(42));
+    for n in [1, 3, 4, 5] {
+        assert!(d.shell.source(n).is_some());
+    }
+    d.succeeds("let twice = add", Scalar::Function);
+    for n in [1, 3, 4, 5] {
+        assert_eq!(d.shell.source(n), None);
+    }
+    d.succeeds("twice saved", Scalar::I32(42));
+    d.succeeds("x", Scalar::I32(99));
+}
+
+#[test]
+fn redefinition_does_not_retain_initializer_inputs() {
+    let mut d = Driver::new();
+    d.succeeds("let x = 21", Scalar::I32(21));
+    d.succeeds("let saved = x", Scalar::I32(21));
+    // Exceeds the retained code budget if every obsolete body survives.
+    for i in 1..=2100 {
+        d.succeeds("let x = x + 1", Scalar::I32(21 + i));
+        assert!(d
+            .shell
+            .source(if i == 1 { 1 } else { i as u32 + 1 })
+            .is_none());
+    }
+    d.succeeds("saved + x", Scalar::I32(2142));
+}

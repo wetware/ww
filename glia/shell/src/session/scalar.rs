@@ -9,6 +9,7 @@
 mod body;
 mod display;
 mod evaluate;
+mod heap;
 mod shell;
 pub use shell::{EvalError, Report, Scalar, Shell};
 #[cfg(test)]
@@ -22,8 +23,7 @@ use glia_frontend::analysis::session::{self, Rejected};
 use glia_frontend::types::{BindingId, Error, Origin};
 use glia_frontend::SOURCE_BYTES;
 
-// Independent limits for a long session. The source cap includes shadows
-// and failed starts. Retained code is charged by capacity, not just length.
+// Bound checker history separately from live source and payloads. Retained code is charged by capacity, not just length.
 const MAX_STARTS: usize = 4096;
 const MAX_RECORDS: usize = 8192;
 
@@ -75,6 +75,11 @@ struct Revision<V> {
     ticket: Ticket,
     source: String,
     binding: Option<(Body, V)>,
+    // One visible name plus incoming edges from retained definitions.
+    owners: usize,
+    alias: Option<Handle>,
+    // Intrusive work list for allocation-free, nonrecursive destruction.
+    next: Option<usize>,
 }
 
 struct Store<V> {
@@ -94,7 +99,34 @@ impl<V> Store<V> {
             .revisions
             .binary_search_by_key(&revision, |r| r.ticket.revision())
             .ok()?;
-        Some(&self.revisions[index].source)
+        let rev = &self.revisions[index];
+        rev.binding.as_ref().map(|_| rev.source.as_str())
+    }
+
+    // Only earlier revisions can be dependencies. No operation can run
+    // concurrently with publication, so frames never need to own a slot.
+    fn release(&mut self, displaced: Handle) {
+        let mut pending = None;
+        let decrement = |revisions: &mut [Revision<V>], h: Handle, pending: &mut Option<usize>| {
+            let rev = &mut revisions[h.index];
+            debug_assert_eq!(rev.binding.as_ref().unwrap().0.target, Some(h.id));
+            rev.owners -= 1;
+            if rev.owners == 0 {
+                rev.next = pending.replace(h.index);
+            }
+        };
+        decrement(&mut self.revisions, displaced, &mut pending);
+        while let Some(index) = pending {
+            let rev = &mut self.revisions[index];
+            pending = rev.next.take();
+            let (body, _value) = rev.binding.take().expect("live dependency");
+            self.records -= body.code.capacity();
+            self.bytes -= rev.source.len();
+            rev.source = String::new();
+            for dependency in body.captures().chain(rev.alias.take()) {
+                decrement(&mut self.revisions, dependency, &mut pending);
+            }
+        }
     }
 }
 
@@ -179,7 +211,31 @@ impl<V> Scalars<V> {
                         .map_err(|_| Error::Allocation)?;
                     source.push_str(text);
                     let body = Body::admit(view, store, work)?;
-                    Ok((source, body))
+                    let displaced = if let Some(id) = view.shadowed(work)? {
+                        // Worst case: dropping the last name releases every
+                        // retained definition and every capture edge.
+                        charge(work, store.records + store.revisions.len())?;
+                        let handle = *view.published(id, work)?.ok_or(Error::InvalidHandle)?.value;
+                        if handle.id != id || store.lookup(handle).is_none() {
+                            return Err(Error::InvalidHandle.into());
+                        }
+                        Some(handle)
+                    } else {
+                        None
+                    };
+                    let root = if body.target.is_some()
+                        && body.shape == glia_frontend::types::Shape::I32
+                    {
+                        Some(heap::Root::reserve().ok_or(Failure::Limit)?)
+                    } else {
+                        None
+                    };
+                    Ok(Admission {
+                        source,
+                        body,
+                        displaced,
+                        root,
+                    })
                 })?;
         Ok(Prepared {
             checked,
@@ -189,11 +245,18 @@ impl<V> Scalars<V> {
     }
 }
 
+struct Admission {
+    source: String,
+    body: Body,
+    displaced: Option<Handle>,
+    root: Option<heap::Root>,
+}
+
 /// Admission output stays sealed inside the frontend transaction. The caller
 /// can still service control input while this exclusive guard exists.
 #[must_use]
 pub(crate) struct Prepared<'a, V> {
-    checked: session::Prepared<'a, Handle, (String, Body)>,
+    checked: session::Prepared<'a, Handle, Admission>,
     store: &'a mut Store<V>,
     input: &'a Submission,
 }
@@ -206,7 +269,15 @@ impl<'a, V> Prepared<'a, V> {
         }
         // Infallible from here. Commit shared refinements and diagnostic
         // source together. Dropping Running cannot undo either of them.
-        let ((source, body), evaluation) = self.checked.begin_evaluation();
+        let (
+            Admission {
+                source,
+                body,
+                displaced,
+                root,
+            },
+            evaluation,
+        ) = self.checked.begin_evaluation();
         let store = self.store;
         let revision = if body.target.is_some() {
             let index = store.revisions.len();
@@ -215,6 +286,9 @@ impl<'a, V> Prepared<'a, V> {
                 ticket,
                 source,
                 binding: None,
+                owners: 1,
+                alias: None,
+                next: None,
             });
             Some(index)
         } else {
@@ -223,10 +297,12 @@ impl<'a, V> Prepared<'a, V> {
         Some(Running {
             body,
             evaluation,
+            root,
             provisional: Provisional {
                 store,
                 revision,
                 committed: false,
+                displaced,
             },
         })
     }
@@ -238,6 +314,7 @@ struct Provisional<'a, V> {
     store: &'a mut Store<V>,
     revision: Option<usize>,
     committed: bool,
+    displaced: Option<Handle>,
 }
 
 impl<V> Provisional<'_, V> {
@@ -246,7 +323,11 @@ impl<V> Provisional<'_, V> {
             return;
         };
         debug_assert_eq!(body.target, Some(id));
-        // No allocation, callback or suspension between these two writes.
+        let alias = self.store.revisions[index].alias;
+        for dependency in body.captures().chain(alias) {
+            debug_assert!(dependency.index < index && self.store.lookup(dependency).is_some());
+            self.store.revisions[dependency.index].owners += 1;
+        }
         self.store.records += body.code.capacity();
         self.store.revisions[index].binding = Some((body, value));
         self.committed = true;
@@ -270,6 +351,7 @@ impl<V> Drop for Provisional<'_, V> {
 #[must_use]
 pub(crate) struct Running<'a, V> {
     body: Body,
+    root: Option<heap::Root>,
     evaluation: session::Evaluation<'a, Handle>,
     provisional: Provisional<'a, V>,
 }
@@ -290,6 +372,7 @@ impl<V> Running<'_, V> {
             body,
             evaluation,
             mut provisional,
+            ..
         } = self;
         let Some(id) = evaluation.target() else {
             return Err(value);
@@ -301,8 +384,13 @@ impl<V> Running<'_, V> {
             return Err(value);
         }
         provisional.commit(body, value, id);
-        Ok(evaluation
+        let published = evaluation
             .publish(Handle { index, id })
-            .expect("named target"))
+            .expect("named target");
+        // Release only after the new value and all its edges are visible.
+        if let Some(old) = provisional.displaced {
+            provisional.store.release(old);
+        }
+        Ok(published)
     }
 }
