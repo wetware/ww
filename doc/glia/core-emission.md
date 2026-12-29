@@ -251,7 +251,7 @@ reads must drain this same cursor before a direct transfer.
 
 The three lowering phases debit one work counter. The builder charges
 expression, definition, alias-resolution, join and pattern traversal, with
-indexed ordinary-alias membership. The planner charges actions, graph
+indexed ordinary-alias membership and permitted callee-expression membership. The planner charges actions, graph
 observations, indexed edge/action scans, indexed context-binding lookups, type
 traversal worklists, queued capture/failure work and buffer growth; pending
 counts queued bodies plus scheduled tasks at both body and task enqueue sites,

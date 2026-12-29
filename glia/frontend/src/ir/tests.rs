@@ -461,6 +461,8 @@ let main () =
     fault_sweep(mixed, Profile::List);
     let alias = "let f = Byte::of_i32 let main () = let _ = f 1 in ()";
     fault_sweep(alias, Profile::Byte);
+    let direct = "let main () = let _ = Byte::of_i32 1 in let _ = Byte::of_i32 2 in ()";
+    fault_sweep(direct, Profile::Byte);
     let roots = "let a = 1 let b = 2 let c = 3 let main () = let _ = a in let _ = c in ()";
     fault_sweep(roots, Profile::Plain);
 }
@@ -1471,4 +1473,36 @@ fn context_bindings_scale_linearly_with_distinct_roots() {
     }
     assert_eq!(measure(3000), (18028, 20191, 63304, 395885, 1124508));
     assert_eq!(measure(6000), (36028, 40383, 126592, 794885, 2246940));
+}
+
+#[test]
+fn distinct_permitted_callees_scale_with_indexed_membership() {
+    let n = 5000usize;
+    let source = format!("let main () = {}()", "let _ = Byte::of_i32 1 in ".repeat(n));
+    let analysis = analyze(&source, Profile::Byte, Planning::Guarded);
+    let mut work = 10_000_000u32;
+    let before = work;
+    let program = Program::build(&analysis, &mut work).unwrap();
+    let ir_work = before - work;
+    let mut exact_work = ir_work;
+    assert!(Program::build(&analysis, &mut exact_work).is_ok());
+    assert_eq!(exact_work, 0);
+    let mut below_work = ir_work - 1;
+    assert_eq!(
+        Program::build(&analysis, &mut below_work).err(),
+        Some(Failure::WorkLimit)
+    );
+    assert_eq!(below_work, 0);
+    let mut retry_work = ir_work;
+    assert!(Program::build(&analysis, &mut retry_work).is_ok());
+    assert_eq!(retry_work, 0);
+    let before = work;
+    let plan = Plan::build(&program, &mut work, PLAN).unwrap();
+    let plan_work = before - work;
+    let before = work;
+    let wat = command::emit(&plan, &mut work, EMIT).unwrap();
+    let emit_work = before - work;
+    assert_eq!(wat.len(), 585110);
+    assert_eq!(ir_work + plan_work + emit_work, 2127957);
+    assert_eq!(wat, command::emit(&plan, &mut 10_000_000, EMIT).unwrap());
 }

@@ -149,8 +149,8 @@ struct Builder<'a, 's, 'w> {
     collections: Vec<CollectionCall<'a>>,
     ordinary_bindings: Vec<(BindingId, OrdinaryKind)>,
     pinned_bindings: Vec<(BindingId, PinnedKind)>,
-    allowed_pinned_callees: Vec<usize>,
-    allowed_ordinary_callees: Vec<usize>,
+    allowed_pinned_callees: HashSet<usize>,
+    allowed_ordinary_callees: HashSet<usize>,
     used_ordinary_aliases: HashSet<BindingId>,
 }
 
@@ -179,14 +179,44 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
             collections: Vec::new(),
             ordinary_bindings: Vec::new(),
             pinned_bindings: Vec::new(),
-            allowed_pinned_callees: Vec::new(),
-            allowed_ordinary_callees: Vec::new(),
+            allowed_pinned_callees: HashSet::new(),
+            allowed_ordinary_callees: HashSet::new(),
             used_ordinary_aliases: HashSet::new(),
         }
     }
 
     fn charge(&mut self, units: usize) -> Result<(), Failure> {
         charge(self.work, units)
+    }
+
+    fn mark_allowed_pinned(&mut self, index: usize) -> Result<(), Failure> {
+        if self.allowed_pinned_callees.contains(&index) {
+            return Ok(());
+        }
+        charge(self.work, 1)?;
+        if self.allowed_pinned_callees.len() == self.allowed_pinned_callees.capacity() {
+            charge(self.work, self.allowed_pinned_callees.len())?;
+        }
+        self.allowed_pinned_callees
+            .try_reserve(1)
+            .map_err(|_| Failure::Allocation)?;
+        self.allowed_pinned_callees.insert(index);
+        Ok(())
+    }
+
+    fn mark_allowed_ordinary(&mut self, index: usize) -> Result<(), Failure> {
+        if self.allowed_ordinary_callees.contains(&index) {
+            return Ok(());
+        }
+        charge(self.work, 1)?;
+        if self.allowed_ordinary_callees.len() == self.allowed_ordinary_callees.capacity() {
+            charge(self.work, self.allowed_ordinary_callees.len())?;
+        }
+        self.allowed_ordinary_callees
+            .try_reserve(1)
+            .map_err(|_| Failure::Allocation)?;
+        self.allowed_ordinary_callees.insert(index);
+        Ok(())
     }
 
     fn mark_ordinary_alias(&mut self, binding: BindingId) -> Result<(), Failure> {
@@ -238,7 +268,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                         continue;
                     };
                     if analysis.pinned(instance.binding).is_some() {
-                        push(self.work, &mut self.allowed_pinned_callees, inner.index())?;
+                        self.mark_allowed_pinned(inner.index())?;
                     }
                 }
                 continue;
@@ -281,9 +311,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                 continue;
             }
             if canonical == instance.binding {
-                if !self.allowed_ordinary_callees.contains(&inner.index()) {
-                    push(self.work, &mut self.allowed_ordinary_callees, inner.index())?;
-                }
+                self.mark_allowed_ordinary(inner.index())?;
                 continue;
             }
             resolve_alias(
@@ -779,11 +807,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                             {
                                 if let Ok(instance) = analysis.graph().instance(reference) {
                                     if analysis.ordinary(instance.binding).is_some() {
-                                        push(
-                                            self.work,
-                                            &mut self.allowed_ordinary_callees,
-                                            inner.index(),
-                                        )?;
+                                        self.mark_allowed_ordinary(inner.index())?;
                                     }
                                 }
                             }
@@ -860,9 +884,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     match self.nodes.get(current.0).map(|node| &node.op) {
                         Some(Op::Group(child)) => current = *child,
                         Some(Op::Ordinary { .. }) => {
-                            if !self.allowed_ordinary_callees.contains(&current.0) {
-                                push(self.work, &mut self.allowed_ordinary_callees, current.0)?;
-                            }
+                            self.mark_allowed_ordinary(current.0)?;
                             break;
                         }
                         _ => break,
