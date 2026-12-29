@@ -1,0 +1,360 @@
+use super::*;
+use crate::{
+    analysis::{ModuleAnalysisConfig, Retention, SourceSelection},
+    lookup::MODULE_LIMITS,
+    source::{resolve_phrase, Module, SourceTable},
+    types::Planning,
+};
+
+const DIAMOND: &[(&str, &str)] = &[
+    (
+        "Base",
+        include_str!("../../../../../tests/fixtures/imports/Base.glia"),
+    ),
+    (
+        "Left",
+        include_str!("../../../../../tests/fixtures/imports/Left.glia"),
+    ),
+    (
+        "Right",
+        include_str!("../../../../../tests/fixtures/imports/Right.glia"),
+    ),
+];
+
+fn prepare(
+    session: &mut Session<()>,
+    revision: u32,
+    text: &str,
+    modules: &[(&str, &str)],
+    planning: Planning,
+    admit: impl FnOnce(&Checked<'_, ()>, &mut u32) -> Result<Plan, Failure>,
+) -> Plan {
+    let parsed = parse_phrase(text).unwrap();
+    let mut table = SourceTable::new(MODULE_LIMITS);
+    let linked = resolve_phrase(&mut table, &parsed, |name, _| {
+        Ok::<_, ()>(
+            modules
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, source)| Module::new(name, format!("{name}.glia"), *source).unwrap()),
+        )
+    })
+    .unwrap();
+    let config = ModuleAnalysisConfig {
+        revision,
+        planning,
+        retention: Retention::Conservative,
+        prelude: None,
+        selection: SourceSelection::Empty,
+    };
+    let mut work = 1 << 22;
+    let prepared = session
+        .prepare_with_imports(&table, &linked, config, &[], &mut work, admit)
+        .unwrap();
+    let (plan, eval) = prepared.begin_evaluation();
+    for producer in plan.producers() {
+        assert_eq!(producer.table, table.identity());
+        assert!(table.resolve(&producer.declaration.origin).is_some());
+        for op in &producer.body.operations {
+            assert_eq!(op.origin.source, producer.declaration.origin.source);
+            assert!(table.resolve(&op.origin).is_some());
+        }
+    }
+    if eval.target().is_some() {
+        eval.publish_group((), vec![(); plan.members().len().saturating_sub(1)])
+            .unwrap();
+    }
+    plan
+}
+
+fn admit(v: &Checked<'_, ()>, w: &mut u32) -> Result<Plan, Failure> {
+    plan(v, w, Limits::default())
+}
+
+fn target(op: &Operation) -> usize {
+    match op.kind {
+        Kind::ImportCall { producer, .. } | Kind::ImportLoad { producer, .. } => producer,
+        _ => panic!("{op:?}"),
+    }
+}
+
+#[test]
+fn diamond_shares_one_checked_body_and_keeps_each_invocation() {
+    for planning in [Planning::Full, Planning::Guarded] {
+        let plan = prepare(
+            &mut Session::default(),
+            42,
+            "Left::step (Right::step 40)",
+            DIAMOND,
+            planning,
+            admit,
+        );
+        let [arg, right, left] = plan.operations() else {
+            panic!()
+        };
+        assert_eq!(arg.kind, Kind::I32(40));
+        let p = plan.producers();
+        assert_eq!(p.len(), 6);
+        let body = |i: usize| &p[i].body.operations;
+        let right = target(right);
+        let left = target(left);
+        assert_ne!(
+            p[right].declaration.origin.source,
+            p[left].declaration.origin.source
+        );
+        let add = target(&body(right)[1]);
+        let alias = target(&body(left)[1]);
+        assert_eq!(target(&body(alias)[0]), add);
+        let helper = target(&body(add)[1]);
+        let offset = target(&body(helper)[1]);
+        assert_eq!(body(offset)[0].kind, Kind::I32(1));
+        assert_eq!(
+            body(helper)[2].kind,
+            Kind::Arithmetic(ArithmeticOperator::Infix(Operator::Add))
+        );
+        assert_eq!(plan.initializers(), [offset, alias]);
+        for id in [left, right, add] {
+            let [call] = p[id].body.calls.as_slice() else {
+                panic!()
+            };
+            assert!(call.tail);
+            assert_eq!(call.operation, 1);
+        }
+        assert_eq!(plan.calls().len(), 2);
+        assert!(plan.dependencies().is_empty());
+    }
+}
+
+#[test]
+fn session_alias_outlives_the_import_and_keeps_the_consumer_scheme() {
+    let mut session = Session::default();
+    let first = prepare(
+        &mut session,
+        1,
+        "let saved = (Left::step)",
+        DIAMOND,
+        Planning::Guarded,
+        admit,
+    );
+    let Kind::ImportLoad {
+        reference,
+        producer,
+    } = first.operations()[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!(first.definition().unwrap().alias, Some(reference.binding));
+    let next = submit(&mut session, 2, "let again = saved");
+    let other = prepare(
+        &mut session,
+        3,
+        "let saved = Left::step",
+        DIAMOND,
+        Planning::Guarded,
+        admit,
+    );
+    assert_ne!(
+        first.producers()[producer].table,
+        other.producers()[target(&other.operations()[0])].table
+    );
+    let later = submit(&mut session, 4, "again 40");
+    assert_eq!(later.dependencies().len(), 2);
+    assert_eq!(
+        later.dependencies()[0].binding,
+        first.definition().unwrap().binding
+    );
+    assert_eq!(
+        later.dependencies()[1].binding,
+        next.definition().unwrap().binding
+    );
+    let Kind::Call(callee) = later.operations()[1].kind else {
+        panic!()
+    };
+    assert_eq!(callee.original, reference.binding);
+    assert!(later.producers().is_empty());
+}
+
+#[test]
+fn groups_call_recursive_producers_and_preserve_unused_values_and_discards() {
+    let source="let _ = 10\nlet offset = 2\nlet unused x = true\npub let rec down n = if n == 0 then offset else down (n - 1)\nlet _ = 30";
+    let p = prepare(
+        &mut Session::default(),
+        81,
+        "let rec a x = Mod::down x and b y = a (Mod::down y)",
+        &[("Mod", source)],
+        Planning::Guarded,
+        admit,
+    );
+    assert_eq!(p.members().len(), 2);
+    assert_eq!(p.producers().len(), 4);
+    let seen: Vec<_> = p
+        .initializers()
+        .iter()
+        .map(|&i| {
+            (
+                p.producers()[i].discard,
+                p.producers()[i].body.operations[0].kind,
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (true, Kind::I32(10)),
+            (false, Kind::I32(2)),
+            (true, Kind::I32(30))
+        ]
+    );
+    let down = target(&p.operations()[1]);
+    let body = &p.producers()[down].body;
+    assert_eq!(target(body.operations.last().unwrap()), down);
+    assert_eq!(body.controls.len(), 2);
+    assert!(body.calls[0].tail);
+    assert!(p.calls()[0].tail);
+    assert!(!p.calls()[1].tail);
+    assert!(matches!(
+        p.operations().last().unwrap().kind,
+        Kind::PeerCall { member: 0, .. }
+    ));
+}
+
+#[test]
+fn producer_failure_has_a_distinct_owner_even_when_numbers_overlap() {
+    for (body, site) in [
+        ("pub let bad x = if true then x + 1 else x", "true"),
+        ("pub let bad n = let x = 1 in x + n", "x"),
+    ] {
+        check_producer_rejection(body, site);
+    }
+}
+
+fn check_producer_rejection(body: &str, site: &str) {
+    use crate::analysis::session::{ImportRejected, Rejected};
+    let mut session = Session::<()>::default();
+    let mut table = SourceTable::new(MODULE_LIMITS);
+    let parsed = parse_phrase("Other::bad 3").unwrap();
+    let resolved = resolve_phrase(&mut table, &parsed, |name, _| {
+        Ok::<_, ()>(Some(Module::new(name, "Other.glia", body).unwrap()))
+    })
+    .unwrap();
+    let config = ModuleAnalysisConfig {
+        revision: 0,
+        planning: Planning::Guarded,
+        retention: Retention::Conservative,
+        prelude: None,
+        selection: SourceSelection::Empty,
+    };
+    let mut work = 1 << 20;
+    let rejected =
+        session.prepare_with_imports(&table, &resolved, config, &[], &mut work, |v, w| {
+            let expected = Origin {
+                source: 0,
+                span: 0..12,
+            };
+            assert_eq!(
+                plan(v, w, Limits::default()).unwrap_err(),
+                Failure::Unsupported(expected)
+            );
+            plan_with_imports(v, w, Limits::default())
+        });
+    let Err(ImportRejected::Submission(Rejected::Admission(Rejection::UnsupportedProducer {
+        table: owner,
+        ref origin,
+    }))) = rejected
+    else {
+        panic!()
+    };
+    assert_eq!(origin.source, 0);
+    assert_eq!(owner, table.identity());
+    assert_eq!(origin.span.start, body.rfind(site).unwrap());
+    assert_eq!(table.resolve(origin), Some(site));
+    drop(rejected);
+    submit(&mut session, 2, "21 * 2");
+}
+
+#[test]
+fn cumulative_limits_and_every_allocation_are_retryable() {
+    use crate::faults::{REQUESTED, TRIAL};
+    let _ = prepare(
+        &mut Session::default(),
+        5,
+        "Left::step (Right::step 40)",
+        DIAMOND,
+        Planning::Guarded,
+        |v, w| {
+            let before = *w;
+            REQUESTED.set(0);
+            TRIAL.set(Some((0, usize::MAX)));
+            let good = admit(v, w);
+            let count = TRIAL.take().unwrap().0;
+            let good = good?;
+            let cost = before - *w;
+            let bytes = good.requested_bytes();
+            assert_eq!(REQUESTED.get(), bytes);
+            eprintln!(
+                "diamond work={cost} requested={bytes} retained={} allocations={count}",
+                good.retained_bytes()
+            );
+            let limits = Limits {
+                bytes,
+                bodies: 6,
+                calls: 5,
+                ..Limits::default()
+            };
+            let attempt = |fuel, limits| plan(v, &mut { fuel }, limits);
+            assert_eq!(attempt(cost - 1, limits).unwrap_err(), Failure::WorkLimit);
+            for (limit, error) in [
+                (
+                    Limits {
+                        bodies: 5,
+                        ..limits
+                    },
+                    Failure::BodyLimit,
+                ),
+                (
+                    Limits {
+                        bytes: bytes - 1,
+                        ..limits
+                    },
+                    Failure::StorageLimit,
+                ),
+                (Limits { calls: 4, ..limits }, Failure::CallLimit),
+                (
+                    Limits {
+                        pending: 3,
+                        ..limits
+                    },
+                    Failure::PendingLimit,
+                ),
+                (
+                    Limits {
+                        operations: 10,
+                        ..limits
+                    },
+                    Failure::OperationLimit,
+                ),
+            ] {
+                assert_eq!(attempt(cost, limit).unwrap_err(), error);
+            }
+            for i in 1..=count {
+                TRIAL.set(Some((0, i)));
+                let failed = attempt(cost, limits);
+                TRIAL.set(None);
+                assert_eq!(failed.unwrap_err(), Failure::Allocation);
+                let retry = attempt(cost, limits)?;
+                assert_eq!(retry.operations(), good.operations());
+                assert_eq!(retry.initializers(), good.initializers());
+                assert_eq!(retry.retained_bytes(), good.retained_bytes());
+                assert_eq!(retry.producers().len(), good.producers().len());
+                for (a, b) in retry.producers().iter().zip(good.producers()) {
+                    assert_eq!(a.table, b.table);
+                    assert_eq!(a.declaration.binding, b.declaration.binding);
+                    assert_eq!(a.body.operations, b.body.operations);
+                    assert_eq!(a.body.calls, b.body.calls);
+                    assert_eq!(a.body.controls, b.body.controls);
+                }
+            }
+            Ok(good)
+        },
+    );
+}
