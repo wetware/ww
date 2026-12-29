@@ -794,7 +794,7 @@ async fn exercise_live_replacement(
 
     // Explicit addresses are exclusive; bare PeerID and address-less profile
     // failures do not fall back to localhost.
-    let offline = "http://127.0.0.1:1";
+    let offline = "http://127.0.0.1:1/private-kubo-endpoint";
     let bare = pin.to_string();
     let (status, stdout, stderr) = command_output(
         bob_home.path(),
@@ -802,7 +802,10 @@ async fn exercise_live_replacement(
     )
     .await?;
     ensure!(
-        !status.success() && stdout.is_empty() && stderr.contains("cannot resolve Host PeerID"),
+        !status.success()
+            && stdout.is_empty()
+            && stderr.contains("cannot resolve Host PeerID")
+            && !stderr.contains("private-kubo-endpoint"),
         "bare PeerID offline routing: {status} stdout={stdout:?} stderr={stderr:?}"
     );
     write_host_profile(bob_home.path(), "routed", &format!("peer_id={pin}\n"))?;
@@ -812,7 +815,10 @@ async fn exercise_live_replacement(
     )
     .await?;
     ensure!(
-        !status.success() && stdout.is_empty() && stderr.contains("cannot resolve Host PeerID"),
+        !status.success()
+            && stdout.is_empty()
+            && stderr.contains("cannot resolve Host PeerID")
+            && !stderr.contains("private-kubo-endpoint"),
         "profile offline routing: {status} stdout={stdout:?} stderr={stderr:?}"
     );
     expect_ww(

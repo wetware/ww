@@ -35,7 +35,12 @@ fn host_selection_parses_and_conflicts_with_port() {
         };
         assert_eq!(local.host.as_deref(), Some("office"));
         assert_eq!(local.port.get(), 2025);
-        assert_eq!(local.ipfs_url, host::DEFAULT_IPFS_URL);
+        assert_eq!(
+            local.ipfs_url,
+            std::env::var("IPFS_API")
+                .as_deref()
+                .unwrap_or(host::DEFAULT_IPFS_URL)
+        );
     }
     for argv in [
         vec!["ww", "stat", "--host", "office", "--port", "2025"],

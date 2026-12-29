@@ -32,7 +32,7 @@ pub(super) struct LocalHost {
     #[arg(long, default_value_t = DEFAULT_PORT)]
     pub(super) port: NonZeroU16,
     /// Kubo HTTP API endpoint used for routing/findpeer when --host needs resolution.
-    #[arg(long, default_value = host::DEFAULT_IPFS_URL, env = "IPFS_API")]
+    #[arg(long, default_value = host::DEFAULT_IPFS_URL, env = "IPFS_API", hide_env_values = true)]
     pub(super) ipfs_url: String,
 }
 

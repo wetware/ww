@@ -2750,6 +2750,7 @@ impl HttpClient {
             .await?;
         let body = std::str::from_utf8(&bytes).context("invalid UTF-8 in findpeer response")?;
         let expected = peer_id.to_string();
+        let mut seen = std::collections::HashSet::new();
         let mut addresses = Vec::new();
         let mut last_error = None;
         let mut saw_event = false;
@@ -2783,7 +2784,7 @@ impl HttpClient {
                             let Some(address) = address.as_str() else {
                                 continue;
                             };
-                            if !addresses.iter().any(|existing| existing == address) {
+                            if seen.insert(address.to_owned()) {
                                 addresses.push(address.to_string());
                             }
                         }

@@ -346,18 +346,20 @@ fn parse_pinned_address(value: &str, peer_id: &PeerId) -> Result<Multiaddr> {
 
 pub(super) async fn resolve_peer(ipfs_url: &str, peer_id: &PeerId) -> Result<Vec<Multiaddr>> {
     let client = ww::ipfs::HttpClient::new(ipfs_url.to_owned());
-    let raw = client.find_peer(peer_id).await.with_context(|| {
-        format!("cannot resolve Host PeerID {peer_id} through Kubo at {ipfs_url}")
+    // Keep endpoint credentials out of CLI errors, including the HTTP error chain.
+    let raw = client.find_peer(peer_id).await.map_err(|error| {
+        anyhow::anyhow!("cannot resolve Host PeerID {peer_id} through Kubo: {error}")
     })?;
     discovered_addresses(raw, peer_id)
 }
 
 fn discovered_addresses(raw: Vec<String>, peer_id: &PeerId) -> Result<Vec<Multiaddr>> {
     let mut addresses = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for hint in raw {
         // A malformed or misdirected hint must not discard other candidates.
         if let Ok(address) = parse_pinned_address(&hint, peer_id) {
-            if !addresses.contains(&address) {
+            if seen.insert(address.clone()) {
                 addresses.push(address);
             }
         }
