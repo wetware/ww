@@ -456,6 +456,14 @@ impl<'p, 'w> Planner<'p, 'w> {
                 break;
             }
             if let Op::Reference(instance) = node.op {
+                // A top-level function always resolves in the same lexical
+                // environment, including any transitive global captures.
+                if self.definition_map.get(&instance.binding).is_some_and(|&index| {
+                    index < self.program.roots().len()
+                        && matches!(self.program.definitions[index].kind, DefinitionKind::Function(_))
+                }) {
+                    continue;
+                }
                 let (_, origin, _) = self.program.graph.initializer(instance.binding)?;
                 if origin.source != self.program.revision
                     || origin.span.start < span.start

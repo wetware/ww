@@ -14,6 +14,7 @@ pub(super) struct Group<'f> {
     local: Option<(Expr<'f>, Expr<'f>)>,
     entry: Scope,
     start: Allocation,
+    parameters: std::ops::Range<usize>,
 }
 
 impl<'f> Checker<'_, 'f, '_> {
@@ -78,6 +79,7 @@ impl<'f> Checker<'_, 'f, '_> {
         }
         let first = members.first().ok_or(Error::InvalidHandle)?.id;
         let mut bodies = Vec::new();
+        let param_start = self.tables.parameters.len();
         for m in &members {
             let mut inner = scope;
             let parameters = self.parameters(m.def.parameters, &mut inner)?;
@@ -114,6 +116,7 @@ impl<'f> Checker<'_, 'f, '_> {
                 local,
                 entry,
                 start,
+                parameters: param_start..self.tables.parameters.len(),
             }),
         )?;
         for task in bodies.into_iter().rev() {
@@ -147,8 +150,14 @@ impl<'f> Checker<'_, 'f, '_> {
                 ),
             )?;
         }
-        self.tx
-            .recursive_effects(&equations, group.start.equalities, self.empty)?;
+        self.tx.recursive_effects(
+            &equations,
+            group.start.equalities,
+            self.tables.parameters[group.parameters]
+                .iter()
+                .map(|p| p.ty),
+            self.empty,
+        )?;
         self.tx.freeze_group(group.mark, entries)?;
         let end = self.allocated();
         for m in &group.members {

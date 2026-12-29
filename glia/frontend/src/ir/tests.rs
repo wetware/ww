@@ -283,6 +283,13 @@ fn recursive_callback_literal_converges_only_when_closed() {
     }));
     emit_unlimited(&plan, EMIT).unwrap();
 
+    let global = source.replace("func x -> x", "func x -> id x");
+    let analysis = analyze(&global, Profile::Plain, Planning::Guarded);
+    let program = Program::build(&analysis, &mut work).unwrap();
+    let plan = Plan::build(&program, &mut work, limits).unwrap();
+    assert_eq!(plan.bodies.len(), 5);
+    emit_unlimited(&plan, EMIT).unwrap();
+
     // The literal needs both the static callback f and the runtime value n.
     let source = "let id x = x \
         let rec run f n = if n == 0 then f n else run f (n - 1) \

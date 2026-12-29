@@ -463,6 +463,28 @@ impl Transaction<'_> {
         })
     }
 
+    // Parameter rows are symbolic inputs even if arrow unification equates
+    // them with a recursive call. Reuse capture discovery so nested arrows
+    // and shared products follow exactly the ordinary scheme traversal.
+    pub(super) fn parameter_rows(
+        &mut self,
+        parameters: impl Iterator<Item = Ty>,
+    ) -> Result<impl Fn(Row) -> bool, Error> {
+        let mut types = Visits {
+            first: 0,
+            slots: self.scratch(self.graph.nodes.len(), Visit::Unseen)?,
+        };
+        let mut rows = Visits {
+            first: 0,
+            slots: self.scratch(self.graph.rows.len(), Visit::Unseen)?,
+        };
+        for ty in parameters {
+            self.walk(ty, Visit::Captured, &mut types, &mut rows)?;
+        }
+        self.operands(0, &mut rows, Visit::Captured)?;
+        Ok(move |row: Row| rows.slots[row.index as usize] == Visit::Captured)
+    }
+
     /// Complete one recursive group against a shared declaration boundary.
     /// Every member retains its reserved identity and receives its own frozen
     /// plan from the same group-local type and row variables.

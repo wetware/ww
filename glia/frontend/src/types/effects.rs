@@ -781,6 +781,7 @@ impl Transaction<'_> {
         &mut self,
         equations: &[(Row, Row, Origin)],
         first_equality: usize,
+        parameters: impl Iterator<Item = super::Ty>,
         empty: Row,
     ) -> Result<(), Error> {
         let base = equations.first().ok_or(Error::InvalidHandle)?.0.index;
@@ -800,6 +801,7 @@ impl Transaction<'_> {
         let offset = |r: Row| r.index.checked_sub(base).map(|i| i as usize);
         let edges = self.constraints().len() - first_equality;
         if edges != 0 {
+            let is_input = self.parameter_rows(parameters)?;
             loop {
                 self.charge(count + edges)?;
                 let mut changed = false;
@@ -823,6 +825,7 @@ impl Transaction<'_> {
                         if let (Some(t), Some(s)) = (offset(target), offset(source)) {
                             if rows[t].0.is_none()
                                 && rows[s].0.is_some()
+                                && !is_input(target)
                                 && self.row(target)?.unknown()
                             {
                                 rows[t].0 = Some(source);
