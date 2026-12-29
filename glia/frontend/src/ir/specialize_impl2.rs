@@ -279,15 +279,26 @@ impl<'p, 'w> Planner<'p, 'w> {
                 self.schedule(tasks, Task::Eval(left, false))
             }
             Op::If { condition, yes, no, .. } => {
-                let kind = self.kind_of_ty(judgment.ty, &draft.subst, &span)?;
                 self.verify_kind(
                     program.node(condition).judgment.ty,
                     ValueKind::Scalar(Scalar::Bool),
                     &draft.subst,
                     &span,
                 )?;
-                self.verify_kind(program.node(yes).judgment.ty, kind, &draft.subst, &span)?;
-                self.verify_kind(program.node(no).judgment.ty, kind, &draft.subst, &span)?;
+                let kind = if self.root.entry.is_none()
+                    && matches!(program.graph.resolve(judgment.ty, self.budget.work)?.1, Shape::Arrow { .. })
+                {
+                    let site = self.origin(&span);
+                    for ty in [judgment.ty, program.node(yes).judgment.ty, program.node(no).judgment.ty] {
+                        phrase::check_function(program.graph, ty, &site, &mut self.budget)?;
+                    }
+                    BranchResult::Function
+                } else {
+                    let kind = self.kind_of_ty(judgment.ty, &draft.subst, &span)?;
+                    self.verify_kind(program.node(yes).judgment.ty, kind, &draft.subst, &span)?;
+                    self.verify_kind(program.node(no).judgment.ty, kind, &draft.subst, &span)?;
+                    BranchResult::Value(kind)
+                };
                 self.schedule(tasks, Task::Emit(Action::If(IfAction::End(node, kind))))?;
                 self.schedule(tasks, Task::Eval(no, in_tail))?;
                 self.schedule(tasks, Task::Emit(Action::If(IfAction::Else(node, kind))))?;

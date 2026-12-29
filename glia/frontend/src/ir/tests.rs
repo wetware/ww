@@ -1008,14 +1008,19 @@ fn malformed_plans_are_rejected_without_panics() {
             Action::If(IfAction::Begin(_, kind)) => *kind,
             _ => unreachable!(),
         };
-        match &mut plan.bodies[body].actions[action] {
-            Action::If(IfAction::Begin(_, kind)) => *kind = ValueKind::Scalar(Scalar::I32),
-            _ => unreachable!(),
+        for invalid in [
+            specialize::BranchResult::Value(ValueKind::Scalar(Scalar::I32)),
+            specialize::BranchResult::Function,
+        ] {
+            match &mut plan.bodies[body].actions[action] {
+                Action::If(IfAction::Begin(_, kind)) => *kind = invalid,
+                _ => unreachable!(),
+            }
+            assert!(matches!(
+                command::emit(&plan, &mut 1_000_000, EMIT),
+                Err(EmitFailure::InvalidPlan { .. })
+            ));
         }
-        assert!(matches!(
-            command::emit(&plan, &mut 1_000_000, EMIT),
-            Err(EmitFailure::InvalidPlan { .. })
-        ));
         match &mut plan.bodies[body].actions[action] {
             Action::If(IfAction::Begin(_, kind)) => *kind = saved,
             _ => unreachable!(),
@@ -1782,3 +1787,69 @@ fn checked_sites_retain_their_owners_and_ordered_effects() {
     assert_eq!(a.pinned(pinned.binding).unwrap().kind, PinnedKind::ListMap);
 }
 mod linked;
+
+#[test]
+fn command_and_phrase_branch_before_the_selected_call() {
+    use crate::{analysis::session::Session, parse_phrase};
+    use specialize::phrase::{self, Kind};
+    let f = "let f x = x + 1";
+    let g = "let g x = x - 1";
+    let expr = "if 1 == 1 then f 41 else g 43";
+    let source = format!("{f} {g} let main () = let _ = {expr} in ()");
+    let mut session = Session::<()>::default();
+    let mut admit = |revision, text: &str| {
+        let parsed = parse_phrase(text).unwrap();
+        let mut work = 100000;
+        let prepared = session
+            .prepare(&parsed, revision, &mut work, |v, w| {
+                phrase::plan(v, w, PLAN)
+            })
+            .unwrap();
+        let (p, evaluation) = prepared.begin_evaluation();
+        if evaluation.target().is_some() {
+            evaluation.publish(()).unwrap();
+        }
+        p
+    };
+    let f = admit(1, f);
+    let g = admit(2, g);
+    let p = admit(3, expr);
+    assert_eq!(p.operations()[3].kind, Kind::BranchFalse(7));
+    assert_eq!(p.operations()[6].kind, Kind::Jump(9));
+    let calls = p
+        .calls()
+        .iter()
+        .map(|call| {
+            let Kind::Call(r) = p.operations()[call.operation].kind else {
+                panic!()
+            };
+            (r.original, call.tail)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        [
+            (f.definition().unwrap().binding, false),
+            (g.definition().unwrap().binding, false)
+        ]
+    );
+    for planning in [Planning::Full, Planning::Guarded] {
+        let analysis = analyze(&source, Profile::Plain, planning);
+        let mut work = 1_000_000;
+        let program = Program::build(&analysis, &mut work).unwrap();
+        let plan = Plan::build(&program, &mut work, PLAN).unwrap();
+        let sequence = plan.bodies[plan.entry]
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::If(IfAction::Begin(..)) => Some("if"),
+                Action::If(IfAction::Else(..)) => Some("else"),
+                Action::If(IfAction::End(..)) => Some("end"),
+                Action::Call { tail: false, .. } => Some("call"),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sequence, ["if", "call", "else", "call", "end"]);
+        emit_unlimited(&plan, EMIT).unwrap();
+    }
+}

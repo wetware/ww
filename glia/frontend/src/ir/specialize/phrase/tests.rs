@@ -550,3 +550,36 @@ fn boolean_results_remain_transient_in_every_group_member() {
 }
 
 mod linked;
+
+#[test]
+fn conditional_preserves_each_published_function_without_calling_it() {
+    let mut s = Session::default();
+    let f = submit(&mut s, 1, "let f x = x + 1");
+    let g = submit(&mut s, 2, "let g x = x - 1");
+    let text = "if 1 == 1 then f else g";
+    exact(&mut s, 3, text);
+    let p = submit(&mut s, 4, text);
+    let [_, _, compare, branch, yes, jump, no] = p.operations() else {
+        panic!()
+    };
+    assert!(matches!(compare.kind, Kind::Compare(_)));
+    assert_eq!(branch.kind, Kind::BranchFalse(6));
+    assert_eq!(jump.kind, Kind::Jump(7));
+    assert_eq!(branch.result, p.judgment());
+    assert_eq!(p.controls()[1].effect, p.effect());
+    assert!(p.controls()[1].prefix.is_some());
+    for (op, def) in [(yes, f), (no, g)] {
+        let Kind::Load(r) = op.kind else { panic!() };
+        assert_eq!(r.binding, def.definition().unwrap().binding);
+        assert_eq!(r.original, r.binding);
+    }
+    assert!(p.calls().is_empty());
+    assert_eq!(p.dependencies().len(), 2);
+
+    let nested = submit(&mut s, 5, "if 1 == 2 then f else (if 2 == 2 then g else f)");
+    assert_eq!(nested.operations()[3].kind, Kind::BranchFalse(6));
+    assert_eq!(nested.operations()[5].kind, Kind::Jump(13));
+    assert_eq!(nested.operations()[9].kind, Kind::BranchFalse(12));
+    assert_eq!(nested.operations()[11].kind, Kind::Jump(13));
+    assert!(nested.calls().is_empty());
+}

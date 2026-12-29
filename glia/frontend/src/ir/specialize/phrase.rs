@@ -10,6 +10,7 @@ use crate::types::{BindingId, Graph, InstanceId, JoinOperand, Judgment, Origin, 
 mod bindings;
 mod imports;
 use crate::{Comparison, Expression, Phrase, Span};
+pub(super) use bindings::function as check_function;
 pub use bindings::{Call, Declaration, Dependency, Reference};
 pub use imports::{Block, Producer};
 use imports::{Input, Queue};
