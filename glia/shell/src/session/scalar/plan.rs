@@ -132,6 +132,9 @@ pub(super) fn admit<V>(
                 }
                 Resolved::Current(*member)
             }
+            Kind::ImportLoad { .. } | Kind::ImportCall { .. } => {
+                return Err(Failure::Unsupported(operation.origin.clone()))
+            }
             Kind::Unit
             | Kind::I32(_)
             | Kind::Arithmetic(_)
