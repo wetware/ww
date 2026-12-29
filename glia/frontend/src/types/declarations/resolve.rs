@@ -43,7 +43,7 @@ impl TypeDeclaration {
     pub(crate) fn resolve<'a>(
         tx: &mut Transaction<'_>,
         source: u32,
-        table: Option<&crate::source::SourceTable>,
+        generation: Option<crate::source::ModuleGeneration>,
         syntax: &[TypeSyntax],
         mut lookup: impl FnMut(&mut Transaction<'_>, &Name) -> Result<Option<&'a Self>, Error>,
     ) -> Result<Vec<Self>, Failure> {
@@ -52,8 +52,10 @@ impl TypeDeclaration {
             span: span.clone(),
         };
         let identity = |ordinal| {
-            let id = DeclarationId::new(source, ordinal);
-            table.map_or(id, |owner| id.in_table(owner))
+            generation.map_or_else(
+                || DeclarationId::new(source, ordinal),
+                |owner| DeclarationId::in_module(owner, ordinal),
+            )
         };
         let mut headers = Index::new();
         let mut constructors = Index::new();

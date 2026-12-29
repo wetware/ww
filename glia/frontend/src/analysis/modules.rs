@@ -445,7 +445,7 @@ impl<'a> ModuleInterface<'a> {
                 .as_mut()
                 .expect("nonempty exports have traversal")
                 .invalid_export(exports.source, export.binding, work, |id, _| {
-                    Ok(id.source() != exports.module.slot()
+                    Ok(!id.belongs_to(exports.module.generation())
                         || exports
                             .types
                             .direct
@@ -595,6 +595,9 @@ pub fn analyze_module<'s>(
     config: ModuleAnalysisConfig<'_>,
     work: &mut u32,
 ) -> Result<Analysis<'s>, Failure> {
+    if module.generation() != sources.generation_of(module.slot()) {
+        return Err(Failure::InvalidHandle);
+    }
     analyze_module_with_purity(sources, module, imports, config, true, &[], work)
 }
 
@@ -647,7 +650,7 @@ fn analyze_module_with_purity<'s>(
     let checked = (|| {
         let mut tx = graph.begin_with_planning(work, config.planning)?;
         let result = check::module_at(
-            sources,
+            module.generation(),
             &mut tx,
             &parsed,
             source,
@@ -741,12 +744,23 @@ pub(super) fn interfaces<'a, 'n>(
     Ok(interfaces)
 }
 
-pub(super) fn analyze_graph_modules<'s>(
+fn analyze_graph_modules<'s>(
     sources: &'s SourceTable,
     graph: &ModuleGraph,
     config: ModuleAnalysisConfig<'_>,
     contracts: &'s [OperationDeclaration],
     work: &mut u32,
+) -> Result<Vec<Analysis<'s>>, Failure> {
+    analyze_graph_with(sources, graph, config, contracts, work, |_, _, _| Ok(()))
+}
+
+pub(super) fn analyze_graph_with<'s>(
+    sources: &'s SourceTable,
+    graph: &ModuleGraph,
+    config: ModuleAnalysisConfig<'_>,
+    contracts: &'s [OperationDeclaration],
+    work: &mut u32,
+    mut select: impl FnMut(&mut ModuleIdentity, &[ModuleInterface<'_>], &mut u32) -> Result<(), Failure>,
 ) -> Result<Vec<Analysis<'s>>, Failure> {
     if !graph.belongs_to(sources) {
         return Err(Failure::InvalidHandle);
@@ -771,9 +785,11 @@ pub(super) fn analyze_graph_modules<'s>(
         .map_err(|_| Failure::Resource(Error::Allocation))?;
     for module in graph.modules() {
         let interfaces = interfaces(&analyses, graph.dependencies(module.name()).iter(), work)?;
+        let mut module = module.clone();
+        select(&mut module, &interfaces, work)?;
         let analysis = analyze_module_with_purity(
             sources,
-            module,
+            &module,
             &interfaces,
             ModuleAnalysisConfig {
                 revision,

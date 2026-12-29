@@ -1,6 +1,7 @@
 //! Check one already parsed submission against a session's published bindings.
 //! The caller owns source revisions, runtime storage and the evaluation decision.
 //! Keep one session per submission owner. Never recover by replaying input.
+mod imports;
 mod names;
 
 use super::{
@@ -76,6 +77,7 @@ struct Pending {
 // Same publication order. The checker only needs the lexical entries.
 // Both slots are reserved before admission and filled under one exclusive borrow.
 struct Directory<V> {
+    sources: imports::Sources,
     some_shadowed: bool,
     imported: Vec<super::Families>,
     types: Vec<Vec<types::TypeDeclaration>>,
@@ -99,6 +101,7 @@ impl<V> Default for Session<V> {
         Self {
             graph: Graph::default(),
             directory: Directory {
+                sources: imports::Sources::default(),
                 some_shadowed: false,
                 imported: Vec::new(),
                 types: Vec::new(),
@@ -715,6 +718,7 @@ pub struct Prepared<'a, V, A> {
     evaluation: Evaluation<'a, V>,
     imported: Vec<super::Families>,
     import_bytes: usize,
+    sources: imports::Batch,
 }
 
 impl<'a, V, A> Prepared<'a, V, A> {
@@ -723,6 +727,7 @@ impl<'a, V, A> Prepared<'a, V, A> {
         let admitted = self.tx.begin_evaluation();
         // Equality evidence follows the graph commit, even if execution
         // subsequently fails. This never introduces a name into scope.
+        self.evaluation.directory.sources.commit(self.sources);
         self.evaluation.directory.bytes += self.import_bytes;
         self.evaluation.directory.imported.extend(self.imported);
         (admitted, self.evaluation)
@@ -830,9 +835,24 @@ impl<V> Session<V> {
         let revision = config.revision;
         self.start_revision(revision)
             .map_err(ImportRejected::Submission)?;
-        let dependencies =
-            modules::analyze_graph_modules(sources, &phrase.graph, config, contracts, work)
-                .map_err(ImportRejected::Module)?;
+        let mut pending = imports::Batch::default();
+        let dependencies = modules::analyze_graph_with(
+            sources,
+            &phrase.graph,
+            config,
+            contracts,
+            work,
+            |module, imports, work| {
+                self.directory
+                    .sources
+                    .select(&mut pending, sources, module, imports, work)
+            },
+        )
+        .map_err(ImportRejected::Module)?;
+        self.directory
+            .sources
+            .reserve(&pending)
+            .map_err(ImportRejected::Module)?;
         let interfaces = modules::interfaces(&dependencies, phrase.direct.keys(), work)
             .map_err(ImportRejected::Module)?;
         let mut links = modules::build_link_specs(sources, &interfaces, true, work)
@@ -844,8 +864,11 @@ impl<V> Session<V> {
                 .ok_or(ImportRejected::Module(Failure::InvalidHandle))?;
             link.session_sites = Some((revision, sites));
         }
-        self.prepare_linked(phrase.parsed, revision, &dependencies, &links, work, admit)
-            .map_err(ImportRejected::Submission)
+        let mut prepared = self
+            .prepare_linked(phrase.parsed, revision, &dependencies, &links, work, admit)
+            .map_err(ImportRejected::Submission)?;
+        prepared.sources = pending;
+        Ok(prepared)
     }
 
     #[allow(clippy::result_large_err)]
@@ -1058,6 +1081,7 @@ impl<V> Session<V> {
         })?;
         self.active = true;
         Ok(Prepared {
+            sources: imports::Batch::default(),
             imported,
             import_bytes,
             tx,

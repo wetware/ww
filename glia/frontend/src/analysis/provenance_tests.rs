@@ -337,7 +337,7 @@ fn linked_declaration_charges_the_selected_closure_and_hides_owner_only_layouts(
     let links = analysis.meta.as_ref().unwrap().linked.as_deref().unwrap();
     assert_eq!(links.len(), 2);
     let core = graph.module("Core").unwrap().slot();
-    let wrap = DeclarationId::new(core, 2).in_table(&sources);
+    let wrap = DeclarationId::in_module(sources.generation_of(core), 2);
     let lookup = |id, work: &mut u32| linked_declaration(links, id, work);
     let visible = lookup(wrap, &mut 100).unwrap().unwrap();
     assert_eq!(visible.name, "wrap");
@@ -349,11 +349,14 @@ fn linked_declaration_charges_the_selected_closure_and_hides_owner_only_layouts(
             .unwrap();
         assert!(std::ptr::eq(via, visible));
     }
-    let other = DeclarationId::new(graph.module("Other").unwrap().slot(), 0).in_table(&sources);
+    let other = DeclarationId::in_module(
+        sources.generation_of(graph.module("Other").unwrap().slot()),
+        0,
+    );
     for id in [
         wrap,
-        DeclarationId::new(core, 0).in_table(&sources),
-        DeclarationId::new(core, 1).in_table(&sources),
+        DeclarationId::in_module(sources.generation_of(core), 0),
+        DeclarationId::in_module(sources.generation_of(core), 1),
         other,
     ] {
         let mut work = 100;
