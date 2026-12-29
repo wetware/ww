@@ -654,42 +654,17 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                         join,
                     }
                 }
-                Expression::Compare(left, op, right) => {
-                    self.charge(2)?;
-                    let effect = analysis.effect(expr).ok_or_else(inconsistent)?;
-                    if effect.row() != fact.judgment.evaluation
-                        || left.index() >= expr.index()
-                        || right.index() >= expr.index()
-                    {
-                        return Err(inconsistent());
-                    }
-                    let left_fact = analysis.fact(left).ok_or_else(inconsistent)?;
-                    let right_fact = analysis.fact(right).ok_or_else(inconsistent)?;
-                    let left_effect = analysis.effect(left).ok_or_else(inconsistent)?;
-                    let right_effect = analysis.effect(right).ok_or_else(inconsistent)?;
-                    if left_fact.judgment.evaluation != left_effect.row()
-                        || right_fact.judgment.evaluation != right_effect.row()
-                    {
-                        return Err(inconsistent());
-                    }
-                    let origin = Origin {
-                        source: revision,
-                        span: span.clone(),
+                Expression::Compare(..) | Expression::If(..) => {
+                    let cost = if matches!(expr.kind(), Expression::If(..)) {
+                        3
+                    } else {
+                        2
                     };
-                    let join =
-                        checked_join(analysis.graph(), effect, &origin, fact.judgment.evaluation)
-                            .ok_or_else(inconsistent)?;
-                    if join.left != left_effect || join.right != right_effect {
-                        return Err(inconsistent());
-                    }
-                    Op::Compare {
-                        left: Id(left.index()),
-                        right: Id(right.index()),
-                        comparison: op.value,
-                        operator_start: op.span.start,
-                        operator_end: op.span.end,
-                        join,
-                    }
+                    self.charge(cost)?;
+                    checked_control(analysis.graph(), revision, expr, |e| {
+                        Some((*analysis.fact(e)?, analysis.effect(e)?))
+                    })
+                    .ok_or_else(inconsistent)?
                 }
                 Expression::ShortCircuit(left, op, right) => {
                     self.charge(2)?;
@@ -753,66 +728,6 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                         operator_start: step.operator_span.start,
                         operator_end: step.operator_span.end,
                         join: step.join,
-                    }
-                }
-                Expression::If(condition, yes, no) => {
-                    self.charge(3)?;
-                    let effect = analysis.effect(expr).ok_or_else(inconsistent)?;
-                    if effect.row() != fact.judgment.evaluation
-                        || condition.index() >= expr.index()
-                        || yes.index() >= expr.index()
-                        || no.index() >= expr.index()
-                    {
-                        return Err(inconsistent());
-                    }
-                    let condition_fact = analysis.fact(condition).ok_or_else(inconsistent)?;
-                    let yes_fact = analysis.fact(yes).ok_or_else(inconsistent)?;
-                    let no_fact = analysis.fact(no).ok_or_else(inconsistent)?;
-                    let condition_effect = analysis.effect(condition).ok_or_else(inconsistent)?;
-                    let yes_effect = analysis.effect(yes).ok_or_else(inconsistent)?;
-                    let no_effect = analysis.effect(no).ok_or_else(inconsistent)?;
-                    if condition_fact.judgment.evaluation != condition_effect.row()
-                        || yes_fact.judgment.evaluation != yes_effect.row()
-                        || no_fact.judgment.evaluation != no_effect.row()
-                    {
-                        return Err(inconsistent());
-                    }
-                    let origin = Origin {
-                        source: revision,
-                        span: span.clone(),
-                    };
-                    let outer =
-                        checked_join(analysis.graph(), effect, &origin, fact.judgment.evaluation)
-                            .ok_or_else(inconsistent)?;
-                    if outer.right != no_effect {
-                        return Err(inconsistent());
-                    }
-                    let JoinSource::Join { index: slot, .. } = outer.left.source() else {
-                        return Err(inconsistent());
-                    };
-                    let prefix = analysis
-                        .graph()
-                        .joins()
-                        .get(slot as usize)
-                        .ok_or_else(inconsistent)?;
-                    if prefix.result != outer.left
-                        || prefix.origin.source != self.revision
-                        || prefix.origin.span != (expr.span().start..yes.span().end)
-                        || prefix.left != condition_effect
-                        || prefix.right != yes_effect
-                        || fact.judgment.ty != yes_fact.judgment.ty
-                        || condition_fact.scope != fact.scope
-                        || yes_fact.scope != fact.scope
-                        || no_fact.scope != fact.scope
-                    {
-                        return Err(inconsistent());
-                    }
-                    Op::If {
-                        condition: Id(condition.index()),
-                        yes: Id(yes.index()),
-                        no: Id(no.index()),
-                        prefix,
-                        join: outer,
                     }
                 }
                 Expression::Unit => Op::Unit,
@@ -1687,4 +1602,100 @@ pub(super) fn checked_join<'a>(
 #[allow(dead_code)]
 fn _reserved<T>(count: usize) -> Result<Vec<T>, Failure> {
     reserve(count)
+}
+
+// Both consumers use the same arena ordering and exact ordered join evidence.
+pub(super) fn checked_control<'a>(
+    graph: &'a Graph,
+    revision: u32,
+    expr: Expr<'a>,
+    observe: impl Fn(Expr<'a>) -> Option<(crate::analysis::Fact, JoinOperand)>,
+) -> Option<Op<'a>> {
+    let (fact, effect) = observe(expr)?;
+    let span = expr.span();
+    Some(match expr.kind() {
+        Expression::Compare(left, op, right) => {
+            if effect.row() != fact.judgment.evaluation
+                || left.index() >= expr.index()
+                || right.index() >= expr.index()
+            {
+                return None;
+            }
+            let (left_fact, left_effect) = observe(left)?;
+            let (right_fact, right_effect) = observe(right)?;
+
+            if left_fact.judgment.evaluation != left_effect.row()
+                || right_fact.judgment.evaluation != right_effect.row()
+            {
+                return None;
+            }
+            let origin = Origin {
+                source: revision,
+                span: span.clone(),
+            };
+            let join = checked_join(graph, effect, &origin, fact.judgment.evaluation)?;
+            if join.left != left_effect || join.right != right_effect {
+                return None;
+            }
+            Op::Compare {
+                left: Id(left.index()),
+                right: Id(right.index()),
+                comparison: op.value,
+                operator_start: op.span.start,
+                operator_end: op.span.end,
+                join,
+            }
+        }
+        Expression::If(condition, yes, no) => {
+            if effect.row() != fact.judgment.evaluation
+                || condition.index() >= expr.index()
+                || yes.index() >= expr.index()
+                || no.index() >= expr.index()
+            {
+                return None;
+            }
+            let (condition_fact, condition_effect) = observe(condition)?;
+            let (yes_fact, yes_effect) = observe(yes)?;
+            let (no_fact, no_effect) = observe(no)?;
+
+            if condition_fact.judgment.evaluation != condition_effect.row()
+                || yes_fact.judgment.evaluation != yes_effect.row()
+                || no_fact.judgment.evaluation != no_effect.row()
+            {
+                return None;
+            }
+            let origin = Origin {
+                source: revision,
+                span: span.clone(),
+            };
+            let outer = checked_join(graph, effect, &origin, fact.judgment.evaluation)?;
+            if outer.right != no_effect {
+                return None;
+            }
+            let JoinSource::Join { index: slot, .. } = outer.left.source() else {
+                return None;
+            };
+            let prefix = graph.joins().get(slot as usize)?;
+            if prefix.result != outer.left
+                || prefix.origin.source != revision
+                || prefix.origin.span != (expr.span().start..yes.span().end)
+                || prefix.left != condition_effect
+                || prefix.right != yes_effect
+                || fact.judgment.ty != yes_fact.judgment.ty
+                || condition_fact.scope != fact.scope
+                || yes_fact.scope != fact.scope
+                || no_fact.scope != fact.scope
+            {
+                return None;
+            }
+            Op::If {
+                condition: Id(condition.index()),
+                yes: Id(yes.index()),
+                no: Id(no.index()),
+                prefix,
+                join: outer,
+            }
+        }
+        _ => return None,
+    })
 }
