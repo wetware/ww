@@ -81,29 +81,48 @@ the private release integration profile.
 
 ## Opt in to disposable owner authentication
 
-Run `make -j1 glia-personal-package` only for isolated development. The owner
-policy can issue a user-bound Runtime with general execution authority. Do not
-install this package over an existing installation. The target uses private
-temporary homes and an offline Kubo. It leaves the stock manifest, the complete
-inventory and the user's installed policy unchanged.
+Run `make -j1 glia-personal-package` only for isolated development. The
+owner policy can issue a user-bound Runtime with general execution authority.
+Do not install this package over an existing installation. The target uses
+private temporary homes and an offline Kubo. It leaves the stock manifest,
+the development target and the user's installed policy unchanged.
 
-The target builds control and personal schema-2 packages with the same Host,
-stock inventory, tools, shell, library sources and owner policy at
-`boot/auth.wasm`. The operator override uses a separate test Cell that never
-enters either CAR. The output under `target/glia/personal-*` uses the same
-evidence files and independent public keyring described above.
+The five-file legacy control in `stock/` and the twelve-file package in
+`personal/` share the same Host and signed owner policy at `boot/auth.wasm`.
+Only `personal/` carries the stock Glia tools, shell and provisional library
+sources. The operator override uses a separate test Cell that never enters
+either CAR. The output under `target/glia/personal-*` uses the same evidence
+files and independent public keyring described above.
 
 The test boots the installed binary on loopback. The normal client uses the
 same disposable private `~/.ww/identity` for pinning and owner login. It checks
 `ww auth check --port PORT` and `ww stat --port PORT`. A separate credential
-presented to the correctly pinned Host must receive no session. The test also
-checks a wrong pin, an operator override, invalid policy activation and an
-unmanaged policy collision.
+presented to the correctly pinned Host must receive no session. The test
+also checks a wrong pin, an operator override, invalid policy activation and
+refusal to overwrite a locally modified policy.
 
-An explicit image update changes only the disposable baseline. Recovery
-completes the interrupted update offline. Rollback restores the previous
-receipt and returns the next boot to the control policy. These observations do
-not establish live grant retirement or production execution authorization.
+The test reconstructs a partial tool update and recovers the signed tools
+offline. Removing the cached driver forces rollback to the stock receipt.
+The running Host retains its effective root and accepts fresh owner logins
+across the update and rollback. After restart the Host serves the signed
+stock files without compiler tools. An empty `bin/glia` directory can change
+the effective root CID. The installed policy, identity and native locator
+stay unchanged.
+
+### Separate compilation and execution grants
+
+The ignored `glia_development::personal::installed_shell` tests use a
+disposable signed shell package and a separate client home. Build with the
+matching `WW_GLIA_SOURCE_POLICY_SHA256` and `WW_GLIA_SHELL_SHA256`.
+Set `WW_GLIA_DEV_HOST` to the matching Host binary and
+`WW_TEST_REQUIRE_KUBO=1`. Leave `WW_GLIA_PROGRAM_CID` unset for both builds.
+
+- With `WW_GLIA_RUN_ACCEPTED` unset, run `compile_only_profile`. Compilation
+  through the profile returns a component. Running the same source must
+  report missing execution authority and preserve the component.
+- Rebuild with `WW_GLIA_RUN_ACCEPTED=1` and run `host_profile`. The client
+  removes the component before running the source. It also checks a Host-only
+  module diagnostic and the installed shell.
 
 ### Rebuild when compiler inputs change
 

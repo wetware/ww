@@ -386,15 +386,17 @@ GLIA_COMMAND_DRIVER = $(P3_BUILD) --manifest glia/driver-cell/Cargo.toml --artif
 GLIA_ASSEMBLER = $(P3_BUILD) --manifest glia/assembler/Cargo.toml --artifact glia_assembler \
 	--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS)
 
-.PHONY: glia-fhs-tools glia-stage-fixtures
-# Keep guest output serial and shared by stock FHS staging and Glia fixtures.
-glia-fhs-tools:
-	$(GLIA_COMMAND_DRIVER) --name command-driver --output target/glia/command-driver.wasm
-	$(GLIA_FRONTEND) --name frontend --output target/glia/frontend.wasm
-	$(GLIA_ASSEMBLER) --name assembler --output target/glia/assembler.wasm
+.PHONY: glia-shell glia-fhs-tools glia-stage-fixtures
+glia-shell:
 	$(P3_BUILD) --manifest glia/shell-cell/Cargo.toml --artifact glia_shell_cell \
 		--target-dir $(P3_TARGET_DIR) $(GLIA_LIBRARY_IMPORTS) $(P3_TRANSPORT) \
 		--name shell --output target/glia/shell.wasm
+
+# Keep guest output serial and shared by stock FHS staging and Glia fixtures.
+glia-fhs-tools: glia-shell
+	$(GLIA_COMMAND_DRIVER) --name command-driver --output target/glia/command-driver.wasm
+	$(GLIA_FRONTEND) --name frontend --output target/glia/frontend.wasm
+	$(GLIA_ASSEMBLER) --name assembler --output target/glia/assembler.wasm
 
 glia-stage-fixtures: glia-fhs-tools
 	$(GLIA_COMMAND_DRIVER) --features measure --name command-driver-meter --output target/glia/command-driver-meter.wasm

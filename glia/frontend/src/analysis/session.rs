@@ -1,6 +1,7 @@
 //! Check one already parsed submission against a session's published bindings.
 //! The caller owns source revisions, runtime storage and the evaluation decision.
 //! Keep one session per submission owner. Never recover by replaying input.
+mod imports;
 mod names;
 
 use super::{
@@ -48,6 +49,9 @@ impl<E> From<Error> for Rejected<E> {
 }
 
 struct Entry {
+    // The target of this immediate alias is a checked import scheme. Unlike
+    // an ordinary alias target it never enters the published directory.
+    import_alias: bool,
     id: BindingId,
     parent: Option<BindingId>,
     name: String,
@@ -76,6 +80,7 @@ struct Pending {
 // Same publication order. The checker only needs the lexical entries.
 // Both slots are reserved before admission and filled under one exclusive borrow.
 struct Directory<V> {
+    sources: imports::Sources,
     some_shadowed: bool,
     imported: Vec<super::Families>,
     types: Vec<Vec<types::TypeDeclaration>>,
@@ -99,6 +104,7 @@ impl<V> Default for Session<V> {
         Self {
             graph: Graph::default(),
             directory: Directory {
+                sources: imports::Sources::default(),
                 some_shadowed: false,
                 imported: Vec::new(),
                 types: Vec::new(),
@@ -601,6 +607,16 @@ impl<'s, V> Checked<'s, V> {
         self.tables.pair(expr, self.fact(expr)?)
     }
 
+    /// Return the prior binding displaced by the target at this source ordinal.
+    /// No change to the directory occurs during admission.
+    pub fn shadowed(&self, ordinal: usize, work: &mut u32) -> Result<Option<BindingId>, Error> {
+        let history = self.directory.history();
+        let (Some(pending), Some(head)) = (self.pending.get(ordinal), history.head()) else {
+            return Ok(None);
+        };
+        history.resolve(head, &pending.entry.name, |cost| types::charge(work, cost))
+    }
+
     /// Published entries remain sorted by graph slot, with gaps for locals
     /// and failed evaluations. Charge a search bound even on a miss.
     pub fn published(
@@ -608,6 +624,16 @@ impl<'s, V> Checked<'s, V> {
         id: BindingId,
         work: &mut u32,
     ) -> Result<Option<Published<'_, V>>, Error> {
+        Ok(self
+            .published_with_import(id, work)?
+            .map(|(entry, _)| entry))
+    }
+
+    pub(crate) fn published_with_import(
+        &self,
+        id: BindingId,
+        work: &mut u32,
+    ) -> Result<Option<(Published<'_, V>, bool)>, Error> {
         let entries = &self.directory.entries;
         types::charge(
             work,
@@ -620,11 +646,14 @@ impl<'s, V> Checked<'s, V> {
         if entry.id != id {
             return Ok(None);
         }
-        Ok(Some(Published {
-            name: &entry.name,
-            value: &self.directory.values[i],
-            parameters: entry.parameters.as_deref(),
-        }))
+        Ok(Some((
+            Published {
+                name: &entry.name,
+                value: &self.directory.values[i],
+                parameters: entry.parameters.as_deref(),
+            },
+            entry.import_alias,
+        )))
     }
 }
 
@@ -681,6 +710,7 @@ impl Pending {
             None
         };
         let entry = Entry {
+            import_alias: false,
             id: binding.id,
             parent: binding.parent,
             name: owned,
@@ -705,6 +735,7 @@ pub struct Prepared<'a, V, A> {
     evaluation: Evaluation<'a, V>,
     imported: Vec<super::Families>,
     import_bytes: usize,
+    sources: imports::Batch,
 }
 
 impl<'a, V, A> Prepared<'a, V, A> {
@@ -713,6 +744,7 @@ impl<'a, V, A> Prepared<'a, V, A> {
         let admitted = self.tx.begin_evaluation();
         // Equality evidence follows the graph commit, even if execution
         // subsequently fails. This never introduces a name into scope.
+        self.evaluation.directory.sources.commit(self.sources);
         self.evaluation.directory.bytes += self.import_bytes;
         self.evaluation.directory.imported.extend(self.imported);
         (admitted, self.evaluation)
@@ -820,9 +852,24 @@ impl<V> Session<V> {
         let revision = config.revision;
         self.start_revision(revision)
             .map_err(ImportRejected::Submission)?;
-        let dependencies =
-            modules::analyze_graph_modules(sources, &phrase.graph, config, contracts, work)
-                .map_err(ImportRejected::Module)?;
+        let mut pending = imports::Batch::default();
+        let dependencies = modules::analyze_graph_with(
+            sources,
+            &phrase.graph,
+            config,
+            contracts,
+            work,
+            |module, imports, work| {
+                self.directory
+                    .sources
+                    .select(&mut pending, sources, module, imports, work)
+            },
+        )
+        .map_err(ImportRejected::Module)?;
+        self.directory
+            .sources
+            .reserve(&pending)
+            .map_err(ImportRejected::Module)?;
         let interfaces = modules::interfaces(&dependencies, phrase.direct.keys(), work)
             .map_err(ImportRejected::Module)?;
         let mut links = modules::build_link_specs(sources, &interfaces, true, work)
@@ -834,8 +881,11 @@ impl<V> Session<V> {
                 .ok_or(ImportRejected::Module(Failure::InvalidHandle))?;
             link.session_sites = Some((revision, sites));
         }
-        self.prepare_linked(phrase.parsed, revision, &dependencies, &links, work, admit)
-            .map_err(ImportRejected::Submission)
+        let mut prepared = self
+            .prepare_linked(phrase.parsed, revision, &dependencies, &links, work, admit)
+            .map_err(ImportRejected::Submission)?;
+        prepared.sources = pending;
+        Ok(prepared)
     }
 
     #[allow(clippy::result_large_err)]
@@ -959,14 +1009,28 @@ impl<V> Session<V> {
                         pending
                             .try_reserve_exact(1)
                             .map_err(|_| Error::Allocation)?;
-                        pending.push(Pending::reserve(
+                        let mut item = Pending::reserve(
                             work,
                             name,
                             binding,
                             &tables,
                             &self.directory.history(),
                             available,
-                        )?);
+                        )?;
+                        if let (BindingKind::Alias(target), Some(links)) =
+                            (binding.kind, linked.as_deref())
+                        {
+                            item.entry.import_alias = modules::resolve_link(
+                                dependencies,
+                                graph,
+                                Some(links),
+                                target,
+                                work,
+                            )
+                            .map_err(Rejected::Check)?
+                            .is_some();
+                        }
+                        pending.push(item);
                     }
                     let judgment = graph.initializer(binding.id)?.0;
                     let effect = match binding.kind {
@@ -1048,6 +1112,7 @@ impl<V> Session<V> {
         })?;
         self.active = true;
         Ok(Prepared {
+            sources: imports::Batch::default(),
             imported,
             import_bytes,
             tx,

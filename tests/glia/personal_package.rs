@@ -336,13 +336,11 @@ async fn transition(
     let receipt = root.join("installation.json");
     let before = fs::read(&receipt)?;
     let mut initial = Running::boot(&home, &kubo, None).await?;
-    let unavailable = Some("user Terminal unavailable");
     initial.verify(&kubo, control, None).await?;
-    initial
-        .check(&home, &["auth", "check"], unavailable)
-        .await?;
+    initial.check(&home, &["auth", "check"], None).await?;
 
-    // A pre-existing operator file must never be adopted or overwritten.
+    // Reject a modified managed policy without overwriting the operator's bytes.
+    let original = fs::read(&policy)?;
     fs::write(&policy, b"operator")?;
     let error = personal
         .command(&home, &binary, &kubo.url, UPDATE)
@@ -355,25 +353,25 @@ async fn transition(
         "{error:#}"
     );
     ensure!(fs::read(&policy)? == b"operator" && fs::read(&receipt)? == before);
-    fs::remove_file(&policy)?;
+    fs::write(&policy, &original)?;
     let update = personal.command(&home, &binary, &kubo.url, UPDATE).await?;
     ensure!(update["release"] == personal.root.to_string());
     personal.installed(&home, host)?;
     initial.verify(&kubo, control, None).await?;
-    initial
-        .check(&home, &["auth", "check"], unavailable)
-        .await?;
+    initial.check(&home, &["auth", "check"], None).await?;
     initial.child.kill().await?;
     let offline = kubo.url.clone();
     drop(kubo);
 
-    // Reconstruct an interruption before the new file and receipt became
-    // durable. Retain the complete journal, including any proof associations.
+    // Reconstruct an interruption after only the first tool became durable.
+    // Retain the complete journal, including any proof associations.
     let journal = root.join("image-update.json");
     let retained = root.join("image-update-retained.json");
     fs::copy(&retained, &journal)?;
     fs::write(&receipt, &before)?;
-    fs::remove_file(&policy)?;
+    for (path, _) in &TOOLS[1..] {
+        fs::remove_file(root.join("fhs").join(path))?;
+    }
     let recovered = control.command(&home, &binary, &offline, UPDATE).await?;
     ensure!(
         recovered["release"] == personal.root.to_string()
@@ -386,17 +384,22 @@ async fn transition(
     // policy in this running generation. Each check starts a new login.
     let empty = Kubo::start().expect("requires WW_TEST_REQUIRE_KUBO=1");
     let mut active = Running::boot(&home, &empty, None).await?;
+    ensure!(active.root != initial.root && active.pin == initial.pin);
     active.verify(&empty, personal, None).await?;
     active.check(&home, &["auth", "check"], None).await?;
     fs::copy(&retained, &journal)?;
-    let digest = blake3::hash(&fs::read(&policy)?).to_hex();
+    let driver = root.join("fhs/bin/glia/driver.wasm");
+    let digest = blake3::hash(&fs::read(driver)?).to_hex();
     fs::remove_file(root.join(".fhs-recovery").join(digest.as_str()))?;
     let rollback = personal.command(&home, &binary, &offline, UPDATE).await?;
     ensure!(
         rollback["release"].is_null() && rollback["recovery"] == "restored previous FHS baseline"
     );
     control.installed(&home, host)?;
-    ensure!(!policy.try_exists()? && fs::read(receipt)? == before);
+    ensure!(fs::read(&policy)? == original && fs::read(receipt)? == before);
+    for (path, _) in TOOLS {
+        ensure!(!root.join("fhs").join(path).try_exists()?);
+    }
     ensure!(
         fs::read(root.join("identity"))? == identity
             && fs::read(root.join("installed-release.json"))? == locator
@@ -406,11 +409,19 @@ async fn transition(
     active.child.kill().await?;
     let mut restored = Running::boot(&home, &empty, None).await?;
     restored.verify(&empty, control, None).await?;
-    restored
-        .check(&home, &["auth", "check"], unavailable)
-        .await?;
+    ensure!(restored.pin == initial.pin && restored.root != active.root);
+    // Rollback removes managed files. An empty directory can change the root CID.
+    if restored.root != initial.root {
+        let client = ipfs::HttpClient::new(empty.url.clone());
+        let tools =
+            cell::image::read_verified_directory(&client, restored.root, "bin/glia").await?;
+        ensure!(tools.is_some_and(|entries| entries.is_empty()));
+    }
+    restored.check(&home, &["auth", "check"], None).await?;
     restored.child.kill().await?;
-    println!("seven-file control preserved, seven files recovered offline, rollback removed policy, restart disabled login");
+    println!(
+        "offline recovery restored tools, rollback removed tools, owner login survived restart"
+    );
     Ok(())
 }
 
@@ -424,22 +435,10 @@ async fn owner_package() -> Result<()> {
         .tempdir_in("target/glia")?;
     let out = output.path().canonicalize()?;
     let kubo = Kubo::start().expect("requires WW_TEST_REQUIRE_KUBO=1");
-    let (control, personal, trust) = build_pair(&out, host, &kubo, Image::Glia, Image::Personal)?;
-    let six = &control.descriptor;
-    let seven = &personal.descriptor;
-    ensure!(
-        six.hosts == seven.hosts
-            && six.deployment.files.len() == production_file_count()
-            && seven.deployment.files.len() == production_file_count()
-    );
-    // Control and personal share the stock manifest's owner policy at
-    // boot/auth.wasm, so the personal image contains every control file.
-    for file in six.deployment.artifacts() {
-        ensure!(seven.deployment.files.contains(file));
-    }
-    measure_tools(seven)?;
-    measure_library(seven)?;
-    let policy = seven
+    let (control, personal, trust) = build_pair(&out, host, &kubo, Image::Stock, Image::Personal)?;
+    measure(&control.descriptor, &personal.descriptor)?;
+    let policy = personal
+        .descriptor
         .deployment
         .artifacts()
         .find(|f| f.path == "fhs/boot/auth.wasm")

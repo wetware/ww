@@ -206,6 +206,15 @@ impl<'p, 'w> Planner<'p, 'w> {
     }
 
     fn kind_of_ty(&mut self, ty: Ty, subst: &[(Ty, ValueKind)], span: &Span) -> Result<ValueKind> {
+        // A scalar session plan owns no command representation table.
+        if self.root.entry.is_none() && subst.is_empty() {
+            return match self.program.graph.resolve(ty, self.budget.work)?.1 {
+                Shape::I32 => Ok(ValueKind::Scalar(Scalar::I32)),
+                Shape::Bool => Ok(ValueKind::Scalar(Scalar::Bool)),
+                Shape::Unit => Ok(ValueKind::UNIT),
+                _ => Err(self.unsupported(span)),
+            };
+        }
         let id = self.type_id(ty, subst, span)?;
         Ok(self.kind_of_id(id))
     }
@@ -701,6 +710,11 @@ impl<'p, 'w> Planner<'p, 'w> {
 
     fn build(mut self) -> Result<Plan<'p>> {
         let program = self.root;
+        // A constructor or tuple in a deferred initializer or an unused
+        // function need not be scheduled. Reject before reachability.
+        if let Some(origin) = &program.algebraic.first_site {
+            return Err(Failure::Unsupported(origin.clone()));
+        }
         let mut wrapper = self.root_draft()?;
         let wrapper_ctx = wrapper.context;
         let mut wrapper_tasks = std::mem::take(&mut self.tasks);

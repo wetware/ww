@@ -84,8 +84,32 @@ pub(crate) struct CallbackIr {
     pub body: Id,
 }
 
+/// All indices are local to the defining Program. Type and effect handles
+/// borrow its checked graph. A declaration ID carries its source-table identity.
+#[derive(Default)]
+struct Algebraic<'a> {
+    // Keep the command admission boundary until specialization can consume these nodes.
+    first_site: Option<Origin>,
+    declarations: &'a [crate::types::TypeDeclaration],
+    constructors: Vec<ConstructorUse>,
+    fields: Vec<TupleField>,
+    patterns: Vec<u32>,
+}
+
+struct ConstructorUse {
+    id: crate::types::ConstructorId,
+    arguments: crate::types::ArgumentSetId,
+}
+
+struct TupleField {
+    expr: Id,
+    prefix: JoinOperand,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PatternKindIr {
+    Constructor { site: u32, payload: Option<u32> },
+    Tuple { start: u32, len: u32 },
     Bind { named: bool },
     Bool(bool),
     None,
@@ -105,6 +129,7 @@ pub(crate) struct PatternIr {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MatchArmIr {
+    pub effect: JoinOperand,
     pub pattern: u32,
     pub body: Id,
 }
@@ -145,10 +170,13 @@ struct Import {
 }
 
 pub(crate) struct Program<'a> {
+    algebraic: Algebraic<'a>,
     owner: u32,
     modules: Vec<Program<'a>>,
     imports: std::collections::HashMap<BindingId, Import>,
     positions: std::collections::HashMap<usize, usize>,
+    // Dense producer body slices retain their original arena indices.
+    node_base: usize,
     pub source: &'a str,
     pub revision: u32,
     pub graph: &'a Graph,
@@ -221,7 +249,7 @@ impl<'a> Program<'a> {
 
     fn position(&self, id: Id) -> usize {
         if self.positions.is_empty() {
-            id.0
+            id.0 - self.node_base
         } else {
             self.positions[&id.0]
         }
@@ -339,6 +367,16 @@ pub(crate) struct PipeStage<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Op<'a> {
+    // Constructor heads retain their ordinary Apply stages. Direct Some
+    // syntax carries its payload child here instead.
+    Constructor {
+        site: u32,
+        payload: Option<Id>,
+    },
+    Tuple {
+        start: u32,
+        len: u32,
+    },
     Unit,
     Integer(i32),
     Bool(bool),
@@ -346,7 +384,7 @@ pub(crate) enum Op<'a> {
     Reference(&'a Instance),
     /// A formal or a previously published session binding. The session owns
     /// its value and any retained body, never the current syntax arena.
-    Session(&'a Instance),
+    Session(&'a Instance, Option<usize>),
     Pinned(&'a Instance),
     Ordinary {
         instance: &'a Instance,

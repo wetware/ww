@@ -16,7 +16,7 @@ use tokio::time::timeout;
 const LIMIT: Duration = Duration::from_secs(90);
 
 impl Kubo {
-    fn put_whiteout(&self, paths: &[&str]) -> Result<String> {
+    pub(super) fn put_whiteout(&self, paths: &[&str]) -> Result<String> {
         let (cid, bytes) = cell::image::encode_whiteout_layer(None, paths)?;
         let file = tempfile::NamedTempFile::new()?;
         fs::write(file.path(), bytes)?;
@@ -35,7 +35,7 @@ impl Kubo {
         Ok(cid_text)
     }
 
-    async fn resolve_stdlib(&self, root: cid::Cid) -> Result<String> {
+    pub(super) async fn resolve_stdlib(&self, root: cid::Cid) -> Result<String> {
         let client = ipfs::HttpClient::new(self.url.clone());
         let components = ["lib".to_owned(), "glia".to_owned(), "stdlib".to_owned()];
         match cell::image::select_executable(&client, root, &components).await? {
