@@ -1341,21 +1341,7 @@ impl<T: FilesystemHostState> p3_types::HostDescriptorWithStore<T> for IpfsFilesy
             .cloned()
         {
             view.table.get(&descriptor)?;
-            let entries = context
-                .entries
-                .iter()
-                .map(|entry| p3_types::DirectoryEntry {
-                    name: entry.name.clone(),
-                    type_: match entry.kind {
-                        cache::DirectoryEntryKind::File => p3_types::DescriptorType::RegularFile,
-                        cache::DirectoryEntryKind::Directory => p3_types::DescriptorType::Directory,
-                        cache::DirectoryEntryKind::Symlink => {
-                            p3_types::DescriptorType::SymbolicLink
-                        }
-                    },
-                })
-                .collect();
-            return root_listing::stream(store, Box::pin(async move { Ok(entries) }));
+            return root_listing::read_ipfs(store, context);
         }
         let wasi = p3_wasi_access(store.as_context_mut());
         <WasiFilesystem as p3_types::HostDescriptorWithStore<T>>::read_directory(wasi, descriptor)

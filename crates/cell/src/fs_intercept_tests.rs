@@ -1566,6 +1566,31 @@ async fn hash_path(
 }
 
 #[tokio::test]
+async fn cached_ipfs_directory_reads_require_logical_io_and_allow_retry() {
+    let (mut store, root, _) = harness_with_limits(cache::CellLimits::new(1).unwrap()).await;
+    let client = store.data().blocks.client.clone();
+    let cid = store.data().blocks.root;
+    install_shared_pinner(&mut store, Arc::new(VerifiedPinner { client })).await;
+    let directory = open(
+        &mut store,
+        root,
+        &format!("ipfs/{cid}"),
+        p3_types::OpenFlags::DIRECTORY,
+        p3_types::DescriptorFlags::READ,
+    )
+    .await
+    .unwrap();
+    let held = store.data().resources.try_logical_io().unwrap();
+    assert!(read_directory_entries(&mut store, directory.rep())
+        .await
+        .is_empty());
+    drop(held);
+    assert!(!read_directory_entries(&mut store, directory.rep())
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
 async fn shared_route_enumerates_ordinary_ipfs_directory_entries() {
     let (mut store, root, _) = harness().await;
     let client = store.data().blocks.client.clone();

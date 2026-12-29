@@ -1,4 +1,6 @@
-use super::{p3_types, resolution_error, CidDirectoryContext, IpfsFilesystem};
+use super::{
+    p3_types, resolution_error, CidDirectoryContext, IpfsDirectoryContext, IpfsFilesystem,
+};
 use wasmtime::component::{Access, FutureReader, StreamReader};
 
 // The preopen anchors virtual paths. Its native staging directory is private.
@@ -82,7 +84,40 @@ pub(super) fn read<T: 'static>(
     stream(store, listing)
 }
 
-pub(super) fn stream<T: 'static>(
+pub(super) fn read_ipfs<T: 'static>(
+    mut store: Access<'_, T, IpfsFilesystem>,
+    context: IpfsDirectoryContext,
+) -> wasmtime::Result<DirectoryStream> {
+    let cancellation = store.get().filesystem_scope.cancellation();
+    let logical = store.get().filesystem_resources.try_logical_io();
+    // Unread streams retain only a shared listing. Charge each read and
+    // defer copying the verified names until the consumer polls.
+    stream(
+        store,
+        Box::pin(async move {
+            let _logical = logical.map_err(|_| p3_types::ErrorCode::Busy)?;
+            if cancellation.is_cancelled() {
+                return Err(p3_types::ErrorCode::Interrupted);
+            }
+            Ok(context
+                .entries
+                .iter()
+                .map(|entry| p3_types::DirectoryEntry {
+                    name: entry.name.clone(),
+                    type_: match entry.kind {
+                        cache::DirectoryEntryKind::File => p3_types::DescriptorType::RegularFile,
+                        cache::DirectoryEntryKind::Directory => p3_types::DescriptorType::Directory,
+                        cache::DirectoryEntryKind::Symlink => {
+                            p3_types::DescriptorType::SymbolicLink
+                        }
+                    },
+                })
+                .collect())
+        }),
+    )
+}
+
+fn stream<T: 'static>(
     mut store: Access<'_, T, IpfsFilesystem>,
     listing: futures::future::BoxFuture<
         'static,
