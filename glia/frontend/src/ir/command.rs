@@ -4,7 +4,8 @@
 pub use super::specialize::Failure as SpecializationFailure;
 pub use super::specialize::Limits as SpecializationLimits;
 use super::specialize::{
-    Action, ByteAction, CallArgs, IfAction, PatternPlanKind, Plan, ShortCircuitAction, TempId,
+    Action, BranchResult, ByteAction, CallArgs, IfAction, PatternPlanKind, Plan,
+    ShortCircuitAction, TempId,
 };
 pub use super::Failure as IrFailure;
 use super::Symbol;

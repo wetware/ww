@@ -223,6 +223,10 @@ fn producer_failure_has_a_distinct_owner_even_when_numbers_overlap() {
     for (body, site) in [
         ("pub let bad x = if true then x + 1 else x", "true"),
         ("pub let bad n = let x = 1 in x + n", "x"),
+        (
+            "let f n = n + 1 let g n = n - 1 pub let bad = if 1 == 1 then f else g",
+            "if 1 == 1 then f else g",
+        ),
     ] {
         check_producer_rejection(body, site);
     }

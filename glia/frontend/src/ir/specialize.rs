@@ -196,10 +196,17 @@ pub(crate) enum Action<'p> {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(crate) enum BranchResult {
+    Value(ValueKind),
+    /// An existing function handle selected by a phrase. No command layout.
+    Function,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum IfAction<'p> {
-    Begin(&'p Node<'p>, ValueKind),
-    Else(&'p Node<'p>, ValueKind),
-    End(&'p Node<'p>, ValueKind),
+    Begin(&'p Node<'p>, BranchResult),
+    Else(&'p Node<'p>, BranchResult),
+    End(&'p Node<'p>, BranchResult),
 }
 
 #[derive(Clone, Copy, Debug)]
