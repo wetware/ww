@@ -82,11 +82,7 @@ async fn boundaries(front: &Frontend) {
         (m1!("reject-syntax"), "parse Syntax"),
         ("let main () = perform IO::write_byte 7", "check Mismatch"),
         ("let main () = perform IO::read_byte 2", "check Mismatch"),
-        ("let f () = perform IO::read_byte () let main () = let _ = f () in ()", "specialization Unsupported"),
-        ("let unused = Byte::to_i32 let main () = ()", "specialization Unsupported"),
-        // A fold inside arithmetic lacks a fixed empty row even with a unit callback.
-        ("let main () = let _ = 64 + (let _ = Option::fold () (func b -> ()) (Byte::of_i32 65) in 2) in ()", "specialization Unsupported"),
-        ("let main () = let _ = 64 + (let _ = Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 65) in 2) in ()", "specialization Unsupported"),
+        ("let unused = Byte::to_i32 let main () = ()", "IR Unsupported"),
         ("let main () !pure = Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 256)", "check Conflict"),
         ("let main () =", "parse Syntax"),
         ("let x = 1", "check Entry"),
@@ -99,18 +95,16 @@ async fn boundaries(front: &Frontend) {
             "parse LiteralOutOfRange",
         ),
         ("let unused x = x + () let main () = ()", "check Mismatch"),
-        ("let main () = let _ = ((func x -> x), ()) in ()", "IR Unsupported"),
+        ("let main () = let _ = ((func x -> x), ()) in ()", "specialization Unsupported"),
         (
             "let inc x = x + 1 let p = (inc, ()) let main () = ()",
-            "IR Unsupported",
+            "specialization Unsupported",
         ),
         ("let main () = missing", "check Unresolved"),
         ("let main () = perform IO::write_i32 7", "check Unresolved"),
         (fixture!("specialize/bad-source"), "check NotCallable"),
         (fixture!("specialize/weak-error"), "check Mismatch"),
-        (fixture!("specialize/staged"), "IR Unsupported"),
-        ("let f x !pure = x let main () = f ()", "IR Unsupported"),
-        ("let main () = let f x !pure = x in f ()", "IR Unsupported"),
+        (fixture!("specialize/staged"), "specialization Unsupported"),
         (
             fixture!("specialize/callback"),
             "specialization Unsupported",
@@ -119,7 +113,6 @@ async fn boundaries(front: &Frontend) {
             fixture!("specialize/computed"),
             "specialization Unsupported",
         ),
-        (fixture!("specialize/capture"), "specialization Unsupported"),
     ] {
         let guarded = rejection(source, Planning::Guarded);
         assert_eq!(guarded, rejection(source, Planning::Full));
@@ -300,7 +293,7 @@ pub(super) async fn test(p: &Pipeline<'_>) {
         .reject(
             "source",
             b"let main () = let _ = ((func x -> x), ()) in ()",
-            "IR Unsupported",
+            "specialization Unsupported",
         )
         .await;
     let nested = format!("let main () = {}()", "let _ = () in ".repeat(6000));

@@ -1,73 +1,126 @@
-# Private managed-value lowering and qualification
+# Shared managed-value lowering and qualification
 
-The command emitter lowers checked sources that contain managed-value forms
-through a private WasmGC backend in
-[`command/gc.rs`](../../glia/frontend/src/ir/command/gc.rs). The routing test
-is `gc::requires_gc`; programs without pair, Option, match, destructuring,
-list or collected-call expressions continue through the existing scalar/byte
-specializer and emitter unchanged. This is an internal output lowering, not a
-public IR extension, a production profile selection, an engine/configuration
-change, a collection-profile commitment or an authority/ABI change.
+The command compiler lowers every checked source through one shared typed
+pipeline: a consolidated checked IR in
+[`ir/build.rs`](../../glia/frontend/src/ir/build.rs), a program-local ground
+type table in [`ir/value.rs`](../../glia/frontend/src/ir/value.rs), one
+specialization planner in [`ir/specialize.rs`](../../glia/frontend/src/ir/specialize.rs)
+and its included implementation modules, and one type-directed emitter in
+[`ir/command.rs`](../../glia/frontend/src/ir/command.rs) and
+[`ir/command_emit.rs`](../../glia/frontend/src/ir/command_emit.rs). There is no
+whole-program `requires_gc` router and no independent GC semantic compiler.
+Scalar, byte, string and managed forms in the same source share one plan,
+evaluation order, failure propagation and set of resource limits. Pipes,
+effectful named helpers and top-level or lexical captures are no longer tied
+to one representation path.
+
+This is a private output representation, not a public IR extension, a
+production profile selection, an engine/configuration change, a
+collection-profile commitment or an authority/ABI change. Runtime GC
+governance and production map lowering remain separate workstreams.
 
 ## Representation and supported forms
 
-The private backend emits one core module exporting `glia_main_v2 () -> i32`,
-using one recursive group of private WasmGC struct types:
+The private emitter emits one core module exporting `glia_main_v2 () -> i32`,
+using type-directed layouts selected from compact program-local `TypeId`s:
 
-- Ground `Option T` values use nullable `(ref null $option)` struct references.
-  `Option Byte` keeps the existing unboxed `i32` sentinel representation
-  (`256` is `None`), including `Byte::of_i32`, `Byte::to_i32`, `Option::fold`
-  and `IO::read_byte`/`IO::write_byte` paths.
-- Immutable `List T` values use nullable self-recursive cons struct references.
-  Spread tails share the tail reference. Element order and pattern matching
-  follow source order; empty lists are null cons references.
-- Ground pairs use nullable structs; unit fields are omitted. Pair projections,
-  nested local destructuring and exhaustive match arms select the first
-  matching arm once.
-- Strings are immutable `(offset, length)` structs over the module's linear
-  data segment. I/O uses the ABI v2 `read`/`write` imports and the existing
-  linear staging ranges; pure string comparison uses a local memory with no
-  I/O import.
-- Closed function definitions and closed literal/referenced callbacks on
-  saturated `List::map` and `List::fold` are inlined. Calls preserve
-  left-to-right evaluation, invoke each callback at most once per visited
-  element, stop immediately on an escaping failure and never replay a failed
-  write. Callback construction arguments for `List::map`, `List::fold` and
-  `Option::fold` are evaluated once left-to-right before the seed/list/option
-  arguments. Leading discarded `let` forms may carry construction effects
-  before a closed literal or referenced callback; empty lists still evaluate
-  construction effects but invoke the callback zero times, and a construction
-  failure stops later arguments. Pinned collection callback classification
-  remains checker-owned: captured `List::map`/`List::fold` targets, function
-  values, computed targets and partial collection applications remain
-  `Unsupported` at their source spans. `Option::fold` and directly applied
-  function literals are inlined against their lexical environment; they do
-  not escape as function values.
-- Polymorphic empty-list and `None` definitions that are pure are specialized
-  at each ground use. Non-ground runtime values, map literals, pinned
-  `Map::get`/`Map::update`, and pipes containing managed forms remain
-  `Unsupported`; map lowering remains deferred under the separate CHAMP and
-  bounded-collision workstream.
+- Scalar `unit`, `i32`, `bool`, `Byte` and `Option Byte` stay unboxed.
+  `Option Byte` uses the i32 sentinel representation (`256` is `None`),
+  including `Byte::of_i32`, `Byte::to_i32`, `Option::fold` and
+  `IO::read_byte`/`IO::write_byte` paths.
+- Strings are unboxed `(offset, length)` i32 ranges over the module's
+  immutable linear data segment. They are not WasmGC structs. Pure string
+  calls and discarded literals need no memory import or data segment; memory
+  and data are emitted when read/write operations or string equality make
+  them observable.
+- Ground `Option T`, `Pair`, and immutable `List T` values use private
+  nullable WasmGC structs inside one recursive type group. `Option Byte`
+  remains unboxed rather than using a managed option. List tails share cons
+  references; spread tails preserve identity. Patterns extract matching
+  fields once and select the first matching arm.
+- Named functions, local functions and literal/referenced callbacks compile
+  to shared private Wasm function bodies keyed by origin, concrete
+  parameter/result representations and lexical parent. Captures are hidden
+  parameters propagated transitively from the wrapper or top-level roots to
+  their callers; a local function's body stays distinct for different lexical
+  parent specializations. Pure polymorphic empty-list and `None` definitions
+  compile to specialized zero-parameter bodies at each ground use. Literal
+  callbacks, including `Option::fold` and pipe callbacks, are bodies rather
+  than inlined regions.
+- Closed targets for `List::map` and `List::fold` remain required: captured
+  collection callbacks, function values, computed targets and partial
+  collection applications remain `Unsupported` at their source spans.
+  `Option::fold` and named pipe stages can carry captures. Map literals,
+  pinned `Map::get`/`Map::update`, non-ground runtime values and
+  function-valued products remain deferred or `Unsupported` at their source
+  spans.
 
-Source-order evaluation and exact failure propagation are preserved. The
-legacy `OptionByte` path and its WAT remain selected when no managed form is
-present. The private backend validates selected IO operation names,
-signatures and declared effects before emitting ABI v2 calls. It applies the
-existing work, operation, local, scratch, function and output limits plus the
-specialization body, pending/nesting, operation, call and storage limits.
-Storage accounting covers output/body/data growth, definitions, polymorphic
-specializations, types, locals, temporaries and cloned environments; string
-data growth is work-charged and bounded before allocation. Failed attempts
-publish no text and exact work retries reproduce the same WAT.
+## Operations, primitives and provenance
+
+`perform` is lowered only when the resolved operation declaration carries an
+explicit caller-selected `OperationDeclaration` contract in `Prelude`. The
+contract's revision, exact declaration name span, kind and signature/effect
+row are validated when the analysis is built; the shared IR builder looks up
+the contract by the exact `OperationId` and rejects a missing contract as
+`Unsupported` at the perform site. No hardcoded prelude source text, spelling
+or signature-only matching grants a primitive. Ordinary bootstrap primitives
+(`Byte::of_i32`, `Byte::to_i32`, `Option::fold` and projections) are likewise
+recognized by resolved binding identity; direct calls and used alias chains
+(local or top-level, ordinary or user-defined) are callable, while standalone
+references or unused aliases are rejected by the IR builder with their
+original spans. Alias resolution uses one charged rule bounded by the
+declaration count; malformed cycles are rejected as `InconsistentAnalysis`.
+
+## Evaluation, failure and resources
+
+Source-order evaluation and exact failure propagation are preserved across
+representations. Calls and constructors evaluate arguments left to right,
+callbacks run at most once per visited element, and failure returns the
+command status without replaying a failed write or running later actions.
+Function bodies mark whether they can fail; fallible calls check the shared
+failure flag and early-return defaults. GC references live in wasm locals and
+parameters across host `write`/`read` imports, including forced collections
+in the qualification harness.
+
+The plan applies body, pending, operation, call and storage limits; pending
+counts queued bodies and scheduled tasks, task buffers are charged before
+allocation, and capture/failure propagation plus repeated scans are charged
+worklists over indexed edges. The emitter applies function, local, operation,
+scratch and output limits. Scratch accounts for live machine locals, binding
+and temporary entries, operand stack entries, control frames and pattern work;
+final WAT text, data and temporary output use their separate stage output
+limit. Work is charged for plan actions, graph observations, repeated scans,
+emitted text/data and allocation growth; failed attempts publish no text and
+exact retries reproduce the same WAT. IR pattern building, type unification,
+pattern planning and pattern emission use bounded explicit work stacks, so
+deep checked patterns and nested constructors do not consume native recursion
+depth. Small-stack checks are native debug observations, not a release Wasm
+limit, and no tested valid program is newly rejected. A read-capable command
+emits one cursor reset at wrapper entry before initializers, so a reused
+instance starts fresh while initializers and the entry body share that
+invocation's cursor.
 
 ## Qualification coverage
 
 Run the focused frontend checks with:
 
 ```sh
-cargo test -p glia-frontend --offline --lib ir::command::gc::tests
-cargo test -p glia-frontend --offline
+cargo test --locked --offline -p glia-frontend --lib ir::tests
+cargo test --locked --offline -p ww --test glia_stage compiler::
+cargo test --locked --offline -p glia-frontend
 ```
+
+`ir::tests` covers shared specialized bodies, capture propagation, closed
+collection callback rejection, mixed layout selection, operation-contract
+validation, independent exact/one-below planner and emitter limits for nested
+branches, wide lists and transitive captures, unused declaration cost
+stability, the stage output ceiling, malformed plans and control/pattern/pipe
+markers, scoped aliases and cycle rejection, all work cutoffs,
+allocation-failure retry sweeps, deterministic WAT and small-stack deep
+lowering/emission. `tests/glia/compiler.rs` executes scalar, byte, string, list,
+pair, Option, collection, callback, capture, control-order, failure-prefix,
+read-cursor reuse (including initializer reads) and forced-GC programs with
+Wasmtime.
 
 Generated-core and production-component qualification lives in
 [`tests/glia/emission/managed.rs`](../../tests/glia/emission/managed.rs) and
@@ -88,7 +141,7 @@ the pinned fixtures). It covers:
   `List::fold` and `Option::fold`, including empty lists, nested callbacks,
   conditional steps and failure prefixes, plus polymorphic helpers specialized
   at multiple ground Option, pair and list types, pair projections, Option Byte
-  fallback in the GC path, and absent-Option callback construction;
+  fallback and absent-Option callback construction;
 - callback failure injection at every write attempt and cancellation during a
   blocked write, checking exact prefixes and no callback replay;
 - P3 component read suspension, resume and Store-drop cancellation while
@@ -97,8 +150,8 @@ the pinned fixtures). It covers:
   collections before resume and core call-future cancellation;
 - fuel exhaustion (`Trap::OutOfFuel`), Store reuse after replacing fuel, and
   allocation-failure trapping under a test-only `StoreLimits` GC-heap cap;
-- the existing executable emission controls in the same suite, which continue
-  to pass unchanged for the scalar, byte and string paths.
+- the existing executable emission controls in the same suite for scalar,
+  byte, string, branch, short-circuit and pipe paths.
 
 Canonical engine configuration remains unchanged: `StoreLimits` is a
 test-harness limit for failure mapping, not a production GC cap. Empirical

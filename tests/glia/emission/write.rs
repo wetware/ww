@@ -62,7 +62,7 @@ async fn transfers(p: &Pipeline<'_>, original: &[u8], text: &str) {
     let combined = text.replacen(
         "call 1\n",
         "i32.const 16 i32.const 0x0a6948 i32.store
-        i32.const 16 i32.const 3 call 0\n",
+        i32.const 16 i32.const 3 call 0 drop\n",
         1,
     );
     let mutant = p.production.build("wat", combined.as_bytes()).await;
@@ -250,7 +250,7 @@ fn semantics(engine: &wasmtime::Engine) {
             Option(255),
             Test(2, 255),
             Write(255, 0),
-            Test(4, 255),
+            Test(3, 255),
             Write(255, 0)
         ]
     );
@@ -321,7 +321,7 @@ fn mutants(engine: &wasmtime::Engine, text: &str) {
         &text[last..]
     );
     for (name, copy) in [
-        ("constant", text.replacen("call 1\n", "i32.const 0\n", 1)),
+        ("constant", text.replacen("call 1\n", "", 1)),
         (
             "omitted",
             text.replacen("call 0", "drop drop i32.const 0", 1),

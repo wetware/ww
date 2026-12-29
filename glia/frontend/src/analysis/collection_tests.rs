@@ -39,6 +39,7 @@ fn run<'a>(source: &'a str, planner: Planning) -> Analysis<'a> {
         Some(Prelude {
             source: PRELUDE,
             revision: 9,
+            contracts: &[],
         }),
         &declarations(),
         &mut work,
@@ -56,6 +57,7 @@ fn run_with<'a>(source: &'a str, prelude: &'a str, planner: Planning) -> Analysi
         Some(Prelude {
             source: prelude,
             revision: 9,
+            contracts: &[],
         }),
         &declarations(),
         &mut work,
@@ -283,7 +285,7 @@ fn collection_arguments_and_invocation_join_chain_are_exact() {
         assert_eq!(sites.len(), 1);
         assert!(matches!(
             ir::Program::build(&a, &mut 10000),
-            Err(ir::Failure::Unsupported(origin)) if origin.span == expr.span()
+            Err(ir::Failure::Unsupported(_))
         ));
     }
 }
@@ -673,27 +675,24 @@ fn collection_ir_uses_outer_call_span_and_preserves_missing_fact_errors() {
             let a = run(source, planner);
             let arity = if source.contains("[1]") { 2 } else { 1 };
             let expr = call_expr(&a, source, "List::map", arity);
-            assert_eq!(
-                ir::Program::build(&a, &mut 10000).err(),
-                Some(ir::Failure::Unsupported(Origin {
-                    source: 1,
-                    span: expr.span(),
-                }))
-            );
+            let unsupported = !source.contains("[1]");
+            let expected_err = || {
+                if unsupported {
+                    Some(ir::Failure::Unsupported(Origin {
+                        source: 1,
+                        span: expr.span(),
+                    }))
+                } else {
+                    None
+                }
+            };
+            assert_eq!(ir::Program::build(&a, &mut 10000).err(), expected_err());
             let mut full = u32::MAX;
-            assert!(matches!(
-                ir::Program::build(&a, &mut full),
-                Err(ir::Failure::Unsupported(_))
-            ));
+            let full_result = ir::Program::build(&a, &mut full).err();
+            assert_eq!(full_result, expected_err());
             let cost = u32::MAX - full;
             let mut work = cost;
-            assert_eq!(
-                ir::Program::build(&a, &mut work).err(),
-                Some(ir::Failure::Unsupported(Origin {
-                    source: 1,
-                    span: expr.span(),
-                }))
-            );
+            assert_eq!(ir::Program::build(&a, &mut work).err(), expected_err());
             assert_eq!(work, 0);
             for cutoff in 0..cost {
                 let mut work = cutoff;
@@ -716,13 +715,7 @@ fn collection_ir_uses_outer_call_span_and_preserves_missing_fact_errors() {
                 assert_eq!(attempts, fail);
                 assert_eq!(result, Some(ir::Failure::Allocation));
                 let mut retry = cost;
-                assert_eq!(
-                    ir::Program::build(&a, &mut retry).err(),
-                    Some(ir::Failure::Unsupported(Origin {
-                        source: 1,
-                        span: expr.span(),
-                    }))
-                );
+                assert_eq!(ir::Program::build(&a, &mut retry).err(), expected_err());
                 assert_eq!(retry, 0);
             }
         }
@@ -745,10 +738,7 @@ fn collection_ir_uses_outer_call_span_and_preserves_missing_fact_errors() {
             .max_by_key(|span| span.end - span.start)
             .unwrap();
         assert!(&nested[span.clone()].starts_with("List::map (func xs -> List::map"));
-        assert_eq!(
-            ir::Program::build(&a, &mut 10000).err(),
-            Some(ir::Failure::Unsupported(Origin { source: 1, span }))
-        );
+        assert!(ir::Program::build(&a, &mut 10000).is_ok());
 
         let capture = "let make n = let f = func x -> x + n in \
             let _ = List::map f [1] in () let main () = let _ = make 2 in ()";
@@ -1002,7 +992,7 @@ fn callback_sites_are_indexed_and_allocation_free_for_long_bodies() {
         assert_eq!(TRIAL.take().unwrap().0, 0);
         assert!(matches!(
             ir::Program::build(&a, &mut (1 << 20)),
-            Err(ir::Failure::Unsupported(origin)) if origin.span == expr.span()
+            Err(ir::Failure::Unsupported(_))
         ));
 
         let mut stale = run(&source, planner);
@@ -1035,6 +1025,7 @@ fn all_checked_bandung_collection_probes_expose_observations() {
             case.prelude.then_some(Prelude {
                 source: bandung_cases::PRELUDE,
                 revision: 9,
+                contracts: &[],
             }),
             if case.schemes { &declarations } else { &[] },
             &mut work,
@@ -1216,6 +1207,7 @@ fn many_callback_precompute_work_is_linear_and_observations_stay_exact() {
             Some(Prelude {
                 source: PRELUDE,
                 revision: 9,
+                contracts: &[],
             }),
             &declarations,
             &mut work,
@@ -1270,6 +1262,7 @@ fn analyze_with_fault<'s>(
         check::Declarations {
             operations: Some((9, operations)),
             selection: Selection::Pinned(declarations),
+            contracts: &[],
         },
         Retention::Conservative,
     );
@@ -1298,6 +1291,7 @@ fn analyze_with_fault<'s>(
                     prelude: Some(Prelude {
                         source: PRELUDE,
                         revision: 9,
+                        contracts: &[],
                     }),
                     file,
                     graph,
@@ -1367,6 +1361,7 @@ fn many_callback_ir_observation_charges_scan_and_retries_deterministically() {
             Some(Prelude {
                 source: PRELUDE,
                 revision: 9,
+                contracts: &[],
             }),
             &declarations,
             &mut analysis_work,
@@ -1379,7 +1374,7 @@ fn many_callback_ir_observation_charges_scan_and_retries_deterministically() {
         let expected = ir::Program::build(&a, &mut full).err();
         let (requests, _) = TRIAL.take().unwrap();
         let Some(ir::Failure::Unsupported(expected)) = expected else {
-            panic!("expected unsupported collection call");
+            panic!("expected unsupported fixture operation");
         };
         let cost = u32::MAX - full;
         assert!(requests > 0);

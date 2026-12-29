@@ -48,5 +48,3 @@ pub(super) const READER: &str = "  (global $next (mut i32) (i32.const 0))
     global.set $next
   )
 ";
-
-pub(super) const INSTRUCTIONS: usize = 31 + 4;

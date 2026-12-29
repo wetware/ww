@@ -40,6 +40,3 @@ pub(super) const HELPER: &str = r#"  (func $bytes_equal (param i32 i32 i32 i32) 
     i32.const 1
   )
 "#;
-
-pub(super) const INSTRUCTIONS: usize = 37;
-pub(super) const MACHINE: usize = 2;

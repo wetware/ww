@@ -1,38 +1,34 @@
-//! ABI v2 scalar and byte commands. Only complete core text crosses this boundary.
+//! ABI v2 core command emission from the shared typed compilation plan.
+//! One pipeline handles scalar, byte, string, control-flow and managed values
+//! through type-directed layouts; there is no whole-program backend router.
+pub use super::specialize::Failure as SpecializationFailure;
+pub use super::specialize::Limits as SpecializationLimits;
 use super::specialize::{
-    Action, ByteAction, IfAction, Plan, Scalar, ShortCircuitAction, ValueKind,
+    Action, ByteAction, CallArgs, IfAction, PatternPlanKind, Plan, ShortCircuitAction, TempId,
 };
-use super::{ArithmeticOperator, Id, Initializer, Node, Op, PipeStage, Program, Step};
-use crate::analysis::Analysis;
-use crate::types::BindingId;
-use crate::{Comparison, Operator, ShortCircuitOperator};
-use std::io::Write;
-
-pub use super::specialize::{Failure as SpecializationFailure, Limits as SpecializationLimits};
 pub use super::Failure as IrFailure;
+use super::{Machine, Node, Op, Program, TypeId, TypeKey, ValueKind};
+use crate::analysis::{Analysis, ProjectionField};
+use crate::types::BindingId;
+use crate::Comparison;
+use std::collections::HashMap;
+use std::fmt;
 
 mod equal;
-mod gc;
 mod read;
-mod strings;
-mod write;
-use write::{Fold, Phase};
-
-#[cfg(test)]
-mod tests;
 
 /// Match the command stage ceiling without a dependency on WASI stdio.
 pub const STAGE_LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Includes the entry wrapper and any imported function.
+    /// Includes the entry wrapper and any imported/helper function.
     pub functions: usize,
-    /// Machine slots per activation, including the argument.
+    /// Machine slots per activation, including arguments and locals.
     pub locals: usize,
     /// Planned actions, including erased unit actions.
     pub operations: usize,
-    /// Binding table, conditional regions and suspended operands. Output is separate.
+    /// Binding/temporary locals and control scratch. Output is separate.
     pub scratch_bytes: usize,
     /// Maximum core text bytes, capped at STAGE_LIMIT even for larger values.
     pub output_bytes: usize,
@@ -58,1481 +54,895 @@ pub enum EmitFailure {
 }
 
 use EmitFailure::*;
-use Scalar::{Unit, I32};
-type Result<T> = std::result::Result<T, EmitFailure>;
 
-/// Consume committed judgments. Share the remaining work allowance across all
-/// three phases. A failed attempt publishes no text and never refunds work.
+const STRING_START: usize = 32 + 4096;
+const SCRATCH_ENTRY: usize = 16;
+
+type EmitResult<T> = std::result::Result<T, EmitFailure>;
+
+/// Consume committed judgments and lower them once through the shared checked
+/// IR and typed plan, then emit representation-specific core WAT.
 pub fn core_wat(
     analysis: &Analysis<'_>,
     work: &mut u32,
     specialization: SpecializationLimits,
     limits: Limits,
 ) -> std::result::Result<String, Failure> {
-    if gc::requires_gc(analysis) {
-        return gc::core_wat(analysis, work, specialization, limits);
-    }
     let ir = Program::build(analysis, work).map_err(Failure::Ir)?;
-    if let Some(site) = ir.first_pair {
-        return Err(Failure::Ir(IrFailure::Unsupported(site.clone())));
-    }
     let plan = Plan::build(&ir, work, specialization).map_err(Failure::Specialization)?;
     emit(&plan, work, limits).map_err(Failure::Emission)
 }
 
-#[derive(Clone, Copy)]
-struct Local {
-    binding: BindingId,
-    owner: usize,
-    storage: Storage,
+pub(crate) fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> EmitResult<String> {
+    Emitter::new(plan, work, limits).run()
 }
 
 #[derive(Clone, Copy)]
-enum Storage {
-    Slot(ValueKind, u32),
-    /// Legacy static data range, resolved before writing.
-    Text {
-        start: u32,
-        len: u32,
-    },
-    /// Dynamic offset and length locals for machine-valued text.
-    Range {
-        offset: u32,
-        len: u32,
-    },
-}
-
-fn operands(kind: ValueKind, text_machine: bool) -> Option<usize> {
-    match kind {
-        ValueKind::Scalar(Scalar::Unit) => Some(0),
-        ValueKind::Scalar(Scalar::Text) => Some(if text_machine { 2 } else { 0 }),
-        ValueKind::Scalar(Scalar::I32 | Scalar::Bool) | ValueKind::Byte | ValueKind::OptionByte => {
-            Some(1)
-        }
-        ValueKind::Pair(_) => None,
-    }
-}
-
-struct Emitter<'a> {
-    work: &'a mut u32,
-    limits: Limits,
-    text_machine: bool,
-    if_depth: usize,
-    branch_bindings: Vec<BindingId>,
-    locals: Vec<Option<Local>>,
-    text: String,
-    literal_cursor: Option<usize>,
-}
-
-fn charge(work: &mut u32, cost: usize) -> Result<()> {
-    if cost > *work as usize {
-        *work = 0;
-        return Err(WorkLimit);
-    }
-    *work -= cost as u32;
-    Ok(())
-}
-
-// Static maxima within one activation. A call replaces only its argument.
-// The callee has its own operands. Neither count bounds runtime call depth.
-#[derive(Default, Debug)]
-struct Requirements {
-    suspended: usize,
-    compares: usize,
-    ifs: usize,
-    short_circuits: usize,
-    pipes: usize,
-    callbacks: usize,
-    branch_bindings: usize,
-    logical: usize,
-    machine: usize,
-    instructions: usize,
-    folds: usize,
-    read: bool,
-    write: bool,
-    equal: bool,
-    entry_io: bool,
-    literal_bytes: usize,
-}
-
-impl Requirements {
-    // All function imports and private helpers precede the planned bodies.
-    fn first_body(&self) -> usize {
-        usize::from(self.write) + 2 * usize::from(self.read) + usize::from(self.equal)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct CompareFrame<'p> {
-    node: &'p Node<'p>,
-    kind: Scalar,
-}
-
-#[derive(Clone, Copy)]
-struct IfRegion<'p> {
-    node: &'p Node<'p>,
+struct Storage {
     kind: ValueKind,
-    bind_start: usize,
-    suspended: usize,
-    compares: usize,
-    folds: usize,
-    else_seen: bool,
+    locals: [usize; 2],
+    len: u8,
 }
 
 #[derive(Clone, Copy)]
-struct ShortCircuitRegion<'p> {
-    node: &'p Node<'p>,
-    bind_start: usize,
-    suspended: usize,
-    compares: usize,
-    folds: usize,
-    pipes: usize,
-    callbacks: usize,
-    ifs: usize,
-    else_seen: bool,
+enum Frame {
+    If {
+        node: usize,
+        base: usize,
+        kind: ValueKind,
+        else_seen: bool,
+    },
+    ShortCircuit {
+        node: usize,
+        base: usize,
+        else_seen: bool,
+    },
+    Match {
+        node: usize,
+        base: usize,
+        result: ValueKind,
+        done: usize,
+        subject: TempId,
+        next_arm: u32,
+    },
+    Arm {
+        node: usize,
+        arm: u32,
+        base: usize,
+    },
 }
 
-#[derive(Clone, Copy)]
-struct PipeFrame<'p> {
-    stage: &'p PipeStage<'p>,
-    input: ValueKind,
+fn node_key(node: &Node<'_>) -> usize {
+    node as *const Node<'_> as usize
 }
 
-#[derive(Clone, Copy)]
-struct PipeCallbackFrame<'p> {
-    stage: &'p PipeStage<'p>,
-    outer_scope: usize,
+struct FunctionCtx {
+    params: Vec<Machine>,
+    locals: Vec<Machine>,
+    next_local: usize,
+    body: String,
+    bindings: HashMap<BindingId, Storage>,
+    temps: HashMap<TempId, Storage>,
+    stack: Vec<ValueKind>,
+    frames: Vec<Frame>,
+    byte_temp: Option<Storage>,
+    scratch_limit: usize,
+    scratch_live: usize,
+    wrapper: bool,
     result: ValueKind,
-    suspended: usize,
-    compares: usize,
-    folds: usize,
-    ifs: usize,
-    pipes: usize,
+    current_action: usize,
+    next_label: usize,
 }
 
-struct Scratch<'p> {
-    suspended: Vec<&'p Step>,
-    folds: Vec<Fold>,
-    compares: Vec<CompareFrame<'p>>,
-    ifs: Vec<IfRegion<'p>>,
-    short_circuits: Vec<ShortCircuitRegion<'p>>,
-    pipes: Vec<PipeFrame<'p>>,
-    callbacks: Vec<PipeCallbackFrame<'p>>,
-}
-
-fn compare_plan(node: &Node<'_>, kind: Scalar) -> Option<(usize, Comparison)> {
-    let Op::Compare { comparison, .. } = node.op else {
-        return None;
-    };
-    let width = operands(ValueKind::Scalar(kind), true)?;
-    let valid = matches!(
-        (comparison.is_equality(), kind),
-        (true, Scalar::I32 | Scalar::Text) | (false, Scalar::I32)
-    );
-    valid.then_some((width, comparison))
-}
-
-fn requirements<'p>(plan: &Plan<'p>, work: &mut u32) -> Result<Requirements> {
-    let text_machine = plan.text_calls || plan.branching || plan.pipeline;
-    charge(work, plan.ops.len())?;
-    // One entry call and one success tag. An effectful entry supplies that
-    // tag itself so the wrapper can forward failure unchanged.
-    let mut need = Requirements {
-        instructions: 2,
-        machine: 1,
-        ..Default::default()
-    };
-    let if_width = |kind: ValueKind| {
-        if kind == ValueKind::TEXT && !text_machine {
-            None
-        } else {
-            operands(kind, text_machine)
-        }
-    };
-    let mut current: Option<ValueKind> = None;
-    let mut logical_depth = 0usize;
-    let mut machine_depth = 0usize;
-    let mut suspended_depth = 0usize;
-    let mut regions = 0usize;
-    let mut string_output = false;
-    let mut open_i32 = 0usize;
-    let mut open_text = 0usize;
-    let mut if_depth = 0usize;
-    let mut short_depth = 0usize;
-    let mut pipe_depth = 0usize;
-    let mut callback_depth = 0usize;
-    let mut binds = 0usize;
-    let entry = plan
-        .bodies
-        .get(plan.entry)
-        .ok_or(InvalidPlan { action: 0 })?;
-    for (i, &action) in plan.ops.iter().enumerate() {
-        let invalid = InvalidPlan { action: i };
-        let (next, instructions) = match action {
-            Action::Declare(_) => (None, 0),
-            Action::Value(_, ValueKind::Pair(_))
-            | Action::Bind(_, ValueKind::Pair(_))
-            | Action::SaveLeft(_)
-            | Action::FinishPair(..) => return Err(invalid),
-            Action::Value(node, ValueKind::TEXT) => {
-                if let Op::String(text) = node.op {
-                    need.literal_bytes = need
-                        .literal_bytes
-                        .checked_add(text.len())
-                        .ok_or(OutputLimit)?;
-                }
-                let width = operands(ValueKind::TEXT, text_machine).ok_or(invalid)?;
-                (Some(ValueKind::TEXT), width)
-            }
-            Action::Value(_, kind) => {
-                let width = operands(kind, text_machine).ok_or(invalid)?;
-                (Some(kind), width)
-            }
-            Action::Bind(_, kind) => {
-                let width = operands(kind, text_machine).ok_or(invalid)?;
-                binds += 1;
-                (None, width)
-            }
-            Action::Byte(op) => match op {
-                ByteAction::OfI32 { .. } => {
-                    need.machine = need.machine.max(machine_depth + 4);
-                    (Some(ValueKind::OptionByte), 6)
-                }
-                ByteAction::Fallback(_) => {
-                    regions += 1;
-                    need.folds = need.folds.max(regions);
-                    (None, 0)
-                }
-                ByteAction::Callback(_) => (None, 0),
-                ByteAction::IfSome { .. } => {
-                    need.machine = need.machine.max(machine_depth + 2);
-                    (None, 4)
-                }
-                ByteAction::End(_) => {
-                    regions = regions.checked_sub(1).ok_or(invalid)?;
-                    (Some(ValueKind::Scalar(Unit)), 1)
-                }
-                ByteAction::ReadOrFail(_)
-                | ByteAction::WriteOrFail(_)
-                | ByteAction::WriteStringOrFail(_) => {
-                    if entry.ops.contains(&i) {
-                        need.entry_io = true;
-                    } else if !plan.init.contains(&i) {
-                        return Err(invalid);
-                    }
-                    need.machine = need.machine.max(machine_depth + 2);
-                    if matches!(op, ByteAction::ReadOrFail(_)) {
-                        need.read = true;
-                        (Some(ValueKind::OptionByte), 9)
-                    } else if matches!(op, ByteAction::WriteStringOrFail(_)) {
-                        need.write = true;
-                        string_output = true;
-                        (
-                            Some(ValueKind::Scalar(Unit)),
-                            if text_machine { 5 } else { 7 },
-                        )
-                    } else {
-                        need.write = true;
-                        (Some(ValueKind::Scalar(Unit)), 11)
-                    }
-                }
-            },
-            Action::Call { target, .. } => (
-                Some(ValueKind::Scalar(
-                    plan.bodies.get(target).ok_or(invalid)?.key.result,
-                )),
-                1,
-            ),
-            Action::CompareLeft(node, kind) => {
-                let Some((width, _)) = compare_plan(node, kind) else {
-                    return Err(invalid);
-                };
-                if current != Some(ValueKind::Scalar(kind)) {
-                    return Err(invalid);
-                }
-                match kind {
-                    Scalar::I32 => open_i32 += 1,
-                    Scalar::Text => open_text += 1,
-                    _ => return Err(invalid),
-                }
-                need.compares = need.compares.max(open_i32 + open_text);
-                logical_depth = logical_depth.checked_add(1).ok_or(invalid)?;
-                machine_depth = machine_depth.checked_add(width).ok_or(invalid)?;
-                (None, 0)
-            }
-            Action::Compare(node, kind) => {
-                let Some((width, comparison)) = compare_plan(node, kind) else {
-                    return Err(invalid);
-                };
-                if current != Some(ValueKind::Scalar(kind)) {
-                    return Err(invalid);
-                }
-                let instructions = match kind {
-                    Scalar::I32 => {
-                        let Some(open) = open_i32.checked_sub(1) else {
-                            return Err(invalid);
-                        };
-                        open_i32 = open;
-                        1
-                    }
-                    Scalar::Text => {
-                        let Some(open) = open_text.checked_sub(1) else {
-                            return Err(invalid);
-                        };
-                        open_text = open;
-                        need.equal = true;
-                        if comparison == Comparison::NotEqual {
-                            2
-                        } else {
-                            1
-                        }
-                    }
-                    _ => return Err(invalid),
-                };
-                logical_depth = logical_depth.checked_sub(1).ok_or(invalid)?;
-                machine_depth = machine_depth.checked_sub(width).ok_or(invalid)?;
-                (Some(ValueKind::Scalar(Scalar::Bool)), instructions)
-            }
-            Action::If(IfAction::Begin(node, kind)) => {
-                if !matches!(node.op, Op::If { .. })
-                    || if_width(kind).is_none()
-                    || current != Some(ValueKind::Scalar(Scalar::Bool))
-                {
-                    return Err(invalid);
-                }
-                if_depth += 1;
-                need.ifs = need.ifs.max(if_depth);
-                (None, 1)
-            }
-            Action::If(IfAction::Else(_, kind)) => {
-                if if_depth == 0 || if_width(kind).is_none() || current != Some(kind) {
-                    return Err(invalid);
-                }
-                (None, 1)
-            }
-            Action::If(IfAction::End(_, kind)) => {
-                let Some(depth) = if_depth.checked_sub(1) else {
-                    return Err(invalid);
-                };
-                if if_width(kind).is_none() || current != Some(kind) {
-                    return Err(invalid);
-                }
-                if_depth = depth;
-                (Some(kind), 1)
-            }
-            Action::ShortCircuit(ShortCircuitAction::Begin(node)) => {
-                if !matches!(node.op, Op::ShortCircuit { .. })
-                    || current != Some(ValueKind::Scalar(Scalar::Bool))
-                {
-                    return Err(invalid);
-                }
-                short_depth += 1;
-                need.short_circuits = need.short_circuits.max(short_depth);
-                (None, 1)
-            }
-            Action::ShortCircuit(ShortCircuitAction::Value(node, value)) => {
-                let Op::ShortCircuit { operator, .. } = node.op else {
-                    return Err(invalid);
-                };
-                if current.is_some()
-                    || short_depth == 0
-                    || !matches!(
-                        (operator, value),
-                        (ShortCircuitOperator::And, false) | (ShortCircuitOperator::Or, true)
-                    )
-                {
-                    return Err(invalid);
-                }
-                (Some(ValueKind::Scalar(Scalar::Bool)), 1)
-            }
-            Action::ShortCircuit(ShortCircuitAction::Else(node)) => {
-                if !matches!(node.op, Op::ShortCircuit { .. })
-                    || short_depth == 0
-                    || current != Some(ValueKind::Scalar(Scalar::Bool))
-                {
-                    return Err(invalid);
-                }
-                (None, 1)
-            }
-            Action::ShortCircuit(ShortCircuitAction::End(node)) => {
-                if !matches!(node.op, Op::ShortCircuit { .. })
-                    || current != Some(ValueKind::Scalar(Scalar::Bool))
-                {
-                    return Err(invalid);
-                }
-                let Some(depth) = short_depth.checked_sub(1) else {
-                    return Err(invalid);
-                };
-                short_depth = depth;
-                (Some(ValueKind::Scalar(Scalar::Bool)), 1)
-            }
-            Action::PipeSuspend { stage: _, input } => {
-                let width = operands(input, text_machine).ok_or(invalid)?;
-                if matches!(input, ValueKind::Pair(_)) || current != Some(input) {
-                    return Err(invalid);
-                }
-                pipe_depth += 1;
-                need.pipes = need.pipes.max(pipe_depth);
-                logical_depth = logical_depth.checked_add(1).ok_or(invalid)?;
-                machine_depth = machine_depth.checked_add(width).ok_or(invalid)?;
-                (None, 0)
-            }
-            Action::PipeCall {
-                stage: _,
-                instance: _,
-                target,
-                input,
-                result,
-            } => {
-                let in_width = operands(input, text_machine).ok_or(invalid)?;
-                if operands(result, text_machine).is_none()
-                    || matches!(input, ValueKind::Pair(_))
-                    || matches!(result, ValueKind::Pair(_))
-                    || current.is_some()
-                {
-                    return Err(invalid);
-                }
-                let Some(depth) = pipe_depth.checked_sub(1) else {
-                    return Err(invalid);
-                };
-                pipe_depth = depth;
-                logical_depth = logical_depth.checked_sub(1).ok_or(invalid)?;
-                machine_depth = machine_depth.checked_sub(in_width).ok_or(invalid)?;
-                let body = plan.bodies.get(target).ok_or(invalid)?;
-                if ValueKind::Scalar(body.key.argument) != input
-                    || ValueKind::Scalar(body.key.result) != result
-                {
-                    return Err(invalid);
-                }
-                (Some(result), 1)
-            }
-            Action::PipeCallbackBegin {
-                stage: _,
-                callback: _,
-                formal,
-                input,
-                result,
-            } => {
-                let in_width = operands(input, text_machine).ok_or(invalid)?;
-                if operands(result, text_machine).is_none()
-                    || matches!(input, ValueKind::Pair(_))
-                    || matches!(result, ValueKind::Pair(_))
-                    || current.is_some()
-                    || (formal.is_none() && input != ValueKind::Scalar(Scalar::Unit))
-                {
-                    return Err(invalid);
-                }
-                let Some(depth) = pipe_depth.checked_sub(1) else {
-                    return Err(invalid);
-                };
-                pipe_depth = depth;
-                logical_depth = logical_depth.checked_sub(1).ok_or(invalid)?;
-                machine_depth = machine_depth.checked_sub(in_width).ok_or(invalid)?;
-                callback_depth += 1;
-                need.callbacks = need.callbacks.max(callback_depth);
-                if formal.is_some() {
-                    binds += 1;
-                }
-                (None, if formal.is_some() { in_width } else { 0 })
-            }
-            Action::PipeCallbackEnd { stage: _, result } => {
-                let Some(depth) = callback_depth.checked_sub(1) else {
-                    return Err(invalid);
-                };
-                callback_depth = depth;
-                if current != Some(result) || matches!(result, ValueKind::Pair(_)) {
-                    return Err(invalid);
-                }
-                (Some(result), 0)
-            }
-            Action::BeginRhs(_) => {
-                suspended_depth += 1;
-                logical_depth += 1;
-                machine_depth += 1;
-                need.suspended = need.suspended.max(suspended_depth);
-                (None, 0)
-            }
-            Action::Arithmetic(step) => match step.operator {
-                ArithmeticOperator::Negate => {
-                    // The temporary -1 is live above the current operand.
-                    need.machine = need.machine.max(machine_depth + 2);
-                    (Some(ValueKind::Scalar(I32)), 2)
-                }
-                ArithmeticOperator::Infix(_) => {
-                    let Some(suspended) = suspended_depth.checked_sub(1) else {
-                        return Err(invalid);
-                    };
-                    let Some(logical) = logical_depth.checked_sub(1) else {
-                        return Err(invalid);
-                    };
-                    let Some(machine) = machine_depth.checked_sub(1) else {
-                        return Err(invalid);
-                    };
-                    suspended_depth = suspended;
-                    logical_depth = logical;
-                    machine_depth = machine;
-                    (Some(ValueKind::Scalar(I32)), 1)
-                }
-            },
-        };
-        need.logical = need
-            .logical
-            .max(logical_depth + usize::from(next.is_some()));
-        need.machine = need
-            .machine
-            .max(machine_depth + next.map_or(0, |kind| operands(kind, text_machine).unwrap_or(0)));
-        need.instructions = need
-            .instructions
-            .checked_add(instructions)
-            .ok_or(OperationLimit)?;
-        current = next;
-    }
-    if logical_depth != 0
-        || machine_depth != 0
-        || suspended_depth != 0
-        || regions != 0
-        || open_i32 != 0
-        || open_text != 0
-        || if_depth != 0
-        || short_depth != 0
-        || pipe_depth != 0
-        || callback_depth != 0
-    {
-        return Err(InvalidPlan {
-            action: plan.ops.len(),
-        });
-    }
-    if need.ifs != 0 || need.short_circuits != 0 {
-        need.branch_bindings = binds;
-    }
-    if !text_machine && !string_output {
-        need.literal_bytes = 0;
-    }
-    if need.read {
-        // One refill helper and one cursor reset per command, regardless
-        // of the number of source operations. The helper has its own stack.
-        need.instructions = need
-            .instructions
-            .checked_add(read::INSTRUCTIONS)
-            .ok_or(OperationLimit)?;
-        need.machine = need.machine.max(3);
-    }
-    if need.equal {
-        need.instructions = need
-            .instructions
-            .checked_add(equal::INSTRUCTIONS)
-            .ok_or(OperationLimit)?;
-        need.machine = need.machine.max(equal::MACHINE);
-    }
-    Ok(need)
-}
-
-fn emit<'p>(plan: &Plan<'p>, work: &mut u32, limits: Limits) -> Result<String> {
-    let count = plan.bodies.len();
-    if count >= limits.functions || count >= u32::MAX as usize {
-        return Err(FunctionLimit);
-    }
-    if plan.ops.len() > limits.operations {
-        return Err(OperationLimit);
-    }
-    // The declaration follows its formal in the dense command binding table.
-    charge(work, plan.program.definitions.len())?;
-    let slots = plan
-        .program
-        .definitions
-        .iter()
-        .map(|d| d.binding.index as usize)
-        .max()
-        .and_then(|i| i.checked_add(1))
-        .ok_or(InvalidPlan { action: 0 })?;
-    let bytes = slots
-        .checked_mul(size_of::<Option<Local>>())
-        .ok_or(ScratchLimit)?;
-    let remaining = limits
-        .scratch_bytes
-        .checked_sub(bytes)
-        .ok_or(ScratchLimit)?;
-    let text_machine = plan.text_calls || plan.branching || plan.pipeline;
-    let mut scratch = Scratch {
-        suspended: Vec::new(),
-        folds: Vec::new(),
-        compares: Vec::new(),
-        ifs: Vec::new(),
-        short_circuits: Vec::new(),
-        pipes: Vec::new(),
-        callbacks: Vec::new(),
-    };
-    let mut branch_bindings: Vec<BindingId> = Vec::new();
-    let mut need = Requirements::default();
-    if !plan.program.steps.is_empty()
-        || plan.program.first_byte.is_some()
-        || plan.text_calls
-        || plan.branching
-        || plan.pipeline
-    {
-        need = requirements(plan, work)?;
-        let functions = count
-            .checked_add(1 + need.first_body())
-            .ok_or(FunctionLimit)?;
-        if functions > limits.functions || functions > u32::MAX as usize {
-            return Err(FunctionLimit);
-        }
-        let fixed = need
-            .folds
-            .checked_mul(size_of::<Fold>())
-            .and_then(|v| {
-                need.ifs
-                    .checked_mul(size_of::<IfRegion<'_>>())
-                    .and_then(|i| v.checked_add(i))
-            })
-            .and_then(|v| {
-                need.short_circuits
-                    .checked_mul(size_of::<ShortCircuitRegion<'_>>())
-                    .and_then(|s| v.checked_add(s))
-            })
-            .and_then(|v| {
-                need.compares
-                    .checked_mul(size_of::<CompareFrame<'_>>())
-                    .and_then(|c| v.checked_add(c))
-            })
-            .and_then(|v| {
-                need.pipes
-                    .checked_mul(size_of::<PipeFrame<'_>>())
-                    .and_then(|p| v.checked_add(p))
-            })
-            .and_then(|v| {
-                need.callbacks
-                    .checked_mul(size_of::<PipeCallbackFrame<'_>>())
-                    .and_then(|c| v.checked_add(c))
-            })
-            .and_then(|v| {
-                need.branch_bindings
-                    .checked_mul(size_of::<BindingId>())
-                    .and_then(|b| v.checked_add(b))
-            })
-            .ok_or(ScratchLimit)?;
-        let remaining = remaining.checked_sub(fixed).ok_or(ScratchLimit)?;
-        if need.suspended > remaining / size_of::<&Step>() {
+impl FunctionCtx {
+    fn claim(&mut self, units: usize) -> EmitResult<()> {
+        let bytes = units.checked_mul(SCRATCH_ENTRY).ok_or(ScratchLimit)?;
+        let live = self.scratch_live.checked_add(bytes).ok_or(ScratchLimit)?;
+        if live > self.scratch_limit {
             return Err(ScratchLimit);
         }
-        // Account for emitted instructions and both peak operand counts
-        // separately from the space reserved for validation references.
-        charge(work, need.instructions)?;
-        charge(work, need.logical)?;
-        charge(work, need.machine)?;
-        charge(work, need.suspended)?;
-        charge(work, need.compares)?;
-        charge(work, need.folds)?;
-        charge(work, need.ifs)?;
-        charge(work, need.short_circuits)?;
-        charge(work, need.pipes)?;
-        charge(work, need.callbacks)?;
-        charge(work, need.branch_bindings)?;
-        scratch
-            .folds
-            .try_reserve_exact(need.folds)
-            .map_err(|_| Allocation)?;
-        scratch
-            .suspended
-            .try_reserve_exact(need.suspended)
-            .map_err(|_| Allocation)?;
-        scratch
-            .compares
-            .try_reserve_exact(need.compares)
-            .map_err(|_| Allocation)?;
-        scratch
-            .ifs
-            .try_reserve_exact(need.ifs)
-            .map_err(|_| Allocation)?;
-        scratch
-            .short_circuits
-            .try_reserve_exact(need.short_circuits)
-            .map_err(|_| Allocation)?;
-        scratch
-            .pipes
-            .try_reserve_exact(need.pipes)
-            .map_err(|_| Allocation)?;
-        scratch
-            .callbacks
-            .try_reserve_exact(need.callbacks)
-            .map_err(|_| Allocation)?;
-        branch_bindings
-            .try_reserve_exact(need.branch_bindings)
-            .map_err(|_| Allocation)?;
+        self.scratch_live = live;
+        Ok(())
     }
-    charge(work, slots)?;
-    let mut locals = Vec::new();
-    locals.try_reserve_exact(slots).map_err(|_| Allocation)?;
-    locals.resize(slots, None);
-    let mut e = Emitter {
-        work,
-        limits,
-        text_machine,
-        if_depth: 0,
-        branch_bindings,
-        locals,
-        text: String::new(),
-        literal_cursor: (need.literal_bytes != 0).then_some(strings::START),
-    };
-    e.put("(module\n")?;
-    if need.write {
-        e.put(write::WRITE)?;
+
+    fn release(&mut self, units: usize) {
+        let bytes = units.saturating_mul(SCRATCH_ENTRY);
+        self.scratch_live = self.scratch_live.saturating_sub(bytes);
     }
-    if need.read {
-        e.put(read::IMPORT)?;
-    }
-    if need.read || need.write {
-        e.memory(plan, need.literal_bytes, true)?;
-    } else if need.equal {
-        e.memory(plan, need.literal_bytes, false)?;
-    }
-    if need.read {
-        charge(e.work, 1)?;
-        e.put(read::READER)?;
-    }
-    if need.equal {
-        charge(e.work, 1)?;
-        e.put(equal::HELPER)?;
-    }
-    let mut next = plan.init.end;
-    if plan.init.start != 0
-        || !plan.bodies.get(plan.entry).is_some_and(|body| {
-            body.key.declaration == plan.program.entry
-                && body.key.argument == Unit
-                && body.key.result == Unit
-        })
-    {
-        return Err(InvalidPlan { action: 0 });
-    }
-    for (number, body) in plan.bodies.iter().enumerate() {
-        if body.ops.start != next || body.key.declaration != body.def.binding {
-            return Err(InvalidPlan { action: next });
+
+    fn push_stack(&mut self, kind: ValueKind) -> EmitResult<()> {
+        self.claim(1)?;
+        if self.stack.len() == self.stack.capacity() {
+            self.stack.try_reserve(1).map_err(|_| Allocation)?;
         }
-        next = body.ops.end;
-        e.function(plan, number, &mut scratch, &need)?;
+        self.stack.push(kind);
+        Ok(())
     }
-    if next != plan.ops.len() {
-        return Err(InvalidPlan { action: next });
+
+    fn pop_stack(&mut self) -> Option<ValueKind> {
+        let kind = self.stack.pop()?;
+        self.release(1);
+        Some(kind)
     }
-    e.function(plan, count, &mut scratch, &need)?;
-    if e.literal_cursor.unwrap_or(strings::START) - strings::START != need.literal_bytes {
-        return Err(InvalidPlan { action: next });
+
+    fn truncate_stack(&mut self, len: usize) {
+        if len < self.stack.len() {
+            let removed = self.stack.len() - len;
+            self.stack.truncate(len);
+            self.release(removed);
+        }
     }
-    e.put(")\n")?;
-    Ok(e.text)
+
+    fn push_frame(&mut self, frame: Frame) -> EmitResult<()> {
+        self.claim(1)?;
+        if self.frames.len() == self.frames.capacity() {
+            self.frames.try_reserve(1).map_err(|_| Allocation)?;
+        }
+        self.frames.push(frame);
+        Ok(())
+    }
+
+    fn pop_frame(&mut self) -> Option<Frame> {
+        let frame = self.frames.pop()?;
+        self.release(1);
+        Some(frame)
+    }
 }
 
-impl Emitter<'_> {
-    // At most two output buffers overlap. Charge every byte appended and
-    // every byte potentially copied, even if the allocator grows in place.
-    fn put(&mut self, s: &str) -> Result<()> {
-        let needed = self.text.len().checked_add(s.len()).ok_or(OutputLimit)?;
-        let limit = self.limits.output_bytes.min(STAGE_LIMIT);
-        if needed > limit {
+struct StackBuf<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl fmt::Write for StackBuf<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let bytes = text.as_bytes();
+        if self.len + bytes.len() > self.buf.len() {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+struct Emitter<'p, 'w> {
+    plan: &'p Plan<'p>,
+    work: &'w mut u32,
+    limits: Limits,
+    data: Vec<u8>,
+    uses_read: bool,
+    uses_write: bool,
+    uses_equal: bool,
+    uses_memory: bool,
+}
+
+impl<'p, 'w> Emitter<'p, 'w> {
+    fn new(plan: &'p Plan<'p>, work: &'w mut u32, limits: Limits) -> Self {
+        Self {
+            plan,
+            work,
+            limits,
+            data: Vec::new(),
+            uses_read: false,
+            uses_write: false,
+            uses_equal: false,
+            uses_memory: false,
+        }
+    }
+
+    fn charge(&mut self, units: usize) -> EmitResult<()> {
+        if units > *self.work as usize {
+            *self.work = 0;
+            return Err(WorkLimit);
+        }
+        *self.work -= units as u32;
+        Ok(())
+    }
+
+    fn append_str(&mut self, target: &mut String, text: &str) -> EmitResult<()> {
+        let cap = self.limits.output_bytes.min(STAGE_LIMIT);
+        let needed = target.len().checked_add(text.len()).ok_or(OutputLimit)?;
+        if needed > cap {
             return Err(OutputLimit);
         }
-        charge(self.work, s.len())?;
-        if needed > self.text.capacity() {
-            charge(self.work, self.text.len())?;
-            let capacity = self
-                .text
-                .capacity()
-                .saturating_mul(2)
-                .max(128)
-                .max(needed)
-                .min(limit);
-            self.text
-                .try_reserve_exact(capacity - self.text.len())
+        self.charge(text.len())?;
+        if needed > target.capacity() {
+            let desired = needed
+                .max(target.capacity().saturating_mul(2))
+                .min(cap)
+                .max(needed);
+            target
+                .try_reserve(desired.saturating_sub(target.len()))
                 .map_err(|_| Allocation)?;
         }
-        self.text.push_str(s);
+        target.push_str(text);
         Ok(())
     }
 
-    fn instruction(&mut self, op: &str, value: i64) -> Result<()> {
-        self.number(op, value, "\n")
-    }
-
-    fn number(&mut self, op: &str, value: i64, suffix: &str) -> Result<()> {
-        self.put(op)?;
-        // Even i64::MIN fits with its sign and the longest static suffix.
-        const WIDTH: usize = 24;
-        let mut buf = [0; WIDTH];
-        let mut dst = &mut buf[..];
-        write!(dst, "{value}{suffix}").expect("bounded decimal operand");
-        let len = WIDTH - dst.len();
-        self.put(std::str::from_utf8(&buf[..len]).unwrap())
-    }
-
-    fn lookup(&self, owner: usize, binding: BindingId, action: usize) -> Result<Storage> {
-        self.locals
-            .get(binding.index as usize)
-            .copied()
-            .flatten()
-            .filter(|l| l.owner == owner && l.binding == binding)
-            .map(|l| l.storage)
-            .ok_or(InvalidPlan { action })
-    }
-
-    fn bind(
-        &mut self,
-        owner: usize,
-        binding: BindingId,
-        storage: Storage,
-        action: usize,
-    ) -> Result<()> {
-        let slot = self
-            .locals
-            .get_mut(binding.index as usize)
-            .ok_or(InvalidPlan { action })?;
-        if slot.is_some_and(|l| l.owner == owner) {
-            return Err(InvalidPlan { action });
-        }
-        *slot = Some(Local {
-            binding,
-            owner,
-            storage,
-        });
-        if self.if_depth != 0 {
-            if self.branch_bindings.len() >= self.branch_bindings.capacity() {
-                return Err(InvalidPlan { action });
-            }
-            self.branch_bindings.push(binding);
-        }
-        Ok(())
-    }
-
-    fn rollback(&mut self, start: usize) {
-        for i in start..self.branch_bindings.len() {
-            let binding = self.branch_bindings[i];
-            if let Some(slot) = self.locals.get_mut(binding.index as usize) {
-                *slot = None;
-            }
-        }
-        self.branch_bindings.truncate(start);
-    }
-
-    fn function<'p>(
-        &mut self,
-        plan: &Plan<'p>,
-        owner: usize,
-        scratch: &mut Scratch<'p>,
-        need: &Requirements,
-    ) -> Result<()> {
-        let Scratch {
-            suspended,
-            folds,
-            compares,
-            ifs,
-            short_circuits,
-            pipes,
-            callbacks,
-        } = &mut *scratch;
-        charge(self.work, 1)?;
-        let body = plan.bodies.get(owner);
-        let range = body.map_or_else(|| plan.init.clone(), |b| b.ops.clone());
-        let invalid = InvalidPlan {
-            action: range.start,
+    fn fmt_append(&mut self, target: &mut String, args: fmt::Arguments<'_>) -> EmitResult<()> {
+        let mut buffer = [0u8; 512];
+        let mut writer = StackBuf {
+            buf: &mut buffer,
+            len: 0,
         };
-        let actions = plan.ops.get(range.clone()).ok_or(invalid)?;
-        let mut slots = 0u32;
-        self.put("  (func")?;
-        if let Some(b) = body {
-            let Initializer::Function { parameter, .. } = b.def.kind else {
-                return Err(InvalidPlan {
-                    action: range.start,
-                });
-            };
-            let argument = ValueKind::Scalar(b.key.argument);
-            let width = operands(argument, self.text_machine).ok_or(InvalidPlan {
-                action: range.start,
-            })?;
-            if width != 0 && parameter.is_none() {
-                return Err(InvalidPlan {
-                    action: range.start,
-                });
-            }
-            match width {
-                0 => {}
-                1 => self.put(" (param i32)")?,
-                2 => self.put(" (param i32 i32)")?,
-                _ => {
-                    return Err(InvalidPlan {
-                        action: range.start,
-                    })
-                }
-            }
-            slots = width as u32;
-            if let Some(id) = parameter {
-                let storage = if width == 2 {
-                    Storage::Range { offset: 0, len: 1 }
-                } else {
-                    Storage::Slot(argument, 0)
-                };
-                self.bind(owner, id, storage, range.start)?;
-            }
-            let result = ValueKind::Scalar(b.key.result);
-            let result_width = operands(result, self.text_machine).ok_or(InvalidPlan {
-                action: range.start,
-            })?;
-            match result_width {
-                0 if need.entry_io && owner == plan.entry => self.put(" (result i32)")?,
-                0 => {}
-                1 => self.put(" (result i32)")?,
-                2 => self.put(" (result i32 i32)")?,
-                _ => {
-                    return Err(InvalidPlan {
-                        action: range.start,
-                    })
-                }
-            }
-        } else {
-            self.put(" (export \"glia_main_v2\") (result i32)")?;
+        if fmt::Write::write_fmt(&mut writer, args).is_err() {
+            return Err(OutputLimit);
         }
-        // Declare all machine locals before any instruction. Install bindings
-        // only at the subsequent store, so forward reads cannot see zeroes.
-        charge(self.work, actions.len())?;
-        if slots as usize > self.limits.locals {
+        let len = writer.len;
+        let text = std::str::from_utf8(&buffer[..len]).map_err(|_| OutputLimit)?;
+        self.append_str(target, text)
+    }
+
+    fn fmt_line(&mut self, target: &mut String, args: fmt::Arguments<'_>) -> EmitResult<()> {
+        self.fmt_append(target, args)?;
+        self.append_str(target, "\n")
+    }
+
+    fn instr(&mut self, ctx: &mut FunctionCtx, args: fmt::Arguments<'_>) -> EmitResult<()> {
+        self.append_str(&mut ctx.body, "    ")?;
+        self.fmt_line(&mut ctx.body, args)
+    }
+
+    fn invalid(&self, ctx: &FunctionCtx) -> EmitFailure {
+        InvalidPlan {
+            action: ctx.current_action,
+        }
+    }
+
+    fn width(&self, kind: ValueKind) -> usize {
+        kind.width(&self.plan.types)
+    }
+
+    fn function_offset(&self) -> usize {
+        usize::from(self.uses_write)
+            + 2 * usize::from(self.uses_read)
+            + usize::from(self.uses_equal)
+    }
+
+    fn machine_slot(&self, kind: ValueKind, index: usize) -> Machine {
+        match kind {
+            ValueKind::Scalar(crate::ir::Scalar::Unit) => unreachable!("unit has no slots"),
+            ValueKind::Scalar(crate::ir::Scalar::Text) => {
+                debug_assert!(index < 2);
+                Machine::I32
+            }
+            ValueKind::Scalar(crate::ir::Scalar::I32 | crate::ir::Scalar::Bool)
+            | ValueKind::Byte
+            | ValueKind::OptionByte => {
+                debug_assert_eq!(index, 0);
+                Machine::I32
+            }
+            ValueKind::Managed(type_id) => {
+                debug_assert_eq!(index, 0);
+                Machine::Ref(type_id)
+            }
+        }
+    }
+
+    fn append_machine_type(&mut self, target: &mut String, machine: Machine) -> EmitResult<()> {
+        match machine {
+            Machine::I32 => self.append_str(target, "i32"),
+            Machine::Ref(type_id) => {
+                self.fmt_append(target, format_args!("(ref null $t{})", type_id.0))
+            }
+        }
+    }
+
+    fn append_result_header(&mut self, target: &mut String, kind: ValueKind) -> EmitResult<()> {
+        let width = self.width(kind);
+        if width == 0 {
+            return Ok(());
+        }
+        self.append_str(target, " (result")?;
+        for index in 0..width {
+            self.append_str(target, " ")?;
+            let machine = self.machine_slot(kind, index);
+            self.append_machine_type(target, machine)?;
+        }
+        self.append_str(target, ")")
+    }
+
+    fn alloc_storage(&mut self, ctx: &mut FunctionCtx, kind: ValueKind) -> EmitResult<Storage> {
+        let width = self.width(kind);
+        let needed = ctx.next_local.checked_add(width).ok_or(LocalLimit)?;
+        if needed > self.limits.locals {
             return Err(LocalLimit);
         }
-        let mut temporary = false;
-        let mut index = slots;
-        for action in actions {
-            let count = match action {
-                Action::Byte(
-                    ByteAction::OfI32 { .. }
-                    | ByteAction::WriteOrFail(_)
-                    | ByteAction::ReadOrFail(_),
-                ) if !temporary => {
-                    temporary = true;
-                    1
-                }
-                Action::Byte(ByteAction::IfSome { .. }) => 1,
-                Action::PipeCallbackBegin { formal, input, .. } if formal.is_some() => {
-                    operands(*input, self.text_machine).unwrap_or(0)
-                }
-                Action::Bind(d, kind) if !d.discard => {
-                    // Logical products cannot reach emission. Keep their old
-                    // reservation so the action loop reports their exact site.
-                    operands(*kind, self.text_machine).unwrap_or(1)
-                }
-                _ => 0,
-            };
-            for _ in 0..count {
-                if slots as usize >= self.limits.locals {
-                    return Err(LocalLimit);
-                }
-                slots = slots.checked_add(1).ok_or(LocalLimit)?;
-                self.put(" (local i32)")?;
+        ctx.claim(width)?;
+        let mut locals = [0usize; 2];
+        for (index, slot) in locals[..width].iter_mut().enumerate() {
+            let id = ctx.next_local;
+            ctx.next_local += 1;
+            *slot = id;
+            let machine = self.machine_slot(kind, index);
+            ctx.locals.try_reserve(1).map_err(|_| Allocation)?;
+            ctx.locals.push(machine);
+        }
+        self.charge(width + 1)?;
+        Ok(Storage {
+            kind,
+            locals,
+            len: width as u8,
+        })
+    }
+
+    fn alloc_param_storage(
+        &mut self,
+        ctx: &mut FunctionCtx,
+        kind: ValueKind,
+    ) -> EmitResult<Storage> {
+        let width = self.width(kind);
+        let needed = ctx.next_local.checked_add(width).ok_or(LocalLimit)?;
+        if needed > self.limits.locals {
+            return Err(LocalLimit);
+        }
+        ctx.claim(width)?;
+        let mut locals = [0usize; 2];
+        for (index, slot) in locals[..width].iter_mut().enumerate() {
+            let id = ctx.next_local;
+            ctx.next_local += 1;
+            *slot = id;
+            let machine = self.machine_slot(kind, index);
+            ctx.params.try_reserve(1).map_err(|_| Allocation)?;
+            ctx.params.push(machine);
+        }
+        self.charge(width + 1)?;
+        Ok(Storage {
+            kind,
+            locals,
+            len: width as u8,
+        })
+    }
+
+    fn bind_storage(
+        &mut self,
+        ctx: &mut FunctionCtx,
+        binding: BindingId,
+        kind: ValueKind,
+    ) -> EmitResult<Storage> {
+        if let Some(storage) = ctx.bindings.get(&binding).copied() {
+            if storage.kind != kind {
+                return Err(self.invalid(ctx));
+            }
+            return Ok(storage);
+        }
+        let storage = self.alloc_storage(ctx, kind)?;
+        ctx.claim(1)?;
+        ctx.bindings.try_reserve(1).map_err(|_| Allocation)?;
+        ctx.bindings.insert(binding, storage);
+        Ok(storage)
+    }
+
+    fn lookup_binding_storage(&self, ctx: &FunctionCtx, binding: BindingId) -> EmitResult<Storage> {
+        ctx.bindings
+            .get(&binding)
+            .copied()
+            .ok_or_else(|| self.invalid(ctx))
+    }
+
+    fn ensure_temp(&mut self, ctx: &mut FunctionCtx, temp: TempId) -> EmitResult<Storage> {
+        if let Some(storage) = ctx.temps.get(&temp).copied() {
+            return Ok(storage);
+        }
+        let kind = *self
+            .plan
+            .temps
+            .get(temp.0 as usize)
+            .ok_or_else(|| self.invalid(ctx))?;
+        let storage = self.alloc_storage(ctx, kind)?;
+        ctx.claim(1)?;
+        ctx.temps.try_reserve(1).map_err(|_| Allocation)?;
+        ctx.temps.insert(temp, storage);
+        Ok(storage)
+    }
+
+    fn load_storage(&mut self, ctx: &mut FunctionCtx, storage: Storage) -> EmitResult<()> {
+        for index in 0..storage.len as usize {
+            let local = storage.locals[index];
+            self.instr(ctx, format_args!("local.get {local}"))?;
+        }
+        Ok(())
+    }
+
+    fn store_storage(&mut self, ctx: &mut FunctionCtx, storage: Storage) -> EmitResult<()> {
+        for index in (0..storage.len as usize).rev() {
+            let local = storage.locals[index];
+            self.instr(ctx, format_args!("local.set {local}"))?;
+        }
+        Ok(())
+    }
+
+    fn drop_kind(&mut self, ctx: &mut FunctionCtx, kind: ValueKind) -> EmitResult<()> {
+        for _ in 0..self.width(kind) {
+            self.instr(ctx, format_args!("drop"))?;
+        }
+        Ok(())
+    }
+
+    fn pop(&self, ctx: &mut FunctionCtx) -> EmitResult<ValueKind> {
+        ctx.pop_stack().ok_or_else(|| self.invalid(ctx))
+    }
+
+    fn pop_expect(&self, ctx: &mut FunctionCtx, expected: ValueKind) -> EmitResult<ValueKind> {
+        let actual = self.pop(ctx)?;
+        if actual != expected {
+            return Err(self.invalid(ctx));
+        }
+        Ok(actual)
+    }
+
+    fn default_values(&mut self, ctx: &mut FunctionCtx, kind: ValueKind) -> EmitResult<()> {
+        match kind {
+            ValueKind::Scalar(crate::ir::Scalar::Unit) => {}
+            ValueKind::Scalar(crate::ir::Scalar::Text) => {
+                self.instr(ctx, format_args!("i32.const 0"))?;
+                self.instr(ctx, format_args!("i32.const 0"))?;
+            }
+            ValueKind::Scalar(crate::ir::Scalar::I32 | crate::ir::Scalar::Bool)
+            | ValueKind::Byte
+            | ValueKind::OptionByte => {
+                self.instr(ctx, format_args!("i32.const 0"))?;
+            }
+            ValueKind::Managed(type_id) => {
+                self.instr(ctx, format_args!("ref.null $t{}", type_id.0))?;
             }
         }
-        // All declared machine locals have the same type. Use the first
-        // after any formal for conversion, read status and stores.
-        let temp = index;
-        index += u32::from(temporary);
-        let mut scope = owner;
-        self.put("\n")?;
-        if body.is_none() && need.read {
-            self.put(read::RESET)?;
+        Ok(())
+    }
+
+    fn failure_check(&mut self, ctx: &mut FunctionCtx) -> EmitResult<()> {
+        if !self.plan.needs_failure {
+            return Ok(());
         }
-        let offset = need.first_body() as i64;
-        // None is an empty current slot, distinct from logical unit. Saved
-        // left operands stay below it on the Wasm stack, even across calls.
-        let mut top = None;
-        for (i, &action) in range.clone().zip(actions) {
-            charge(self.work, 1)?;
-            let invalid = || InvalidPlan { action: i };
-            if folds.last().is_some_and(|f| f.phase == Phase::Fallback)
-                && !matches!(action, Action::Byte(ByteAction::Callback(_)))
+        self.instr(ctx, format_args!("global.get $failed"))?;
+        self.instr(ctx, format_args!("if"))?;
+        if ctx.wrapper {
+            self.instr(ctx, format_args!("i32.const 1"))?;
+        } else {
+            self.default_values(ctx, ctx.result)?;
+        }
+        self.instr(ctx, format_args!("return"))?;
+        self.instr(ctx, format_args!("end"))?;
+        Ok(())
+    }
+
+    fn string_range(&mut self, text: &str) -> EmitResult<(usize, usize)> {
+        self.uses_memory = true;
+        let offset = STRING_START
+            .checked_add(self.data.len())
+            .ok_or(OutputLimit)?;
+        let needed = self.data.len().checked_add(text.len()).ok_or(OutputLimit)?;
+        let encoded = encoded_len(text.as_bytes()).ok_or(OutputLimit)?;
+        if needed > self.limits.output_bytes.min(STAGE_LIMIT) {
+            return Err(OutputLimit);
+        }
+        self.charge(text.len() + encoded)?;
+        if needed > self.data.capacity() {
+            let limit = self.limits.output_bytes.min(STAGE_LIMIT);
+            let desired = needed
+                .max(self.data.capacity().saturating_mul(2))
+                .min(limit)
+                .max(needed);
+            self.data
+                .try_reserve(desired.saturating_sub(self.data.len()))
+                .map_err(|_| Allocation)?;
+        }
+        self.data.extend_from_slice(text.as_bytes());
+        Ok((offset, text.len()))
+    }
+
+    fn new_function_ctx(&mut self, body: &super::specialize::Body<'p>) -> EmitResult<FunctionCtx> {
+        let mut ctx = FunctionCtx {
+            params: Vec::new(),
+            locals: Vec::new(),
+            next_local: 0,
+            body: String::new(),
+            bindings: HashMap::new(),
+            temps: HashMap::new(),
+            stack: Vec::new(),
+            frames: Vec::new(),
+            byte_temp: None,
+            scratch_limit: self.limits.scratch_bytes,
+            scratch_live: 0,
+            wrapper: false,
+            result: body.result,
+            current_action: 0,
+            next_label: 0,
+        };
+        ctx.params
+            .try_reserve_exact(body.params.len() + body.captures.len())
+            .map_err(|_| Allocation)?;
+        ctx.bindings
+            .try_reserve(body.params.len() + body.captures.len())
+            .map_err(|_| Allocation)?;
+        for param in &body.params {
+            let storage = self.alloc_param_storage(&mut ctx, param.kind)?;
+            if let Some(binding) = param.binding {
+                ctx.claim(1)?;
+                ctx.bindings.insert(binding, storage);
+            }
+        }
+        for capture in &body.captures {
+            let storage = self.alloc_param_storage(&mut ctx, capture.kind)?;
+            ctx.claim(1)?;
+            ctx.bindings.insert(capture.binding, storage);
+        }
+        Ok(ctx)
+    }
+
+    fn finish_ctx(
+        &mut self,
+        ctx: &mut FunctionCtx,
+        export: Option<&str>,
+        index: Option<usize>,
+    ) -> EmitResult<String> {
+        let mut out = String::new();
+        if let Some(name) = export {
+            self.fmt_append(
+                &mut out,
+                format_args!("  (func (export \"{name}\") (result i32)"),
+            )?;
+        } else {
+            let _ = index.ok_or_else(|| self.invalid(ctx))?;
+            self.append_str(&mut out, "  (func")?;
+            if !ctx.params.is_empty() {
+                self.append_str(&mut out, " (param")?;
+                for machine in &ctx.params {
+                    self.append_str(&mut out, " ")?;
+                    self.append_machine_type(&mut out, *machine)?;
+                }
+                self.append_str(&mut out, ")")?;
+            }
+            self.append_result_header(&mut out, ctx.result)?;
+        }
+        for machine in &ctx.locals {
+            self.append_str(&mut out, " (local ")?;
+            self.append_machine_type(&mut out, *machine)?;
+            self.append_str(&mut out, ")")?;
+        }
+        self.append_str(&mut out, "\n")?;
+        self.append_str(&mut out, &ctx.body)?;
+        self.append_str(&mut out, "  )\n")?;
+        Ok(out)
+    }
+
+    fn load_target_captures(&mut self, ctx: &mut FunctionCtx, target: usize) -> EmitResult<()> {
+        let count = self.plan.bodies[target].captures.len();
+        for index in 0..count {
+            let capture = self.plan.bodies[target].captures[index];
+            let storage = self.lookup_binding_storage(ctx, capture.binding)?;
+            if storage.kind != capture.kind {
+                return Err(self.invalid(ctx));
+            }
+            self.load_storage(ctx, storage)?;
+        }
+        Ok(())
+    }
+
+    fn invoke_target(&mut self, ctx: &mut FunctionCtx, target: usize) -> EmitResult<ValueKind> {
+        let body = self
+            .plan
+            .bodies
+            .get(target)
+            .ok_or_else(|| self.invalid(ctx))?;
+        let result = body.result;
+        let fallible = body.fallible;
+        self.load_target_captures(ctx, target)?;
+        let index = target + self.function_offset();
+        self.instr(ctx, format_args!("call {index}"))?;
+        if fallible {
+            let temp = self.alloc_storage(ctx, result)?;
+            if result != ValueKind::UNIT {
+                self.store_storage(ctx, temp)?;
+            }
+            self.failure_check(ctx)?;
+            if result != ValueKind::UNIT {
+                self.load_storage(ctx, temp)?;
+            }
+        }
+        Ok(result)
+    }
+
+    fn note_requirements(&mut self, action: &Action<'_>) -> EmitResult<()> {
+        self.charge(1)?;
+        match action {
+            Action::Value(node, kind)
+                if *kind == ValueKind::Scalar(crate::ir::Scalar::Text)
+                    && matches!(node.op, Op::String(_)) =>
             {
-                return Err(invalid());
+                self.uses_memory = true;
             }
-            match action {
-                Action::Byte(op) => {
-                    self.byte_action(
-                        plan,
-                        op,
-                        i,
-                        &mut top,
-                        write::Region {
-                            temp,
-                            index: &mut index,
-                            scope: &mut scope,
-                            folds,
-                            depth: suspended.len(),
-                        },
-                    )?;
-                }
-                Action::Declare(d) if top.is_none() && !matches!(d.kind, Initializer::Value) => {}
-                Action::CompareLeft(node, kind)
-                    if top == Some(ValueKind::Scalar(kind))
-                        && compare_plan(node, kind).is_some()
-                        && compares.len() < compares.capacity() =>
-                {
-                    compares.push(CompareFrame { node, kind });
-                    top = None;
-                }
-                Action::Compare(node, kind) if top == Some(ValueKind::Scalar(kind)) => {
-                    let Some((_, comparison)) = compare_plan(node, kind) else {
-                        return Err(invalid());
-                    };
-                    let Some(frame) = compares.pop() else {
-                        return Err(invalid());
-                    };
-                    if !std::ptr::eq(frame.node, node) || frame.kind != kind {
-                        return Err(invalid());
-                    }
-                    match (kind, comparison) {
-                        (Scalar::I32, Comparison::Equal) => self.put("    i32.eq\n")?,
-                        (Scalar::I32, Comparison::NotEqual) => self.put("    i32.ne\n")?,
-                        (Scalar::I32, Comparison::Less) => self.put("    i32.lt_s\n")?,
-                        (Scalar::I32, Comparison::LessEqual) => self.put("    i32.le_s\n")?,
-                        (Scalar::I32, Comparison::Greater) => self.put("    i32.gt_s\n")?,
-                        (Scalar::I32, Comparison::GreaterEqual) => self.put("    i32.ge_s\n")?,
-                        (Scalar::Text, Comparison::Equal) => self.put("    call $bytes_equal\n")?,
-                        (Scalar::Text, Comparison::NotEqual) => {
-                            self.put("    call $bytes_equal\n    i32.eqz\n")?
-                        }
-                        _ => return Err(invalid()),
-                    }
-                    top = Some(ValueKind::Scalar(Scalar::Bool));
-                }
-                Action::If(IfAction::Begin(node, kind))
-                    if top == Some(ValueKind::Scalar(Scalar::Bool)) =>
-                {
-                    if !matches!(node.op, Op::If { .. })
-                        || (kind == ValueKind::TEXT && !self.text_machine)
-                    {
-                        return Err(invalid());
-                    }
-                    let width = operands(kind, self.text_machine).ok_or_else(invalid)?;
-                    let result = match width {
-                        0 => "",
-                        1 => " (result i32)",
-                        2 => " (result i32 i32)",
-                        _ => return Err(invalid()),
-                    };
-                    self.put("    if")?;
-                    self.put(result)?;
-                    self.put("\n")?;
-                    if ifs.len() >= ifs.capacity() {
-                        return Err(invalid());
-                    }
-                    ifs.push(IfRegion {
-                        node,
-                        kind,
-                        bind_start: self.branch_bindings.len(),
-                        suspended: suspended.len(),
-                        compares: compares.len(),
-                        folds: folds.len(),
-                        else_seen: false,
-                    });
-                    self.if_depth = self.if_depth.checked_add(1).ok_or_else(invalid)?;
-                    top = None;
-                }
-                Action::If(IfAction::Else(node, kind)) => {
-                    let Some(&frame) = ifs.last() else {
-                        return Err(invalid());
-                    };
-                    if !std::ptr::eq(frame.node, node)
-                        || frame.kind != kind
-                        || frame.else_seen
-                        || top != Some(kind)
-                        || suspended.len() != frame.suspended
-                        || compares.len() != frame.compares
-                        || folds.len() != frame.folds
-                    {
-                        return Err(invalid());
-                    }
-                    self.put("    else\n")?;
-                    self.rollback(frame.bind_start);
-                    let Some(frame) = ifs.last_mut() else {
-                        return Err(invalid());
-                    };
-                    frame.else_seen = true;
-                    top = None;
-                }
-                Action::If(IfAction::End(node, kind)) => {
-                    let Some(&frame) = ifs.last() else {
-                        return Err(invalid());
-                    };
-                    if !std::ptr::eq(frame.node, node)
-                        || frame.kind != kind
-                        || !frame.else_seen
-                        || top != Some(kind)
-                        || suspended.len() != frame.suspended
-                        || compares.len() != frame.compares
-                        || folds.len() != frame.folds
-                    {
-                        return Err(invalid());
-                    }
-                    self.put("    end\n")?;
-                    self.rollback(frame.bind_start);
-                    ifs.pop();
-                    self.if_depth = self.if_depth.checked_sub(1).ok_or_else(invalid)?;
-                    top = Some(kind);
-                }
-                Action::ShortCircuit(ShortCircuitAction::Begin(node))
-                    if top == Some(ValueKind::Scalar(Scalar::Bool)) =>
-                {
-                    if !matches!(node.op, Op::ShortCircuit { .. }) {
-                        return Err(invalid());
-                    }
-                    self.put("    if (result i32)\n")?;
-                    if short_circuits.len() >= short_circuits.capacity() {
-                        return Err(invalid());
-                    }
-                    short_circuits.push(ShortCircuitRegion {
-                        node,
-                        bind_start: self.branch_bindings.len(),
-                        suspended: suspended.len(),
-                        compares: compares.len(),
-                        folds: folds.len(),
-                        pipes: pipes.len(),
-                        callbacks: callbacks.len(),
-                        ifs: ifs.len(),
-                        else_seen: false,
-                    });
-                    self.if_depth = self.if_depth.checked_add(1).ok_or_else(invalid)?;
-                    top = None;
-                }
-                Action::ShortCircuit(ShortCircuitAction::Value(node, value)) if top.is_none() => {
-                    let Op::ShortCircuit { operator, .. } = node.op else {
-                        return Err(invalid());
-                    };
-                    let Some(&frame) = short_circuits.last() else {
-                        return Err(invalid());
-                    };
-                    if !std::ptr::eq(frame.node, node) {
-                        return Err(invalid());
-                    }
-                    let expected = match operator {
-                        ShortCircuitOperator::And if frame.else_seen => false,
-                        ShortCircuitOperator::Or if !frame.else_seen => true,
-                        _ => return Err(invalid()),
-                    };
-                    if value != expected {
-                        return Err(invalid());
-                    }
-                    self.instruction("    i32.const ", if value { 1 } else { 0 })?;
-                    top = Some(ValueKind::Scalar(Scalar::Bool));
-                }
-                Action::ShortCircuit(ShortCircuitAction::Else(node)) => {
-                    let Some(&frame) = short_circuits.last() else {
-                        return Err(invalid());
-                    };
-                    if !std::ptr::eq(frame.node, node)
-                        || frame.else_seen
-                        || top != Some(ValueKind::Scalar(Scalar::Bool))
-                        || suspended.len() != frame.suspended
-                        || compares.len() != frame.compares
-                        || folds.len() != frame.folds
-                        || pipes.len() != frame.pipes
-                        || callbacks.len() != frame.callbacks
-                        || ifs.len() != frame.ifs
-                    {
-                        return Err(invalid());
-                    }
-                    self.put("    else\n")?;
-                    self.rollback(frame.bind_start);
-                    let Some(frame) = short_circuits.last_mut() else {
-                        return Err(invalid());
-                    };
-                    frame.else_seen = true;
-                    top = None;
-                }
-                Action::ShortCircuit(ShortCircuitAction::End(node)) => {
-                    let Some(&frame) = short_circuits.last() else {
-                        return Err(invalid());
-                    };
-                    if !std::ptr::eq(frame.node, node)
-                        || !frame.else_seen
-                        || top != Some(ValueKind::Scalar(Scalar::Bool))
-                        || suspended.len() != frame.suspended
-                        || compares.len() != frame.compares
-                        || folds.len() != frame.folds
-                        || pipes.len() != frame.pipes
-                        || callbacks.len() != frame.callbacks
-                        || ifs.len() != frame.ifs
-                    {
-                        return Err(invalid());
-                    }
-                    self.put("    end\n")?;
-                    self.rollback(frame.bind_start);
-                    short_circuits.pop();
-                    self.if_depth = self.if_depth.checked_sub(1).ok_or_else(invalid)?;
-                    top = Some(ValueKind::Scalar(Scalar::Bool));
-                }
-                Action::PipeSuspend { stage, input } if top == Some(input) => {
-                    if matches!(input, ValueKind::Pair(_)) || pipes.len() >= pipes.capacity() {
-                        return Err(invalid());
-                    }
-                    pipes.push(PipeFrame { stage, input });
-                    top = None;
-                }
-                Action::PipeCall {
-                    stage,
-                    instance: _,
-                    target,
-                    input,
-                    result,
-                } => {
-                    if top.is_some() {
-                        return Err(invalid());
-                    }
-                    let Some(frame) = pipes.pop() else {
-                        return Err(invalid());
-                    };
-                    if !std::ptr::eq(frame.stage, stage) || frame.input != input {
-                        return Err(invalid());
-                    }
-                    let callee = plan.bodies.get(target).ok_or_else(invalid)?;
-                    if ValueKind::Scalar(callee.key.argument) != input
-                        || ValueKind::Scalar(callee.key.result) != result
-                    {
-                        return Err(invalid());
-                    }
-                    self.instruction("    call ", target as i64 + offset)?;
-                    top = Some(result);
-                }
-                Action::PipeCallbackBegin {
-                    stage,
-                    callback,
-                    formal,
-                    input,
-                    result,
-                } => {
-                    if top.is_some() {
-                        return Err(invalid());
-                    }
-                    let Some(frame) = pipes.pop() else {
-                        return Err(invalid());
-                    };
-                    if !std::ptr::eq(frame.stage, stage) || frame.input != input {
-                        return Err(invalid());
-                    }
-                    let Op::Callback {
-                        formal: expected, ..
-                    } = callback.op
-                    else {
-                        return Err(invalid());
-                    };
-                    if expected.binding != formal
-                        || matches!(input, ValueKind::Pair(_))
-                        || matches!(result, ValueKind::Pair(_))
-                    {
-                        return Err(invalid());
-                    }
-                    let width = operands(input, self.text_machine).ok_or_else(invalid)?;
-                    let new_scope = plan
-                        .bodies
-                        .len()
-                        .checked_add(1)
-                        .and_then(|v| v.checked_add(i))
-                        .ok_or_else(invalid)?;
-                    if let Some(id) = formal {
-                        match width {
-                            2 => {
-                                let offset = index;
-                                let len = offset.checked_add(1).ok_or_else(invalid)?;
-                                index = len.checked_add(1).ok_or_else(invalid)?;
-                                self.instruction("    local.set ", len.into())?;
-                                self.instruction("    local.set ", offset.into())?;
-                                self.bind(new_scope, id, Storage::Range { offset, len }, i)?;
-                            }
-                            1 => {
-                                let slot = index;
-                                index = slot.checked_add(1).ok_or_else(invalid)?;
-                                self.instruction("    local.set ", slot.into())?;
-                                self.bind(new_scope, id, Storage::Slot(input, slot), i)?;
-                            }
-                            0 => {
-                                self.bind(new_scope, id, Storage::Slot(input, 0), i)?;
-                            }
-                            _ => return Err(invalid()),
-                        }
-                    } else if width != 0 {
-                        return Err(invalid());
-                    }
-                    if callbacks.len() >= callbacks.capacity() {
-                        return Err(invalid());
-                    }
-                    callbacks.push(PipeCallbackFrame {
-                        stage,
-                        outer_scope: scope,
-                        result,
-                        suspended: suspended.len(),
-                        compares: compares.len(),
-                        folds: folds.len(),
-                        ifs: ifs.len(),
-                        pipes: pipes.len(),
-                    });
-                    scope = new_scope;
-                    top = None;
-                }
-                Action::PipeCallbackEnd { stage, result } => {
-                    let Some(&frame) = callbacks.last() else {
-                        return Err(invalid());
-                    };
-                    if !std::ptr::eq(frame.stage, stage)
-                        || frame.result != result
-                        || top != Some(result)
-                        || suspended.len() != frame.suspended
-                        || compares.len() != frame.compares
-                        || folds.len() != frame.folds
-                        || ifs.len() != frame.ifs
-                        || pipes.len() != frame.pipes
-                    {
-                        return Err(invalid());
-                    }
-                    callbacks.pop();
-                    scope = frame.outer_scope;
-                }
-                Action::BeginRhs(step)
-                    if top == Some(ValueKind::Scalar(I32))
-                        && matches!(step.operator, ArithmeticOperator::Infix(_))
-                        && step.right.is_some()
-                        && suspended.len() < suspended.capacity() =>
-                {
-                    suspended.push(step);
-                    top = None;
-                }
-                Action::Arithmetic(step) if top == Some(ValueKind::Scalar(I32)) => {
-                    match step.operator {
-                        ArithmeticOperator::Negate if step.right.is_none() => {
-                            self.put("    i32.const -1\n    i32.mul\n")?;
-                        }
-                        ArithmeticOperator::Infix(op)
-                            if suspended.pop().is_some_and(|s| std::ptr::eq(s, step)) =>
-                        {
-                            self.put(match op {
-                                Operator::Add => "    i32.add\n",
-                                Operator::Subtract => "    i32.sub\n",
-                                Operator::Multiply => "    i32.mul\n",
-                            })?;
-                        }
-                        _ => return Err(invalid()),
+            Action::Byte(ByteAction::ReadOrFail) => {
+                self.uses_read = true;
+                self.uses_memory = true;
+            }
+            Action::Byte(ByteAction::WriteOrFail | ByteAction::WriteStringOrFail) => {
+                self.uses_write = true;
+                self.uses_memory = true;
+            }
+            Action::Compare(node, kind) if *kind == ValueKind::Scalar(crate::ir::Scalar::Text) => {
+                if let Op::Compare { comparison, .. } = node.op {
+                    if matches!(
+                        comparison,
+                        crate::Comparison::Equal | crate::Comparison::NotEqual
+                    ) {
+                        self.uses_equal = true;
+                        self.uses_memory = true;
                     }
                 }
-                // Legacy string values use static ranges and no Wasm operands.
-                // Machine-valued text pushes or loads its offset and length.
-                Action::Value(node, ValueKind::TEXT) if top.is_none() => {
-                    if self.text_machine {
-                        match node.op {
-                            Op::String(text) => {
-                                let (start, len) = self.literal_range(text, i)?;
-                                self.instruction("    i32.const ", start.into())?;
-                                self.instruction("    i32.const ", len.into())?;
-                            }
-                            Op::Reference(r) => {
-                                let Storage::Range { offset, len } =
-                                    self.lookup(scope, r.binding, i)?
-                                else {
-                                    return Err(invalid());
-                                };
-                                self.instruction("    local.get ", offset.into())?;
-                                self.instruction("    local.get ", len.into())?;
-                            }
-                            _ => return Err(invalid()),
-                        }
-                    }
-                    top = Some(ValueKind::TEXT);
-                }
-                Action::Value(node, repr)
-                    if top.is_none() && !matches!(repr, ValueKind::Pair(_)) =>
-                {
-                    match node.op {
-                        Op::Integer(n) if repr == ValueKind::Scalar(I32) => {
-                            self.instruction("    i32.const ", n.into())?
-                        }
-                        Op::Bool(value) if repr == ValueKind::Scalar(Scalar::Bool) => {
-                            self.instruction("    i32.const ", if value { 1 } else { 0 })?
-                        }
-                        Op::Unit if repr == ValueKind::Scalar(Unit) => {}
-                        Op::Reference(r) => {
-                            let Storage::Slot(kind, slot) = self.lookup(scope, r.binding, i)?
-                            else {
-                                return Err(invalid());
-                            };
-                            if kind != repr {
-                                return Err(invalid());
-                            }
-                            if repr != ValueKind::Scalar(Unit) {
-                                self.instruction("    local.get ", slot.into())?;
-                            }
-                        }
-                        _ => return Err(invalid()),
-                    }
-                    top = Some(repr);
-                }
-                Action::Bind(def, repr)
-                    if top == Some(repr) && !matches!(def.kind, Initializer::Function { .. }) =>
-                {
-                    top = None;
-                    if repr == ValueKind::TEXT {
-                        if self.text_machine {
-                            if def.discard {
-                                self.put("    drop\n    drop\n")?;
-                            } else {
-                                let offset = index;
-                                let len = offset.checked_add(1).ok_or(invalid())?;
-                                index = len.checked_add(1).ok_or(invalid())?;
-                                self.instruction("    local.set ", len.into())?;
-                                self.instruction("    local.set ", offset.into())?;
-                                self.bind(scope, def.binding, Storage::Range { offset, len }, i)?;
-                            }
-                        } else {
-                            let value = self.string_value(plan, scope, def.body, i)?;
-                            if !def.discard {
-                                self.bind(scope, def.binding, value, i)?;
-                            }
-                        }
-                    } else if !def.discard {
-                        self.bind(scope, def.binding, Storage::Slot(repr, index), i)?;
-                        if repr != ValueKind::Scalar(Unit) {
-                            self.instruction("    local.set ", index.into())?;
-                            index += 1;
-                        }
-                    } else if repr != ValueKind::Scalar(Unit) {
-                        self.put("    drop\n")?;
-                    }
-                }
-                Action::Call { target, .. } => {
-                    let callee = plan.bodies.get(target).ok_or_else(invalid)?;
-                    if top != Some(ValueKind::Scalar(callee.key.argument))
-                        || (target == plan.entry && need.entry_io)
-                    {
-                        return Err(invalid());
-                    }
-                    self.instruction("    call ", target as i64 + offset)?;
-                    top = Some(ValueKind::Scalar(callee.key.result));
-                }
-                _ => return Err(invalid()),
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn run(mut self) -> EmitResult<String> {
+        for action in &self.plan.init {
+            self.note_requirements(action)?;
+        }
+        for body in &self.plan.bodies {
+            for action in &body.actions {
+                self.note_requirements(action)?;
             }
         }
-        if !suspended.is_empty()
-            || !folds.is_empty()
-            || !compares.is_empty()
-            || !ifs.is_empty()
-            || !short_circuits.is_empty()
-            || !pipes.is_empty()
-            || !callbacks.is_empty()
-            || self.if_depth != 0
-            || !self.branch_bindings.is_empty()
-            || scope != owner
-            || top != body.map(|b| ValueKind::Scalar(b.key.result))
-            || slots != index
+        if self.plan.bodies.len() + 1 > self.limits.functions {
+            return Err(FunctionLimit);
+        }
+        let total_actions = self
+            .plan
+            .bodies
+            .iter()
+            .map(|body| body.actions.len())
+            .sum::<usize>()
+            .checked_add(self.plan.init.len())
+            .ok_or(OperationLimit)?;
+        if total_actions > self.limits.operations {
+            return Err(OperationLimit);
+        }
+        let mut bodies: Vec<String> = Vec::new();
+        bodies
+            .try_reserve_exact(self.plan.bodies.len())
+            .map_err(|_| Allocation)?;
+        for (index, body) in self.plan.bodies.iter().enumerate() {
+            let mut ctx = self.new_function_ctx(body)?;
+            for (action_index, action) in body.actions.iter().enumerate() {
+                ctx.current_action = action_index;
+                self.emit_action(&mut ctx, action)?;
+            }
+            if !ctx.frames.is_empty() || ctx.stack.len() != 1 || ctx.stack[0] != body.result {
+                return Err(InvalidPlan {
+                    action: body.actions.len(),
+                });
+            }
+            let text = self.finish_ctx(&mut ctx, None, Some(index))?;
+            bodies.push(text);
+        }
+        let wrapper = self.emit_wrapper()?;
+
+        let functions = 1
+            + self.plan.bodies.len()
+            + usize::from(self.uses_write)
+            + 2 * usize::from(self.uses_read)
+            + usize::from(self.uses_equal);
+        if functions > self.limits.functions {
+            return Err(FunctionLimit);
+        }
+        let pages = ((STRING_START + self.data.len()).div_ceil(65536)).max(1);
+        let memory = self.uses_read || self.uses_write || self.uses_equal;
+        let mut out = String::new();
+        self.append_str(&mut out, "(module\n")?;
+        if self.uses_write {
+            self.append_str(
+                &mut out,
+                "  (import \"glia.command.v2\" \"write\" (func (param i32 i32) (result i32)))\n",
+            )?;
+        }
+        if self.uses_read {
+            self.append_str(&mut out, read::IMPORT)?;
+        }
+        if self.uses_read || self.uses_write {
+            self.fmt_append(
+                &mut out,
+                format_args!("  (import \"glia.data.v2\" \"memory\" (memory {pages}))\n"),
+            )?;
+        } else if memory {
+            self.fmt_append(&mut out, format_args!("  (memory {pages})\n"))?;
+        }
+        if memory && !self.data.is_empty() {
+            self.fmt_append(
+                &mut out,
+                format_args!("  (data (i32.const {STRING_START}) \""),
+            )?;
+            let data_len = self.data.len();
+            for index in 0..data_len {
+                let byte = self.data[index];
+                match byte {
+                    32..=126 if !matches!(byte, b'\\' | b'"') => {
+                        let ch = [byte];
+                        let text = std::str::from_utf8(&ch).map_err(|_| OutputLimit)?;
+                        self.append_str(&mut out, text)?;
+                    }
+                    _ => {
+                        const HEX: &[u8; 16] = b"0123456789abcdef";
+                        let escape = [b'\\', HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]];
+                        let text = std::str::from_utf8(&escape).map_err(|_| OutputLimit)?;
+                        self.append_str(&mut out, text)?;
+                    }
+                }
+            }
+            self.append_str(&mut out, "\")\n")?;
+        }
+        if self.plan.types.managed_ids().next().is_some() {
+            self.append_str(&mut out, "  (rec\n")?;
+            let mut types: Vec<TypeId> = Vec::new();
+            types
+                .try_reserve(self.plan.types.len())
+                .map_err(|_| Allocation)?;
+            for id in self.plan.types.managed_ids() {
+                types.push(id);
+            }
+            for id in types {
+                let count = self.plan.types.managed_field_count(id);
+                if count == 0 {
+                    self.fmt_append(&mut out, format_args!("    (type $t{} (struct))\n", id.0))?;
+                } else {
+                    self.fmt_append(&mut out, format_args!("    (type $t{} (struct", id.0))?;
+                    for index in 0..count {
+                        let machine = self.plan.types.managed_field_machine(id, index);
+                        self.append_str(&mut out, " (field ")?;
+                        self.append_machine_type(&mut out, machine)?;
+                        self.append_str(&mut out, ")")?;
+                    }
+                    self.append_str(&mut out, "))\n")?;
+                }
+            }
+            self.append_str(&mut out, "  )\n")?;
+        }
+        if self.plan.needs_failure {
+            self.append_str(&mut out, "  (global $failed (mut i32) (i32.const 0))\n")?;
+        }
+        if self.uses_read {
+            self.append_str(&mut out, read::READER)?;
+        }
+        if self.uses_equal {
+            self.append_str(&mut out, equal::HELPER)?;
+        }
+        for text in bodies {
+            self.append_str(&mut out, &text)?;
+        }
+        self.append_str(&mut out, &wrapper)?;
+        self.append_str(&mut out, ")\n")?;
+        Ok(out)
+    }
+
+    fn emit_wrapper(&mut self) -> EmitResult<String> {
+        let mut ctx = FunctionCtx {
+            params: Vec::new(),
+            locals: Vec::new(),
+            next_local: 0,
+            body: String::new(),
+            bindings: HashMap::new(),
+            temps: HashMap::new(),
+            stack: Vec::new(),
+            frames: Vec::new(),
+            byte_temp: None,
+            scratch_limit: self.limits.scratch_bytes,
+            scratch_live: 0,
+            wrapper: true,
+            result: ValueKind::UNIT,
+            current_action: 0,
+            next_label: 0,
+        };
+        if self.uses_read {
+            self.append_str(&mut ctx.body, read::RESET)?;
+        }
+        if self.plan.needs_failure {
+            self.instr(&mut ctx, format_args!("i32.const 0"))?;
+            self.instr(&mut ctx, format_args!("global.set $failed"))?;
+        }
+        for (index, action) in self.plan.init.iter().enumerate() {
+            ctx.current_action = index;
+            self.emit_action(&mut ctx, action)?;
+        }
+        if !ctx.frames.is_empty() || !ctx.stack.is_empty() {
+            return Err(InvalidPlan {
+                action: self.plan.init.len(),
+            });
+        }
+        ctx.current_action = self.plan.init.len();
+        let entry = self.plan.entry;
+        let body = self
+            .plan
+            .bodies
+            .get(entry)
+            .ok_or_else(|| self.invalid(&ctx))?;
+        let entry_params = body.params.len();
+        let entry_result = body.result;
+        let entry_captures = body.captures.len();
+        if entry_params != 1
+            || body.params[0].kind != ValueKind::UNIT
+            || entry_result != ValueKind::UNIT
         {
-            return Err(InvalidPlan { action: range.end });
+            return Err(InvalidPlan {
+                action: self.plan.init.len(),
+            });
         }
-        if body.is_none() {
-            self.instruction("    call ", plan.entry as i64 + offset)?;
+        for index in 0..entry_captures {
+            let capture = self.plan.bodies[entry].captures[index];
+            let storage = self.lookup_binding_storage(&ctx, capture.binding)?;
+            if storage.kind != capture.kind {
+                return Err(self.invalid(&ctx));
+            }
+            self.load_storage(&mut ctx, storage)?;
         }
-        // For an effectful entry, forward the status without overwriting
-        // an uncaught ReadError or WriteError with success.
-        if (body.is_none() && !need.entry_io) || (owner == plan.entry && need.entry_io) {
-            self.put("    i32.const 0\n")?;
+        let index = entry + self.function_offset();
+        self.instr(&mut ctx, format_args!("call {index}"))?;
+        if self.plan.needs_failure {
+            self.failure_check(&mut ctx)?;
         }
-        self.put("  )\n")
+        self.instr(&mut ctx, format_args!("i32.const 0"))?;
+        self.finish_ctx(&mut ctx, Some("glia_main_v2"), None)
+    }
+}
+
+fn encoded_len(bytes: &[u8]) -> Option<usize> {
+    let mut len = 0usize;
+    for &byte in bytes {
+        len = len.checked_add(
+            if (32..=126).contains(&byte) && !matches!(byte, b'\\' | b'"') {
+                1
+            } else {
+                3
+            },
+        )?;
+    }
+    Some(len)
+}
+
+include!("command_emit.rs");
+
+#[cfg(test)]
+mod ceiling_tests {
+    use super::*;
+    use crate::types::Planning;
+
+    #[test]
+    fn output_ceiling_applies_with_unlimited_caller_allowance() {
+        let mut work = 1_000_000;
+        let analysis = crate::analysis::analyze_with_planning(
+            "let main () = ()",
+            1,
+            &mut work,
+            Planning::Guarded,
+        )
+        .unwrap();
+        let program = super::super::Program::build(&analysis, &mut work).unwrap();
+        let plan = super::super::specialize::Plan::build(
+            &program,
+            &mut work,
+            super::super::specialize::Limits::default(),
+        )
+        .unwrap();
+        let mut work = u32::MAX;
+        let mut emitter = Emitter::new(
+            &plan,
+            &mut work,
+            Limits {
+                functions: 16,
+                locals: 16,
+                operations: 100,
+                scratch_bytes: 1 << 16,
+                output_bytes: usize::MAX,
+            },
+        );
+        let chunk = " ".repeat(8192);
+        let mut target = String::new();
+        for _ in 0..STAGE_LIMIT / chunk.len() {
+            emitter.append_str(&mut target, &chunk).unwrap();
+        }
+        assert_eq!(target.len(), STAGE_LIMIT);
+        assert_eq!(emitter.append_str(&mut target, " "), Err(OutputLimit));
+        assert_eq!(target.len(), STAGE_LIMIT);
     }
 }

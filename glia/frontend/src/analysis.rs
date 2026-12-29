@@ -43,11 +43,12 @@ pub use collection::{
     CollectionArguments, CollectionCall, CollectionInvocation,
 };
 pub use modules::{
-    analyze_module, analyze_sources_with_graph, analyze_with_modules, ExportKind,
-    ModuleAnalysisConfig, ModuleExport, ModuleExports, ModuleFile, ModuleInitializer,
-    ModuleInterface, ModuleSelection, ModuleSet, Visibility,
+    analyze_module, analyze_sources_with_graph, analyze_sources_with_graph_with_contracts,
+    analyze_with_modules, analyze_with_modules_with_contracts, ExportKind, ModuleAnalysisConfig,
+    ModuleExport, ModuleExports, ModuleFile, ModuleInitializer, ModuleInterface, ModuleSelection,
+    ModuleSet, Visibility,
 };
-pub use operations::{OperationId, OperationUse, Prelude};
+pub use operations::{OperationDeclaration, OperationId, OperationKind, OperationUse, Prelude};
 pub use ordinary::{
     Ordinary, OrdinaryDeclaration, OrdinaryKind, Projection, ProjectionDeclaration, ProjectionField,
 };
@@ -669,15 +670,6 @@ impl<'s> Analysis<'s> {
             .short_circuit(expr, self.fact(expr)?, self.graph.joins())
     }
 
-    /// Logarithmic search bound for the ordered collection entry table.
-    pub(crate) fn collection_lookup_bits(&self) -> usize {
-        if self.tables.collection_entries.is_empty() {
-            0
-        } else {
-            usize::BITS as usize - self.tables.collection_entries.len().leading_zeros() as usize
-        }
-    }
-
     /// Checked pinned collection call observation with exact argument and
     /// invocation join identities, callback schema and static body sites.
     pub fn collection<'a>(&'a self, expr: Expr<'a>) -> Option<CollectionCall<'a>> {
@@ -953,6 +945,7 @@ fn run<'s>(
                 })
         })
         .transpose()?;
+    let contracts = prelude.map_or(&[][..], |p| p.contracts);
     let mut graph = Graph::default();
     let mut span = 0..source.len();
     let checked = (|| {
@@ -968,6 +961,7 @@ fn run<'s>(
             &mut span,
             check::Declarations {
                 operations: declarations,
+                contracts,
                 selection,
             },
             retention,
@@ -1022,6 +1016,7 @@ fn run_with_links<'s>(
                 })
         })
         .transpose()?;
+    let contracts = prelude.map_or(&[][..], |p| p.contracts);
     let mut graph = Graph::default();
     let mut span = 0..source.len();
     let checked = (|| {
@@ -1038,6 +1033,7 @@ fn run_with_links<'s>(
             &mut span,
             check::Declarations {
                 operations: declarations,
+                contracts,
                 selection,
             },
             retention,
@@ -1234,6 +1230,7 @@ fn validate_source_observation<'a>(
 fn source_prelude<'s>(
     sources: &'s SourceTable,
     slot: Option<u32>,
+    contracts: &'s [OperationDeclaration],
 ) -> Result<Option<Prelude<'s>>, Failure> {
     match slot {
         Some(slot) => {
@@ -1241,6 +1238,7 @@ fn source_prelude<'s>(
             Ok(Some(Prelude {
                 source,
                 revision: slot,
+                contracts,
             }))
         }
         None => Ok(None),
@@ -1258,8 +1256,20 @@ pub fn analyze_sources<'s>(
     config: SourceAnalysis<'_>,
     work: &mut u32,
 ) -> Result<Analysis<'s>, Failure> {
+    analyze_sources_with_contracts(sources, config, &[], work)
+}
+
+/// Check one command over a source table with caller-selected operation
+/// contracts anchored at the prelude source slot.
+#[allow(clippy::result_large_err)]
+pub fn analyze_sources_with_contracts<'s>(
+    sources: &'s SourceTable,
+    config: SourceAnalysis<'_>,
+    contracts: &'s [OperationDeclaration],
+    work: &mut u32,
+) -> Result<Analysis<'s>, Failure> {
     let command_source = sources.text(config.command).ok_or(Failure::InvalidHandle)?;
-    let prelude = source_prelude(sources, config.prelude)?;
+    let prelude = source_prelude(sources, config.prelude, contracts)?;
     validate_source_selection(sources, config.selection)?;
     let analysis = run_with_links(
         command_source,
@@ -1285,8 +1295,21 @@ pub fn analyze_sources_with_modules<'s>(
     imports: &[ModuleInterface<'_>],
     work: &mut u32,
 ) -> Result<Analysis<'s>, Failure> {
+    analyze_sources_with_modules_with_contracts(sources, config, imports, &[], work)
+}
+
+/// Check one command with linked validated module interfaces and explicit
+/// operation contracts anchored at the prelude source slot.
+#[allow(clippy::result_large_err)]
+pub fn analyze_sources_with_modules_with_contracts<'s>(
+    sources: &'s SourceTable,
+    config: SourceAnalysis<'_>,
+    imports: &[ModuleInterface<'_>],
+    contracts: &'s [OperationDeclaration],
+    work: &mut u32,
+) -> Result<Analysis<'s>, Failure> {
     let command_source = sources.text(config.command).ok_or(Failure::InvalidHandle)?;
-    let prelude = source_prelude(sources, config.prelude)?;
+    let prelude = source_prelude(sources, config.prelude, contracts)?;
     validate_source_selection(sources, config.selection)?;
     let links = modules::build_link_specs(sources, imports, true, work)?;
     let analysis = run_with_links(
@@ -1308,14 +1331,13 @@ pub fn analyze_sources_with_modules<'s>(
 #[cfg(test)]
 mod arithmetic_tests;
 #[cfg(test)]
-#[path = "ir/external_tests.rs"]
-mod external_tests;
-#[cfg(test)]
 mod ordinary_tests;
 #[cfg(test)]
 mod pair_tests;
 #[cfg(test)]
 mod projection_tests;
+#[cfg(test)]
+mod provenance_tests;
 #[cfg(test)]
 mod purity_tests;
 #[cfg(test)]

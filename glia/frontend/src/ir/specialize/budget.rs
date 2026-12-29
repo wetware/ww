@@ -51,10 +51,19 @@ impl<'w> Budget<'w> {
 
     // Excludes the active task and body. Count the new item before queuing it.
     pub fn pending(&mut self, bodies: usize, tasks: usize) -> Result<()> {
-        if bodies + tasks >= self.limits.pending {
+        let live = bodies.saturating_add(tasks);
+        if live >= self.limits.pending {
             return Err(Failure::PendingLimit);
         }
-        self.usage.peak_pending = self.usage.peak_pending.max(bodies + tasks + 1);
+        self.usage.peak_pending = self.usage.peak_pending.max(live.saturating_add(1));
+        Ok(())
+    }
+
+    pub fn storage(&mut self, bytes: usize) -> Result<()> {
+        if bytes > self.limits.bytes.saturating_sub(self.usage.requested) {
+            return Err(Failure::StorageLimit);
+        }
+        self.usage.requested += bytes;
         Ok(())
     }
 
@@ -64,20 +73,12 @@ impl<'w> Budget<'w> {
         let bytes = count
             .checked_mul(size_of::<T>())
             .ok_or(Failure::StorageLimit)?;
-        if bytes > self.limits.bytes - self.usage.requested {
+        if bytes > self.limits.bytes.saturating_sub(self.usage.requested) {
             return Err(Failure::StorageLimit);
         }
         self.usage.requested += bytes;
         v.try_reserve_exact(count - v.len())
             .map_err(|_| Failure::Allocation)
-    }
-
-    pub fn table<T: Copy>(&mut self, count: usize, item: T) -> Result<Vec<T>> {
-        self.charge(count)?;
-        let mut v = Vec::new();
-        self.reserve(&mut v, count)?;
-        v.resize(count, item);
-        Ok(v)
     }
 
     pub fn push<T>(&mut self, v: &mut Vec<T>, item: T) -> Result<()> {

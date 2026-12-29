@@ -27,6 +27,7 @@ fn projection_matrix() {
                     Some(Prelude {
                         source: cases::PRELUDE,
                         revision: 9,
+                        contracts: &[],
                     }),
                     checks::select(name, &selected),
                     &mut work,

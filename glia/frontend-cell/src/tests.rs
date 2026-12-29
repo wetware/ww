@@ -141,6 +141,7 @@ fn diagnostics_keep_command_and_prelude_revisions_separate() {
             Prelude {
                 source,
                 revision: 2,
+                contracts: &[],
             },
             &mut { WORK },
         )

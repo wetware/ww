@@ -2,8 +2,8 @@
 //! facts only. Neither command input nor runtime grants select declarations.
 use glia_frontend::{
     analysis::{
-        analyze_with_ordinary, Analysis, Failure, OrdinaryDeclaration, OrdinaryKind, Prelude,
-        Retention,
+        analyze_with_ordinary, Analysis, Failure, OperationDeclaration, OperationKind,
+        OrdinaryDeclaration, OrdinaryKind, Prelude, Retention,
     },
     types::{Origin, Planning},
 };
@@ -19,6 +19,11 @@ pub(super) const OPERATIONS: Prelude<'static> = sites::OPERATIONS;
 #[allow(dead_code)]
 pub(super) fn ordinary_declarations(source: u32) -> [OrdinaryDeclaration; 3] {
     sites::declarations_at(source)
+}
+
+#[allow(dead_code)]
+pub(super) fn operation_declarations(source: u32) -> [OperationDeclaration; 3] {
+    sites::operation_declarations_at(source)
 }
 
 #[allow(
