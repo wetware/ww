@@ -115,7 +115,7 @@ async fn installed_effective_stdlib_directory_enumerates_overlays_and_whiteouts(
     let alpha = home.join("alpha.glia");
     let removed = home.join("removed.glia");
     fs::write(&alpha, "pub let baseline = 1\n")?;
-    fs::write(&removed, "let removed = 1\n")?;
+    fs::write(&removed, "pub let removed = 1\n")?;
     let descriptor = install_with(
         &home,
         &kubo,
