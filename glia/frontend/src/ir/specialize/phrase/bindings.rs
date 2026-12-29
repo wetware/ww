@@ -15,8 +15,9 @@ pub struct Declaration {
     pub parameter_origin: Option<Origin>,
 }
 
-/// A load uses the written binding. Calls retain the same use site, but
-/// check the loaded closure against the original declaration, even through an alias.
+/// A load uses the written binding. The original is the terminal checked
+/// declaration. For a stored selection this identifies the value slot, while
+/// its runtime handle identifies the function chosen during initialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reference {
     pub binding: BindingId,
@@ -155,6 +156,14 @@ pub(in crate::ir::specialize) fn function(
     Ok(())
 }
 
+fn stored_value(graph: &Graph, ty: Ty, site: &Origin, budget: &mut Budget<'_>) -> Result<()> {
+    match graph.resolve(ty, budget.work)?.1 {
+        Shape::Arrow { .. } => function(graph, ty, site, budget),
+        Shape::I32 | Shape::Unit => Ok(()),
+        _ => Err(Failure::Unsupported(site.clone())),
+    }
+}
+
 pub(super) fn reference<'a, V>(
     checked: &'a Checked<'_, V>,
     instance: &'a Instance,
@@ -188,6 +197,21 @@ pub(super) fn reference<'a, V>(
             site: &instance.origin,
         },
     )?;
+    // A direct alias can name a function body or a stored selection.
+    // Consult the full checked original. The dependency pass separately
+    // verifies every alias edge, including imported scheme roots.
+    if matches!(
+        checked.graph.resolve(instance.ty, budget.work)?.1,
+        Shape::Arrow { .. }
+    ) {
+        let root = checked.graph.original(binding)?;
+        if checked
+            .published(root, budget.work)?
+            .is_some_and(|p| p.parameters.is_none())
+        {
+            return Ok(Op::StoredFunction(instance));
+        }
+    }
     Ok(Op::Session(instance, None))
 }
 
@@ -255,11 +279,7 @@ pub(super) fn dependencies<V>(
                 }
                 // The published alias owns the value. Its imported target is
                 // a scheme in this graph, never a published session name.
-                match graph.resolve(judgment.ty, budget.work)?.1 {
-                    Shape::Arrow { .. } => function(graph, judgment.ty, site, budget)?,
-                    Shape::I32 | Shape::Unit => {}
-                    _ => return Err(Failure::Unsupported(site.clone())),
-                }
+                stored_value(graph, judgment.ty, site, budget)?;
                 continue;
             }
             // Reuse the slot just popped. No growth or additional live task.
@@ -274,10 +294,7 @@ pub(super) fn dependencies<V>(
         }
         match published.parameters {
             Some([param]) if param.binding.is_some() => function(graph, judgment.ty, site, budget)?,
-            None if matches!(
-                graph.resolve(judgment.ty, budget.work)?.1,
-                Shape::I32 | Shape::Unit
-            ) => {}
+            None => stored_value(graph, judgment.ty, site, budget)?,
             _ => return Err(Failure::Unsupported(site.clone())),
         }
     }
