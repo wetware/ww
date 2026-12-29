@@ -59,7 +59,8 @@ pub fn inspect(text: &str, signatures: &[Signature]) -> Vec<u32> {
                 }
                 for op in b.get_operators_reader().unwrap() {
                     match op.unwrap() {
-                        Operator::Call { function_index } => calls.push(function_index),
+                        Operator::Call { function_index }
+                        | Operator::ReturnCall { function_index } => calls.push(function_index),
                         Operator::LocalGet { .. }
                         | Operator::LocalSet { .. }
                         | Operator::Drop
@@ -136,7 +137,8 @@ pub fn instrument(text: &str, signatures: &[Signature], events: &[Event]) -> Str
             probe(&mut out, events, body, Point::Entry, input);
         }
         for instruction in lines.by_ref().take_while(|s| *s != "  )") {
-            writeln!(out, "{instruction}").unwrap();
+            // The trace copy needs a fallthrough to observe the caller's result.
+            writeln!(out, "{}", instruction.replace("return_call ", "call ")).unwrap();
             let op = match instruction.trim() {
                 "i32.add" => "i32.add",
                 "i32.sub" => "i32.sub",

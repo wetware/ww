@@ -29,7 +29,10 @@ enum Token<'a> {
 }
 
 enum Parsed {
-    File(Vec<DefId>),
+    File {
+        roots: Vec<DefId>,
+        groups: Vec<GroupId>,
+    },
     Phrase(Root),
 }
 
@@ -79,10 +82,16 @@ impl ParseFailure {
 
 /// Parse zero or more definitions. Entry-point checks belong to the checker.
 pub fn parse_file(source: &str) -> Result<File, Diagnostic> {
-    let (arena, Parsed::File(roots)) = parse(source, Token::File).map_err(|e| e.diagnostic)? else {
+    let (arena, Parsed::File { roots, groups }) =
+        parse(source, Token::File).map_err(|e| e.diagnostic)?
+    else {
         unreachable!()
     };
-    Ok(File { arena, roots })
+    Ok(File {
+        arena,
+        roots,
+        groups,
+    })
 }
 
 /// Parse exactly one definition or expression.
@@ -97,6 +106,45 @@ pub fn parse_phrase_with_status(source: &str) -> Result<ParsedPhrase, ParseFailu
         unreachable!()
     };
     Ok(ParsedPhrase { arena, root })
+}
+
+fn file(arena: &mut Arena, groups: Vec<GroupId>) -> Result<Parsed, Failure> {
+    let total = groups.iter().map(|&g| arena.group_len(g)).sum();
+    let at = groups
+        .first()
+        .map(|&g| arena[arena[g].first].span.start)
+        .unwrap_or(0);
+    let mut roots = Vec::new();
+    roots
+        .try_reserve_exact(total)
+        .map_err(|_| Failure::Allocation(at))?;
+    for &group in &groups {
+        roots.extend(arena.group_definitions(group));
+    }
+    Ok(Parsed::File { roots, groups })
+}
+
+fn phrase_group(arena: &Arena, group: GroupId) -> Root {
+    if arena.group_len(group) == 1 {
+        Root::Definition(arena[group].first)
+    } else {
+        Root::Group(group)
+    }
+}
+
+fn local_group(
+    arena: &mut Arena,
+    start: usize,
+    group: GroupId,
+    body: ExprId,
+) -> Result<ExprId, Failure> {
+    let end = arena[body].span.end;
+    if arena.group_len(group) == 1 {
+        let def = arena[group].first;
+        arena.push(start..end, Node::Let(def, body))
+    } else {
+        arena.push(start..end, Node::LetGroup(group, body))
+    }
 }
 
 fn parse(source: &str, mode: Token<'static>) -> Result<(Arena, Parsed), ParseFailure> {

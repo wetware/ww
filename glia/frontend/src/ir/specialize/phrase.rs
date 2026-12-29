@@ -70,7 +70,7 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
     planner.budget.usage = budget.usage;
     let mut draft = planner.root_draft()?;
     let mut tasks = Vec::new();
-    planner.schedule(&mut tasks, Task::Eval(root))?;
+    planner.schedule(&mut tasks, Task::Eval(root, false))?;
     planner.drain(&mut draft, &mut tasks)?;
 
     let mut operations = Vec::new();
@@ -122,10 +122,11 @@ fn build<'a, V>(
     let root = match checked.parsed.root() {
         Phrase::Expression(expr) => expr,
         Phrase::Definition(def) => return Err(unsupported(def.span)),
+        Phrase::Group(group) => return Err(unsupported(group.span())),
     };
     let mut nodes = Vec::new();
     let mut steps = Vec::new();
-    for expr in checked.parsed.expressions() {
+    for expr in root.arena_expressions() {
         budget.charge(1)?;
         let fact = checked.fact(expr).ok_or(Failure::InconsistentAnalysis)?;
         let op = match expr.kind() {

@@ -514,7 +514,7 @@ pub async fn test(
         )
         .await;
     assert!(!unit.contains("local"));
-    assert!(unit.contains("call 1\n    call 2"));
+    assert!(unit.contains("call 1\n    return_call 2"));
     let mut events = vec![start];
     for _ in 0..3 {
         identity(&mut events, 1, 8);

@@ -1147,6 +1147,94 @@ mod tests {
         (HttpClient::new(format!("http://{address}")), server)
     }
 
+    #[tokio::test]
+    async fn find_peer_collects_matching_addresses_from_streamed_events() {
+        let peer: libp2p_identity::PeerId = "12D3KooWEKijsAfgWa2845FWucjfYCwCeSwfrKeAy7sUeMU8fav8"
+            .parse()
+            .unwrap();
+        let other: libp2p_identity::PeerId = "12D3KooWRkpugTb12dRkhLPYWpx96KNMwRFP958fyLnQ3N1BHnV5"
+            .parse()
+            .unwrap();
+        let body = format!(
+            "{{\"Extra\":\"failed to find any peer in table\",\"ID\":\"\",\"Responses\":null,\"Type\":3}}\n\
+             {{\"Extra\":\"\",\"ID\":\"\",\"Responses\":[{{\"ID\":\"{other}\",\"Addrs\":[\"/ip4/10.0.0.1/tcp/1\"]}},{{\"ID\":\"{peer}\",\"Addrs\":[\"/ip4/127.0.0.1/tcp/2025\",\"/ip4/127.0.0.1/udp/2026/quic-v1\",\"/ip4/127.0.0.1/tcp/2025\"]}}],\"Type\":2}}\n"
+        );
+        let (client, server) = client_with_json_response(body).await;
+        let addresses = client.find_peer(&peer).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            addresses,
+            vec![
+                "/ip4/127.0.0.1/tcp/2025".to_string(),
+                "/ip4/127.0.0.1/udp/2026/quic-v1".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn find_peer_reports_kubo_streamed_error_with_http_200() {
+        let peer: libp2p_identity::PeerId = "12D3KooWEKijsAfgWa2845FWucjfYCwCeSwfrKeAy7sUeMU8fav8"
+            .parse()
+            .unwrap();
+        let body = "{\"Extra\":\"failed to find any peer in table\",\"ID\":\"\",\"Responses\":null,\"Type\":3}\n\
+                    {\"Extra\":\"routing: not found\",\"ID\":\"\",\"Responses\":null,\"Type\":3}\n";
+        let (client, server) = client_with_json_response(body).await;
+        let error = client.find_peer(&peer).await.unwrap_err();
+        server.await.unwrap();
+        assert!(
+            error.to_string().contains("routing: not found"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn find_peer_reports_http_error_message() {
+        let peer: libp2p_identity::PeerId = "12D3KooWEKijsAfgWa2845FWucjfYCwCeSwfrKeAy7sUeMU8fav8"
+            .parse()
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await;
+            assert!(request.starts_with("POST /api/v0/routing/findpeer?arg="));
+            let body = r#"{"Message":"this command must be run in online mode. Try running 'ipfs daemon' first","Code":0,"Type":"error"}"#;
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let client = HttpClient::new(format!("http://{address}"));
+        let error = client.find_peer(&peer).await.unwrap_err();
+        server.await.unwrap();
+        assert!(error.to_string().contains("online mode"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn find_peer_rejects_empty_unmatched_and_malformed_events() {
+        let peer: libp2p_identity::PeerId = "12D3KooWEKijsAfgWa2845FWucjfYCwCeSwfrKeAy7sUeMU8fav8"
+            .parse()
+            .unwrap();
+        let other: libp2p_identity::PeerId = "12D3KooWRkpugTb12dRkhLPYWpx96KNMwRFP958fyLnQ3N1BHnV5"
+            .parse()
+            .unwrap();
+        for body in [
+            format!("{{\"Responses\":[{{\"ID\":\"{other}\",\"Addrs\":[\"/ip4/127.0.0.1/tcp/2025\"]}}],\"Type\":2}}"),
+            "{}".to_string(),
+            "not-json".to_string(),
+        ] {
+            let (client, server) = client_with_json_response(body).await;
+            assert!(client.find_peer(&peer).await.is_err());
+            server.await.unwrap();
+        }
+    }
+
     #[test]
     fn parse_kubo_ls_response_decodes_all_raw_entries() {
         let entries = parse_kubo_ls_response(
@@ -2643,6 +2731,85 @@ impl HttpClient {
         }
 
         Ok(providers)
+    }
+
+    /// Resolve a peer's candidate addresses through Kubo's routing API.
+    ///
+    /// Calls `POST /api/v0/routing/findpeer?arg=<peer-id>`. Kubo streams
+    /// NDJSON routing events: `Type == 2` carries peer responses and
+    /// `Type == 3` carries error/progress text, including `routing: not
+    /// found` with HTTP 200. Collect matching response addresses only.
+    pub async fn find_peer(&self, peer_id: &libp2p_identity::PeerId) -> Result<Vec<String>> {
+        let request = self
+            .http_client
+            .post(format!("{}/api/v0/routing/findpeer", self.base_url))
+            .query(&[("arg", peer_id.to_string())]);
+        let bytes = BoundedResponse::send(request, LISTING_BYTES, "kubo routing/findpeer")
+            .await?
+            .collect()
+            .await?;
+        let body = std::str::from_utf8(&bytes).context("invalid UTF-8 in findpeer response")?;
+        let expected = peer_id.to_string();
+        let mut seen = std::collections::HashSet::new();
+        let mut addresses = Vec::new();
+        let mut last_error = None;
+        let mut saw_event = false;
+        for line in body.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let entry: serde_json::Value = serde_json::from_str(line).with_context(|| {
+                format!("invalid JSON in Kubo routing/findpeer response: {line}")
+            })?;
+            saw_event = true;
+            match entry.get("Type").and_then(|kind| kind.as_u64()) {
+                Some(2) => {
+                    let Some(responses) = entry.get("Responses").and_then(|value| value.as_array())
+                    else {
+                        continue;
+                    };
+                    for response in responses {
+                        if response.get("ID").and_then(|value| value.as_str())
+                            != Some(expected.as_str())
+                        {
+                            continue;
+                        }
+                        let Some(raw_addresses) =
+                            response.get("Addrs").and_then(|value| value.as_array())
+                        else {
+                            continue;
+                        };
+                        for address in raw_addresses {
+                            let Some(address) = address.as_str() else {
+                                continue;
+                            };
+                            if seen.insert(address.to_owned()) {
+                                addresses.push(address.to_string());
+                            }
+                        }
+                    }
+                }
+                Some(3) => {
+                    if let Some(extra) = entry.get("Extra").and_then(|value| value.as_str()) {
+                        if !extra.is_empty() {
+                            last_error = Some(extra.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if addresses.is_empty() {
+            if let Some(extra) = last_error {
+                anyhow::bail!("Kubo routing/findpeer could not resolve {expected}: {extra}");
+            }
+            if !saw_event {
+                anyhow::bail!("Kubo routing/findpeer returned an empty response for {expected}");
+            }
+            anyhow::bail!("Kubo routing/findpeer returned no addresses for {expected}");
+        }
+        Ok(addresses)
     }
 }
 

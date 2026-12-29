@@ -1,5 +1,11 @@
 impl<'p, 'w> Planner<'p, 'w> {
-    fn plan_eval(&mut self, draft: &mut Draft<'p>, tasks: &mut Vec<Task<'p>>, id: Id) -> Result<()> {
+    fn plan_eval(
+        &mut self,
+        draft: &mut Draft<'p>,
+        tasks: &mut Vec<Task<'p>>,
+        id: Id,
+        in_tail: bool,
+    ) -> Result<()> {
         let program = self.program;
         let node = program.node(id);
         let span = node.span.clone();
@@ -27,7 +33,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             }
             Op::Reference(instance) => self.plan_reference(draft, node, instance, id),
             Op::Pinned(_) | Op::Ordinary { .. } | Op::Callback(_) => Err(self.unsupported(&span)),
-            Op::Group(child) => self.schedule(tasks, Task::Eval(child)),
+            Op::Group(child) => self.schedule(tasks, Task::Eval(child, in_tail)),
             Op::Perform {
                 argument,
                 operation,
@@ -54,7 +60,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 };
                 self.budget.call()?;
                 self.schedule(tasks, Task::Emit(Action::Byte(action)))?;
-                self.schedule(tasks, Task::Eval(argument))
+                self.schedule(tasks, Task::Eval(argument, false))
             }
             Op::Pair { left, right, .. } => {
                 let pair_kind = self.kind_of_ty(judgment.ty, &draft.subst, &span)?;
@@ -79,9 +85,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                     &span,
                 )?;
                 self.schedule(tasks, Task::Emit(Action::FinishPair(node, pair_kind)))?;
-                self.schedule(tasks, Task::Eval(right))?;
+                self.schedule(tasks, Task::Eval(right, false))?;
                 self.schedule(tasks, Task::Emit(Action::SaveLeft(node)))?;
-                self.schedule(tasks, Task::Eval(left))
+                self.schedule(tasks, Task::Eval(left, false))
             }
             Op::OptionSome(child) => {
                 let result_kind = self.kind_of_ty(judgment.ty, &draft.subst, &span)?;
@@ -101,7 +107,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                     _ => return Err(self.unsupported(&span)),
                 }
                 self.schedule(tasks, Task::Emit(Action::OptionSome(result_kind)))?;
-                self.schedule(tasks, Task::Eval(child))
+                self.schedule(tasks, Task::Eval(child, false))
             }
             Op::OptionNone => {
                 let result_kind = self.kind_of_ty(judgment.ty, &draft.subst, &span)?;
@@ -162,7 +168,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 )?;
                 if let Some((tail, temp)) = tail_temp {
                     self.schedule(tasks, Task::Emit(Action::TempStore(temp)))?;
-                    self.schedule(tasks, Task::Eval(tail))?;
+                    self.schedule(tasks, Task::Eval(tail, false))?;
                 }
                 for (index, item) in program
                     .list_items(start, len)
@@ -173,20 +179,12 @@ impl<'p, 'w> Planner<'p, 'w> {
                 {
                     let temp = item_temps[index];
                     self.schedule(tasks, Task::Emit(Action::TempStore(temp)))?;
-                    self.schedule(tasks, Task::Eval(item))?;
+                    self.schedule(tasks, Task::Eval(item, false))?;
                 }
                 Ok(())
             }
-            Op::Match {
-                subject,
-                arms_start,
-                arms_len,
-            } => self.plan_match(draft, tasks, node, subject, arms_start, arms_len),
-            Op::Destructure {
-                pattern,
-                value,
-                body,
-            } => self.plan_destructure(draft, tasks, pattern, value, body, &span),
+            Op::Match { .. } => self.plan_match(draft, tasks, node, in_tail),
+            Op::Destructure { .. } => self.plan_destructure(draft, tasks, node, in_tail),
             Op::Collection { index } => self.plan_collection(draft, tasks, node, index),
             Op::Compare {
                 left,
@@ -217,9 +215,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                     &span,
                 )?;
                 self.schedule(tasks, Task::Emit(Action::Compare(node, left_kind)))?;
-                self.schedule(tasks, Task::Eval(right))?;
+                self.schedule(tasks, Task::Eval(right, false))?;
                 self.schedule(tasks, Task::Emit(Action::CompareLeft(node, left_kind)))?;
-                self.schedule(tasks, Task::Eval(left))
+                self.schedule(tasks, Task::Eval(left, false))
             }
             Op::ShortCircuit {
                 left,
@@ -255,14 +253,14 @@ impl<'p, 'w> Planner<'p, 'w> {
                             tasks,
                             Task::Emit(Action::ShortCircuit(ShortCircuitAction::Else(node))),
                         )?;
-                        self.schedule(tasks, Task::Eval(right))?;
+                        self.schedule(tasks, Task::Eval(right, in_tail))?;
                         self.schedule(
                             tasks,
                             Task::Emit(Action::ShortCircuit(ShortCircuitAction::Begin(node))),
                         )?;
                     }
                     ShortCircuitOperator::Or => {
-                        self.schedule(tasks, Task::Eval(right))?;
+                        self.schedule(tasks, Task::Eval(right, in_tail))?;
                         self.schedule(
                             tasks,
                             Task::Emit(Action::ShortCircuit(ShortCircuitAction::Else(node))),
@@ -277,7 +275,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                         )?;
                     }
                 }
-                self.schedule(tasks, Task::Eval(left))
+                self.schedule(tasks, Task::Eval(left, false))
             }
             Op::If { condition, yes, no, .. } => {
                 let kind = self.kind_of_ty(judgment.ty, &draft.subst, &span)?;
@@ -290,11 +288,11 @@ impl<'p, 'w> Planner<'p, 'w> {
                 self.verify_kind(program.node(yes).judgment.ty, kind, &draft.subst, &span)?;
                 self.verify_kind(program.node(no).judgment.ty, kind, &draft.subst, &span)?;
                 self.schedule(tasks, Task::Emit(Action::If(IfAction::End(node, kind))))?;
-                self.schedule(tasks, Task::Eval(no))?;
+                self.schedule(tasks, Task::Eval(no, in_tail))?;
                 self.schedule(tasks, Task::Emit(Action::If(IfAction::Else(node, kind))))?;
-                self.schedule(tasks, Task::Eval(yes))?;
+                self.schedule(tasks, Task::Eval(yes, in_tail))?;
                 self.schedule(tasks, Task::Emit(Action::If(IfAction::Begin(node, kind))))?;
-                self.schedule(tasks, Task::Eval(condition))
+                self.schedule(tasks, Task::Eval(condition, false))
             }
             Op::Arithmetic { first, start, end } => {
                 self.verify_kind(
@@ -311,21 +309,19 @@ impl<'p, 'w> Planner<'p, 'w> {
                     return Err(Failure::InconsistentAnalysis);
                 }
                 self.schedule(tasks, Task::Step(steps))?;
-                self.schedule(tasks, Task::Eval(first))
+                self.schedule(tasks, Task::Eval(first, false))
             }
-            Op::Pipe { first, start, end } => self.plan_pipe(draft, tasks, node, id, first, start, end),
+            Op::Pipe { first, start, end } => {
+                self.plan_pipe(draft, tasks, node, id, first, start, end, in_tail)
+            }
             Op::Let(local, tail) => {
                 let def = program.local(local);
                 match def.kind {
                     DefinitionKind::Function(_) => {
-                        self.storage(size_of::<BindingId>() + 8)?;
-                        self.budget.push(
-                            &mut self.contexts[draft.context as usize].functions,
-                            def.binding,
-                        )?;
-                        self.schedule(tasks, Task::Eval(tail))
+                        self.bind_local_functions(draft.context, local)?;
+                        self.schedule(tasks, Task::Eval(tail, in_tail))
                     }
-                    DefinitionKind::Alias(_) => self.schedule(tasks, Task::Eval(tail)),
+                    DefinitionKind::Alias(_) => self.schedule(tasks, Task::Eval(tail, in_tail)),
                     DefinitionKind::Value => {
                         let body = program.node(def.body);
                         if self.type_has_variable(body.judgment.ty, &draft.subst, &def.span)? {
@@ -344,12 +340,12 @@ impl<'p, 'w> Planner<'p, 'w> {
                                     poly,
                                 )?;
                             }
-                            return self.schedule(tasks, Task::Eval(tail));
+                            return self.schedule(tasks, Task::Eval(tail, in_tail));
                         }
                         let kind = self.kind_of_ty(body.judgment.ty, &draft.subst, &def.span)?;
-                        self.schedule(tasks, Task::Eval(tail))?;
+                        self.schedule(tasks, Task::Eval(tail, in_tail))?;
                         self.schedule(tasks, Task::BindDef(def, kind))?;
-                        self.schedule(tasks, Task::Eval(def.body))
+                        self.schedule(tasks, Task::Eval(def.body, false))
                     }
                 }
             }
@@ -357,7 +353,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 if let Some((_declaration, kind)) = self.resolve_ordinary(callee)? {
                     self.plan_ordinary_apply(draft, tasks, node, kind, start, len, &span)
                 } else {
-                    self.plan_apply(draft, tasks, node, callee, start, len, &span)
+                    self.plan_apply(draft, tasks, node, callee, start, len, &span, in_tail)
                 }
             }
         }
@@ -401,6 +397,162 @@ impl<'p, 'w> Planner<'p, 'w> {
         }
     }
 
+    fn bind_local_functions(&mut self, context: u32, local: Local) -> Result<()> {
+        for def in self.program.locals(local) {
+            self.storage(size_of::<BindingId>() + 8)?;
+            self.budget
+                .push(&mut self.contexts[context as usize].functions, def.binding)?;
+        }
+        Ok(())
+    }
+
+    fn callback_parameter(&mut self, context: u32, binding: BindingId) -> Result<Option<usize>> {
+        let mut current = Some(context);
+        while let Some(id) = current {
+            self.charge(1)?;
+            if let Some(&target) = self.callbacks.get(&(id, binding)) {
+                return Ok(Some(target));
+            }
+            current = self.contexts[id as usize].parent;
+        }
+        Ok(None)
+    }
+
+    fn call_target(
+        &mut self,
+        callable: Callable,
+        params: &[Argument],
+        result: ValueKind,
+        context: u32,
+        span: &Span,
+    ) -> Result<usize> {
+        match callable {
+            Callable::Named(binding) => {
+                self.intern_named_body_in(binding, params, result, context, span)
+            }
+            Callable::Literal { node, callback } => {
+                self.intern_literal_body(node, callback, params, result, Some(context), span)
+            }
+        }
+    }
+
+    fn static_argument(&mut self, callable: Callable, argument: Id, span: &Span) -> Result<bool> {
+        let Callable::Named(binding) = callable else {
+            return Ok(false);
+        };
+        if !self.definition(binding).is_some_and(|def| def.recursive) {
+            return Ok(false);
+        }
+        let ty = self.program.node(argument).judgment.ty;
+        let (_, shape) = self
+            .program
+            .graph
+            .resolve(ty, self.budget.work)
+            .map_err(|error| self.graph_failure(error, span))?;
+        Ok(matches!(shape, Shape::Arrow { .. }))
+    }
+
+    // The parser appends a literal after its body. A reference anywhere
+    // inside it (including a nested definition) can depend on the caller's
+    // specialization. Check binding origins, not names or runtime captures:
+    // a forwarded static callback has no runtime storage.
+    fn closed_literal(&mut self, literal: Id) -> Result<bool> {
+        let span = &self.program.node(literal).span;
+        for node in self.program.nodes()[..literal.0].iter().rev() {
+            self.charge(1)?;
+            if node.span.start < span.start {
+                break;
+            }
+            if let Op::Reference(instance) = node.op {
+                // A top-level function always resolves in the same lexical
+                // environment, including any transitive global captures.
+                let target = self.canonical_binding(instance.binding)?;
+                if self.definition_map.get(&target).is_some_and(|&index| {
+                    index < self.program.roots().len()
+                        && matches!(self.program.definitions[index].kind, DefinitionKind::Function(_))
+                }) {
+                    continue;
+                }
+                let (_, origin, _) = self.program.graph.initializer(instance.binding)?;
+                if origin.source != self.program.revision
+                    || origin.span.start < span.start
+                    || origin.span.end > span.end
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    // Only names and literals (possibly grouped) can be erased. Any other
+    // expression could have construction effects or require a runtime closure.
+    fn callback_argument(
+        &mut self,
+        draft: &Draft<'p>,
+        argument: Id,
+        mut ty: Ty,
+        span: &Span,
+    ) -> Result<Argument> {
+        let callable = self.resolve_callable(argument, draft.context, span)?;
+        let mut params = Vec::new();
+        loop {
+            let (_, shape) = self
+                .program
+                .graph
+                .resolve(ty, self.budget.work)
+                .map_err(|error| self.graph_failure(error, span))?;
+            let Shape::Arrow {
+                argument, result, ..
+            } = shape
+            else {
+                break;
+            };
+            let kind = self.kind_of_ty(argument, &draft.subst, span)?;
+            self.budget.push(&mut params, Argument::Value(kind))?;
+            ty = result;
+        }
+        let result = self.kind_of_ty(ty, &draft.subst, span)?;
+        // The enclosing recursive body itself specializes on this target.
+        // Keeping its context in a closed literal's key would produce a new
+        // target, then a new enclosing body, on every recursive edge.
+        let target = match callable {
+            Callable::Literal { node, callback } if self.closed_literal(node)? => {
+                self.intern_literal_body(node, callback, &params, result, None, span)?
+            }
+            _ => self.call_target(callable, &params, result, draft.context, span)?,
+        };
+        Ok(Argument::Callback(
+            u32::try_from(target).map_err(|_| Failure::BodyLimit)?,
+        ))
+    }
+
+    fn unify_callback(
+        &mut self,
+        mut ty: Ty,
+        target: usize,
+        subst: &mut Vec<(Ty, ValueKind)>,
+        span: &Span,
+    ) -> Result<()> {
+        for index in 0..self.bodies[target].params.len() {
+            let (_, shape) = self
+                .program
+                .graph
+                .resolve(ty, self.budget.work)
+                .map_err(|error| self.graph_failure(error, span))?;
+            let Shape::Arrow {
+                argument, result, ..
+            } = shape
+            else {
+                return Err(self.unsupported(span));
+            };
+            let kind = self.bodies[target].params[index].kind;
+            self.unify(argument, kind, subst, span)?;
+            ty = result;
+        }
+        self.unify(ty, self.bodies[target].result, subst, span)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn plan_apply(
         &mut self,
@@ -411,54 +563,48 @@ impl<'p, 'w> Planner<'p, 'w> {
         start: u32,
         len: u32,
         span: &Span,
+        tail: bool,
     ) -> Result<()> {
         let program = self.program;
         let stages = program
             .stages()
             .get(start as usize..(start + len) as usize)
             .ok_or(Failure::InconsistentAnalysis)?;
-        let mut actual_params: Vec<ValueKind> = Vec::new();
-        actual_params
-            .try_reserve_exact(stages.len())
-            .map_err(|_| Failure::Allocation)?;
-        for stage in stages {
-            let arg_ty = program.node(stage.argument).judgment.ty;
-            actual_params.push(self.kind_of_ty(arg_ty, &draft.subst, span)?);
-        }
         let callable = self.resolve_callable(callee, draft.context, span)?;
         self.budget.call()?;
-        if stages.len() == 1 {
-            self.schedule(tasks, Task::Apply(node, callable, CallArgs::Stack))?;
-            self.schedule(tasks, Task::Eval(stages[0].argument))
-        } else {
-            let mut temps: Vec<TempId> = Vec::new();
-            temps
-                .try_reserve_exact(stages.len())
-                .map_err(|_| Failure::Allocation)?;
-            let start_index = self.call_args.len() as u32;
-            for kind in actual_params.iter().copied() {
-                let temp = self.alloc_temp(kind)?;
-                temps.push(temp);
-                self.budget.push(&mut self.call_args, temp)?;
-            }
-            let count = temps.len() as u32;
-            self.schedule(
-                tasks,
-                Task::Apply(
-                    node,
-                    callable,
-                    CallArgs::Temps {
-                        start: start_index,
-                        len: count,
-                    },
-                ),
+        if stages.len() == 1 && !self.static_argument(callable, stages[0].argument, span)? {
+            // Validate representation at the application site before scheduling
+            // the operand, including unsupported function-valued arguments.
+            self.kind_of_ty(
+                program.node(stages[0].argument).judgment.ty,
+                &draft.subst,
+                span,
             )?;
-            for (index, stage) in stages.iter().enumerate().rev() {
-                self.schedule(tasks, Task::Emit(Action::TempStore(temps[index])))?;
-                self.schedule(tasks, Task::Eval(stage.argument))?;
-            }
-            Ok(())
+            self.schedule(tasks, Task::Apply(node, callable, CallArgs::Stack, tail))?;
+            return self.schedule(tasks, Task::Eval(stages[0].argument, false));
         }
+        let start = self.call_args.len() as u32;
+        let mut values = Vec::new();
+        for stage in stages {
+            if self.static_argument(callable, stage.argument, span)? {
+                continue;
+            }
+            let ty = program.node(stage.argument).judgment.ty;
+            let kind = self.kind_of_ty(ty, &draft.subst, span)?;
+            let temp = self.alloc_temp(kind)?;
+            self.budget.push(&mut values, (stage.argument, temp))?;
+            self.budget.push(&mut self.call_args, temp)?;
+        }
+        let args = CallArgs::Temps {
+            start,
+            len: values.len() as u32,
+        };
+        self.schedule(tasks, Task::Apply(node, callable, args, tail))?;
+        for (argument, temp) in values.into_iter().rev() {
+            self.schedule(tasks, Task::Emit(Action::TempStore(temp)))?;
+            self.schedule(tasks, Task::Eval(argument, false))?;
+        }
+        Ok(())
     }
 
     fn finish_apply(
@@ -467,6 +613,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         node: &'p Node<'p>,
         callable: Callable,
         args: CallArgs,
+        tail: bool,
     ) -> Result<()> {
         let program = self.program;
         let span = node.span.clone();
@@ -477,40 +624,29 @@ impl<'p, 'w> Planner<'p, 'w> {
             .stages()
             .get(start as usize..(start + len) as usize)
             .ok_or(Failure::InconsistentAnalysis)?;
-        let mut actual_params: Vec<ValueKind> = Vec::new();
+        let mut actual_params: Vec<Argument> = Vec::new();
         actual_params
             .try_reserve_exact(stages.len())
             .map_err(|_| Failure::Allocation)?;
         for stage in stages {
             let arg_ty = program.node(stage.argument).judgment.ty;
-            actual_params.push(self.kind_of_ty(arg_ty, &draft.subst, &span)?);
+            let argument = if self.static_argument(callable, stage.argument, &span)? {
+                self.callback_argument(draft, stage.argument, arg_ty, &span)?
+            } else {
+                Argument::Value(self.kind_of_ty(arg_ty, &draft.subst, &span)?)
+            };
+            actual_params.push(argument);
         }
         let actual_result = self.kind_of_ty(node.judgment.ty, &draft.subst, &span)?;
-        let target = match callable {
-            Callable::Named(binding) => self.intern_named_body_in(
-                binding,
-                &actual_params,
-                actual_result,
-                draft.context,
-                &span,
-            )?,
-            Callable::Literal {
-                node: literal_node,
-                callback,
-            } => self.intern_literal_body(
-                literal_node,
-                callback,
-                &actual_params,
-                actual_result,
-                draft.context,
-                &span,
-            )?,
-        };
+        let target = self.call_target(
+            callable,
+            &actual_params,
+            actual_result,
+            draft.context,
+            &span,
+        )?;
         self.ensure_target_captures(draft, target, &span)?;
-        self.push_action(
-            draft,
-            Action::Call { target, args },
-        )
+        self.push_action(draft, Action::Call { target, args, tail })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -565,7 +701,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                         result,
                     }),
                 )?;
-                self.schedule(tasks, Task::Eval(arg))
+                self.schedule(tasks, Task::Eval(arg, false))
             }
             OrdinaryKind::ByteOfI32 => {
                 if stages.len() != 1 {
@@ -583,7 +719,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                     tasks,
                     Task::Emit(Action::Byte(ByteAction::OfI32)),
                 )?;
-                self.schedule(tasks, Task::Eval(arg))
+                self.schedule(tasks, Task::Eval(arg, false))
             }
             OrdinaryKind::ByteToI32 => {
                 if stages.len() != 1 {
@@ -606,7 +742,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                     tasks,
                     Task::Emit(Action::Byte(ByteAction::ByteToI32)),
                 )?;
-                self.schedule(tasks, Task::Eval(arg))
+                self.schedule(tasks, Task::Eval(arg, false))
             }
         }
     }
@@ -640,7 +776,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             }
             _ => return Err(self.unsupported(span)),
         };
-        let payload_params = [payload_kind];
+        let payload_params = [Argument::Value(payload_kind)];
         let (target, prefixes) = self.plan_callback_target(
             draft,
             callback,
@@ -663,10 +799,10 @@ impl<'p, 'w> Planner<'p, 'w> {
             }),
         )?;
         self.schedule(tasks, Task::Emit(Action::TempStore(option_temp)))?;
-        self.schedule(tasks, Task::Eval(option))?;
+        self.schedule(tasks, Task::Eval(option, false))?;
         self.push_prefix_discards(draft, tasks, &prefixes)?;
         self.schedule(tasks, Task::Emit(Action::TempStore(result_temp)))?;
-        self.schedule(tasks, Task::Eval(fallback))
+        self.schedule(tasks, Task::Eval(fallback, false))
     }
 
     fn push_prefix_discards(
@@ -679,7 +815,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             let node = self.program.node(id);
             let kind = self.kind_of_ty(node.judgment.ty, &draft.subst, &node.span)?;
             self.schedule(tasks, Task::Emit(Action::Discard(kind)))?;
-            self.schedule(tasks, Task::Eval(id))?;
+            self.schedule(tasks, Task::Eval(id, false))?;
         }
         Ok(())
     }
@@ -688,7 +824,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         &mut self,
         draft: &mut Draft<'p>,
         argument: Id,
-        params: &[ValueKind],
+        params: &[Argument],
         result: ValueKind,
         error_span: &Span,
         require_closed: bool,
@@ -714,35 +850,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                 _ => break,
             }
         }
-        let node = program.node(current);
         let callback_span = program.node(argument).span.clone();
-        let target = match node.op {
-            Op::Callback(callback) => self.intern_literal_body(
-                current,
-                callback,
-                params,
-                result,
-                draft.context,
-                &callback_span,
-            )?,
-            Op::Reference(instance) => {
-                let binding = self.canonical_binding(instance.binding)?;
-                let definition = program
-                    .definition(binding)
-                    .ok_or_else(|| self.unsupported(&callback_span))?;
-                if !matches!(definition.kind, DefinitionKind::Function(_)) {
-                    return Err(self.unsupported(&callback_span));
-                }
-                self.intern_named_body_in(
-                    binding,
-                    params,
-                    result,
-                    draft.context,
-                    &callback_span,
-                )?
-            }
-            _ => return Err(self.unsupported(error_span)),
-        };
+        let callable = self.resolve_callable(current, draft.context, error_span)?;
+        let target = self.call_target(callable, params, result, draft.context, &callback_span)?;
         self.ensure_target_captures(draft, target, &callback_span)?;
         if require_closed {
             self.storage(size_of::<ClosedCheck>() + 16)?;

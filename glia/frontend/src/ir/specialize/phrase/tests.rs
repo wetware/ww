@@ -114,3 +114,29 @@ fn unsupported_evidence_survives_rejection() {
         Err(Rejected::Admission(Failure::Unsupported(Origin {source:3, span}))) if span == (0..4))
     );
 }
+
+#[test]
+fn recursive_group_is_rejected_as_one_submission() {
+    use crate::analysis::session::Rejected;
+    let mut session = Session::<()>::default();
+    let text = "let rec f x = g x and g x = x + 1";
+    let parsed = parse_phrase(text).unwrap();
+    let Phrase::Group(group) = parsed.root() else {
+        panic!()
+    };
+    assert!(matches!(
+        session.prepare(&parsed, 1, &mut 100000, |v,w| plan(v,w,Limits::default())),
+        Err(Rejected::Admission(Failure::Unsupported(Origin { source:1, span }))) if span == group.span()
+    ));
+    for (revision, name) in [(2, "f"), (3, "g")] {
+        assert!(matches!(
+            session.prepare(
+                &parse_phrase(name).unwrap(),
+                revision,
+                &mut 100000,
+                |v, w| plan(v, w, Limits::default())
+            ),
+            Err(Rejected::Check(_))
+        ));
+    }
+}

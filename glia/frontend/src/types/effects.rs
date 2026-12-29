@@ -771,3 +771,118 @@ impl RowEquality {
         }
     }
 }
+
+impl Transaction<'_> {
+    // A positive union cycle admits arbitrary extra labels. Its least solution
+    // contains exactly the non-recursive leaves reachable from each body.
+    // Keep callback variables symbolic and preserve the original joins for
+    // occurrence evidence. Only the provisional final arrows are substituted.
+    pub(crate) fn recursive_effects(
+        &mut self,
+        equations: &[(Row, Row, Origin)],
+        first_equality: usize,
+        outer_types: usize,
+        parameters: impl Iterator<Item = super::Ty>,
+        empty: Row,
+    ) -> Result<(), Error> {
+        let base = equations.first().ok_or(Error::InvalidHandle)?.0.index;
+        let count = self.row_count() - base as usize;
+        self.charge(count)?;
+        // A higher-order call can introduce a fresh callback row equal to
+        // a recursive arrow (or a union containing one). Mark only those
+        // dependencies. Other unknown leaves remain symbolic. Each pass
+        // adds at least one mark or stops. All original equations remain.
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count)
+            .map_err(|_| Error::Allocation)?;
+        rows.resize(count, (None, 0usize));
+        let is_input = self.recursive_inputs(outer_types, first_equality, parameters)?;
+        for &(latent, body, _) in equations {
+            // Unifying an unconstrained parameter with a partial application
+            // can share the arrow itself without recording an equality.
+            // Keep that input symbolic. The final equation still constrains it.
+            if !is_input(latent) {
+                rows[(latent.index - base) as usize].0 = Some(body);
+            }
+        }
+        let offset = |r: Row| r.index.checked_sub(base).map(|i| i as usize);
+        let edges = self.constraints().len() - first_equality;
+        if edges != 0 {
+            loop {
+                self.charge(count + edges)?;
+                let mut changed = false;
+                for i in 0..count {
+                    if rows[i].0.is_some() {
+                        continue;
+                    }
+                    let index = base as usize + i;
+                    let node = &self.graph.rows[index];
+                    if let Some(children) = node.operands() {
+                        if children.iter().any(|&child| {
+                            child >= base as usize && rows[child - base as usize].0.is_some()
+                        }) {
+                            rows[i].0 = Some(node.handle(index));
+                            changed = true;
+                        }
+                    }
+                }
+                for edge in &self.constraints()[first_equality..] {
+                    for (target, source) in [(edge.left, edge.right), (edge.right, edge.left)] {
+                        if let (Some(t), Some(s)) = (offset(target), offset(source)) {
+                            if rows[t].0.is_none()
+                                && rows[s].0.is_some()
+                                && !is_input(target)
+                                && self.row(target)?.unknown()
+                            {
+                                rows[t].0 = Some(source);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        let mut pending = Vec::new();
+        for (index, (latent, body, site)) in equations.iter().enumerate() {
+            let mut result = empty;
+            push(&mut pending, *body)?;
+            while let Some(row) = pending.pop() {
+                self.charge(1)?;
+                if row == empty {
+                    continue;
+                }
+                if let Some(offset) = row.index.checked_sub(base) {
+                    let (replacement, visit) = &mut rows[offset as usize];
+                    if *visit == index + 1 {
+                        continue;
+                    }
+                    *visit = index + 1;
+                    if let Some(target) = replacement.filter(|&target| target != row) {
+                        push(&mut pending, target)?;
+                        continue;
+                    }
+                    if *replacement == Some(row) && self.row(row)?.unknown() {
+                        continue;
+                    }
+                    if let RowExpr::Union(a, b, _) = self.inspect(row)? {
+                        push(&mut pending, b)?;
+                        push(&mut pending, a)?;
+                        continue;
+                    }
+                }
+                if !self.row_is_empty(row) {
+                    result = if result == empty {
+                        row
+                    } else {
+                        self.union(result, row, site.clone())?
+                    };
+                }
+            }
+            self.equal(*latent, result, site.clone())?;
+        }
+        Ok(())
+    }
+}

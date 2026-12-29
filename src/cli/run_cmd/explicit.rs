@@ -7,9 +7,8 @@ use anyhow::{Context, Result};
 use cell::resource::ComponentSource;
 use std::process::ExitCode;
 
-pub(super) fn kubo_client() -> ipfs::BootClient {
-    let url = std::env::var("IPFS_API").unwrap_or_else(|_| "http://localhost:5001".into());
-    ipfs::BootClient::one_attempt(ipfs::HttpClient::new(url), SETUP_TIMEOUT)
+pub(super) fn kubo_client(ipfs_url: &str) -> ipfs::BootClient {
+    ipfs::BootClient::one_attempt(ipfs::HttpClient::new(ipfs_url.to_owned()), SETUP_TIMEOUT)
 }
 
 pub(super) async fn run(
@@ -18,6 +17,7 @@ pub(super) async fn run(
     io: CommandIo<'_>,
 ) -> Result<ExitCode> {
     let mut execution = Execution::try_from(session)?;
+    let ipfs_url = command.host.ipfs_url.clone();
     let source = command
         .argv
         .first()
@@ -41,7 +41,7 @@ pub(super) async fn run(
                     .run_immutable(&source, root, components, command, io)
                     .await
             } else {
-                let kubo = kubo_client();
+                let kubo = kubo_client(&ipfs_url);
                 let resolved = interruptible(
                     execution.interrupt(),
                     cell::resource::resolve_component(&source, &kubo),
@@ -54,7 +54,7 @@ pub(super) async fn run(
         }
         ComponentSource::Named { name, components } => {
             if execution.has_runtime() {
-                let kubo = kubo_client();
+                let kubo = kubo_client(&ipfs_url);
                 let resolved = interruptible(execution.interrupt(), kubo.name_resolve(&name))
                     .await
                     .with_context(|| format!("resolving IPNS name {name:?}"))?;
@@ -63,7 +63,7 @@ pub(super) async fn run(
                     .run_immutable(&source, root, components, command, io)
                     .await
             } else {
-                let kubo = kubo_client();
+                let kubo = kubo_client(&ipfs_url);
                 let resolved = interruptible(
                     execution.interrupt(),
                     cell::resource::resolve_component(&source, &kubo),

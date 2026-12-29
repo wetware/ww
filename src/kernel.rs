@@ -6,7 +6,7 @@ use anyhow::Result;
 use authority::EpochGuard;
 use cid::Cid;
 use ed25519_dalek::SigningKey;
-use tokio::io::{stderr, stdout, AsyncWriteExt};
+use tokio::io::{stderr, stdout};
 use tokio::sync::{mpsc, watch};
 use tracing::Instrument;
 
@@ -21,16 +21,6 @@ mod registration;
 #[cfg(test)]
 pub(crate) use preparation::test_support;
 pub use preparation::PreparedKernel;
-
-/// Whether PID0 owns an interactive terminal for this invocation.
-///
-/// `WW_TTY` remains the test and compatibility override for stdin that is not
-/// reported as a terminal by the host process.
-pub fn is_interactive() -> bool {
-    use std::io::IsTerminal;
-
-    std::io::stdin().is_terminal() || std::env::var("WW_TTY").is_ok()
-}
 
 /// Content identity computed during preparation, before a generation runs.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
@@ -191,15 +181,6 @@ impl Root {
             tree,
         }
     }
-}
-
-/// Kernel stdio policy.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Stdio {
-    /// Bridge the host terminal to the kernel Cell.
-    Host,
-    /// Give the kernel Cell an immediately closed stdin stream.
-    Closed,
 }
 
 /// Privileged Membrane bootstrap dependencies for one kernel generation.
@@ -374,7 +355,6 @@ pub struct Generation {
     readiness_gate: Arc<authority::KernelReadyGate>,
     bootstrap: Bootstrap,
     runtime_inputs: RuntimeInputs,
-    stdio: Stdio,
     terminate_rx: watch::Receiver<()>,
     filesystem_ownership: cell::FilesystemOwnership,
     effects_publication: rpc::outbound::EffectsPublisher,
@@ -484,7 +464,6 @@ impl Generation {
         readiness_gate: Arc<authority::KernelReadyGate>,
         bootstrap: Bootstrap,
         runtime_inputs: RuntimeInputs,
-        stdio: Stdio,
         terminate_rx: watch::Receiver<()>,
         admission: LaunchAdmission,
     ) -> Result<Self, cache::AdmissionError> {
@@ -503,7 +482,6 @@ impl Generation {
             readiness_gate,
             bootstrap,
             runtime_inputs,
-            stdio,
             terminate_rx,
             filesystem_ownership,
             effects_publication,
@@ -548,7 +526,6 @@ impl Generation {
             readiness_gate,
             bootstrap,
             runtime_inputs,
-            stdio,
             mut terminate_rx,
             filesystem_ownership,
             effects_publication,
@@ -598,7 +575,7 @@ impl Generation {
         }
         let readiness_gate =
             Arc::new(readiness_gate.for_generation(guard.issued_seq, prepared.auth_required()));
-        let stdin = kernel_stdin(stdio);
+        let stdin = kernel_stdin();
         let (mut builder, mut handles) = Builder::kernel(
             Program::ValidatedKernel(prepared.validated()),
             stdin,
@@ -867,54 +844,16 @@ async fn generation_revoked(guard: &EpochGuard, root: Cid) {
     }
 }
 
-fn kernel_stdin(policy: Stdio) -> Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin + 'static> {
-    match policy {
-        Stdio::Closed => {
-            let (reader, writer) = tokio::io::duplex(1);
-            drop(writer);
-            Box::new(reader)
-        }
-        Stdio::Host => {
-            let (reader, mut writer) = tokio::io::duplex(4096);
-            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
-
-            // This thread preserves the current terminal behavior. It can hold
-            // StdinLock across generation replacement; a process-wide stdin
-            // broker remains a separate workstream.
-            std::thread::spawn(move || {
-                use std::io::Read;
-                let stdin = std::io::stdin();
-                let mut handle = stdin.lock();
-                let mut buf = [0_u8; 4096];
-                loop {
-                    match handle.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if tx.blocking_send(buf[..n].to_vec()).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-
-            tokio::spawn(async move {
-                while let Some(data) = rx.recv().await {
-                    if writer.write_all(&data).await.is_err() {
-                        break;
-                    }
-                }
-            });
-            Box::new(reader)
-        }
-    }
+/// Kernel stdin is never bridged from the host terminal. Give the kernel
+/// Cell an immediately closed stdin stream.
+fn kernel_stdin() -> Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin + 'static> {
+    let (reader, writer) = tokio::io::duplex(1);
+    drop(writer);
+    Box::new(reader)
 }
 
 fn prepare_guest_env(root: &str, artifact_cid: &Cid) -> Result<Vec<String>> {
     let mut env = vec!["PATH=/bin".to_string(), format!("WW_ROOT={root}")];
-    if is_interactive() {
-        env.push("WW_TTY=1".to_string());
-    }
     env.push(format!("WW_CELL_CID={artifact_cid}"));
     Ok(env)
 }
@@ -1188,7 +1127,6 @@ mod tests {
                 Vec::new(),
             ),
             runtime_inputs,
-            Stdio::Closed,
             terminate_rx,
             LaunchAdmission {
                 constructed: constructed_tx,
