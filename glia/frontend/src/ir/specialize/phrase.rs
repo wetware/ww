@@ -27,6 +27,9 @@ pub enum Kind {
     I32(i32),
     Load(Reference),
     Call(Reference),
+    /// Pop the i32 argument, then the selected unary function handle.
+    /// The corresponding Call determines whether to transfer the tail frame.
+    Apply,
     Arithmetic(ArithmeticOperator),
     /// Calls a member in this group without looking up a published value.
     PeerCall {
@@ -313,7 +316,7 @@ fn lower<V>(
         )?;
         planner.drain(&mut draft, &mut tasks)?;
         for action in draft.actions.drain(..) {
-            output.append(input, &mut planner, action)?;
+            output.append(input, &mut planner, body, action)?;
         }
         if !output.pending.is_empty() {
             return Err(Failure::InconsistentAnalysis);
@@ -359,6 +362,7 @@ impl Output {
         &mut self,
         checked: &Input<'_, V>,
         planner: &mut Planner<'p, '_>,
+        body: Id,
         action: Action<'p>,
     ) -> Result<(), Failure> {
         let program = planner.program;
@@ -404,6 +408,13 @@ impl Output {
                         // would require a callable target distinct from the binder.
                         if matches!(result, super::BranchResult::Function)
                             && !checked.is_submission_expression()
+                            && matches!(
+                                program
+                                    .graph
+                                    .resolve(program.node(body).judgment.ty, planner.budget.work)?
+                                    .1,
+                                crate::types::Shape::Arrow { .. }
+                            )
                         {
                             return Err(planner.unsupported(&node.span));
                         }
@@ -459,17 +470,41 @@ impl Output {
                 }
             }
             Action::Session { reference, call } => {
-                let Op::Session(instance, producer) = reference.op else {
-                    return Err(Failure::InconsistentAnalysis);
-                };
-                let operand = Reference {
-                    binding: instance.binding,
-                    original: program.graph.original(instance.binding)?,
-                    instance: instance.id,
+                let (kind, reference_origin) = match reference.op {
+                    Op::If { .. } if call.is_some() => {
+                        (Kind::Apply, planner.origin(&reference.span))
+                    }
+                    Op::Session(instance, producer) => {
+                        let operand = Reference {
+                            binding: instance.binding,
+                            original: program.graph.original(instance.binding)?,
+                            instance: instance.id,
+                        };
+                        let kind = match (call.is_some(), producer) {
+                            (true, Some(producer)) => Kind::ImportCall {
+                                reference: operand,
+                                producer,
+                            },
+                            (false, Some(producer)) => Kind::ImportLoad {
+                                reference: operand,
+                                producer,
+                            },
+                            (true, None) => match checked.peer(instance.binding) {
+                                Some(member) => Kind::PeerCall {
+                                    reference: operand,
+                                    member,
+                                },
+                                None => Kind::Call(operand),
+                            },
+                            (false, None) => Kind::Load(operand),
+                        };
+                        (kind, instance.origin.clone())
+                    }
+                    _ => return Err(Failure::InconsistentAnalysis),
                 };
                 let node = call.map_or(reference, |(node, _)| node);
                 let origin = planner.origin(&node.span);
-                let kind = if let Some((call, tail)) = call {
+                if let Some((call, tail)) = call {
                     let Op::Apply { start, len: 1, .. } = call.op else {
                         return Err(Failure::InconsistentAnalysis);
                     };
@@ -489,7 +524,7 @@ impl Output {
                         Call {
                             operation: operations.len(),
                             tail,
-                            reference_origin: instance.origin.clone(),
+                            reference_origin,
                             callee: stage.callee,
                             argument: stage.argument,
                             evaluated: join.left,
@@ -497,27 +532,7 @@ impl Output {
                             effect: stage.effect,
                         },
                     )?;
-                    if let Some(producer) = producer {
-                        Kind::ImportCall {
-                            reference: operand,
-                            producer,
-                        }
-                    } else if let Some(member) = checked.peer(instance.binding) {
-                        Kind::PeerCall {
-                            reference: operand,
-                            member,
-                        }
-                    } else {
-                        Kind::Call(operand)
-                    }
-                } else if let Some(producer) = producer {
-                    Kind::ImportLoad {
-                        reference: operand,
-                        producer,
-                    }
-                } else {
-                    Kind::Load(operand)
-                };
+                }
                 Operation {
                     kind,
                     origin,

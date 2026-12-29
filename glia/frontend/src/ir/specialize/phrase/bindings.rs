@@ -37,6 +37,8 @@ pub struct Dependency {
 pub struct Call {
     pub operation: usize,
     pub tail: bool,
+    /// The named reference or, for Kind::Apply, the selecting conditional.
+    /// Each selected operand keeps its own reference and origin on its load.
     pub reference_origin: Origin,
     pub callee: Judgment,
     pub argument: Judgment,
