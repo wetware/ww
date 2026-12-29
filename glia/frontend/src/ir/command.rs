@@ -270,7 +270,6 @@ impl<'p, 'w> Emitter<'p, 'w> {
             return Err(OutputLimit);
         }
         let len = writer.len;
-        drop(writer);
         let text = std::str::from_utf8(&buffer[..len]).map_err(|_| OutputLimit)?;
         self.append_str(target, text)
     }
@@ -352,10 +351,10 @@ impl<'p, 'w> Emitter<'p, 'w> {
         }
         ctx.claim(width)?;
         let mut locals = [0usize; 2];
-        for index in 0..width {
+        for (index, slot) in locals[..width].iter_mut().enumerate() {
             let id = ctx.next_local;
             ctx.next_local += 1;
-            locals[index] = id;
+            *slot = id;
             let machine = self.machine_slot(kind, index);
             ctx.locals.try_reserve(1).map_err(|_| Allocation)?;
             ctx.locals.push(machine);
@@ -380,10 +379,10 @@ impl<'p, 'w> Emitter<'p, 'w> {
         }
         ctx.claim(width)?;
         let mut locals = [0usize; 2];
-        for index in 0..width {
+        for (index, slot) in locals[..width].iter_mut().enumerate() {
             let id = ctx.next_local;
             ctx.next_local += 1;
-            locals[index] = id;
+            *slot = id;
             let machine = self.machine_slot(kind, index);
             ctx.params.try_reserve(1).map_err(|_| Allocation)?;
             ctx.params.push(machine);
@@ -645,10 +644,6 @@ impl<'p, 'w> Emitter<'p, 'w> {
         Ok(result)
     }
 
-    fn key_of_kind(&self, kind: ValueKind) -> TypeKey {
-        kind.key(&self.plan.types)
-    }
-
     fn note_requirements(&mut self, action: &Action<'_>) -> EmitResult<()> {
         self.charge(1)?;
         match action {
@@ -715,7 +710,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 ctx.current_action = action_index;
                 self.emit_action(&mut ctx, action)?;
             }
-            if ctx.frames.len() != 0 || ctx.stack.len() != 1 || ctx.stack[0] != body.result {
+            if !ctx.frames.is_empty() || ctx.stack.len() != 1 || ctx.stack[0] != body.result {
                 return Err(InvalidPlan {
                     action: body.actions.len(),
                 });
@@ -744,10 +739,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
             )?;
         }
         if self.uses_read {
-            self.append_str(
-                &mut out,
-                "  (import \"glia.command.v2\" \"read\" (func $refill (param i32 i32) (result i32)))\n",
-            )?;
+            self.append_str(&mut out, read::IMPORT)?;
         }
         if self.uses_read || self.uses_write {
             self.fmt_append(

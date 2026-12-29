@@ -286,7 +286,7 @@ fn layouts_keep_scalar_byte_and_managed_values_distinct() {
     let mut work = 1_000_000;
     let program = Program::build(&analysis, &mut work).unwrap();
     let plan = Plan::build(&program, &mut work, PLAN).unwrap();
-    assert!(plan.temps.iter().any(|&kind| kind == ValueKind::OptionByte));
+    assert!(plan.temps.contains(&ValueKind::OptionByte));
     let mut managed_option = false;
     for id in plan.types.managed_ids() {
         if let TypeKey::Option(inner) = plan.types.key(id) {
@@ -467,6 +467,7 @@ let main () =
     fault_sweep(roots, Profile::Plain);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assert_plan_boundaries(
     name: &str,
     source: &str,
@@ -1280,7 +1281,7 @@ fn unused_ordinary_declarations_keep_fixed_costs() {
                     lo,
                     wat.len(),
                 );
-                let expected = baseline.get_or_insert_with(|| cost);
+                let expected = baseline.get_or_insert(cost);
                 assert_eq!(cost, *expected, "{planner:?} count={count} {source}");
                 let fixed = if source == "let main () = ()" {
                     (7, 24, 215, 2224, 1, 16, 98)
@@ -1505,4 +1506,130 @@ fn distinct_permitted_callees_scale_with_indexed_membership() {
     assert_eq!(wat.len(), 585110);
     assert_eq!(ir_work + plan_work + emit_work, 2127957);
     assert_eq!(wat, command::emit(&plan, &mut 10_000_000, EMIT).unwrap());
+}
+
+#[test]
+fn command_contracts_retain_the_original_byte_sites() {
+    let current = sites::OPERATIONS;
+    let legacy = sites::BYTE_OPERATIONS;
+    assert!(current.source.starts_with(legacy.source));
+    assert_eq!(
+        sites::operation_declarations_at(current.revision),
+        current.contracts
+    );
+    assert_eq!(
+        &sites::operation_declarations_at(legacy.revision)[..2],
+        legacy.contracts
+    );
+}
+
+#[test]
+fn checked_sites_retain_their_owners_and_ordered_effects() {
+    let source = r#"let inc x = x + 1
+        let main () =
+          let _ = (1, true) in
+          let n = 1 | inc in
+          if n == 2 && true then
+            Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 65)
+          else ()"#;
+    let a = analyze(source, Profile::Byte, Planning::Guarded);
+    let ir = Program::build(&a, &mut 100_000).unwrap();
+    let main = ir.roots()[1].binding;
+    assert_eq!(ir.definition_index(main), Some(1));
+    let [pipe] = ir.pipes() else { panic!() };
+    assert_eq!(pipe.inner.result, pipe.outer.left);
+    assert_eq!(pipe.outer.result, pipe.application.effect);
+    assert_eq!(ir.stages().len(), 4);
+    for (i, stage) in ir.stages().iter().enumerate() {
+        assert_eq!(
+            ir.stage(i as u32).call.argument,
+            ir.node(stage.argument).judgment
+        );
+    }
+    let mut seen = Vec::new();
+    assert_eq!(ir.nodes().len(), a.file().expressions().len());
+    for expr in a.file().expressions() {
+        let node = ir.node(Id(expr.index()));
+        assert_eq!(node.scope, a.fact(expr).unwrap().scope);
+        match node.op {
+            Op::Ordinary {
+                instance,
+                declaration,
+                ..
+            } => {
+                assert_eq!(instance.binding, declaration);
+                assert!(a.ordinary(declaration).is_some());
+                seen.push("ordinary");
+            }
+            Op::Perform {
+                occurrence,
+                signature,
+                ..
+            } => {
+                assert!(std::ptr::eq(
+                    a.operation(occurrence.declaration).unwrap(),
+                    signature
+                ));
+                assert_eq!(occurrence.result, node.judgment);
+                seen.push("perform");
+            }
+            Op::Pair { join, .. } => {
+                assert_eq!(join.origin.span, node.span);
+                assert_eq!(Some(join.result), a.effect(expr));
+                seen.push("pair");
+            }
+            Op::Compare {
+                operator_start,
+                operator_end,
+                join,
+                ..
+            }
+            | Op::ShortCircuit {
+                operator_start,
+                operator_end,
+                join,
+                ..
+            } => {
+                assert_eq!(join.origin.span, node.span);
+                assert_eq!(Some(join.result), a.effect(expr));
+                seen.push(&source[operator_start..operator_end]);
+            }
+            Op::If { prefix, join, .. } => {
+                assert_eq!(prefix.result, join.left);
+                assert_eq!(join.origin.span, node.span);
+                assert_eq!(Some(join.result), a.effect(expr));
+                seen.push("if");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen,
+        ["pair", "==", "&&", "ordinary", "perform", "ordinary", "if"]
+    );
+    let [callback] = ir.callbacks.as_slice() else {
+        panic!()
+    };
+    assert_eq!(
+        &source[callback.span.clone()],
+        "func b -> perform IO::write_byte b"
+    );
+    assert_eq!(&source[ir.params(callback.params)[0].span.clone()], "b");
+
+    let a = analyze(
+        "let main () = let _ = List::map (func n -> n) [1] in ()",
+        Profile::List,
+        Planning::Guarded,
+    );
+    let ir = Program::build(&a, &mut 100_000).unwrap();
+    assert_eq!(ir.collections().len(), 1);
+    let pinned = ir
+        .nodes()
+        .iter()
+        .find_map(|node| match node.op {
+            Op::Pinned(instance) => Some(instance),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(a.pinned(pinned.binding).unwrap().kind, PinnedKind::ListMap);
 }

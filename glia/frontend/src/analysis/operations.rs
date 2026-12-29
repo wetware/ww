@@ -3,6 +3,14 @@ use super::{Analysis, Detail, Problem};
 use crate::types::{JoinOperand, Judgment, Origin, Row, Shape, Transaction, Ty};
 use crate::{Expr, Name, Operation, Span, Type};
 
+pub(crate) type OperationContract = (
+    &'static str,
+    bool,
+    &'static str,
+    bool,
+    &'static [(&'static str, Option<&'static str>)],
+);
+
 /// Compiler primitive contract selected explicitly for an operation
 /// declaration. Recognition is by the resolved declaration identity and this
 /// validated contract, never by spelling, signature matching alone or source text.
@@ -177,15 +185,7 @@ fn effects_match(op: &Operation, expected: &[(&str, Option<&str>)]) -> bool {
 }
 
 impl OperationKind {
-    pub(crate) fn contract(
-        self,
-    ) -> (
-        &'static str,
-        bool,
-        &'static str,
-        bool,
-        &'static [(&'static str, Option<&'static str>)],
-    ) {
+    pub(crate) fn contract(self) -> OperationContract {
         match self {
             Self::ReadByte => (
                 "unit",

@@ -506,14 +506,11 @@ impl<'p, 'w> Emitter<'p, 'w> {
         };
         let selected_kind = match field {
             ProjectionField::First => {
-                let left_kind = {
-                    let key = self.plan.types.key(type_id);
-                    let TypeKey::Pair(left, _) = key else {
-                        return Err(self.invalid(ctx));
-                    };
-                    self.plan.types.kind_of_id(left)
+                let key = self.plan.types.key(type_id);
+                let TypeKey::Pair(left, _) = key else {
+                    return Err(self.invalid(ctx));
                 };
-                left_kind
+                self.plan.types.kind_of_id(left)
             }
             ProjectionField::Second => right_kind,
         };
@@ -992,6 +989,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_list_map(
         &mut self,
         ctx: &mut FunctionCtx,
