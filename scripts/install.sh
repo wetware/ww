@@ -690,6 +690,21 @@ else:
     if paths != sorted(paths) or not required.issubset(paths):
         sys.exit("Unsorted or incomplete FHS inventory")
 
+folded = {}
+for path in [f["path"] for f in files]:
+    parts = path.split("/")
+    for i in range(1, len(parts)):
+        directory = "/".join(parts[:i])
+        key = directory.lower()
+        previous = folded.get(key)
+        if previous is not None and previous != (directory, False):
+            sys.exit("Unsafe FHS path")
+        folded[key] = (directory, False)
+    key = path.lower()
+    if key in folded:
+        sys.exit("Unsafe FHS path")
+    folded[key] = (path, True)
+
 checksums = {line[66:]: line[:64] for line in (stage / "CHECKSUMS.txt").read_text().splitlines()[1:]}
 selected = {}
 def select(artifact, ceiling):
@@ -707,7 +722,7 @@ def select(artifact, ceiling):
 
 for artifact in files:
     path = artifact["path"]
-    if (len(path) > 255 or not re.fullmatch(r"fhs(?:/[a-z0-9][a-z0-9_.-]*){1,60}", path)
+    if (len(path) > 255 or not re.fullmatch(r"fhs(?:/[A-Za-z0-9][A-Za-z0-9_.-]*){1,60}", path)
             or any(part.endswith(".") for part in path.split("/"))
             or any(str(parent) in selected for parent in Path(path).parents)):
         sys.exit("Unsafe FHS path")
