@@ -940,7 +940,7 @@ async fn host_profile() -> Result<()> {
     let home = installation.path().canonicalize()?;
     install(&shell, host, &home, &trust, &kubo).await?;
     // Only the Host sees this malformed library module.
-    let overlay = output.path().join("overlay");
+    let overlay = output.path().canonicalize()?.join("overlay");
     let library = overlay.join("lib/glia/stdlib");
     fs::create_dir_all(&library)?;
     fs::write(library.join("Broken.glia"), "let value = ")?;
@@ -951,13 +951,19 @@ async fn host_profile() -> Result<()> {
 }
 
 async fn exercise_profile(running: &Running) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
     // The client has neither a default identity nor an installed FHS.
     let client = tempfile::tempdir()?;
     let home = client.path().canonicalize()?;
-    fs::create_dir_all(home.join(".ww/hosts"))?;
+    let hosts = home.join(".ww/hosts");
+    fs::create_dir_all(&hosts)?;
+    fs::set_permissions(home.join(".ww"), fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&hosts, fs::Permissions::from_mode(0o700))?;
+    let profile = hosts.join("office");
     let key = running.installation.join(".ww/identity");
     fs::write(
-        home.join(".ww/hosts/office"),
+        &profile,
         format!(
             "peer_id={}\naddress=/ip4/127.0.0.1/tcp/{}\ncredential={}\n",
             running.pin,
@@ -965,6 +971,7 @@ async fn exercise_profile(running: &Running) -> Result<()> {
             key.display()
         ),
     )?;
+    fs::set_permissions(profile, fs::Permissions::from_mode(0o600))?;
     let cli = || {
         let mut command = installed_cli(&running.installation);
         command.env("HOME", &home).current_dir(&home);
