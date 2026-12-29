@@ -231,12 +231,15 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 fn recognized(state: &Receipt, index: usize, bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && (state.hashes[index] == digest(bytes)
-            || state
-                .previous
-                .as_ref()
-                .is_some_and(|old| old[index] == digest(bytes)))
+    if bytes.is_empty() {
+        return false;
+    }
+    let hash = digest(bytes);
+    state.hashes[index] == hash
+        || state
+            .previous
+            .as_ref()
+            .is_some_and(|old| old[index] == hash)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
@@ -403,10 +406,15 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
     let native = if args.release.release.is_some() {
         selected
             .as_mut()
-            .and_then(|s| s.host.take())
+            .and_then(upgrade_cmd::SelectedRelease::take_verified_host)
             .context("selected Host bytes missing")?
     } else {
-        std::fs::read(&current)?
+        let bytes = std::fs::read(&current)?;
+        if let Some(selected) = &selected {
+            // Metadata-only bootstrap did not fetch or verify this executable.
+            selected.selection().verify_host(&bytes)?;
+        }
+        bytes
     };
     let files = if args.release.release.is_some() {
         std::mem::take(&mut selected.as_mut().context("missing release")?.fhs)
@@ -464,8 +472,7 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
             .collect::<Result<_>>()?
     };
     if let Some(selected) = &selected {
-        selected.selection.verify_host(&native)?;
-        selected.selection.verify_deployment(&files)?;
+        selected.selection().verify_deployment(&files)?;
     }
     let files = relative_files(files)?;
     if let Some(payload) = &args.payload {
@@ -1386,6 +1393,21 @@ mod tests {
             image_summary(&before, &before, false),
             ("Already up to date", vec![])
         );
+    }
+
+    #[test]
+    fn interrupted_install_recognizes_only_the_recorded_slot_and_generations() {
+        let (_home, before, mut after) = fixture();
+        after.complete = false;
+        after.previous = Some(before.hashes);
+        assert!(recognized(&after, 1, b"old kernel"));
+        assert!(recognized(&after, 1, b"new kernel"));
+        assert!(!recognized(&after, 1, b"old status"));
+        assert!(!recognized(&after, 1, b"unknown"));
+        after.previous = None;
+        assert!(!recognized(&after, 1, b"old kernel"));
+        after.hashes[1] = digest(b"");
+        assert!(!recognized(&after, 1, b""));
     }
 
     fn fixture() -> (tempfile::TempDir, Receipt, Receipt) {
