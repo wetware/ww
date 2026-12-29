@@ -4,16 +4,20 @@
 mod names;
 
 use super::{
-    check, Application, ArithmeticSteps, Binding, BindingKind, CollectionCall, Detail, Fact,
-    Failure, MapItems, PairConstruction, ParameterFact, PipeSteps, ShortCircuitSteps, Tables,
+    check, Application, ArithmeticSteps, Binding, BindingKind, CollectionCall, Detail, ExportKind,
+    Fact, Failure, MapItems, PairConstruction, ParameterFact, PipeSteps, ShortCircuitSteps, Tables,
 };
+use crate::lookup::{ModuleLookupError, VisibleExport};
+use crate::source::{FhsLibrary, ResolveError};
 use crate::types::{self, BindingId, Error, Graph, JoinOperand, Judgment, Origin, Planning};
 use crate::{Expr, ParsedPhrase, Phrase};
-use glia_lex::{lexical_observation, LexicalClass};
+use glia_lex::{lexical_observation, LexicalClass, LexicalToken};
 use std::ops::Range;
 
 /// Aggregate UTF-8 bytes retained for published names, including shadowed names.
 pub const MAX_NAME_BYTES: usize = crate::SOURCE_BYTES;
+/// Bounded checking work for one read-only module export completion query.
+const MODULE_LOOKUP_WORK: u32 = 1 << 20;
 
 /// A rejection by a downstream consumer is separate from a checking failure.
 #[derive(Debug, PartialEq, Eq)]
@@ -147,77 +151,265 @@ impl Completion {
     }
 }
 
+enum CompletionTarget<'a> {
+    Unqualified,
+    Module,
+    Exports(&'a str),
+}
+
+struct CompletionContext<'a> {
+    range: Range<usize>,
+    prefix: String,
+    target: CompletionTarget<'a>,
+}
+
+struct CandidateEntry<'a> {
+    name: &'a str,
+    function: bool,
+    arity: usize,
+}
+
+fn is_separator(token: &LexicalToken, source: &str) -> bool {
+    token.class == LexicalClass::Operator && &source[token.span.clone()] == "::"
+}
+
+fn completion_context<'a>(
+    source: &'a str,
+    cursor: usize,
+    limits: CompletionLimits,
+) -> Result<CompletionContext<'a>, Completion> {
+    // Callers pass a valid cursor. An out-of-range or mid-character
+    // position is suppressed at the floored boundary, never returned as
+    // a range that would panic on slicing.
+    if cursor > source.len() || !source.is_char_boundary(cursor) {
+        let safe = source.floor_char_boundary(cursor.min(source.len()));
+        return Err(Completion::suppressed(safe, false));
+    }
+    let observation = lexical_observation(
+        source,
+        limits.max_observation_bytes,
+        limits.max_observation_tokens,
+    );
+    if observation.truncated {
+        return Err(Completion::suppressed(cursor, true));
+    }
+    let tokens = &observation.tokens;
+    // A following delimiter is outside the replacement span. Preserve an
+    // existing identifier at its start, including the member in List::|map.
+    let next = tokens.partition_point(|token| token.span.start < cursor);
+    let previous = next
+        .checked_sub(1)
+        .filter(|&i| tokens[i].span.end >= cursor);
+    if let Some(token) = tokens.get(next).filter(|t| t.span.start == cursor) {
+        let at_boundary = previous.is_some_and(|i| {
+            (tokens[i].class == LexicalClass::Identifier || is_separator(&tokens[i], source))
+                && matches!(
+                    token.class,
+                    LexicalClass::Punctuation | LexicalClass::Operator
+                )
+        });
+        if !at_boundary {
+            return Err(Completion::suppressed(cursor, false));
+        }
+    }
+    if let Some(index) = previous {
+        let token = &tokens[index];
+        if token.class == LexicalClass::Identifier {
+            if index >= 1 && is_separator(&tokens[index - 1], source) {
+                if index >= 2 && tokens[index - 2].class == LexicalClass::Identifier {
+                    return Ok(CompletionContext {
+                        range: token.span.clone(),
+                        prefix: source[token.span.start..cursor].to_owned(),
+                        target: CompletionTarget::Exports(&source[tokens[index - 2].span.clone()]),
+                    });
+                }
+                return Err(Completion::suppressed(cursor, false));
+            }
+            return Ok(CompletionContext {
+                range: token.span.clone(),
+                prefix: source[token.span.start..cursor].to_owned(),
+                target: if tokens.get(next).is_some_and(|t| is_separator(t, source)) {
+                    CompletionTarget::Module
+                } else {
+                    CompletionTarget::Unqualified
+                },
+            });
+        }
+        if is_separator(token, source)
+            && cursor == token.span.end
+            && index >= 1
+            && tokens[index - 1].class == LexicalClass::Identifier
+        {
+            return Ok(CompletionContext {
+                range: cursor..cursor,
+                prefix: String::new(),
+                target: CompletionTarget::Exports(&source[tokens[index - 1].span.clone()]),
+            });
+        }
+        return Err(Completion::suppressed(cursor, false));
+    }
+    // No token contains the cursor. A cursor after `Module::`, including in
+    // whitespace after it, completes the module's exports at the cursor.
+    if let Some(index) = tokens.iter().rposition(|token| token.span.end <= cursor) {
+        if is_separator(&tokens[index], source) {
+            if index >= 1 && tokens[index - 1].class == LexicalClass::Identifier {
+                return Ok(CompletionContext {
+                    range: cursor..cursor,
+                    prefix: String::new(),
+                    target: CompletionTarget::Exports(&source[tokens[index - 1].span.clone()]),
+                });
+            }
+            return Err(Completion::suppressed(cursor, false));
+        }
+    }
+    Ok(CompletionContext {
+        range: cursor..cursor,
+        prefix: String::new(),
+        target: CompletionTarget::Unqualified,
+    })
+}
+
+fn project_candidates<'a>(
+    entries: impl IntoIterator<Item = CandidateEntry<'a>>,
+    prefix: &str,
+    limits: CompletionLimits,
+) -> (Vec<CompletionCandidate>, bool) {
+    let mut candidates: Vec<CompletionCandidate> = Vec::new();
+    let mut projected = 0usize;
+    let mut truncated = false;
+    for entry in entries {
+        if !entry.name.starts_with(prefix)
+            || candidates
+                .iter()
+                .any(|candidate: &CompletionCandidate| candidate.name.as_str() == entry.name)
+        {
+            continue;
+        }
+        if candidates.len() == limits.max_candidates {
+            truncated = true;
+            break;
+        }
+        // Conservative envelope for the bounded wire shape: 2 name-length
+        // bytes, 1 function flag, 2 arity bytes per candidate, plus the
+        // shared frame header and headroom. This is exact for one
+        // candidate and conservative above, deliberately decoupled from
+        // the concrete frame encoding.
+        let bytes = entry.name.len() + 20;
+        if projected.saturating_add(bytes) > limits.max_response_bytes {
+            truncated = true;
+            break;
+        }
+        projected += bytes;
+        candidates.push(CompletionCandidate {
+            name: entry.name.to_owned(),
+            function: entry.function,
+            arity: entry.arity,
+        });
+    }
+    (candidates, truncated)
+}
+
 impl<V> Session<V> {
     /// Authoritative read-only candidate discovery for the shell Cell. It
     /// never calls `prepare`, advances a revision, publishes a binding,
     /// replays an initializer or runs inference on the live graph. Every
     /// visible definition is eligible regardless of age; shadowing keeps the
-    /// newest publication, and bounds limit only the returned answer.
-    pub fn completion(&self, source: &str, cursor: usize, limits: CompletionLimits) -> Completion {
-        // Callers pass a valid cursor. An out-of-range or mid-character
-        // position is suppressed at the floored boundary, never returned as
-        // a range that would panic on slicing.
-        if cursor > source.len() || !source.is_char_boundary(cursor) {
-            let safe = source.floor_char_boundary(cursor.min(source.len()));
-            return Completion::suppressed(safe, false);
-        }
-        let observation = lexical_observation(
-            source,
-            limits.max_observation_bytes,
-            limits.max_observation_tokens,
-        );
-        if observation.truncated {
-            return Completion::suppressed(cursor, true);
-        }
-        let mut range = cursor..cursor;
-        let mut prefix = String::new();
-        for token in &observation.tokens {
-            if token.span.start < cursor && cursor <= token.span.end {
-                if token.class != LexicalClass::Identifier {
-                    return Completion::suppressed(cursor, false);
-                }
-                range = token.span.clone();
-                prefix = source[token.span.start..cursor].to_owned();
-            } else if token.span.start == cursor && cursor < token.span.end {
-                return Completion::suppressed(cursor, false);
+    /// newest publication, and bounds limit only the returned answer. An
+    /// optional effective standard-library lookup supplies visible module
+    /// names and checked public module exports; it never evaluates module
+    /// initializers.
+    pub fn completion(
+        &self,
+        source: &str,
+        cursor: usize,
+        limits: CompletionLimits,
+        library: Option<&FhsLibrary>,
+    ) -> Completion {
+        let context = match completion_context(source, cursor, limits) {
+            Ok(context) => context,
+            Err(suppressed) => return suppressed,
+        };
+        let (candidates, truncated) = match context.target {
+            CompletionTarget::Unqualified | CompletionTarget::Module => {
+                let bindings = match context.target {
+                    CompletionTarget::Module => &[][..],
+                    _ => self.directory.entries.as_slice(),
+                };
+                let bindings = bindings.iter().rev().map(|entry| CandidateEntry {
+                    name: &entry.name,
+                    function: entry.parameters.is_some(),
+                    arity: entry.parameters.as_ref().map_or(0, Vec::len),
+                });
+                let mut lookup_truncated = false;
+                let modules = match library {
+                    Some(library) => match library.module_names() {
+                        Ok(names) => Some(names),
+                        Err(_) => {
+                            // An unreadable library can hide matching module
+                            // names; keep the answer incomplete so a sole
+                            // binding candidate never auto-accepts.
+                            lookup_truncated = true;
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                let module_entries =
+                    modules
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|name| CandidateEntry {
+                            name,
+                            function: false,
+                            arity: 0,
+                        });
+                let (candidates, truncated) =
+                    project_candidates(bindings.chain(module_entries), &context.prefix, limits);
+                (candidates, truncated || lookup_truncated)
             }
-        }
-
-        let mut candidates: Vec<CompletionCandidate> = Vec::new();
-        let mut projected = 0usize;
-        let mut truncated = false;
-        for entry in self.directory.entries.iter().rev() {
-            if !entry.name.starts_with(&prefix)
-                || candidates
-                    .iter()
-                    .any(|candidate: &CompletionCandidate| candidate.name == entry.name)
-            {
-                continue;
+            CompletionTarget::Exports(module) => {
+                let mut lookup_truncated = false;
+                let checked = match library {
+                    Some(library) => {
+                        let mut work = MODULE_LOOKUP_WORK;
+                        match library.module_exports(module, &mut work) {
+                            Ok(checked) => Some(checked),
+                            Err(ModuleLookupError::Resolve(ResolveError::MissingModule(
+                                missing,
+                            ))) if missing.as_str() == module => {
+                                // A readable library definitively lacks this
+                                // module. An unreadable directory could hide
+                                // it, so keep that answer incomplete.
+                                if library.module_names().is_err() {
+                                    lookup_truncated = true;
+                                }
+                                None
+                            }
+                            Err(error) => {
+                                lookup_truncated = error.is_incomplete();
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let exports = match &checked {
+                    Some(checked) => checked.exports.as_slice(),
+                    None => &[] as &[VisibleExport],
+                };
+                let entries = exports.iter().map(|export| CandidateEntry {
+                    name: &export.name,
+                    function: matches!(export.kind, ExportKind::Function),
+                    arity: export.arity,
+                });
+                let (candidates, truncated) = project_candidates(entries, &context.prefix, limits);
+                (candidates, truncated || lookup_truncated)
             }
-            if candidates.len() == limits.max_candidates {
-                truncated = true;
-                break;
-            }
-            // Conservative envelope for the bounded wire shape: 2 name-length
-            // bytes, 1 function flag, 2 arity bytes per candidate, plus the
-            // shared frame header and headroom. This is exact for one
-            // candidate and conservative above, deliberately decoupled from
-            // the concrete frame encoding.
-            let bytes = entry.name.len() + 20;
-            if projected.saturating_add(bytes) > limits.max_response_bytes {
-                truncated = true;
-                break;
-            }
-            projected += bytes;
-            candidates.push(CompletionCandidate {
-                name: entry.name.clone(),
-                function: entry.parameters.is_some(),
-                arity: entry.parameters.as_ref().map_or(0, Vec::len),
-            });
-        }
+        };
         Completion {
-            range,
-            prefix,
+            range: context.range,
+            prefix: context.prefix,
             candidates,
             truncated,
         }

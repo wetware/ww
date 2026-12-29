@@ -331,6 +331,28 @@ pub async fn read_verified_path_bounded(
     .map_err(|_| ipfs::KuboOperationTimeout::total("UnixFS file path"))?
 }
 
+/// List immediate verified entries for a directory at an immutable root or
+/// relative UnixFS subpath. Returns `Ok(None)` when the selected path is a
+/// regular file or symlink. Missing edges yield `MissingPath`; unavailable,
+/// malformed and cancelled reads remain distinct errors.
+pub async fn read_verified_directory(
+    client: &ipfs::HttpClient,
+    root: Cid,
+    subpath: &str,
+) -> Result<Option<Vec<cache::DirectoryEntry>>> {
+    ensure!(
+        subpath.len() < 4096,
+        CompositionError::ResourceLimit("guest target exceeds 4096 bytes")
+    );
+    let path = super::GuestTarget::new(&format!("/{subpath}"))?;
+    tokio::time::timeout(
+        ipfs::transfer::TOTAL_TIMEOUT,
+        composer::list_path(client, root, path.components()),
+    )
+    .await
+    .map_err(|_| ipfs::KuboOperationTimeout::total("UnixFS directory listing"))?
+}
+
 /// Assemble an image file under the Composer input and expanded-output limits.
 pub(crate) async fn read_verified_file(
     client: &ipfs::HttpClient,

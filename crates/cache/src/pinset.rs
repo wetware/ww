@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use crate::arc::ArcInner;
-use crate::pinner::{PathWriteNotOwned, PathWriteSourcePanic, Pinner};
+use crate::pinner::{DirectoryEntry, PathWriteNotOwned, PathWriteSourcePanic, Pinner};
 use crate::{
     CleanupRegistration, ForegroundTransaction, FsCancellation, FsCompletion, FsFinalizer, FsOwner,
     FsScope, FsWorkError, HostResources, LogicalIoPermit,
@@ -3265,6 +3265,38 @@ impl CacheMode {
                 pinset.fetch_path_in(origin, logical, cid, subpath).await
             }
         }
+    }
+
+    /// Keep the same transaction through verified listing and descriptor open.
+    pub async fn list_directory_in(
+        &self,
+        origin: &FsScope,
+        transaction: &ForegroundTransaction,
+        cid: Cid,
+        subpath: &str,
+    ) -> Result<Option<Vec<DirectoryEntry>>> {
+        let (pinner, scope) = match self {
+            Self::Shared(cache) => (&cache.pinner, &cache.scope),
+            Self::Isolated(cache) => (&cache.pinner, &cache.scope),
+        };
+        anyhow::ensure!(
+            transaction.owns_scope(origin) && transaction.owns_scope(scope),
+            "directory transaction scope mismatch"
+        );
+        let pinner = Arc::clone(pinner);
+        let cancellation = origin.cancellation();
+        let subpath = subpath.to_owned();
+        transaction
+            .run_operation(crate::FilesystemOperation::ListingRead, async move {
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted, "filesystem root closed").into()),
+                    result = pinner.list_directory(&cid, &subpath) => result,
+                }
+            })
+            .await?
+            .into_inner()
     }
 
     /// Stream CID content directly to `dst`.

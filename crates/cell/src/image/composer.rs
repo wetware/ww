@@ -347,6 +347,104 @@ fn directory_size(dir: &Directory, block_len: u64) -> u64 {
     block_len + dir.entries.values().map(|link| link.size).sum::<u64>()
 }
 
+/// Verify only the selected directory and immediate entry types. Raw file
+/// contents stay opaque until a file read verifies them.
+pub(super) async fn list_path<S: BlockSource>(
+    source: &S,
+    root: Cid,
+    components: &[String],
+) -> Result<Option<Vec<cache::DirectoryEntry>>> {
+    use cache::DirectoryEntryKind;
+    let SelectedPath {
+        cid,
+        expected_size,
+        mut inspector,
+        ..
+    } = select_path(source, root, components).await?;
+    ensure!(
+        codec::is_sha256(&cid),
+        CompositionError::UnsupportedProfile("expected a SHA-256 CID".into())
+    );
+    if cid.codec() == 0x55 {
+        return Ok(None);
+    }
+    ensure!(
+        cid.codec() == 0x70,
+        CompositionError::UnsupportedProfile("expected a UnixFS directory".into())
+    );
+    let bytes = inspector
+        .read_block(&cid, expected_size.unwrap_or(u64::MAX))
+        .await?;
+    let block_len = bytes.len() as u64;
+    let Node::Directory(directory) = codec::decode(&cid, bytes).map_err(invalid_dag)? else {
+        return Ok(None);
+    };
+    if let Some(size) = expected_size {
+        ensure!(
+            size == directory_size(&directory, block_len),
+            CompositionError::InvalidDag(format!("incorrect Tsize for {cid}"))
+        );
+    }
+    ensure!(
+        directory.entries.len() <= crate::vfs::MAX_DIRECTORY_LINKS,
+        CompositionError::ResourceLimit("directory link limit exceeded")
+    );
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(directory.entries.len())
+        .map_err(|_| CompositionError::ResourceLimit("directory entry allocation failed"))?;
+    for (name, link) in directory.entries {
+        inspector.charge_work(1)?;
+        ensure!(
+            codec::is_sha256(&link.cid),
+            CompositionError::UnsupportedProfile("expected a SHA-256 directory entry".into())
+        );
+        let kind = if link.cid.codec() == 0x55 {
+            ensure!(
+                link.size <= codec::MAX_BLOCK_BYTES as u64,
+                CompositionError::ResourceLimit("raw directory entry exceeds block limit")
+            );
+            DirectoryEntryKind::File
+        } else {
+            ensure!(
+                link.cid.codec() == 0x70,
+                CompositionError::UnsupportedProfile(format!(
+                    "unsupported directory entry codec for {}",
+                    link.cid
+                ))
+            );
+            let bytes = inspector.read_block(&link.cid, link.size).await?;
+            let block_len = bytes.len() as u64;
+            match codec::decode(&link.cid, bytes).map_err(invalid_dag)? {
+                Node::Directory(child) => {
+                    inspector.charge_work(child.entries.len())?;
+                    ensure!(
+                        link.size == directory_size(&child, block_len),
+                        CompositionError::InvalidDag(format!("incorrect Tsize for {}", link.cid))
+                    );
+                    DirectoryEntryKind::Directory
+                }
+                Node::File { size, .. } | Node::Raw { size, .. } => {
+                    ensure!(
+                        link.size == size,
+                        CompositionError::InvalidDag(format!("incorrect Tsize for {}", link.cid))
+                    );
+                    DirectoryEntryKind::File
+                }
+                Node::Symlink { size } => {
+                    ensure!(
+                        link.size == size,
+                        CompositionError::InvalidDag(format!("incorrect Tsize for {}", link.cid))
+                    );
+                    DirectoryEntryKind::Symlink
+                }
+            }
+        };
+        entries.push(cache::DirectoryEntry { name, kind });
+    }
+    Ok(Some(entries))
+}
+
 pub(super) async fn select_path<'a, S: BlockSource>(
     source: &'a S,
     root: Cid,
