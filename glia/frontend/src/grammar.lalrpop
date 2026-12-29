@@ -77,27 +77,20 @@ Params: (Vec<Parameter>, Option<Span>) = {
     => (Vec::new(), None),
     <Nonempty<Param>> <Pure?>,
 };
-Definition: DefId = {
-    <l:@L> "let" <binder:Bind> <params:Params> "=" <body:Expr> =>? {
+DefinitionBody: DefId =
+    <l:@L> <binder:Bind> <params:Params> "=" <body:Expr> =>? {
         let (parameters, pure) = params;
         let span = l..arena[body].span.end;
         arena.define(Def { span, binder, parameters, pure, body, recursive: false }).map_err(Into::into)
-    },
-    <l:@L> "let" "rec" <binder:Bind> <params:Params> "=" <body:Expr> =>? {
-        let (parameters, pure) = params;
-        let span = l..arena[body].span.end;
-        arena.define(Def { span, binder, parameters, pure, body, recursive: true }).map_err(Into::into)
-    },
-};
-AndDefinition: DefId =
-    <l:@L> "and" <binder:Bind> <params:Params> "=" <body:Expr> =>? {
-        let (parameters, pure) = params;
-        let span = l..arena[body].span.end;
-        arena.define(Def { span, binder, parameters, pure, body, recursive: true }).map_err(Into::into)
     };
 Group: GroupId = {
-    <d:Definition> =>? arena.group(d).map_err(Into::into),
-    <g:Group> <d:AndDefinition> =>? arena.extend_group(g, d).map(|()| g).map_err(Into::into),
+    <l:@L> "let" <d:DefinitionBody> =>? arena.group(l, d, false).map_err(Into::into),
+    RecursiveGroup,
+};
+RecursiveGroup: GroupId = {
+    <l:@L> "let" "rec" <d:DefinitionBody> =>? arena.group(l, d, true).map_err(Into::into),
+    <g:RecursiveGroup> <l:@L> "and" <d:DefinitionBody> =>?
+        arena.extend_group(g, l, d).map(|()| g).map_err(Into::into),
 };
 
 PairPattern: PatId = <l:@L> "(" <x:Pattern> "," <y:Pattern> ")" <r:@R> =>?

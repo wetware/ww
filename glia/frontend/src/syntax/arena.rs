@@ -117,7 +117,14 @@ impl Arena {
         (index < self.definitions.len()).then(|| self.definition(DefId(index)))
     }
 
-    pub(crate) fn group(&mut self, first: DefId) -> Result<GroupId, Failure> {
+    pub(crate) fn group(
+        &mut self,
+        start: usize,
+        first: DefId,
+        recursive: bool,
+    ) -> Result<GroupId, Failure> {
+        self.definitions[first.0].span.start = start;
+        self.definitions[first.0].recursive = recursive;
         self.auxiliary
             .try_reserve(1)
             .map_err(|_| Failure::Allocation(self[first].span.start))?;
@@ -129,19 +136,21 @@ impl Arena {
         Ok(id)
     }
 
-    pub(crate) fn extend_group(&mut self, id: GroupId, member: DefId) -> Result<(), Failure> {
-        let span = self[member].span.clone();
-        if !self[self[id].first].recursive {
-            let start = span.start;
-            return Err(Failure::Syntax(start..start + 3, "`and` after `let rec`"));
-        }
+    pub(crate) fn extend_group(
+        &mut self,
+        id: GroupId,
+        start: usize,
+        member: DefId,
+    ) -> Result<(), Failure> {
+        self.definitions[member.0].span.start = start;
+        self.definitions[member.0].recursive = true;
         let Auxiliary::Group(group) = &mut self.auxiliary[id.0] else {
             unreachable!()
         };
         group
             .rest
             .try_reserve(1)
-            .map_err(|_| Failure::Allocation(span.start))?;
+            .map_err(|_| Failure::Allocation(start))?;
         group.rest.push(member);
         Ok(())
     }
