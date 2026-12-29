@@ -40,6 +40,7 @@ pub(super) struct Admitted {
     pub plan: Plan,
     pub refs: Vec<Resolved>,
     pub records: usize,
+    pub retained: usize,
 }
 
 fn map_failure(error: phrase::Failure) -> Failure {
@@ -148,10 +149,14 @@ pub(super) fn admit<V>(
     // Keep the pre-existing record budget measured in executable operations.
     // Compiler-owned side tables are bounded by their own admission limits.
     let records = plan.operations().len();
+    let retained = plan
+        .retained_bytes()
+        .saturating_add(refs.capacity().saturating_mul(size_of::<Resolved>()));
     Ok(Admitted {
         plan,
         refs,
         records,
+        retained,
     })
 }
 

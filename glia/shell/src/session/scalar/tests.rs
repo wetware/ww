@@ -50,7 +50,7 @@ fn owns_original_formal_body_and_both_call_joins_across_rejection() {
     assert_ne!(formal, x.id);
     assert_eq!(def.parameter_origin.as_ref().unwrap().span, 11..12);
     assert_eq!(def.origin.source, 2);
-    let [param, two, mul] = &plan.plan.operations()[..] else {
+    let [param, two, mul] = plan.plan.operations() else {
         panic!()
     };
     let Kind::Load(reference) = &param.kind else {
@@ -99,7 +99,7 @@ fn owns_original_formal_body_and_both_call_joins_across_rejection() {
             .unwrap()
             .begin_evaluation(&e)
             .unwrap();
-        let [arg, call_op] = &running.plan.plan.operations()[..] else {
+        let [arg, call_op] = running.plan.plan.operations() else {
             panic!()
         };
         let Kind::Load(reference) = &arg.kind else {
@@ -157,7 +157,7 @@ fn aliases_and_captures_keep_original_slots_after_shadow_and_history_eviction() 
             .unwrap()
             .begin_evaluation(&e)
             .unwrap();
-        let [arg, call] = &running.plan.plan.operations()[..] else {
+        let [arg, call] = running.plan.plan.operations() else {
             panic!()
         };
         let Kind::Load(reference) = &arg.kind else {
@@ -293,6 +293,47 @@ fn exact_work_budget_and_limits_fail_before_publication() {
     );
     e.finish(input, Outcome::Rejected).unwrap();
     assert!(s.store.revisions.is_empty());
+}
+
+#[test]
+fn retained_plan_bytes_are_bounded_and_refunded_on_displacement() {
+    let mut e = editor();
+    let mut s = Scalars::<Token>::new(&e);
+    let mut handles = Vec::new();
+    for i in 0..12 {
+        let source = if i == 0 {
+            "let a0 = 0".to_owned()
+        } else {
+            format!("let a{i} = a{}", i - 1)
+        };
+        handles.push(bind(&mut e, &mut s, &source));
+    }
+    let retained: Vec<_> = handles
+        .iter()
+        .map(|&handle| s.store.lookup(handle).unwrap().0.retained)
+        .collect();
+    assert!(retained[0] > 0);
+    assert!(retained[11] > retained[0]);
+    assert_eq!(s.store.retained, retained.iter().sum::<usize>());
+
+    let input = submit(&mut e, "let a12 = a11");
+    let mut work = 10_000;
+    let saved = s.store.retained;
+    s.store.retained = MAX_RETAINED_BYTES;
+    assert_eq!(
+        s.prepare(&e, &input, &mut work).err(),
+        Some(Rejected::Admission(Failure::Limit))
+    );
+    e.finish(input, Outcome::Rejected).unwrap();
+    s.store.retained = saved;
+
+    let last = *handles.last().unwrap();
+    let last_retained = *retained.last().unwrap();
+    let unit = bind(&mut e, &mut s, "let a11 = ()");
+    let unit_retained = s.store.lookup(unit).unwrap().0.retained;
+    assert_eq!(s.store.retained, saved - last_retained + unit_retained);
+    assert!(s.store.lookup(last).is_none());
+    assert!(s.store.lookup(handles[0]).is_some());
 }
 
 #[test]

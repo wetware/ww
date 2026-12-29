@@ -44,10 +44,7 @@ struct Target<'a> {
 }
 
 impl Running<'_, Stored> {
-    fn entry<'a>(
-        &'a self,
-        handle: Handle,
-    ) -> Result<(&'a Admitted, Option<&'a Stored>), EvalError> {
+    fn entry(&self, handle: Handle) -> Result<(&Admitted, Option<&Stored>), EvalError> {
         if self.revision() == Some(handle.index) {
             let expected = self
                 .plan
