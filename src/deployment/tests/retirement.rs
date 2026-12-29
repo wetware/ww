@@ -94,7 +94,6 @@ async fn start_worker(deployment: &Deployment, pool: &ExecutorPool) -> Result<Ru
             Arc::new(cache),
             resources,
         ),
-        kernel::Stdio::Closed,
     );
     let mut running = launcher.launch(deployment)?;
     let (constructed, admit) = running.admission.take().unwrap();

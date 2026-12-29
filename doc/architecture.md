@@ -111,9 +111,9 @@ Inside `initialize`, the Rust PID0 follows this sequence:
 5. Return `ok` only after all selected services initialize.
 
 During `run`, PID0 retains the policy and discovery `Process` objects and waits
-for either exit. Any policy or discovery exit or loss of a wait fails PID0.
-Deployment retires the generation. With `WW_TTY`, stdin EOF still ends PID0
-normally.
+for either exit. Any policy or discovery exit or loss of a wait fails PID0. A
+PID0 without selected services awaits forever. Deployment retires the
+generation.
 
 PID0 does not poll for stale epochs and does not re-graft. The Host owns epoch
 awareness, PID0 termination, and PID0 replacement.

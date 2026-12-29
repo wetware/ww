@@ -35,6 +35,8 @@ use super::NetworkState;
 /// Stable structured event codes for host-owned PID0 lifecycle events.
 ///
 /// Integer values are an external log contract. Never renumber or reuse one.
+/// Code 5 (`interactive_replaced`) is retired; interactive PID0 input
+/// consumption no longer exists, and the value must not be reused.
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KernelEventCode {
@@ -42,7 +44,6 @@ pub enum KernelEventCode {
     EpochRestartInitFailed = 2,
     GenerationReplaced = 3,
     GraftSuperseded = 4,
-    InteractiveReplaced = 5,
     TeardownTimeout = 6,
 }
 

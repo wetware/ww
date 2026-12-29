@@ -151,7 +151,6 @@ async fn run_host(
             pins,
             resources,
         ),
-        kernel::Stdio::Closed,
         terminate,
         kernel::LaunchAdmission {
             constructed,

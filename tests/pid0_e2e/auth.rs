@@ -259,7 +259,6 @@ async fn run(mode: &str) -> Result<()> {
         _ => None,
     };
     let exit = expected_exit.is_some();
-    options.tty = mode != "exit";
     if !exit {
         options.http_addr = Some(unused_addr().await);
     }
@@ -307,11 +306,10 @@ async fn run(mode: &str) -> Result<()> {
     .context("Terminal RPC timeout")
     .and_then(|r| r)
     .with_context(|| node.logs())?;
-    if !exit {
-        node.close_stdin();
+    if exit {
+        let status = node.wait(EXIT_TIMEOUT).await;
+        assert_eq!(status.code(), Some(1), "{}", node.logs());
     }
-    let status = node.wait(EXIT_TIMEOUT).await;
-    assert_eq!(status.code(), Some(i32::from(exit)), "{}", node.logs());
     if let Some(code) = expected_exit {
         let diagnostic = format!("policy exited unexpectedly with status {code}");
         let logs = node.logs();
@@ -322,6 +320,11 @@ async fn run(mode: &str) -> Result<()> {
             count_event_code(&logs, 1) == 0,
             "Host misclassified a policy exit after readiness\n{logs}"
         );
+    }
+    if !exit {
+        // A healthy generation no longer ends when stdin closes; stop the
+        // node the same way the harness teardown does.
+        stop_node(node).await;
     }
     Ok(())
 }
@@ -391,8 +394,7 @@ async fn rust_pid0_policy_cli_distinguishes_denial_from_missing_stat() -> Result
                 );
             }
         }
-        node.close_stdin();
-        ensure!(node.wait(EXIT_TIMEOUT).await.success(), "{}", node.logs());
+        stop_node(node).await;
     }
     Ok(())
 }
