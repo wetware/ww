@@ -1277,7 +1277,6 @@ async fn root_guest_generation_joins_real_outbound_session_before_retirement() {
                     pins,
                     resources,
                 ),
-                kernel::Stdio::Closed,
                 terminate_rx,
                 kernel::LaunchAdmission {
                     constructed: constructed_tx,

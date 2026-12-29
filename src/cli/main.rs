@@ -2037,7 +2037,6 @@ system::export!({iface_name}Guest);
         };
 
         let signing_key = std::sync::Arc::new(sk);
-        let interactive = ww::kernel::is_interactive();
         let mut kernel_bootstrap = ww::kernel::Bootstrap::new(
             network_state.clone(),
             swarm_cmd_tx.clone(),
@@ -2071,7 +2070,6 @@ system::export!({iface_name}Guest);
             kernel_ready_gate,
             kernel_bootstrap,
             inputs,
-            ww::kernel::Stdio::Host,
         );
 
         let exit_code = 'generations: loop {
@@ -2125,15 +2123,6 @@ system::export!({iface_name}Guest);
                         live_seq = new_epoch,
                         "Kernel result superseded by newer generation"
                     );
-                    if interactive {
-                        tracing::info!(
-                            event_code =
-                                ww::rpc::graft::KernelEventCode::InteractiveReplaced as u16,
-                            epoch = old_epoch,
-                            "Interactive PID0 generation was replaced; restart ww boot"
-                        );
-                        break 'generations 0;
-                    }
                     tracing::info!(
                         event_code = ww::rpc::graft::KernelEventCode::GenerationReplaced as u16,
                         old_epoch,

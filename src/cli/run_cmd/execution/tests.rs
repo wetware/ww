@@ -883,7 +883,7 @@ async fn owner_terminal_duplex_command() -> Result<()> {
     let input = vec![0xab; 300_000];
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let command = RunArgs {
-        host,
+        host: host.clone(),
         argv: ["hello.glia", "--flag", "two words", "hello.glia"]
             .map(String::from)
             .into(),

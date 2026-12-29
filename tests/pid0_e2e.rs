@@ -2,7 +2,8 @@
 //!
 //! These tests launch the real `ww` binary and assert the Rust PID0 behavioral
 //! contract: boot/serving identity, host-owned generation replacement with
-//! replacement-byte identity, initialization failure, and TTY process lifetime.
+//! replacement-byte identity, initialization failure, and stdin-independent
+//! process lifetime.
 //!
 //! CI must run `make fhs` before compiling this test. Missing artifacts are a
 //! hard failure: silently skipping would recreate the false-green gap this
@@ -17,7 +18,7 @@ pub mod fixture_capnp {
 }
 mod support;
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -178,8 +179,8 @@ struct NodeOptions {
     listen_addr: Option<SocketAddr>,
     identity_path: Option<PathBuf>,
     insecure_ephemeral: bool,
-    tty: bool,
     stem: Option<StemOptions>,
+    ipns_stem: Option<(String, String)>,
     pid0_result_race: Option<(u64, SocketAddr)>,
     discover_flag: Option<String>,
     discover_env: Option<String>,
@@ -203,8 +204,8 @@ impl NodeOptions {
             listen_addr: None,
             identity_path: None,
             insecure_ephemeral: true,
-            tty: true,
             stem: None,
+            ipns_stem: None,
             pid0_result_race: None,
             discover_flag: None,
             discover_env: None,
@@ -269,6 +270,13 @@ impl RunningNode {
                 .arg("--chain-id")
                 .arg(support::atom::ANVIL_CHAIN_ID.to_string());
         }
+        if let Some((name, routing_url)) = options.ipns_stem.as_ref() {
+            command
+                .arg("--ipns-stem")
+                .arg(name)
+                .arg("--ipns-routing-url")
+                .arg(routing_url);
+        }
         if let Some((seq, address)) = options.pid0_result_race {
             command.env("WW_TEST_PID0_RESULT_RACE", format!("{seq}@{address}"));
         } else {
@@ -318,11 +326,6 @@ impl RunningNode {
             .stderr(Stdio::from(
                 output.as_file().try_clone().expect("clone output file"),
             ));
-        if options.tty {
-            command.env("WW_TTY", "1");
-        } else {
-            command.env_remove("WW_TTY");
-        }
         let mut child = command.spawn().expect("spawn real ww host binary");
         let stdin = child.stdin.take().expect("open child stdin");
         Self {
@@ -353,12 +356,6 @@ impl RunningNode {
 
     fn close_stdin(&mut self) {
         drop(self.stdin.take());
-    }
-
-    fn write_stdin(&mut self, bytes: &[u8]) {
-        let stdin = self.stdin.as_mut().expect("child stdin is open");
-        stdin.write_all(bytes).expect("write child stdin");
-        stdin.flush().expect("flush child stdin");
     }
 
     fn logs(&self) -> String {
@@ -1046,7 +1043,6 @@ fn epoch_node_options(
     options.listen_addr = Some(listen_addr);
     options.identity_path = Some(identity_path);
     options.insecure_ephemeral = false;
-    options.tty = false;
     options.stem = Some(StemOptions {
         contract_address: atom.contract_address.clone(),
         rpc_url: atom.rpc_url.clone(),
@@ -2034,7 +2030,7 @@ mod rust_lifecycle {
         }
     }
 
-    async fn tty_stdin_and_status_route_driver() {
+    async fn boot_status_route_and_stdin_close_driver() {
         let _guard = e2e_lock().await;
         let status_wasm = required_artifact(STATUS_WASM_PATH);
         assert!(
@@ -2197,10 +2193,18 @@ mod rust_lifecycle {
             serde_json::json!({ "before_boot": initial_metrics, "after_status": running_metrics })
         );
 
-        node.write_stdin(b"p3-input-resume-probe\n");
-        wait_for_log(&mut node, "terminal input", "received").await;
-        // The PID0 log above proves non-EOF P3 stdin resumed its application
-        // branch. This second request separately proves route liveness.
+        // Closing stdin has no lifecycle effect: the Host no longer reads it.
+        // The foreground invocation stays ready and keeps serving /status
+        // exactly like a redirected invocation.
+        node.close_stdin();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            node.try_wait().is_none(),
+            "ww exited after stdin closed\n{}",
+            node.logs()
+        );
+        let ready = wait_for_ready(&client, &ready_url, &mut node).await;
+        assert_eq!(ready["ready"], true);
         assert_status_cell(
             &client,
             http_addr,
@@ -2208,26 +2212,16 @@ mod rust_lifecycle {
             &node,
         )
         .await;
-
-        // Stdin EOF ends the interactive PID0 with exit 0, and the host
-        // propagates that exact code.
-        node.close_stdin();
-        let exit = node.wait(EXIT_TIMEOUT).await;
-        proxy_task.abort();
-        let logs = node.logs();
-        assert_eq!(exit.code(), Some(0), "unexpected host exit\n{logs}");
         for (listener, addr) in [("admin", admin_addr), ("WAGI", http_addr)] {
             let expected = format!("[host][INFO] listening on {addr} ({listener})");
+            let logs = node.logs();
             assert_eq!(
                 logs.lines().filter(|line| *line == expected).count(),
                 1,
                 "expected one {expected} line\n{logs}"
             );
         }
-        assert!(
-            logs.contains("Kernel exited") && logs.contains("code=0"),
-            "host did not report the propagated pid0 exit code\n{logs}"
-        );
+        proxy_task.abort();
     }
 
     async fn initial_failure_driver() {
@@ -2712,7 +2706,7 @@ mod rust_lifecycle {
         );
     }
 
-    async fn interactive_replacement_driver() {
+    async fn closed_stdin_replacement_driver() {
         let _guard = e2e_lock().await;
         let status_wasm = required_artifact(STATUS_WASM_PATH);
         let (kubo_addr, client) = require_kubo().await;
@@ -2725,29 +2719,40 @@ mod rust_lifecycle {
         let admin_addr = unused_addr().await;
         let http_addr = unused_addr().await;
         let listen_addr = unused_addr().await;
-        let home = tempfile::tempdir().expect("create isolated interactive epoch HOME");
+        let home = tempfile::tempdir().expect("create isolated closed-stdin epoch HOME");
         let (_signing_key, identity_path, _peer_id) = persistent_identity(home.path());
-        let mut options = epoch_node_options(&epoch1, http_addr, listen_addr, identity_path, &atom);
-        options.tty = true;
+        let options = epoch_node_options(&epoch1, http_addr, listen_addr, identity_path, &atom);
         let mut node = RunningNode::spawn(home.path(), admin_addr, kubo_addr, &options);
         wait_for_ready(&client, &format!("http://{admin_addr}/readyz"), &mut node).await;
 
+        // Closing stdin has no lifecycle effect. A successful replacement
+        // keeps the foreground invocation alive with the same
+        // generation-replacement semantics as a daemon.
+        node.close_stdin();
         atom.set_head(&epoch2.cid).await;
-        let exit = node.wait(EXIT_TIMEOUT).await;
+        wait_for_log(&mut node, "Advancing deployment epoch", "seq=1").await;
+        let ready_url = format!("http://{admin_addr}/readyz");
+        let replacing = wait_for_not_ready(&client, admin_addr, &mut node).await;
+        assert_eq!(replacing["ready"], false);
+        let recovered = wait_for_ready(&client, &ready_url, &mut node).await;
+        assert_eq!(recovered["phase"], "ready");
+        assert!(
+            node.try_wait().is_none(),
+            "host exited after successful replacement\n{}",
+            node.logs()
+        );
         let logs = node.logs();
         assert_eq!(
-            exit.code(),
-            Some(0),
-            "interactive replacement must end the invocation cleanly\n{logs}"
+            count_event_code(&logs, 3),
+            1,
+            "one head update must replace exactly one PID0 generation\n{logs}"
         );
-        assert_eq!(count_event_code(&logs, 5), 1, "{logs}");
-        assert_eq!(count_event_code(&logs, 3), 0, "{logs}");
         assert_eq!(count_event_code(&logs, 2), 0, "{logs}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rust_pid0_tty_input_resumes_guest_status_route_remains_live_and_eof_exits_zero() {
-        tty_stdin_and_status_route_driver().await;
+    async fn rust_pid0_boot_serves_status_and_stdin_close_keeps_host_alive() {
+        boot_status_route_and_stdin_close_driver().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2777,9 +2782,9 @@ mod rust_lifecycle {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn rust_pid0_interactive_replacement() {
+    async fn rust_pid0_closed_stdin_replacement() {
         tokio::task::LocalSet::new()
-            .run_until(interactive_replacement_driver())
+            .run_until(closed_stdin_replacement_driver())
             .await;
     }
 }
@@ -2804,13 +2809,7 @@ async fn local_targeted_kernel_mount_executes_selected_bytes() {
     wait_for_log(&mut node, "[kern-X][INFO] ready", "").await;
     assert_kernel_epoch(&client, admin_addr, kubo_addr, &node, 0, &selected).await;
     assert_status_route(&client, http_addr, &node).await;
-    node.close_stdin();
-    assert_eq!(
-        node.wait(EXIT_TIMEOUT).await.code(),
-        Some(0),
-        "{}",
-        node.logs()
-    );
+    stop_node(node).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2840,13 +2839,7 @@ async fn bare_installed_boot_from_unrelated_cwd_does_not_import_cwd_or_private_s
         );
     }
     assert_eq!(std::fs::read(identity_path).unwrap(), private_identity);
-    node.close_stdin();
-    assert_eq!(
-        node.wait(EXIT_TIMEOUT).await.code(),
-        Some(0),
-        "{}",
-        node.logs()
-    );
+    stop_node(node).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2876,13 +2869,7 @@ async fn explicit_fhs_root_boots_complete_source_without_installation() {
             .unwrap(),
         b"explicit source"
     );
-    node.close_stdin();
-    assert_eq!(
-        node.wait(EXIT_TIMEOUT).await.code(),
-        Some(0),
-        "{}",
-        node.logs()
-    );
+    stop_node(node).await;
 }
 
 fn stock_node_options(fhs_root: &Path) -> NodeOptions {
@@ -3023,13 +3010,10 @@ async fn boot_stock_node(
 }
 
 async fn stop_node(mut node: RunningNode) {
-    node.close_stdin();
-    assert_eq!(
-        node.wait(EXIT_TIMEOUT).await.code(),
-        Some(0),
-        "{}",
-        node.logs()
-    );
+    // A healthy generation no longer ends when stdin closes. Stop the node
+    // the same way the harness teardown does.
+    let _ = node.child.kill();
+    let _ = node.wait(EXIT_TIMEOUT).await;
 }
 
 /// Real CLI/Host/PID0 activation against the staged stock FHS.
@@ -3291,13 +3275,7 @@ async fn kubo_targeted_kernel_mount_reports_verified_source_and_runtime_identity
     let identity = assert_kernel_epoch(&client, admin_addr, kubo_addr, &node, 0, &selected).await;
     assert_eq!(identity["kernel_source_cid"], source_cid);
     assert_status_route(&client, http_addr, &node).await;
-    node.close_stdin();
-    assert_eq!(
-        node.wait(EXIT_TIMEOUT).await.code(),
-        Some(0),
-        "{}",
-        node.logs()
-    );
+    stop_node(node).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

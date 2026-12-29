@@ -15,6 +15,7 @@ An application that installs its own subscriber owns that subscriber's policy.
 values select literal `category`, `operation`, `outcome`, `reason`, and `message`
 fields. The subscriber supplies these values; recorded strings cannot override
 them. Every recognized event includes numeric `contract_version=1`.
+Code 5 (`interactive_replaced`) is retired; its value must not be reused.
 
 | Code | Category | Operation | Outcome | Reason | Emission level |
 | --- | --- | --- | --- | --- | --- |
@@ -22,7 +23,6 @@ them. Every recognized event includes numeric `contract_version=1`.
 | 2 | kernel | initialize | failed | epoch_init_failed | ERROR |
 | 3 | kernel | replace | completed | generation_replaced | INFO |
 | 4 | kernel | graft | superseded | epoch_advanced | INFO or WARN |
-| 5 | kernel | replace | completed | interactive_replaced | INFO |
 | 6 | kernel | teardown | timed_out | teardown_deadline | ERROR |
 | 100 | host | start | completed | started | INFO |
 | 101 | host | stop | completed | stopped | INFO |
