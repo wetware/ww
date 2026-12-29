@@ -153,6 +153,7 @@ impl<'f> Checker<'_, 'f, '_> {
         self.tx.recursive_effects(
             &equations,
             group.start.equalities,
+            group.start.types,
             self.tables.parameters[group.parameters]
                 .iter()
                 .map(|p| p.ty),

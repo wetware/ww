@@ -450,14 +450,15 @@ fn monomorphic_edges_do_not_replay_the_enclosing_scheme() {
 
 #[test]
 fn recursive_aliases_keep_independent_callback_effects() {
-    for body in [
-        "if n == 0 then f n else (if n == 1 then f else run f) (n - 1)",
-        "(if n == 0 then run f else f) n",
+    for definition in [
+        "let rec run f n = if n == 0 then f n else (if n == 1 then f else run f) (n - 1)",
+        "let rec run f n = (if n == 1 then run f else f) n",
+        "let run f n = let rec loop i = if i == 0 then f i else (if i == 1 then f else loop) (i - 1) in loop n",
     ] {
         let source = format!(
-            "let rec run f n = {body}
+            "{definition}
             let emit n = perform Test::write n
-            let main () = let _ = run emit 1 in ()"
+            let main () = let _ = run emit 0 in ()"
         );
         for planning in [Planning::Full, Planning::Guarded] {
             run(&source, planning).unwrap();

@@ -463,11 +463,34 @@ impl Transaction<'_> {
         })
     }
 
-    // Parameter rows are symbolic inputs even if arrow unification equates
+    fn capture_outer_types(
+        &mut self,
+        count: usize,
+        types: &mut Visits,
+        rows: &mut Visits,
+    ) -> Result<(), Error> {
+        // Re-resolve every older node *after* RHS checking. A new root may
+        // now represent an exterior variable, with entirely new children.
+        let before = self.remaining();
+        let result = (0..count).try_for_each(|index| {
+            self.stats.planning += 1;
+            let outer = Ty {
+                index: index as u32,
+                birth: self.graph.nodes[index].birth,
+            };
+            self.walk(outer, Visit::Captured, types, rows)?;
+            Ok::<_, Error>(())
+        });
+        self.stats.older_work += before - self.remaining();
+        result
+    }
+
+    // Outer and parameter rows stay symbolic even if arrow unification equates
     // them with a recursive call. Reuse capture discovery so nested arrows
     // and shared products follow exactly the ordinary scheme traversal.
-    pub(super) fn parameter_rows(
+    pub(super) fn recursive_inputs(
         &mut self,
+        outer_types: usize,
         parameters: impl Iterator<Item = Ty>,
     ) -> Result<impl Fn(Row) -> bool, Error> {
         let mut types = Visits {
@@ -478,6 +501,7 @@ impl Transaction<'_> {
             first: 0,
             slots: self.scratch(self.graph.rows.len(), Visit::Unseen)?,
         };
+        self.capture_outer_types(outer_types, &mut types, &mut rows)?;
         for ty in parameters {
             self.walk(ty, Visit::Captured, &mut types, &mut rows)?;
         }
@@ -672,20 +696,7 @@ impl Transaction<'_> {
         };
         self.stats.planning_rows += rows.slots.len() as u32;
         if !local {
-            // Re-resolve every older node *after* RHS checking. A new root may
-            // now represent an exterior variable, with entirely new children.
-            let before = self.remaining();
-            let result = (0..start.types).try_for_each(|index| {
-                self.stats.planning += 1;
-                let outer = Ty {
-                    index: index as u32,
-                    birth: self.graph.nodes[index].birth,
-                };
-                self.walk(outer, Visit::Captured, &mut types, &mut rows)?;
-                Ok::<_, Error>(())
-            });
-            self.stats.older_work += before - self.remaining();
-            result?;
+            self.capture_outer_types(start.types, &mut types, &mut rows)?;
             // Old rows reference only old operands. Follow additional
             // captures under refined arrows before marking local roots.
             rows.slots[..start.rows].fill(Visit::Captured);

@@ -781,6 +781,7 @@ impl Transaction<'_> {
         &mut self,
         equations: &[(Row, Row, Origin)],
         first_equality: usize,
+        outer_types: usize,
         parameters: impl Iterator<Item = super::Ty>,
         empty: Row,
     ) -> Result<(), Error> {
@@ -795,7 +796,7 @@ impl Transaction<'_> {
         rows.try_reserve_exact(count)
             .map_err(|_| Error::Allocation)?;
         rows.resize(count, (None, 0usize));
-        let is_input = self.parameter_rows(parameters)?;
+        let is_input = self.recursive_inputs(outer_types, parameters)?;
         for &(latent, body, _) in equations {
             // Unifying an unconstrained parameter with a partial application
             // can share the arrow itself without recording an equality.
