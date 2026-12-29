@@ -54,7 +54,9 @@ operation declarations confer no authority.
   exact inferred schemes. Check public ceilings separately and recheck
   clients when a generation changes.
 - In the pinned command frontend, [reverse conversion](programs/convert.glia)
-  passes checking but [specialization declines it](../../../glia/frontend/src/ir/specialize/write.rs#L29-L49).
+  passes checking and lowers through the shared compiler; the
+  [frontend tests](../../../glia/frontend/src/ir/tests.rs) cover ordinary
+  identity and byte conversions.
   A [non-unit fold](programs/pure-fold.glia) and [fresh partial application](programs/fresh-reuse.glia)
   need general results or callable values at IR construction.
   [Local text reuse](programs/binding.glia) needs string lowering.

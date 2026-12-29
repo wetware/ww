@@ -2,10 +2,13 @@
 //! resolver and checked module exports. No evaluation, initializer execution,
 //! session mutation or separate inventory exists here.
 use crate::analysis::{
-    analyze_with_modules, ExportKind, Failure, ModuleAnalysisConfig, ModuleSelection, Retention,
-    SourceSelection, Visibility,
+    analyze_with_modules_with_contracts, ExportKind, Failure, ModuleAnalysisConfig,
+    ModuleSelection, Retention, SourceSelection, Visibility,
 };
-use crate::ir::{library_declarations_at, library_operations_source, library_ordinary_source};
+use crate::ir::{
+    library_declarations_at, library_operation_declarations_at, library_operations_source,
+    library_ordinary_source,
+};
 use crate::source::{resolve_module, FhsLibrary, ResolveError, SourceLimits, SourceTable};
 use crate::types::{Error, Planning};
 use std::fmt;
@@ -100,6 +103,7 @@ impl FhsLibrary {
             .push_auxiliary(library_ordinary_source())
             .map_err(|error| ModuleLookupError::Resolve(ResolveError::Source(error)))?;
         let declarations = library_declarations_at(ordinary_slot);
+        let contracts = library_operation_declarations_at(operations_slot);
         let mut resource = None;
         let graph = resolve_module(&mut sources, module, |name, limit| {
             self.load_for_lookup(name, limit, &mut resource)
@@ -108,7 +112,7 @@ impl FhsLibrary {
             ModuleLookupError::Resolve(resource.map_or(error, ResolveError::Source))
         })?;
         let result = (|| -> Result<CheckedModuleExports, Failure> {
-            let set = analyze_with_modules(
+            let set = analyze_with_modules_with_contracts(
                 &sources,
                 &graph,
                 ModuleSelection {
@@ -121,6 +125,7 @@ impl FhsLibrary {
                         selection: SourceSelection::Ordinary(&declarations),
                     },
                 },
+                &contracts,
                 work,
             )?;
             let entry = set.entry();

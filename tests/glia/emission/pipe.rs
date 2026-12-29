@@ -110,6 +110,16 @@ fn effects_events() -> Vec<Event> {
             value: Value::I32(2),
         },
         Event {
+            body: 2,
+            point: Point::Entry,
+            value: Value::I32(2),
+        },
+        Event {
+            body: 2,
+            point: Point::Return,
+            value: Value::I32(3),
+        },
+        Event {
             body: 1,
             point: Point::Entry,
             value: Value::I32(3),
@@ -118,6 +128,16 @@ fn effects_events() -> Vec<Event> {
             body: 1,
             point: Point::Return,
             value: Value::I32(4),
+        },
+        Event {
+            body: 3,
+            point: Point::Entry,
+            value: Value::I32(4),
+        },
+        Event {
+            body: 3,
+            point: Point::Return,
+            value: Value::Unit,
         },
         Event {
             body: 0,
@@ -142,10 +162,20 @@ fn initializer_events() -> Vec<Event> {
         Event {
             body: 1,
             point: Point::Entry,
-            value: Value::Unit,
+            value: Value::I32(2),
         },
         Event {
             body: 1,
+            point: Point::Return,
+            value: Value::I32(3),
+        },
+        Event {
+            body: 2,
+            point: Point::Entry,
+            value: Value::Unit,
+        },
+        Event {
+            body: 2,
             point: Point::Return,
             value: Value::Unit,
         },
@@ -224,6 +254,26 @@ pub(super) async fn test(p: &Pipeline<'_>) {
             body: 0,
             point: Point::Entry,
             value: Value::Unit,
+        },
+        Event {
+            body: 1,
+            point: Point::Entry,
+            value: Value::Text(4131, 6),
+        },
+        Event {
+            body: 1,
+            point: Point::Return,
+            value: Value::Text(4131, 6),
+        },
+        Event {
+            body: 2,
+            point: Point::Entry,
+            value: Value::Text(4131, 6),
+        },
+        Event {
+            body: 2,
+            point: Point::Return,
+            value: Value::Text(4131, 6),
         },
         Event {
             body: 0,

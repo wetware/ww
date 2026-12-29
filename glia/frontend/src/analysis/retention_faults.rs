@@ -180,6 +180,7 @@ fn sweep_with(label: &str, cases: &[(&str, bool, bool)], selection: Selection<'_
                         check::Declarations {
                             operations: Some((2, ops)),
                             selection,
+                            contracts: &[],
                         },
                         Retention::ClosedFirstOrder,
                     );
