@@ -21,7 +21,7 @@ use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
 // These tests exercise the exact public commands on the default port.
-static DEFAULT_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static DEFAULT_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const LIMIT: Duration = Duration::from_secs(90);
 const INSTANTIATIONS: &str = "ww_wasmtime_instantiations_total{outcome=\"success\"}";
