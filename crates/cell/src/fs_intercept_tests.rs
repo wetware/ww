@@ -1135,6 +1135,13 @@ async fn read_directory_entries(
     store: &mut Store<Harness>,
     root: u32,
 ) -> Vec<(String, p3_types::DescriptorType)> {
+    try_read_directory_entries(store, root).await.unwrap()
+}
+
+async fn try_read_directory_entries(
+    store: &mut Store<Harness>,
+    root: u32,
+) -> Result<Vec<(String, p3_types::DescriptorType)>, p3_types::ErrorCode> {
     use std::{
         pin::Pin,
         task::{Context, Poll},
@@ -1161,33 +1168,51 @@ async fn read_directory_entries(
         }
     }
 
+    struct Status(tokio::sync::mpsc::UnboundedSender<Result<(), p3_types::ErrorCode>>);
+    impl wasmtime::component::FutureConsumer<Harness> for Status {
+        type Item = Result<(), p3_types::ErrorCode>;
+        fn poll_consume(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            store: StoreContextMut<'_, Harness>,
+            mut source: Source<'_, Self::Item>,
+            _: bool,
+        ) -> Poll<wasmtime::Result<()>> {
+            let mut value = None;
+            source.read(store, &mut value)?;
+            self.0.send(value.unwrap()).unwrap();
+            Poll::Ready(Ok(()))
+        }
+    }
+
     let mut entries = store
         .run_concurrent(async |access| {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (done, mut status_rx) = tokio::sync::mpsc::unbounded_channel();
             access.with(|mut store| {
                 let view = Access::<Harness, IpfsFilesystem>::new(
                     store.as_context_mut(),
                     Harness::intercepted_filesystem,
                 );
-                let (entries, mut status) = <IpfsFilesystem as p3_types::HostDescriptorWithStore<
+                let (entries, status) = <IpfsFilesystem as p3_types::HostDescriptorWithStore<
                     Harness,
                 >>::read_directory(
                     view, Resource::new_borrow(root)
                 )
                 .unwrap();
                 entries.pipe(&mut store, Entries(tx)).unwrap();
-                status.close(&mut store).unwrap();
+                status.pipe(&mut store, Status(done)).unwrap();
             });
             let mut entries = Vec::new();
             while let Some(entry) = rx.recv().await {
                 entries.push((entry.name, entry.type_));
             }
-            entries
+            status_rx.recv().await.unwrap().map(|()| entries)
         })
         .await
-        .unwrap();
+        .unwrap()?;
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    entries
+    Ok(entries)
 }
 
 #[tokio::test]
@@ -1569,7 +1594,7 @@ async fn hash_path(
 async fn cached_ipfs_directory_reads_require_logical_io_and_allow_retry() {
     let (mut store, root, _) = harness_with_limits(cache::CellLimits::new(1).unwrap()).await;
     let client = store.data().blocks.client.clone();
-    let cid = store.data().blocks.root;
+    let cid = store.data().blocks.nested;
     install_shared_pinner(&mut store, Arc::new(VerifiedPinner { client })).await;
     let directory = open(
         &mut store,
@@ -1580,10 +1605,16 @@ async fn cached_ipfs_directory_reads_require_logical_io_and_allow_retry() {
     )
     .await
     .unwrap();
+    assert!(store
+        .data()
+        .descriptors
+        .ipfs_directories
+        .contains_key(&directory.rep()));
     let held = store.data().resources.try_logical_io().unwrap();
-    assert!(read_directory_entries(&mut store, directory.rep())
-        .await
-        .is_empty());
+    assert!(matches!(
+        try_read_directory_entries(&mut store, directory.rep()).await,
+        Err(p3_types::ErrorCode::Busy)
+    ));
     drop(held);
     assert!(!read_directory_entries(&mut store, directory.rep())
         .await
