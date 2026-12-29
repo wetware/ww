@@ -52,6 +52,13 @@ EOF
 cat >"$BIN_DIR/cargo" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+# Check actual arguments from the nightly builder, selector and cell test.
+locked=false
+for arg in "$@"; do
+  [[ "$arg" != -- ]] || break
+  if [[ "$arg" == --locked ]]; then locked=true; fi
+done
+"$locked" || { echo 'missing Cargo --locked' >&2; exit 1; }
 if [[ " $* " == *" --target wasm32-wasip3 "* ]]; then
   artifact="$CARGO_TARGET_DIR/wasm32-wasip3/release/native_p3_fixture.wasm"
   mkdir -p "$(dirname "$artifact")"

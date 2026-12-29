@@ -330,9 +330,10 @@ jobs:
     - name: Run fixture-independent Rust tests
       run: bash scripts/test_fast_rust.sh
 
+  # P3 and Glia resolve each build with --locked. Test still requires the
+  # complete lockfile sweep, including workspaces these jobs do not build.
   fast-p3:
     name: WASI P3 component tests (${{ matrix.shard }})
-    needs: lockfiles
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -694,7 +695,6 @@ jobs:
 
   fast-glia:
     name: Glia stages and signed installation
-    needs: lockfiles
     runs-on: ubuntu-latest
     env:
       CARGO_BUILD_JOBS: "2"

@@ -256,6 +256,20 @@ end
 
 release_path, fast_path, push_path = ARGV
 release_text, fast_text, push_text = ARGV.map { |path| File.read(path) }
+# Parse needs as YAML so a multiline list cannot hide a scheduling edge.
+def independent_lanes?(jobs)
+  %w[fast-p3 fast-glia].all? { |job| !jobs.fetch(job).key?('needs') }
+end
+
+jobs = YAML.safe_load(fast_text).fetch('jobs')
+abort 'P3 and Glia must start alongside the lockfile sweep' unless independent_lanes?(jobs)
+%w[fast-p3 fast-glia].each do |lane|
+  ['lockfiles', ['lockfiles']].each do |needs|
+    serialized = jobs.merge(lane => jobs.fetch(lane).merge('needs' => needs))
+    abort "accepted serialized #{lane}" if independent_lanes?(serialized)
+  end
+end
+
 error = concurrency_error(release_text, fast_text, push_text)
 abort error if error
 mutations = [
@@ -797,11 +811,10 @@ require(events(text) == {'workflow_dispatch'} and
 for event_name, expected_save in [('pull_request', False), ('push', True), ('workflow_dispatch', True)]:
     require(save_enabled(event_name) == expected_save,
             f'save-if must evaluate to {expected_save} for {event_name}')
-# Both jobs start from lockfiles and provision their own runner. Dispatch
+# Both jobs enforce locked resolution on their own runners. Dispatch
 # retains its existing P3 producer targets and skips the fast steps.
 non_dispatch = "github.event_name != 'workflow_dispatch'"
 def runner_steps(job):
-    verify_needs(fast_jobs, job, 'lockfiles')
     body = fast_jobs[job]
     require('continue-on-error:' not in body, f'{job} must propagate failures')
     steps = re.split(r'^    - ', body, flags=re.M)[1:]
@@ -820,6 +833,48 @@ def runner_steps(job):
                 f'incorrect {job} step condition')
 
     return steps
+
+# The required gate still needs the full sweep, even when the builds pass.
+def runs_sweep(body):
+    steps = re.split(r'^    - ', body, flags=re.M)[1:]
+    return (len(steps) == 2 and steps[0].startswith('uses: actions/checkout@')
+            and steps[1].splitlines()[0] == 'uses: ./.github/actions/check-lockfiles'
+            and all(re.findall(r'^      if: (.+)$', step, re.M) == [non_dispatch] for step in steps)
+            and 'continue-on-error:' not in body)
+
+sweep = fast_jobs['lockfiles']
+require(runs_sweep(sweep), 'required lockfile sweep must run on every push and PR')
+require(not runs_sweep(sweep.replace('check-lockfiles', 'noop')), 'accepted missing sweep')
+
+# These recipes put the Cargo options on the first command line. A flag
+# after -- belongs to libtest and cannot enforce dependency resolution.
+def locked_tests(source):
+    commands = re.findall(r'\bcargo test\b[^\n]*', source, re.M)
+    return bool(commands) and all('--locked' in cmd.split(' -- ', 1)[0].split() for cmd in commands)
+
+root = Path(sys.argv[4]).parent
+test_sources = {'fast-p3': fast_jobs['fast-p3']}
+for path in ('scripts/check_native_p3_fixture.sh', 'scripts/check_guest_session_cancel.sh',
+             'tests/fixtures/topic/probe.mk'):
+    test_sources[path] = (root / path).read_text()
+for name, source in test_sources.items():
+    require(locked_tests(source), f'unlocked Cargo test in {name}')
+    require(not locked_tests(source.replace('--locked', '', 1)), f'accepted unlocked test in {name}')
+require(not locked_tests('cargo test -- --locked'), 'accepted libtest flag as a Cargo option')
+
+# The guest builder and owner tests assemble argument arrays. The native
+# fixture shim also checks the guest builder's effective Cargo arguments.
+for path, prefix, invocation in (
+    ('scripts/build_wasip3_component.sh', 'cargo_args=(\n  "+$NIGHTLY"\n  build\n  --locked\n',
+     'cargo "${cargo_args[@]}"'),
+    ('tests/test_owner_policy.py', "cargo = ['cargo', 'test', '--locked']",
+     "[*cargo, '-p', 'ww', *target, '--',"),
+):
+    source = (root / path).read_text()
+    def locked_wrapper(body):
+        return prefix in body and invocation in body
+    require(locked_wrapper(source), f'check locked Cargo arguments in {path}')
+    require(not locked_wrapper(source.replace('--locked', '')), f'accepted unlocked wrapper in {path}')
 
 glia = runner_steps('fast-glia')
 require(len(glia) == 5 and glia[-1].startswith('name: ') and 'shell: bash' in glia[-1],
@@ -907,7 +962,6 @@ require(run_block(clean_step).splitlines() == [
 ], 'stdlib invalidation must only clean system in all standalone targets')
 require(test_step.startswith('name: Run standalone standard-library tests\n'), 'stdlib tests must follow invalidation')
 
-verify_needs(fast_jobs, 'fast-p3', 'lockfiles')
 # The dispatch caller executes both suites in the required WASM producer.
 # Direct PRs run three dependency-cluster shards; base pushes run one serial
 # producer; release dispatch is a validated no-op. Test waits for the aggregate.
