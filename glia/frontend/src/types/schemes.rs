@@ -134,6 +134,7 @@ pub(super) struct Store {
     bindings: Vec<Binding>,
     uses: Vec<Use>,
     types: Vec<(Ty, Shape)>,
+    equality: Vec<bool>,
     rows: Vec<Row>,
     omitted: Vec<u32>,
     joins: Vec<Join>,
@@ -175,6 +176,7 @@ impl Store {
         self.derived.truncate(mark.derived);
         self.joins.truncate(mark.joins);
         self.types.truncate(mark.types);
+        self.equality.truncate(mark.types);
         self.rows.truncate(mark.rows);
     }
 
@@ -266,28 +268,40 @@ impl SchemeTraversal {
         })
     }
 
-    /// Whether this binding's exported scheme contains a shared unresolved
-    /// type variable or effect row that is not generalized by its own
-    /// declaration plan. Such an export cannot be copied into independent
-    /// consumer graphs without changing its meaning.
-    pub(crate) fn has_unresolved_shared_scheme(
+    /// Reject private nominal types and shared unresolved variables or
+    /// effect rows that cannot be copied into independent consumer graphs.
+    pub(crate) fn invalid_export(
         &mut self,
         graph: &Graph,
         id: BindingId,
         work: &mut u32,
+        mut visible: impl FnMut(super::DeclarationId, &mut u32) -> Result<bool, Error>,
     ) -> Result<bool, Error> {
-        self.stamp = self.stamp.wrapping_add(1);
+        self.stamp = self.stamp.wrapping_add(2);
         if self.stamp == 0 {
             self.type_marks.fill(0);
             self.row_marks.fill(0);
-            self.stamp = 1;
+            self.stamp = 2;
         }
         let stamp = self.stamp;
         let binding = graph.schemes.binding(id)?;
         let original = graph.schemes.binding(binding.original)?;
         let judgment = original.judgment;
-        let local_types = original.plan.as_ref().map(|plan| plan.local_types.clone());
-        let local_rows = original.plan.as_ref().map(|plan| plan.local_rows.clone());
+        // The allocation interval includes captured roots after unification.
+        // Only slots actually copied by the frozen plan are quantified.
+        // Odd stamps denote quantified slots, even stamps denote visits.
+        if let Some(plan) = &original.plan {
+            charge(work, plan.types.len())?;
+            for &(id, shape) in &graph.schemes.types[plan.types.clone()] {
+                if shape == Shape::Variable {
+                    self.type_marks[id.index as usize] = stamp - 1;
+                }
+            }
+            charge(work, plan.rows.len())?;
+            for row in &graph.schemes.rows[plan.rows.clone()] {
+                self.row_marks[row.index as usize] = stamp - 1;
+            }
+        }
         self.types.clear();
         self.rows.clear();
         push(&mut self.types, judgment.ty)?;
@@ -299,13 +313,11 @@ impl SchemeTraversal {
                 if *slot == stamp {
                     continue;
                 }
+                let quantified = *slot == stamp - 1;
                 *slot = stamp;
                 match shape {
                     Shape::Variable => {
-                        if !local_types
-                            .as_ref()
-                            .is_some_and(|range| range.contains(&(root.index as usize)))
-                        {
+                        if !quantified {
                             return Ok(true);
                         }
                     }
@@ -315,6 +327,18 @@ impl SchemeTraversal {
                     Shape::Pair(left, right) => {
                         push(&mut self.types, left)?;
                         push(&mut self.types, right)?;
+                    }
+                    Shape::Tuple(arguments) | Shape::Nominal { arguments, .. } => {
+                        if let Shape::Nominal { declaration, .. } = shape {
+                            if !visible(declaration, work)? {
+                                return Ok(true);
+                            }
+                        }
+                        let slice = graph.args(arguments)?;
+                        charge(work, slice.len())?;
+                        for &argument in slice {
+                            push(&mut self.types, argument)?;
+                        }
                     }
                     Shape::Arrow {
                         argument,
@@ -334,13 +358,11 @@ impl SchemeTraversal {
             if *slot == stamp {
                 continue;
             }
+            let quantified = *slot == stamp - 1;
             *slot = stamp;
             match graph.inspect(row, work)? {
                 RowExpr::Unknown => {
-                    if !local_rows
-                        .as_ref()
-                        .is_some_and(|range| range.contains(&(row.index as usize)))
-                    {
+                    if !quantified {
                         return Ok(true);
                     }
                 }
@@ -427,7 +449,7 @@ impl Transaction<'_> {
                     | Initializer::NonexpansivePattern
             ) {
                 if kind == Initializer::NonexpansiveProduct
-                    && !matches!(tx.find(rhs.ty)?.1.shape, Shape::Pair(..))
+                    && !matches!(tx.find(rhs.ty)?.1.shape, Shape::Pair(..) | Shape::Tuple(_))
                 {
                     return Err(Error::InvalidHandle);
                 }
@@ -519,6 +541,11 @@ impl Transaction<'_> {
     }
 
     fn plan(&mut self, start: &Declaration, rhs: Judgment) -> Result<Plan, Error> {
+        // A pending constraint can apply to a quantified component. Freeze
+        // only after the checker has applied the site's visibility policy.
+        if !self.pending_equality.is_empty() {
+            return Err(Error::InvalidHandle);
+        }
         let local = if self.planning == Planning::Guarded {
             self.stats.guard_attempts += 1;
             let before = self.remaining();
@@ -651,6 +678,7 @@ impl Transaction<'_> {
             let (id, node) = self.find(id)?;
             self.stats.planning += 1;
             if exit {
+                let equality = node.requires_equality;
                 let shape = match node.shape {
                     Shape::Pair(left, right) => {
                         Shape::Pair(self.find(left)?.0, self.find(right)?.0)
@@ -658,6 +686,9 @@ impl Transaction<'_> {
                     Shape::Option(t) => Shape::Option(self.find(t)?.0),
                     Shape::Map(t) => Shape::Map(self.find(t)?.0),
                     Shape::List(t) => Shape::List(self.find(t)?.0),
+                    Shape::Tuple(arguments) | Shape::Nominal { arguments, .. } => node
+                        .shape
+                        .with_arguments(self.snapshot_arguments(arguments)?)?,
                     Shape::Arrow {
                         argument,
                         latent,
@@ -674,6 +705,7 @@ impl Transaction<'_> {
                     return Err(Error::SchemeLimit);
                 }
                 push(plan, (id, shape))?;
+                push(&mut self.graph.schemes.equality, equality)?;
                 continue;
             }
             if !types.mark(id.index, mode) {
@@ -689,6 +721,13 @@ impl Transaction<'_> {
                 Shape::Pair(left, right) => {
                     push(&mut self.visits, (right, false))?;
                     push(&mut self.visits, (left, false))?;
+                }
+                Shape::Tuple(arguments) | Shape::Nominal { arguments, .. } => {
+                    let args = self.graph.args(arguments)?;
+                    charge(self.work, args.len())?;
+                    for &child in args.iter().rev() {
+                        push(&mut self.visits, (child, false))?;
+                    }
                 }
                 Shape::Arrow {
                     argument,
@@ -792,6 +831,25 @@ impl Transaction<'_> {
         })
     }
 
+    fn snapshot_arguments(
+        &mut self,
+        arguments: super::ArgumentSetId,
+    ) -> Result<super::ArgumentSetId, Error> {
+        let args = self.graph.args(arguments)?;
+        charge(self.work, args.len())?;
+        let mut roots = Vec::new();
+        roots
+            .try_reserve_exact(args.len())
+            .map_err(|_| Error::Allocation)?;
+        for &argument in args {
+            roots.push(self.graph.find(argument, self.work)?.0);
+        }
+        if roots == args {
+            return Ok(arguments);
+        }
+        self.push_arguments(&roots)
+    }
+
     fn replay(&mut self, plan: &Plan, bases: Bases, id: InstanceId) -> Result<Ty, Error> {
         let start = self.graph.constraints.len();
         let mut rows = self.scratch(plan.local_rows.len(), None)?;
@@ -850,12 +908,23 @@ impl Transaction<'_> {
         }
         for index in plan.types.clone() {
             let (id, shape) = self.graph.schemes.types[index];
+            let equality = self.graph.schemes.equality[index];
             let ty = |t: Ty| mapped(&types, plan.local_types.start, t.index, t);
-            let fresh = self.alloc(match shape {
+            let fresh = match shape {
                 Shape::Pair(left, right) => Shape::Pair(ty(left), ty(right)),
                 Shape::Option(t) => Shape::Option(ty(t)),
                 Shape::Map(t) => Shape::Map(ty(t)),
                 Shape::List(t) => Shape::List(ty(t)),
+                Shape::Tuple(arguments) | Shape::Nominal { arguments, .. } => {
+                    let args = self.graph.args(arguments)?;
+                    charge(self.work, args.len())?;
+                    let mut mapped = Vec::new();
+                    mapped
+                        .try_reserve_exact(args.len())
+                        .map_err(|_| Error::Allocation)?;
+                    mapped.extend(args.iter().copied().map(ty));
+                    shape.with_arguments(self.push_arguments(&mapped)?)?
+                }
                 Shape::Arrow {
                     argument,
                     latent,
@@ -866,7 +935,11 @@ impl Transaction<'_> {
                     result: ty(result),
                 },
                 leaf => leaf,
-            })?;
+            };
+            let fresh = self.alloc(fresh)?;
+            if equality {
+                self.graph.nodes[fresh.index as usize].requires_equality = true;
+            }
             types[id.index as usize - plan.local_types.start] = Some(fresh);
         }
         // Only retained entries advance a physical allocation ordinal.
@@ -1054,6 +1127,20 @@ fn precopy_ty(
                 depth + 1,
             )?;
         }
+        Shape::Tuple(arguments) | Shape::Nominal { arguments, .. } => {
+            let slice = source.args(arguments)?;
+            for &argument in slice {
+                precopy_ty(
+                    tx,
+                    source,
+                    shared,
+                    local_types,
+                    local_rows,
+                    argument,
+                    depth + 1,
+                )?;
+            }
+        }
         Shape::Arrow {
             argument,
             latent,
@@ -1138,6 +1225,17 @@ fn import_shared_ty(
             import_shared_ty(tx, source, shared, left, depth + 1)?,
             import_shared_ty(tx, source, shared, right, depth + 1)?,
         ),
+        Shape::Tuple(arguments) | Shape::Nominal { arguments, .. } => {
+            let slice = source.args(arguments)?;
+            tx.charge(slice.len())?;
+            let mut args = Vec::new();
+            args.try_reserve_exact(slice.len())
+                .map_err(|_| Error::Allocation)?;
+            for &argument in slice {
+                args.push(import_shared_ty(tx, source, shared, argument, depth + 1)?);
+            }
+            shape.with_arguments(tx.push_arguments(&args)?)?
+        }
         Shape::Arrow {
             argument,
             latent,
@@ -1154,6 +1252,7 @@ fn import_shared_ty(
         }
     };
     let dst = tx.alloc(shape)?;
+    tx.graph.nodes[dst.index as usize].requires_equality = source.node(root)?.requires_equality;
     shared.put_type(root, dst);
     Ok(dst)
 }
@@ -1267,6 +1366,26 @@ fn import_local_ty(
                 depth + 1,
             )?,
         ),
+        Shape::Tuple(arguments) | Shape::Nominal { arguments, .. } => {
+            let slice = source.args(arguments)?;
+            tx.charge(slice.len())?;
+            let mut args = Vec::new();
+            args.try_reserve_exact(slice.len())
+                .map_err(|_| Error::Allocation)?;
+            for &argument in slice {
+                args.push(import_local_ty(
+                    tx,
+                    source,
+                    shared,
+                    local,
+                    local_types,
+                    local_rows,
+                    argument,
+                    depth + 1,
+                )?);
+            }
+            shape.with_arguments(tx.push_arguments(&args)?)?
+        }
         Shape::Arrow {
             argument,
             latent,
@@ -1302,6 +1421,7 @@ fn import_local_ty(
         }
     };
     let dst = tx.alloc(shape)?;
+    tx.graph.nodes[dst.index as usize].requires_equality = source.node(root)?.requires_equality;
     local.put_type(root, dst);
     Ok(dst)
 }

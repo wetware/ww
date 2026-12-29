@@ -161,6 +161,7 @@ impl Body {
         };
         let shape = view.graph.resolve(view.judgment.ty, work)?.1;
         let (root, definition) = match view.parsed.root() {
+            Phrase::Types(group) => return Err(Failure::Unsupported(site(group[0].span.clone()))),
             Phrase::Expression(expr) => (expr, None),
             Phrase::Definition(def) => {
                 let b = view.definition().ok_or(Error::InvalidHandle)?;

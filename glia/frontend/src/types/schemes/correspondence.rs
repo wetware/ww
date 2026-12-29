@@ -232,6 +232,16 @@ impl<'g> Correspondence<'g, '_> {
     /// Prepay the entire visit before emitting types, rows and obligations,
     /// each in its own allocation order. Weak bindings emit nothing.
     pub fn visit(&mut self, mut emit: impl FnMut(Mapping<'g>)) -> Result<(), Error> {
+        self.try_visit(|item, _| {
+            emit(item);
+            Ok(())
+        })
+    }
+
+    fn try_visit(
+        &mut self,
+        mut emit: impl FnMut(Mapping<'g>, &mut u32) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let Some(plan) = &self.declaration.plan else {
             return Ok(());
         };
@@ -244,7 +254,7 @@ impl<'g> Correspondence<'g, '_> {
             .bases
             .slots(&self.graph.schemes, plan, usage.instance.id.birth);
         for slot in slots {
-            emit(slot);
+            emit(slot, self.work)?;
         }
         let mut targets = usage.equalities.clone();
         for (ordinal, original) in plan.equalities.clone().enumerate() {
@@ -253,13 +263,16 @@ impl<'g> Correspondence<'g, '_> {
             } else {
                 targets.next()
             };
-            emit(Mapping::Equality(self.graph.obligation(
-                usage,
-                self.declaration.id,
-                original,
-                ordinal,
-                replayed,
-            )));
+            emit(
+                Mapping::Equality(self.graph.obligation(
+                    usage,
+                    self.declaration.id,
+                    original,
+                    ordinal,
+                    replayed,
+                )),
+                self.work,
+            )?;
         }
         Ok(())
     }
@@ -373,9 +386,10 @@ impl<'g> Correspondence<'g, '_> {
         {
             return Err(Error::InvalidHandle);
         }
+        let graph = self.graph;
         let mut referenced = self.root() == Some(ty);
         let mut fresh = None;
-        self.visit(|item| {
+        self.try_visit(|item, work| {
             if let Mapping::Type {
                 original,
                 fresh: target,
@@ -387,6 +401,11 @@ impl<'g> Correspondence<'g, '_> {
                 }
                 referenced |= match frozen {
                     Shape::Option(t) | Shape::Map(t) | Shape::List(t) => t == ty,
+                    Shape::Tuple(id) | Shape::Nominal { arguments: id, .. } => {
+                        let args = graph.args(id)?;
+                        charge(work, args.len())?;
+                        args.contains(&ty)
+                    }
                     Shape::Pair(left, right)
                     | Shape::Arrow {
                         argument: left,
@@ -396,6 +415,7 @@ impl<'g> Correspondence<'g, '_> {
                     _ => false,
                 };
             }
+            Ok(())
         })?;
         Ok(fresh
             .map(Slot::Fresh)

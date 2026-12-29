@@ -18,6 +18,8 @@ pub(crate) enum Pat {
     Cons(PatId, PatId),
     Bind(Binder),
     Pair(PatId, PatId),
+    Tuple(Vec<PatId>),
+    Constructor(NameId, Option<PatId>),
     None,
     Some(PatId),
     Bool(bool),
@@ -25,12 +27,14 @@ pub(crate) enum Pat {
 
 #[derive(Debug)]
 pub(crate) enum Root {
+    Types,
     Definition(DefId),
     Expression(ExprId),
 }
 
 #[derive(Debug)]
 pub(crate) struct Def {
+    pub public: bool,
     pub span: Span,
     pub binder: Binder,
     pub parameters: Vec<Parameter>,
@@ -64,7 +68,9 @@ pub(crate) enum Node {
     Unit,
     Group(ExprId),
     Pair(ExprId, ExprId),
+    Tuple(Vec<ExprId>),
     Let(DefId, ExprId),
+    UpperLet(DefId, PatId, ExprId),
     Func(Vec<Parameter>, ExprId),
     Perform(NameId, ExprId),
     Apply(ExprId, Vec<ExprId>),
@@ -73,9 +79,7 @@ pub(crate) enum Node {
     Pipe(ExprId, Vec<(Span, ExprId)>),
 }
 
-// A name and a pattern each consume a distinct token and fit in the
-// existing name slot. Sharing storage keeps a parsed shell submission
-// inline without adding a fourth Vec. Only patterns need checker facts.
+// Names and patterns share storage. Only patterns need checker facts.
 #[derive(Debug)]
 enum Auxiliary {
     Name(Name),
@@ -87,6 +91,8 @@ enum Auxiliary {
 #[derive(Debug, Default)]
 pub(crate) struct Arena {
     definitions: Vec<Def>,
+    pub(crate) types: Vec<super::TypeSyntax>,
+    pub(crate) terms: Vec<Spanned<super::TypeExprKind>>,
     // Include local declarations, even those checked after an earlier RHS.
     pub(crate) has_pure: bool,
     pub(super) expressions: Vec<Spanned<Node>>,
@@ -95,6 +101,17 @@ pub(crate) struct Arena {
 }
 
 impl Arena {
+    // Only an ungrouped Some used as an argument can change application
+    // precedence when the bootstrap constructor is shadowed.
+    pub(crate) fn ambiguous_some(&self) -> bool {
+        let some = |id: &ExprId| matches!(self[*id].value, Node::OptionSome(_));
+        self.expressions.iter().any(|e| match &e.value {
+            Node::Apply(_, args) => args.iter().any(some),
+            Node::Perform(_, arg) | Node::OptionSome(arg) => some(arg),
+            _ => false,
+        })
+    }
+
     pub(super) fn definition_ids(
         &self,
     ) -> impl ExactSizeIterator<Item = DefId> + DoubleEndedIterator {
@@ -124,11 +141,37 @@ impl Arena {
         Ok(id)
     }
 
+    pub(super) fn is_pattern(&self, index: usize) -> bool {
+        matches!(self.auxiliary[index], Auxiliary::Pattern(..))
+    }
+
+    pub(crate) fn publish(&mut self, id: DefId, start: usize) -> DefId {
+        let def = &mut self.definitions[id.0];
+        def.public = true;
+        def.span.start = start;
+        id
+    }
+
     pub(super) fn pattern_at(&self, id: PatId) -> (&Spanned<Pat>, usize) {
         let Auxiliary::Pattern(p, index) = &self.auxiliary[id.0] else {
             unreachable!()
         };
         (p, *index as usize)
+    }
+
+    pub(crate) fn constructor_pattern(
+        &mut self,
+        span: Span,
+        id: NameId,
+        payload: Option<PatId>,
+    ) -> Result<PatId, Failure> {
+        let name = &self[id];
+        let pat = match (name.module.as_ref(), name.member.value.as_str(), payload) {
+            (None, "None", None) => Pat::None,
+            (None, "Some", Some(x)) => Pat::Some(x),
+            _ => Pat::Constructor(id, payload),
+        };
+        self.pattern(span, pat)
     }
 
     pub(crate) fn list_pattern(

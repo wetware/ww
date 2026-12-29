@@ -36,12 +36,18 @@ It replaces the lists with their lengths, so `links` infers
 `string -> i32`. The [list probe](#immutable-lists) keeps the original lists.
 
 Ordering constrains the left operand to i32 before checking the right.
-Equality checks both expressions. Either side can determine the scalar
-type. A mismatched right operand carries its own span. An unresolved
-comparison such as `let same x y = x == y` returns `Failure::Unsupported`
-at the operator. This checkpoint has no generalized equality constraints.
-It admits equality only for i32 and string. Operation signatures can
-also use `bool` under the caller's existing declaration selection.
+Equality unifies the operands and checks the stored fields of their type.
+A mismatched right operand carries its own span. An arrow or an inaccessible
+opaque representation excludes equality. Tuples, options, lists and maps
+require equality on their components or values. The checker computes each
+nominal family's required parameters to a fixed point. A parameter used
+only as a marker contributes no requirement.
+
+The scheme for `let same x y = x == y` carries a comparison requirement
+on the shared parameter. Instantiation copies the requirement. Refining
+a constrained variable checks the new shape before publication. Module
+interfaces use the frozen scheme slots to distinguish quantified variables
+from captured weak variables.
 
 Check the condition against `bool` before visiting either arm. Both arms
 start in the original lexical scope and share the transaction. Unify the
@@ -363,8 +369,8 @@ first matching arm with private WasmGC layouts for managed values
 
 The [coverage check](../../glia/frontend/src/analysis/check/patterns.rs)
 starts with one row per arm. Each column describes one remaining field.
-Decompose pairs together and split Boolean, Option and list columns by
-constructor. Carry binders into every compatible branch. A row of binders
+Decompose tuples together and split Boolean, Option, list and nominal
+columns by constructor. Never unfold a recursive family to enumerate its values. Carry binders into every compatible branch. A row of binders
 covers its domain. An empty matrix leaves a gap. This preserves correlations
 such as the missing `(Some _, None)` in `(None, _)` and `(_, Some _)`.
 Every split reduces the remaining constructor count along that path.

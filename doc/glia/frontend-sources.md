@@ -132,10 +132,18 @@ returns the exact span and `source_ref(&Origin)` returns text with optional
 module metadata. Legacy entry points keep caller-supplied opaque revision
 origins and no source table.
 
-Current visibility is public-for-every-top-level-declaration and module
-analysis is one file per module. Multi-file modules and explicit `pub`
-visibility remain ordinary module work without placeholder policy in this
-source contract.
+The frontend checks one file per ordinary module. Declarations are private
+by default. A module can call its own `let step x = x + 1` from
+`pub let twice x = step (step x)`. Clients can use `Math::twice` when the
+module is named `Math`. They cannot use `Math::step`. The checker retains
+every initializer in source order and checks imported modules for effects,
+including effects in private declarations.
+
+`pub type` exposes the type and its constructors. `pub type opaque` exposes
+the type alone. A public value or function cannot expose a private type in
+its inferred signature. Compiler-supplied bootstrap declarations have no
+ordinary module source. The checker uses their selected identities only
+when no source module owns the namespace.
 
 ## Shell source retention
 

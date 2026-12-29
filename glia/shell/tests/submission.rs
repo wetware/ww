@@ -25,6 +25,7 @@ fn one_handoff_per_complete_phrase_including_correction_after_rejection() {
     let mut observe = |phrase: &Submission| {
         let (kind, span) = match phrase.parsed().root() {
             Phrase::Definition(d) => ("definition", d.span),
+            Phrase::Types(group) => ("types", group[0].span.start..group.last().unwrap().span.end),
             Phrase::Expression(e) => ("expression", e.span()),
         };
         assert_eq!(span, 0..phrase.source().len());

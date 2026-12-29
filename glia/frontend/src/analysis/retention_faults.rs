@@ -441,3 +441,28 @@ fn short_circuit_faults_and_exact_retry() {
     ];
     sweep("short-circuit", &cases);
 }
+
+#[test]
+fn adt_faults_and_exact_retry() {
+    sweep(
+        "adt",
+        &[
+            (
+                "type tree<'a> { End Node ('a,tree<'a>,tree<'a>) }
+          let same x = x == x
+          let inspect t !pure = match t {case End -> true case Node (x,_,_) -> same x}
+          let main () = let _ = inspect (Node (1,End,End)) in ()",
+                true,
+                false,
+            ),
+            (
+                "type box<'a> { Box 'a }
+          let writer x = perform emit 7
+          let visit b !pure = match b {case Box f -> f ()}
+          let main () = visit (Box writer)",
+                true,
+                true,
+            ),
+        ],
+    );
+}

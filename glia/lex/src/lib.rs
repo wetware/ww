@@ -30,6 +30,9 @@ impl Token<'_> {
                 | "match"
                 | "case"
                 | "record"
+                | "type"
+                | "opaque"
+                | "pub"
                 | "Some"
                 | "None"
         )
@@ -39,7 +42,7 @@ impl Token<'_> {
         (self.identifier()
             && !matches!(
                 self.value,
-                "if" | "then" | "else" | "match" | "case" | "record"
+                "if" | "then" | "else" | "match" | "case" | "record" | "type" | "opaque" | "pub"
             ))
             || self.decimal()
             || self.value.starts_with('"')

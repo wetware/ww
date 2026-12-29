@@ -12,6 +12,8 @@ use crate::types::{
 };
 use crate::{Definition, Expr, Expression, File, Parameter, Span};
 
+mod adt;
+use adt::ResolvedConstructor;
 mod patterns;
 
 type Scope = Option<BindingId>;
@@ -49,7 +51,7 @@ enum Task<'f> {
     },
     OptionSome(Expr<'f>),
     Destructure(Expr<'f>, Vec<Declaration>),
-    Tail(Expr<'f>),
+    Tail(Expr<'f>, Option<crate::types::ConstructorId>),
     Match(Expr<'f>, usize, Option<JoinOperand>),
     Group(Expr<'f>, Expr<'f>),
     Condition(Expr<'f>),
@@ -59,6 +61,7 @@ enum Task<'f> {
     ShortCircuitLeft(Expr<'f>),
     ShortCircuitRight(Expr<'f>, Ty),
     Pair(Expr<'f>),
+    Tuple(Expr<'f>),
     Apply(Expr<'f>, usize),
     Map {
         expr: Expr<'f>,
@@ -181,6 +184,7 @@ pub(super) fn command(
         span,
         declarations.selection,
     )?;
+    checker.declare_types(file.types())?;
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
     for (index, def) in file.definitions().enumerate() {
@@ -239,6 +243,7 @@ pub(super) fn command_with_links(
         declarations.selection,
         links,
     )?;
+    checker.declare_types(file.types())?;
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
     for (index, def) in file.definitions().enumerate() {
@@ -302,6 +307,7 @@ pub(super) fn module_at(
         declarations.selection,
         links,
     )?;
+    checker.declare_types(file.types())?;
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
     for (index, def) in file.definitions().enumerate() {
@@ -315,7 +321,25 @@ pub(super) fn module_at(
         checker.define(def, checker.top, None)?;
         checker.drain()?;
     }
-    let entry = checker.entry.ok_or(Problem::Entry)?;
+    // A type-only module has no value initializer. Keep a private unit
+    // judgment as the analysis root, outside the value and export tables.
+    let entry = match checker.entry {
+        Some(id) => id,
+        None if !file.types().is_empty() => {
+            let mark = checker.tx.declaration()?;
+            let ty = checker.tx.alloc(Shape::Unit)?;
+            checker.tx.freeze(
+                mark,
+                Initializer::Other,
+                Judgment {
+                    ty,
+                    evaluation: checker.empty,
+                },
+                checker.origin(0..0),
+            )?
+        }
+        None => return Err(Problem::Entry),
+    };
     if let Some(anchor) = file.expressions().next() {
         checker
             .tables
@@ -459,6 +483,10 @@ pub(super) fn phrase_at(
         super::Selection::Empty,
     )?;
     match parsed.root() {
+        crate::Phrase::Types(types) => {
+            checker.declare_types(types)?;
+            return Ok(checker.tables);
+        }
         crate::Phrase::Definition(def) => checker.define(def, checker.top, None)?,
         crate::Phrase::Expression(expr) => push(
             &mut checker.tasks,
@@ -469,6 +497,7 @@ pub(super) fn phrase_at(
     let anchor = match parsed.root() {
         crate::Phrase::Expression(expr) => expr,
         crate::Phrase::Definition(def) => def.body,
+        crate::Phrase::Types(_) => unreachable!(),
     };
     checker
         .tables
@@ -520,6 +549,7 @@ fn install_links(
             });
         }
         modules.push(LinkedModule {
+            types: link.types.clone(),
             module: name,
             exports,
         });
@@ -544,7 +574,7 @@ impl Fact {
                     nonexpansive: true,
                     ..
                 }
-                | Detail::NonexpansiveOption
+                | Detail::NonexpansiveConstructor
         )
     }
 
@@ -556,6 +586,7 @@ impl Fact {
                 ty,
                 evaluation: effect.row(),
             },
+            constructor: None,
             reference: None,
             stage: None,
             detail: Detail::Ordinary,
@@ -569,7 +600,24 @@ impl<'f> Checker<'_, 'f, '_> {
     fn drain(&mut self) -> Result<()> {
         while let Some(task) = self.tasks.pop() {
             self.tx.charge(1)?;
-            self.step(task)?;
+            // Dispatch evaluation and binding here so their stack frames
+            // never overlap the remaining continuation dispatcher.
+            match task {
+                Task::Eval(expr, scope, position) => {
+                    if let Some((expr, fact)) = self.eval_step(expr, scope, position)? {
+                        self.tables.facts[expr.index()] = Some(fact);
+                    }
+                }
+                Task::Bind {
+                    def,
+                    scope,
+                    start,
+                    rhs,
+                    local,
+                } => self.bind(def, scope, start, rhs, local)?,
+                other => self.step(other)?,
+            }
+            self.equality()?;
         }
         Ok(())
     }
@@ -746,7 +794,9 @@ impl<'f> Checker<'_, 'f, '_> {
                 expr = child;
             }
             match expr.kind() {
-                Expression::Name(_) if def.binder.value.is_some() => Rhs::Alias(expr),
+                Expression::Name(n) if def.binder.value.is_some() && !self.is_constructor(n)? => {
+                    Rhs::Alias(expr)
+                }
                 Expression::Func(..) => Rhs::Literal(self.tx.declaration()?),
                 _ => Rhs::Value(self.tx.declaration()?),
             }
@@ -802,6 +852,7 @@ impl<'f> Checker<'_, 'f, '_> {
                     self.tx
                         .pure(body.judgment.evaluation, self.origin(span.clone()))?;
                 }
+                self.equality()?;
                 let function = self.function(parameters, body.judgment)?;
                 let id = self
                     .tx
@@ -823,7 +874,7 @@ impl<'f> Checker<'_, 'f, '_> {
                     Detail::Map {
                         nonexpansive: true, ..
                     } => Initializer::NonexpansiveMap,
-                    Detail::NonexpansiveOption
+                    Detail::NonexpansiveConstructor
                     | Detail::List {
                         nonexpansive: true, ..
                     } => Initializer::NonexpansivePattern,
@@ -857,6 +908,26 @@ impl<'f> Checker<'_, 'f, '_> {
         Ok(())
     }
 
+    fn constructor_fact(
+        &mut self,
+        scope: Scope,
+        id: crate::types::ConstructorId,
+        ty: Ty,
+        payload: Option<Ty>,
+    ) -> Result<Fact> {
+        let value = if let Some(argument) = payload {
+            self.tx.alloc(Shape::Arrow {
+                argument,
+                latent: self.empty,
+                result: ty,
+            })?
+        } else {
+            ty
+        };
+        let mut fact = Fact::new(scope, value, self.empty);
+        fact.constructor = Some(id);
+        Ok(fact)
+    }
     #[inline(never)]
     fn eval_step(
         &mut self,
@@ -890,6 +961,13 @@ impl<'f> Checker<'_, 'f, '_> {
                 }
                 let element = self.tx.alloc(Shape::Variable)?;
                 Fact::new(scope, self.tx.alloc(Shape::List(element))?, self.empty)
+            }
+            Expression::OptionNone
+                if let Some(ResolvedConstructor {
+                    id, ty, payload, ..
+                }) = self.constructor(None, "None")? =>
+            {
+                self.constructor_fact(scope, id, ty, payload)?
             }
             Expression::OptionNone => {
                 let inner = self.tx.alloc(Shape::Variable)?;
@@ -939,6 +1017,16 @@ impl<'f> Checker<'_, 'f, '_> {
                 Fact::new(scope, self.tx.alloc(Shape::String)?, self.empty)
             }
             Expression::Integer(_) => Fact::new(scope, self.tx.alloc(Shape::I32)?, self.empty),
+            Expression::Name(name)
+                if let Some(ResolvedConstructor {
+                    id, ty, payload, ..
+                }) = self.constructor(
+                    name.module.as_ref().map(|m| m.value.as_str()),
+                    &name.member.value,
+                )? =>
+            {
+                self.constructor_fact(scope, id, ty, payload)?
+            }
             Expression::Name(name) => {
                 let id = match &name.module {
                     Some(module) => {
@@ -956,6 +1044,17 @@ impl<'f> Checker<'_, 'f, '_> {
             Expression::Group(child) => {
                 push(&mut self.tasks, Task::Group(expr, child))?;
                 push(&mut self.tasks, Task::Eval(child, scope, position))?;
+                return Ok(None);
+            }
+            Expression::Tuple(args) => {
+                push(&mut self.tasks, Task::Tuple(expr))?;
+                for child in args.iter().rev() {
+                    self.tx.charge(1)?;
+                    push(
+                        &mut self.tasks,
+                        Task::Eval(child, scope, Position::Ordinary),
+                    )?;
+                }
                 return Ok(None);
             }
             Expression::Pair(left, right) => {
@@ -1026,6 +1125,20 @@ impl<'f> Checker<'_, 'f, '_> {
                 return Ok(None);
             }
             Expression::Let(def, tail) => {
+                if let Some(pattern) = expr.let_pattern() {
+                    let crate::PatternKind::Constructor(name, _) = pattern.kind() else {
+                        unreachable!()
+                    };
+                    if self.is_constructor(name)? {
+                        let marks = self.pattern_marks(pattern)?;
+                        push(&mut self.tasks, Task::Destructure(expr, marks))?;
+                        push(
+                            &mut self.tasks,
+                            Task::Eval(def.body, scope, Position::Ordinary),
+                        )?;
+                        return Ok(None);
+                    }
+                }
                 self.define(def, scope, Some((expr, tail)))?;
                 return Ok(None);
             }
@@ -1033,7 +1146,8 @@ impl<'f> Checker<'_, 'f, '_> {
         // Only literals and resolved names finish here.
         let mut atom = self.leaf(expr, fact, position)?;
         atom.detail = match expr.kind() {
-            Expression::OptionNone => Detail::NonexpansiveOption,
+            _ if atom.constructor.is_some() => Detail::NonexpansiveConstructor,
+            Expression::OptionNone => Detail::NonexpansiveConstructor,
             Expression::List(..) => Detail::List {
                 start: 0,
                 nonexpansive: true,
@@ -1044,23 +1158,8 @@ impl<'f> Checker<'_, 'f, '_> {
     }
 
     fn step(&mut self, task: Task<'f>) -> Result<()> {
-        if let Task::Eval(expr, scope, position) = task {
-            if let Some((expr, fact)) = self.eval_step(expr, scope, position)? {
-                self.tables.facts[expr.index()] = Some(fact);
-            }
-            return Ok(());
-        }
         let (expr, fact) = match task {
-            Task::Bind {
-                def,
-                scope,
-                start,
-                rhs,
-                local,
-            } => {
-                return self.bind(def, scope, start, rhs, local);
-            }
-            Task::Eval(..) => unreachable!(),
+            Task::Eval(..) | Task::Bind { .. } => unreachable!(),
             Task::List {
                 expr,
                 index,
@@ -1129,34 +1228,66 @@ impl<'f> Checker<'_, 'f, '_> {
                 };
                 let payload = self.fact(child);
                 *self.span = expr.span();
-                let mut fact = Fact::new(
-                    payload.scope,
-                    self.tx.alloc(Shape::Option(payload.judgment.ty))?,
-                    payload.effect,
-                );
+                let (ty, constructor) = if let Some(ResolvedConstructor {
+                    id,
+                    ty,
+                    payload: expected,
+                    ..
+                }) = self.constructor(None, "Some")?
+                {
+                    self.tx.unify(
+                        expected.ok_or(Problem::Unsupported)?,
+                        payload.judgment.ty,
+                        self.origin(child.span()),
+                    )?;
+                    (ty, Some(id))
+                } else {
+                    (self.tx.alloc(Shape::Option(payload.judgment.ty))?, None)
+                };
+                let mut fact = Fact::new(payload.scope, ty, payload.effect);
+                fact.constructor = constructor;
                 if payload.nonexpansive() {
-                    fact.detail = Detail::NonexpansiveOption;
+                    fact.detail = Detail::NonexpansiveConstructor;
                 }
                 (expr, fact)
             }
             Task::Destructure(expr, marks) => {
-                let Expression::Destructure(pattern, rhs, tail) = expr.kind() else {
-                    unreachable!()
+                let (pattern, rhs, tail) = match expr.kind() {
+                    Expression::Destructure(p, rhs, tail) => (p, rhs, tail),
+                    Expression::Let(def, tail) => (
+                        expr.let_pattern().ok_or(Error::InvalidHandle)?,
+                        def.body,
+                        tail,
+                    ),
+                    _ => unreachable!(),
                 };
                 let scope = self.bind_pattern(pattern, self.fact(rhs), Some(marks))?;
-                push(&mut self.tasks, Task::Tail(expr))?;
+                // Ordinary destructuring retains the constructor at its pattern
+                // span. A syntactic let also needs to identify the chosen reading.
+                let ctor = if expr.let_pattern().is_some() {
+                    self.tables.patterns[pattern.index()]
+                        .ok_or(Error::InvalidHandle)?
+                        .constructor
+                } else {
+                    None
+                };
+                push(&mut self.tasks, Task::Tail(expr, ctor))?;
                 push(&mut self.tasks, Task::Eval(tail, scope, Position::Ordinary))?;
                 return Ok(());
             }
-            Task::Tail(expr) => {
-                let Expression::Destructure(_, rhs, tail) = expr.kind() else {
-                    unreachable!()
+            Task::Tail(expr, ctor) => {
+                let (rhs, tail) = match expr.kind() {
+                    Expression::Destructure(_, rhs, tail) => (rhs, tail),
+                    Expression::Let(def, tail) => (def.body, tail),
+                    _ => unreachable!(),
                 };
                 let value = self.fact(rhs);
                 let body = self.fact(tail);
                 *self.span = expr.span();
                 let effect = self.join(value.effect, body.effect, self.origin(expr.span()))?;
-                (expr, Fact::new(value.scope, body.judgment.ty, effect))
+                let mut fact = Fact::new(value.scope, body.judgment.ty, effect);
+                fact.constructor = ctor;
+                (expr, fact)
             }
             Task::Match(expr, index, prefix) => {
                 let Some(fact) = self.match_arm(expr, index, prefix)? else {
@@ -1169,6 +1300,7 @@ impl<'f> Checker<'_, 'f, '_> {
                 let mut group = Fact::new(child.scope, child.judgment.ty, child.effect);
                 // Parentheses preserve the callee occurrence without creating a use.
                 group.reference = child.reference;
+                group.constructor = child.constructor;
                 if child.nonexpansive() {
                     group.detail = child.detail;
                 }
@@ -1251,22 +1383,47 @@ impl<'f> Checker<'_, 'f, '_> {
                 };
                 let x = self.fact(left);
                 if op.value.is_equality() {
-                    // Let either operand supply the scalar type. Do not equate
-                    // latent rows of functions or default two unknown operands.
-                    *self.span = op.span;
-                    let mut shape = self.tx.resolve(x.judgment.ty)?.1;
-                    if shape == Shape::Variable {
-                        shape = self.tx.resolve(self.fact(right).judgment.ty)?.1;
-                    }
-                    if !matches!(shape, Shape::I32 | Shape::String) {
-                        return Err(Problem::Unsupported);
-                    }
+                    *self.span = op.span.clone();
+                    self.tx.require_equality(x.judgment.ty)?;
+                    self.equality()?;
                 }
                 let y = self.operand(right, x.judgment.ty)?;
+                if op.value.is_equality() {
+                    *self.span = op.span;
+                    self.equality()?;
+                }
                 *self.span = expr.span();
                 let ty = self.tx.alloc(Shape::Bool)?;
                 let effect = self.join(x.effect, y.effect, self.origin(expr.span()))?;
                 (expr, Fact::new(x.scope, ty, effect))
+            }
+            Task::Tuple(expr) => {
+                let Expression::Tuple(args) = expr.kind() else {
+                    unreachable!()
+                };
+                let mut fields = args.iter();
+                let first = self.fact(fields.next().ok_or(Error::InvalidHandle)?);
+                let mut types = Vec::new();
+                push(&mut types, first.judgment.ty)?;
+                let mut effect = first.effect;
+                let mut nonexpansive = first.nonexpansive();
+                for child in fields {
+                    self.tx.charge(1)?;
+                    let field = self.fact(child);
+                    push(&mut types, field.judgment.ty)?;
+                    effect = self.join(
+                        effect,
+                        field.effect,
+                        self.origin(expr.span().start..child.span().end),
+                    )?;
+                    nonexpansive &= field.nonexpansive();
+                }
+                *self.span = expr.span();
+                let mut fact = Fact::new(first.scope, self.tx.alloc_tuple(&types)?, effect);
+                if nonexpansive {
+                    fact.detail = Detail::NonexpansiveProduct
+                }
+                (expr, fact)
             }
             Task::Pair(expr) => {
                 let Expression::Pair(left, right) = expr.kind() else {
@@ -1404,7 +1561,13 @@ impl<'f> Checker<'_, 'f, '_> {
                     f = Fact::new(f.scope, stage.result.ty, stage.effect);
                     prefix = stage.span.clone();
                 }
-                let result = self.apply(f, prefix, arg)?;
+                let mut result = self.apply(f, prefix, arg)?;
+                if f.constructor.is_some() && f.nonexpansive() {
+                    result.constructor = f.constructor;
+                    if self.fact(arg).nonexpansive() {
+                        result.detail = Detail::NonexpansiveConstructor
+                    }
+                }
                 if let Some(next) = args.get(index + 1) {
                     push(&mut self.tasks, Task::Apply(expr, index + 1))?;
                     push(

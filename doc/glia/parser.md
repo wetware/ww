@@ -66,23 +66,32 @@ The [table regression test](../../glia/frontend/tests/lr_bound.rs) checks
 all actions, including EOF, against the unmodified generator's simulated
 reductions. Popping k symbols and pushing one changes length by 1−k.
 Every zero-pop reduction must shift the same lookahead immediately or
-accept at EOF. The combined grammar includes lists, Option patterns,
-exhaustive matches, string-key maps, short-circuit Boolean operators and
-single-bar pipes. The main table has 174 states and 40 terminals, using 17
-zero-pop reductions across 34 action cells. Its state index occupies two
-bytes. The prelude has 32 states and 12 terminals, two such actions and a
-one-byte state index. The lexer carries the six comparison operators in one
-terminal with a typed payload. `{case` keeps match bodies distinct from map
-literals; `&&` and `||` are explicit grammar terminals. On wasm32
-the file and phrase LR triples still occupy 36 bytes and an expression
-occupies 28 bytes. A comparison stores the operator's byte offset and
-kind. Its fixed ASCII spelling supplies the length.
+accept at EOF. The combined grammar includes variant declarations, qualified patterns,
+arbitrary tuples and explicit visibility. The main table has 48 terminals
+and two-byte state indices. The prelude has 12 terminals and one-byte
+state indices. The lexer distinguishes angle brackets from multi-character
+comparisons. `{case` keeps match bodies distinct from map literals.
+
+Bootstrap `Some` groups an atom in argument position. A user declaration
+can shadow `Some` and give it a different arity. For ambiguous applications
+the file parser releases the bootstrap parse before applying ordinary
+precedence when the file declares `Some`. A phrase can depend on an earlier
+submission. Its parser retains both readings only for ambiguous applications.
+The checker borrows the applicable reading without parsing again.
+The pinned `wasm32-wasip3` build reports 28-byte file/phrase symbols and
+132-byte prelude symbols. A definition now occupies 60 bytes. A type header
+occupies 56 bytes, a constructor 48 bytes and a spanned type term 52 bytes.
+These sizes exclude separately allocated buffers. The historical bounds
+below omit the new tables, ambiguous local binders and alternative phrase
+reading. Requalify the guest memory envelope before enabling the extended
+profile for execution.
+
 The test rejects recovery, unknown table forms and nonconstant gotos for
 these actions. Only tests read private output. On upgrades recheck that
 simulation and actual reductions use the same production lengths, the
 runtime shifts once per token, and the sizes and growth rules below hold.
 
-### Requested storage
+### Requested storage before variant declarations
 
 For arithmetic round N up to 65,536 tokens. Sizes come from the pinned
 `wasm32-wasip3` build. Rust's pinned `alloc/src/raw_vec/mod.rs` doubles
@@ -138,7 +147,7 @@ stack growth, expected-token simulation and diagnostic text still use
 infallible allocation. Hard OOM, cancellation and fuel interruption can
 terminate a Cell without a Glia diagnostic.
 
-## Ordinary Cell measurements
+## Ordinary Cell measurements before variant declarations
 
 The [opt-in guest](../../tests/glia/parser) measured 626,803 encoded bytes
 on macOS ARM64 with the repository release profile. The

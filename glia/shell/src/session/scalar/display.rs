@@ -245,6 +245,8 @@ fn name(c: Constructor) -> &'static str {
         Constructor::Map => "map",
         Constructor::List => "list",
         Constructor::Pair => "pair",
+        Constructor::Tuple => "tuple",
+        Constructor::Nominal(_) => "declared type",
         Constructor::Function => "function",
     }
 }
@@ -260,7 +262,7 @@ fn check(out: &mut Line, error: &analysis::Failure) -> fmt::Result {
         DuplicateOperation(_) => "duplicate operation",
         NonExhaustive(_) => "match does not cover every case",
         RefutablePattern(_) => "use match for a pattern that can fail",
-        DuplicateBinder(_) => "name bound twice in one pattern",
+        DuplicateBinder(_) => "duplicate name in this scope",
         Unresolved(_) => "unbound name",
         NotCallable { actual, .. } => {
             return write!(out, "expected function, found {}", name(*actual))

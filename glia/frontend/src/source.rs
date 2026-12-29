@@ -773,6 +773,15 @@ fn commit_state<E>(state: ResolveState<'_>) -> Result<ModuleGraph, ResolveError<
 fn collect_qualified_names(text: &str) -> Result<BTreeSet<String>, crate::Diagnostic> {
     let parsed = crate::parse_file(text)?;
     let mut names = BTreeSet::new();
+    for ty in parsed.types() {
+        for payload in ty.constructors.iter().filter_map(|c| c.payload.as_ref()) {
+            for node in &payload.nodes {
+                if let crate::TypeExprKind::Named(name, _) = &node.value {
+                    collect_name(name, &mut names);
+                }
+            }
+        }
+    }
     for definition in parsed.definitions() {
         collect_expr(definition.body, &mut names);
     }
@@ -782,6 +791,23 @@ fn collect_qualified_names(text: &str) -> Result<BTreeSet<String>, crate::Diagno
 fn collect_name(name: &crate::Name, names: &mut BTreeSet<String>) {
     if let Some(module) = &name.module {
         names.insert(module.value.clone());
+    }
+}
+
+fn collect_pattern(pattern: crate::Pattern<'_>, names: &mut BTreeSet<String>) {
+    let mut stack = vec![pattern];
+    while let Some(p) = stack.pop() {
+        use crate::PatternKind as P;
+        match p.kind() {
+            P::Constructor(name, payload) => {
+                collect_name(name, names);
+                stack.extend(payload)
+            }
+            P::Pair(a, b) | P::Cons(a, b) => stack.extend([a, b]),
+            P::Tuple(fields) => stack.extend(fields.iter()),
+            P::Some(child) => stack.push(child),
+            P::Bind(_) | P::EmptyList | P::None | P::Bool(_) => (),
+        }
     }
 }
 
@@ -808,6 +834,7 @@ fn collect_expr(expr: crate::Expr<'_>, names: &mut BTreeSet<String>) {
                 stack.push(when_true);
                 stack.push(when_false);
             }
+            crate::Expression::Tuple(fields) => stack.extend(fields.iter()),
             crate::Expression::Pair(left, right) => {
                 stack.push(left);
                 stack.push(right);
@@ -842,9 +869,13 @@ fn collect_expr(expr: crate::Expr<'_>, names: &mut BTreeSet<String>) {
             crate::Expression::OptionSome(inner) => stack.push(inner),
             crate::Expression::Match(subject, arms) => {
                 stack.push(subject);
-                stack.extend(arms.iter().map(|(_, arm)| arm));
+                for (pattern, arm) in arms.iter() {
+                    collect_pattern(pattern, names);
+                    stack.push(arm);
+                }
             }
-            crate::Expression::Destructure(_, value, body) => {
+            crate::Expression::Destructure(pattern, value, body) => {
+                collect_pattern(pattern, names);
                 stack.push(value);
                 stack.push(body);
             }

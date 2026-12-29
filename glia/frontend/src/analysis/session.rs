@@ -42,6 +42,7 @@ struct Entry {
 }
 
 pub(super) struct History<'a> {
+    pub(super) types: &'a [Vec<types::TypeDeclaration>],
     entries: &'a [Entry],
     slots: &'a [u32],
 }
@@ -60,6 +61,8 @@ struct Pending {
 // Same publication order. The checker only needs the lexical entries.
 // Both slots are reserved before admission and filled under one exclusive borrow.
 struct Directory<V> {
+    some_shadowed: bool,
+    types: Vec<Vec<types::TypeDeclaration>>,
     entries: Vec<Entry>,
     current: Option<names::Index>,
     values: Vec<V>,
@@ -80,6 +83,8 @@ impl<V> Default for Session<V> {
         Self {
             graph: Graph::default(),
             directory: Directory {
+                some_shadowed: false,
+                types: Vec::new(),
                 entries: Vec::new(),
                 current: None,
                 values: Vec::new(),
@@ -245,6 +250,21 @@ impl Tables {
 }
 
 impl<V> Checked<'_, V> {
+    pub fn type_declarations(&self) -> &[types::TypeDeclaration] {
+        &self.tables.types
+    }
+
+    pub fn declaration(&self, id: types::DeclarationId) -> Option<&types::TypeDeclaration> {
+        let i = self
+            .directory
+            .types
+            .binary_search_by_key(&id.source(), |g| g[0].id.source())
+            .ok();
+        std::iter::once(&self.tables.types)
+            .chain(i.map(|i| &self.directory.types[i]))
+            .find_map(|g| g.get(id.ordinal() as usize).filter(|d| d.id == id))
+    }
+
     pub fn fact(&self, expr: Expr<'_>) -> Option<&Fact> {
         if !self.parsed.owns(expr) {
             return None;
@@ -369,6 +389,7 @@ pub struct Published<'a, V> {
 impl<V> Directory<V> {
     fn history(&self) -> History<'_> {
         History {
+            types: &self.types,
             entries: &self.entries,
             slots: self.current.as_ref().map_or(&[], names::Index::slots),
         }
@@ -439,17 +460,36 @@ impl<'a, V, A> Prepared<'a, V, A> {
     }
 }
 
+struct PendingTypes {
+    declarations: Vec<types::TypeDeclaration>,
+    bytes: usize,
+    shadows_some: bool,
+}
+
 /// Drop on interruption, evaluation failure or an expression result.
 /// Already committed refinements remain in the graph.
 pub struct Evaluation<'a, V> {
     directory: &'a mut Directory<V>,
     pending: Option<Pending>,
+    types: Option<PendingTypes>,
     _active: Active<'a>,
 }
 
 impl<V> Evaluation<'_, V> {
     pub fn target(&self) -> Option<BindingId> {
         self.pending.as_ref().map(|b| b.entry.id)
+    }
+
+    /// Publish a complete type submission without installing a runtime value.
+    /// Dropping the evaluation before this call leaves the old namespace intact.
+    pub fn publish_types(self) -> bool {
+        let Some(group) = self.types else {
+            return false;
+        };
+        self.directory.bytes += group.bytes;
+        self.directory.some_shadowed |= group.shadows_some;
+        self.directory.types.push(group.declarations);
+        true
     }
 
     /// Publish once after successful evaluation. Return the value unchanged
@@ -490,6 +530,11 @@ impl<V> Session<V> {
             return Err(Rejected::Check(Failure::InvalidHandle));
         }
         self.revision = Some(revision);
+        let parsed = if self.directory.some_shadowed {
+            parsed.ordinary.first().unwrap_or(parsed)
+        } else {
+            parsed
+        };
         let mut tx = self.graph.begin_with_planning(work, self.planning)?;
         let mut span = 0..0;
         let tables = check::phrase(
@@ -505,9 +550,43 @@ impl<V> Session<V> {
                 span,
             }))
         })?;
+        let type_result = if !tables.types.is_empty() {
+            let group = &tables.types;
+            let mut bytes = 0;
+            let mut shadows_some = false;
+            for decl in group {
+                tx.charge(1 + decl.constructors.len())?;
+                bytes += decl.span.len();
+                shadows_some |= decl.constructor("Some").is_some();
+            }
+            if bytes > MAX_NAME_BYTES - self.directory.bytes {
+                return Err(Error::SchemeLimit.into());
+            }
+            self.directory
+                .types
+                .try_reserve(1)
+                .map_err(|_| Error::Allocation)?;
+            let judgment = Judgment {
+                ty: tx.alloc(types::Shape::Unit)?,
+                evaluation: tx.concrete(
+                    [],
+                    Origin {
+                        source: revision,
+                        span: 0..0,
+                    },
+                )?,
+            };
+            Some((bytes, judgment, shadows_some))
+        } else {
+            None
+        };
         let mut pending = None;
         let tx = tx.prepare(|graph, work| {
             let (judgment, effect) = match parsed.root() {
+                Phrase::Types(_) => {
+                    let judgment = type_result.as_ref().ok_or(Error::InvalidHandle)?.1;
+                    (judgment, judgment.evaluation.into())
+                }
                 Phrase::Expression(expr) => {
                     let fact = tables.facts[expr.index()].ok_or(Error::InvalidHandle)?;
                     (fact.judgment, fact.effect)
@@ -547,6 +626,11 @@ impl<V> Session<V> {
             evaluation: Evaluation {
                 directory: &mut self.directory,
                 pending,
+                types: type_result.map(|(bytes, _, shadows_some)| PendingTypes {
+                    declarations: tables.types,
+                    bytes,
+                    shadows_some,
+                }),
                 _active: Active(&mut self.active),
             },
         })

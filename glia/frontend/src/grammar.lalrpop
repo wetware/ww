@@ -1,5 +1,7 @@
 use crate::{Binder, Comparison, Identifier, Operator, Parameter, ShortCircuitOperator, Span, Spanned};
 use crate::parser::{self, Failure, Parsed, Token};
+use crate::{TypeExprKind, TypeSyntax, ConstructorSyntax};
+use crate::types::TypeVisibility;
 use crate::syntax::arena::{Arena, Def, DefId, ExprId, MapField, NameId, Node, Pat, PatId, Root};
 
 grammar<'input>(source: &'input str, arena: &mut Arena);
@@ -11,6 +13,14 @@ extern {
         "file" => Token::File,
         "phrase" => Token::Phrase,
         "identifier" => Token::Identifier(<&'input str>),
+        "constructor" => Token::Constructor(<&'input str>),
+        "module" => Token::Module(<&'input str>),
+        "variable" => Token::Variable(<&'input str>),
+        "type" => Token::Symbol("type"),
+        "opaque" => Token::Symbol("opaque"),
+        "pub" => Token::Symbol("pub"),
+        "<" => Token::Symbol("<"),
+        ">" => Token::Symbol(">"),
         "integer" => Token::Integer,
         "string" => Token::Text,
         "if" => Token::Symbol("if"),
@@ -53,14 +63,102 @@ extern {
 
 // One start symbol shares the expression tables between files and phrases.
 pub Input: Parsed = {
-    "file" <defs:List<Definition>> => Parsed::File(defs),
-    "phrase" <d:Definition> => Parsed::Phrase(Root::Definition(d)),
+    "file" => Parsed::File(Vec::new()),
+    "file" <defs:Declarations> => Parsed::File(defs),
+    "phrase" <_group:Nonempty<TypeDefinition>> => Parsed::Phrase(Root::Types),
+    "phrase" <d:Standalone> => Parsed::Phrase(Root::Definition(d)),
     "phrase" <x:Expr> => Parsed::Phrase(Root::Expression(x)),
 };
 
-Id: Identifier = <l:@L> <text:"identifier"> <r:@R> =>? parser::identifier(l..r, text);
-Name: NameId = <first:Id> <member:("::" <Id>)?> =>?
-    arena.name(parser::name(first, member)).map_err(Into::into);
+Declarations: Vec<DefId> = {
+    TypeDefinition => Vec::new(),
+    <l:@L> <d:TopDefinition> =>? parser::append(Vec::new(), d, l),
+    <defs:Declarations> <l:@L> <d:TopDefinition> =>? parser::append(defs, d, l),
+    <defs:Declarations> TypeDefinition => defs,
+};
+
+TopDefinition: DefId = {
+    Standalone,
+    <l:@L> "pub" <d:Standalone> => arena.publish(d,l),
+};
+
+Lower: Identifier = <l:@L> <text:"identifier"> <r:@R> =>? parser::identifier(l..r, text);
+Upper: Identifier = <l:@L> <text:"constructor"> <r:@R> =>? parser::identifier(l..r, text);
+Module: Identifier = <l:@L> <text:"module"> <r:@R> "::" =>? parser::identifier(l..r, text);
+Variable: Identifier = <l:@L> <text:"variable"> <r:@R> =>? parser::identifier(l..r, text);
+Id: Identifier = { Lower, Upper };
+Name: NameId = {
+    <id:Id> =>? arena.name(parser::name(id,None)).map_err(Into::into),
+    <module:Module> <id:Id> =>? arena.name(parser::name(module,Some(id))).map_err(Into::into),
+};
+
+Constructor: Identifier = {
+    Upper,
+    <l:@L> "Some" <r:@R> =>? parser::identifier(l..r,"Some"),
+    <l:@L> "None" <r:@R> =>? parser::identifier(l..r,"None"),
+};
+
+TypeDefinition: () =
+    TypeHeader "{" Nonempty<Variant> "}" <r:@R> => {
+        arena.types.last_mut().unwrap().span.end = r;
+    };
+
+TypeVisibilitySpec: TypeVisibility = {
+    "type" => TypeVisibility::Private,
+    "pub" "type" => TypeVisibility::Public,
+    "pub" "type" "opaque" => TypeVisibility::Opaque,
+};
+
+TypeHeader: () =
+    <l:@L> <visibility:TypeVisibilitySpec> <name:Lower> <params:("<" <Comma<Variable>> ">")?> =>? {
+        arena.types.try_reserve(1).map_err(|_| Failure::Allocation(l))?;
+        arena.types.push(TypeSyntax {
+            span: l..name.span.end, name, visibility,
+            parameters: params.unwrap_or_default(), constructors: Vec::new()
+        });
+        Ok(())
+    };
+
+Variant: () = <l:@L> <name:Constructor> <payload:TypeTerm?> <r:@R> =>? {
+    let variants = &mut arena.types.last_mut().unwrap().constructors;
+    variants.try_reserve(1).map_err(|_| Failure::Allocation(l))?;
+    variants.push(ConstructorSyntax {
+        span: l..r,
+        name,
+        payload: payload.map(|()| crate::TypeExpr {
+            span: arena.terms.last().unwrap().span.clone(),
+            nodes: std::mem::take(&mut arena.terms),
+        })
+    });
+    Ok(())
+};
+
+TypeTerm: () = {
+    TypeAtom,
+    <l:@L> TypeAtom "->" TypeTerm <r:@R> =>?
+        parser::type_node(&mut arena.terms, l..r, TypeExprKind::Arrow).map_err(Into::into),
+};
+
+TypeAtom: () = {
+    <l:@L> "(" ")" <r:@R> =>?
+        parser::type_node(&mut arena.terms, l..r, TypeExprKind::Unit).map_err(Into::into),
+    <l:@L> "(" <args:Comma<TypeTerm>> ")" <r:@R> =>? {
+        if args.len() == 1 {
+            arena.terms.last_mut().unwrap().span = l..r;
+            Ok(())
+        } else {
+            parser::type_node(&mut arena.terms, l..r, TypeExprKind::Tuple(args.len())).map_err(Into::into)
+        }
+    },
+    <l:@L> <var:Variable> <r:@R> =>?
+        parser::type_node(&mut arena.terms, l..r, TypeExprKind::Variable(var)).map_err(Into::into),
+    <l:@L> <name:Lower> <args:TypeArguments?> <r:@R> =>?
+        parser::type_node(&mut arena.terms, l..r, TypeExprKind::Named(parser::name(name,None),args.unwrap_or_default())).map_err(Into::into),
+    <l:@L> <module:Module> <name:Lower> <args:TypeArguments?> <r:@R> =>?
+        parser::type_node(&mut arena.terms, l..r, TypeExprKind::Named(parser::name(module,Some(name)),args.unwrap_or_default())).map_err(Into::into),
+};
+
+TypeArguments: usize = "<" <args:Comma<TypeTerm>> ">" => args.len();
 
 Bind: Binder = {
     <id:Id> => Binder { span: id.span, value: Some(id.value) },
@@ -71,39 +169,77 @@ Param: Parameter = {
     <l:@L> "(" ")" <r:@R> => Parameter::Unit(l..r),
 };
 Pure: Span = <l:@L> "!pure" <r:@R> => l..r;
+#[inline]
 Params: (Vec<Parameter>, Option<Span>) = {
     => (Vec::new(), None),
     <Nonempty<Param>> <Pure?>,
 };
+Standalone: DefId = {
+    Definition,
+    <l:@L> "let" <id:Upper> <params:Params> "=" <rhs:Expr> =>?
+        parser::upper_definition(arena, l, id, params, rhs).map_err(Into::into),
+};
+
 Definition: DefId =
-    <l:@L> "let" <binder:Bind> <params:Params> "=" <body:Expr> =>? {
+    <l:@L> "let" <binder:PatternBinder> <params:Params> "=" <body:Expr> =>? {
         let (parameters, pure) = params;
         let span = l..arena[body].span.end;
-        arena.define(Def { span, binder, parameters, pure, body }).map_err(Into::into)
+        arena.define(Def { public: false, span, binder, parameters, pure, body }).map_err(Into::into)
     };
 
-PairPattern: PatId = <l:@L> "(" <x:Pattern> "," <y:Pattern> ")" <r:@R> =>?
-    arena.pattern(l..r, Pat::Pair(x, y)).map_err(Into::into);
+ProductPattern: PatId = <l:@L> "(" <items:Comma<Pattern>> ")" <r:@R> =>? {
+    match items.as_slice() {
+        [one] => Ok(*one),
+        [x,y] => arena.pattern(l..r,Pat::Pair(*x,*y)).map_err(Into::into),
+        _ => arena.pattern(l..r,Pat::Tuple(items)).map_err(Into::into),
+    }
+};
+ConstructorName: NameId = {
+    <id:Upper> =>? arena.name(parser::name(id,None)).map_err(Into::into),
+    ExplicitConstructor,
+};
+ExplicitConstructor: NameId = {
+    <l:@L> "Some" <r:@R> =>?
+        arena.name(parser::name(parser::identifier(l..r,"Some")?,None)).map_err(Into::into),
+    <l:@L> "None" <r:@R> =>?
+        arena.name(parser::name(parser::identifier(l..r,"None")?,None)).map_err(Into::into),
+    <module:Module> <id:Upper> =>? arena.name(parser::name(module,Some(id))).map_err(Into::into),
+};
+
+Destructure: PatId = {
+    ProductPattern,
+    <l:@L> <id:ExplicitConstructor> <payload:Pattern?> <r:@R> =>?
+        arena.constructor_pattern(l..r, id, payload).map_err(Into::into),
+    <l:@L> <id:Upper> <payload:ProductPattern> <r:@R> =>? {
+        let name = arena.name(parser::name(id,None))?;
+        arena.constructor_pattern(l..r, name, Some(payload)).map_err(Into::into)
+    },
+};
+PatternBinder: Binder = {
+    <id:Lower> => Binder { span: id.span, value: Some(id.value) },
+    <l:@L> "_" <r:@R> => Binder { span: l..r, value: None },
+};
 Pattern: PatId = {
     <l:@L> "[" "]" <r:@R> =>? arena.pattern(l..r, Pat::EmptyList).map_err(Into::into),
     <l:@L> "[" <heads:Comma<Pattern>> <tail:("," ".." <Bind>)?> "]" <r:@R> =>? {
         let rest = tail.map(|b| arena.pattern(b.span.clone(),Pat::Bind(b))).transpose()?;
         arena.list_pattern(l..r,heads,rest).map_err(Into::into)
     },
-    <b:Bind> =>? arena.pattern(b.span.clone(), Pat::Bind(b)).map_err(Into::into),
-    <l:@L> "None" <r:@R> =>? arena.pattern(l..r, Pat::None).map_err(Into::into),
-    <l:@L> "Some" <x:Pattern> <r:@R> =>? arena.pattern(l..r, Pat::Some(x)).map_err(Into::into),
+    <b:PatternBinder> =>? arena.pattern(b.span.clone(), Pat::Bind(b)).map_err(Into::into),
+    <l:@L> <id:ConstructorName> <payload:Pattern?> <r:@R> =>?
+        arena.constructor_pattern(l..r, id, payload).map_err(Into::into),
     <l:@L> "true" <r:@R> =>? arena.pattern(l..r, Pat::Bool(true)).map_err(Into::into),
     <l:@L> "false" <r:@R> =>? arena.pattern(l..r, Pat::Bool(false)).map_err(Into::into),
-    "(" <x:Pattern> ")" => x,
-    PairPattern,
+    ProductPattern,
 };
 Arm: (PatId, ExprId) = "case" <Pattern> "->" <Expr>;
 
 Expr: ExprId = {
     <l:@L> "match" <v:Expr> "{case" <arms:Nonempty<Arm>> "}" <r:@R> =>?
         arena.push(l..r, Node::Match(v, arms)).map_err(Into::into),
-    <l:@L> "let" <p:PairPattern> "=" <rhs:Expr> "in" <body:Expr> =>?
+    <l:@L> "let" <id:Upper> <params:Params> "=" <rhs:Expr> "in" <body:Expr> =>?
+        parser::upper_local(arena,l,id,params,rhs,body),
+    <l:@L> "let" <p:Destructure> "=" <rhs:Expr> "in" <body:Expr> =>?
         arena.push(l..arena[body].span.end, Node::Destructure(p, rhs, body)).map_err(Into::into),
     <l:@L> <d:Definition> "in" <body:Expr> =>?
         arena.push(l..arena[body].span.end, Node::Let(d, body)).map_err(Into::into),
@@ -123,9 +259,14 @@ And: ExprId = <x:CompareExpr> <rest:List<(AndOp CompareExpr)>> =>?
     parser::short_circuit(arena, x, rest).map_err(Into::into);
 AndOp: Spanned<ShortCircuitOperator> =
     <l:@L> "&&" <r:@R> => Spanned { span: l..r, value: ShortCircuitOperator::And };
+CompareOp: Comparison = {
+    "comparison",
+    "<" => Comparison::Less,
+    ">" => Comparison::Greater,
+};
 CompareExpr: ExprId = {
     Sum,
-    <x:Sum> <at:@L> <op:"comparison"> <y:Sum> =>?
+    <x:Sum> <at:@L> <op:CompareOp> <y:Sum> =>?
         arena.push(arena[x].span.start..arena[y].span.end, Node::Compare(x, op, at, y)).map_err(Into::into),
 };
 Sum: ExprId = {
@@ -200,8 +341,11 @@ Primary: ExprId = {
 };
 Inner: Node = {
     => Node::Unit,
-    <x:Expr> => Node::Group(x),
-    <x:Expr> "," <y:Expr> => Node::Pair(x, y),
+    <items:Comma<Expr>> => match items.as_slice() {
+        [one] => Node::Group(*one),
+        [x,y] => Node::Pair(*x,*y),
+        _ => Node::Tuple(items),
+    },
 };
 
 // Inline the empty alternative so an opening parenthesis does not

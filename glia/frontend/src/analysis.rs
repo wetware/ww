@@ -46,7 +46,7 @@ pub use modules::{
     analyze_module, analyze_sources_with_graph, analyze_sources_with_graph_with_contracts,
     analyze_with_modules, analyze_with_modules_with_contracts, ExportKind, ModuleAnalysisConfig,
     ModuleExport, ModuleExports, ModuleFile, ModuleInitializer, ModuleInterface, ModuleSelection,
-    ModuleSet, Visibility,
+    ModuleSet, ModuleTypes, Visibility,
 };
 pub use operations::{OperationDeclaration, OperationId, OperationKind, OperationUse, Prelude};
 pub use ordinary::{
@@ -170,6 +170,8 @@ impl Parameters {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PatternFact {
+    alternatives: usize,
+    pub constructor: Option<crate::types::ConstructorId>,
     /// On a case root, the ordered static join through this arm, starting
     /// with the scrutinee. Only the selected arm runs at evaluation time.
     pub arm_effect: Option<JoinOperand>,
@@ -238,6 +240,7 @@ pub struct PairConstruction<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Fact {
+    pub constructor: Option<crate::types::ConstructorId>,
     pub scope: Option<BindingId>,
     pub judgment: Judgment,
     /// Resolve a name occurrence through Graph::instance.
@@ -306,7 +309,7 @@ enum Detail {
     Ordinary,
     Atom,
     NonexpansiveProduct,
-    NonexpansiveOption,
+    NonexpansiveConstructor,
     /// Ordered map construction. Values evaluate in source order.
     Map {
         start: usize,
@@ -333,8 +336,11 @@ pub enum Retention {
     ClosedFirstOrder,
 }
 
+type Families = std::sync::Arc<Vec<crate::types::TypeDeclaration>>;
+
 #[derive(Default)]
 struct Tables {
+    types: Vec<crate::types::TypeDeclaration>,
     first_binding: usize,
     ordinary: Vec<ordinary::Registered>,
     pinned: Vec<pinned::Registered>,
@@ -515,6 +521,7 @@ pub struct Imported<'a> {
 }
 
 pub(crate) struct AnalysisMeta<'s> {
+    module_types: Option<Families>,
     pub(crate) origin_source: u32,
     pub(crate) sources: Option<&'s SourceTable>,
     pub(crate) module: Option<ModuleIdentity>,
@@ -534,6 +541,13 @@ pub struct Analysis<'s> {
 }
 
 impl<'s> Analysis<'s> {
+    pub fn type_declarations(&self) -> &[crate::types::TypeDeclaration] {
+        self.meta
+            .as_ref()
+            .and_then(|meta| meta.module_types.as_ref())
+            .map_or(&self.tables.types, |group| group.as_slice())
+    }
+
     pub fn source(&self) -> &'s str {
         self.source
     }
@@ -1053,6 +1067,7 @@ fn run_with_links<'s>(
         Box::new(AnalysisMeta {
             origin_source,
             sources: Some(sources),
+            module_types: None,
             module: None,
             linked,
         })

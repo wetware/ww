@@ -158,7 +158,11 @@ impl<'p, 'w> Planner<'p, 'w> {
                                 self.budget.push(&mut tasks, TypeTask::Resolve(right))?;
                                 self.budget.push(&mut tasks, TypeTask::Resolve(left))?;
                             }
-                            Shape::Variable | Shape::Map(_) | Shape::Arrow { .. } => {
+                            Shape::Tuple(_)
+                            | Shape::Nominal { .. }
+                            | Shape::Variable
+                            | Shape::Map(_)
+                            | Shape::Arrow { .. } => {
                                 return Err(self.unsupported(span))
                             }
                         }
