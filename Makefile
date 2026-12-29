@@ -402,14 +402,19 @@ glia-stage-fixtures:
 	$(GLIA_FIXTURE) --name driver --output target/glia/driver.wasm
 	$(GLIA_FIXTURE) --name tool --features tool --output target/glia/tool.wasm
 
+# Both tests build the same Host. Changing sha2 between them also rebuilds
+# Cranelift and Wasmtime. Optimize Host hashing and cold component compilation.
+GLIA_TEST_PROFILE := --config 'profile.test.package."sha2:0.10".opt-level=3' \
+                     --config 'profile.test.package.blake3.opt-level=3' \
+                     --config 'profile.test.package.cranelift-codegen.opt-level=1'
+
 test-glia-stage: glia-stage-fixtures
-	cargo test --locked -p ww --test glia_stage -- --include-ignored
+	cargo test --locked $(GLIA_TEST_PROFILE) -p ww --test glia_stage -- --include-ignored
 
 .PHONY: test-glia-installation
 # The test stages its own signed inventories from these component outputs.
-# Speed up repeated verification of the debug Host only in this test invocation.
 test-glia-installation: $(FHS_COMPONENTS) glia-stage-fixtures
-	WW_TEST_REQUIRE_KUBO=1 cargo test --locked --config 'profile.test.package."sha2:0.10".opt-level=3' \
+	WW_TEST_REQUIRE_KUBO=1 cargo test --locked $(GLIA_TEST_PROFILE) \
 		-p ww --test cli_image_update -- \
 		--ignored --exact glia_installation::signed_tools_follow_the_running_host_root \
 		--test-threads=1 --format pretty --color never
