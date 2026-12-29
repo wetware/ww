@@ -572,7 +572,26 @@ impl<'f> Checker<'_, 'f, '_> {
     fn drain(&mut self) -> Result<()> {
         while let Some(task) = self.tasks.pop() {
             self.tx.charge(1)?;
-            self.step(task)?;
+            // Dispatch evaluation and continuations as siblings. In debug
+            // builds their match temporaries otherwise share the native stack.
+            match task {
+                Task::Eval(expr, scope, position) => {
+                    if let Some((expr, fact)) = self.eval_step(expr, scope, position)? {
+                        self.tables.facts[expr.index()] = Some(fact);
+                    }
+                }
+                Task::Bind {
+                    def,
+                    scope,
+                    start,
+                    rhs,
+                    local,
+                } => {
+                    self.bind(def, scope, start, rhs, local)?;
+                }
+                Task::BindGroup(group) => self.bind_group(group)?,
+                other => self.step(other)?,
+            }
         }
         Ok(())
     }
@@ -1056,23 +1075,8 @@ impl<'f> Checker<'_, 'f, '_> {
     }
 
     fn step(&mut self, task: Task<'f>) -> Result<()> {
-        if let Task::Eval(expr, scope, position) = task {
-            if let Some((expr, fact)) = self.eval_step(expr, scope, position)? {
-                self.tables.facts[expr.index()] = Some(fact);
-            }
-            return Ok(());
-        }
         let (expr, fact) = match task {
-            Task::Bind {
-                def,
-                scope,
-                start,
-                rhs,
-                local,
-            } => {
-                return self.bind(def, scope, start, rhs, local);
-            }
-            Task::Eval(..) => unreachable!(),
+            Task::Eval(..) | Task::Bind { .. } | Task::BindGroup(_) => unreachable!(),
             Task::List {
                 expr,
                 index,
@@ -1296,7 +1300,6 @@ impl<'f> Checker<'_, 'f, '_> {
                 }
                 (expr, fact)
             }
-            Task::BindGroup(group) => return self.bind_group(group),
             Task::LetGroup(expr, tail, start, len) => {
                 let id = self.tables.group_bindings[start];
                 let tail = self.fact(tail);
