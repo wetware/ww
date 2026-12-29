@@ -8,6 +8,8 @@ mod compiler;
 mod core_commands;
 #[path = "glia/pipes.rs"]
 mod pipes;
+#[path = "glia/shell_heap.rs"]
+mod shell_heap;
 mod support;
 #[path = "support/ticked_executor.rs"]
 mod ticked_executor;
@@ -94,6 +96,13 @@ async fn real_cell_stage() {
                 ww::rpc::CachePolicy::Shared,
                 support::filesystem_resources(),
             );
+            timeout(
+                Duration::from_secs(45),
+                shell_heap::persistent_cell(&runtime),
+            )
+            .await
+            .expect("shell transcript timed out")
+            .unwrap();
             let driver = load(&runtime, "driver").await.unwrap();
             let tool = load(&runtime, "tool").await.unwrap();
             let large: Vec<_> = (0..=255u8).cycle().take(256 * 1024 + 3).collect();

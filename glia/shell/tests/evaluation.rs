@@ -662,6 +662,45 @@ fn discarded_function_does_not_panic_or_retain_source() {
 }
 
 #[test]
+fn releases_captures_only_after_the_last_function_alias_is_displaced() {
+    let mut d = Driver::new();
+    d.succeeds("let x = 21", Scalar::I32(21));
+    d.succeeds("let saved = x", Scalar::I32(21));
+    d.succeeds("let add n = x + n", Scalar::Function);
+    d.succeeds("let old = add", Scalar::Function);
+    d.succeeds("let twice n = old n + old n", Scalar::Function);
+    d.succeeds("let x = 99", Scalar::I32(99));
+    d.succeeds("let add n = n * 2", Scalar::Function);
+    d.succeeds("let old = add", Scalar::Function);
+    d.succeeds("twice 0", Scalar::I32(42));
+    for n in [1, 3, 4, 5] {
+        assert!(d.shell.source(n).is_some());
+    }
+    d.succeeds("let twice = add", Scalar::Function);
+    for n in [1, 3, 4, 5] {
+        assert_eq!(d.shell.source(n), None);
+    }
+    d.succeeds("twice saved", Scalar::I32(42));
+    d.succeeds("x", Scalar::I32(99));
+}
+
+#[test]
+fn redefinition_does_not_retain_initializer_inputs() {
+    let mut d = Driver::new();
+    d.succeeds("let x = 21", Scalar::I32(21));
+    d.succeeds("let saved = x", Scalar::I32(21));
+    // Exceeds the retained code budget if every obsolete body survives.
+    for i in 1..=2100 {
+        d.succeeds("let x = x + 1", Scalar::I32(21 + i));
+        assert!(d
+            .shell
+            .source(if i == 1 { 1 } else { i as u32 + 1 })
+            .is_none());
+    }
+    d.succeeds("saved + x", Scalar::I32(2142));
+}
+
+#[test]
 fn recursion_preserves_frames_fuel_and_lexical_identity() {
     let mut d = Driver::new();
     d.succeeds(
@@ -722,4 +761,38 @@ fn recursive_group_publication_and_failure_are_atomic() {
     d.succeeds("saved 3", Scalar::I32(1));
     d.succeeds("even 3", Scalar::I32(4));
     d.succeeds("odd 3", Scalar::I32(5));
+}
+
+#[test]
+fn recursive_peers_share_outer_captures_until_the_last_alias_is_displaced() {
+    let mut d = Driver::new();
+    d.succeeds("let x = 42", Scalar::I32(42));
+    let group =
+        "let rec a n = if n == 0 then x else b (n - 1) and b n = if n == 0 then x else a (n - 1)";
+    d.succeeds(group, Scalar::Function);
+    d.succeeds("let saved = b", Scalar::Function);
+    d.succeeds("let x = 99", Scalar::I32(99));
+    d.succeeds("let a n = n + 1", Scalar::Function);
+    d.succeeds("b 500", Scalar::I32(42));
+    d.succeeds("let b n = n + 2", Scalar::Function);
+    d.succeeds("saved 501", Scalar::I32(42));
+    assert_eq!(d.shell.source(2), Some(group));
+    d.succeeds("let saved = b", Scalar::Function);
+    for revision in 1..=3 {
+        assert_eq!(d.shell.source(revision), None);
+    }
+    d.succeeds("saved 40", Scalar::I32(42));
+    d.succeeds("x", Scalar::I32(99));
+}
+
+#[test]
+fn replacing_both_recursive_members_reclaims_one_group_per_publication() {
+    let mut d = Driver::new();
+    let group = "let rec a n = b n and b n = if n == 0 then 42 else a (n - 1)";
+    d.succeeds(group, Scalar::Function);
+    for revision in 1..=512 {
+        d.succeeds(group, Scalar::Function);
+        assert_eq!(d.shell.source(revision), None);
+    }
+    d.succeeds("a 2", Scalar::I32(42));
 }
