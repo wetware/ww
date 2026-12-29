@@ -126,6 +126,8 @@ impl<'a> ModuleInterface<'a> {
 }
 
 pub(crate) struct LinkedExport {
+    // The exported binding before scheme transfer. Keep aliases intact.
+    pub(super) producer: BindingId,
     pub(super) name: String,
     pub(super) binding: BindingId,
     pub(super) origin: Origin,
@@ -145,6 +147,7 @@ pub(super) struct LinkedExportSpec {
 pub(super) struct LinkedModuleSpec<'g> {
     pub(super) module: String,
     pub(super) source: &'g Graph,
+    pub(super) session_sites: Option<(u32, &'g std::collections::BTreeMap<String, Span>)>,
     pub(super) exports: Vec<LinkedExportSpec>,
 }
 
@@ -477,6 +480,7 @@ pub(super) fn build_link_specs<'g>(
         specs.push(LinkedModuleSpec {
             module: copy_string(module_name)?,
             source: interface.source,
+            session_sites: None,
             exports,
         });
     }
@@ -591,6 +595,7 @@ fn analyze_module_with_purity<'s>(
             origin_source: slot,
             sources: Some(sources),
             module: Some(module.clone()),
+            dependencies: Vec::new(),
             linked,
         })),
         prelude,
@@ -634,7 +639,28 @@ impl<'s> ModuleSet<'s> {
     }
 }
 
-fn analyze_graph_modules<'s>(
+pub(super) fn interfaces<'a, 'n>(
+    analyses: &'a [Analysis<'_>],
+    dependencies: impl ExactSizeIterator<Item = &'n String>,
+    work: &mut u32,
+) -> Result<Vec<ModuleInterface<'a>>, Failure> {
+    let mut interfaces = reserve(dependencies.len())?;
+    for dependency in dependencies {
+        charge(work, analyses.len().max(1))?;
+        let analysis = analyses
+            .iter()
+            .find(|analysis| {
+                analysis
+                    .module_identity()
+                    .is_some_and(|id| id.name() == dependency)
+            })
+            .ok_or(Failure::InvalidHandle)?;
+        interfaces.push(ModuleInterface::new(&analysis.module_exports(work)?, work)?);
+    }
+    Ok(interfaces)
+}
+
+pub(super) fn analyze_graph_modules<'s>(
     sources: &'s SourceTable,
     graph: &ModuleGraph,
     config: ModuleAnalysisConfig<'_>,
@@ -663,25 +689,7 @@ fn analyze_graph_modules<'s>(
         .try_reserve_exact(module_count)
         .map_err(|_| Failure::Resource(Error::Allocation))?;
     for module in graph.modules() {
-        let mut interfaces = Vec::new();
-        let dependencies = graph.dependencies(module.name());
-        interfaces
-            .try_reserve_exact(dependencies.len())
-            .map_err(|_| Failure::Resource(Error::Allocation))?;
-        for dependency in dependencies {
-            let index = analyses
-                .iter()
-                .position(|analysis: &Analysis<'s>| {
-                    analysis
-                        .module_identity()
-                        .is_some_and(|identity| identity.name() == dependency)
-                })
-                .ok_or(Failure::InvalidHandle)?;
-            charge(work, analyses.len().max(1))?;
-            let exports = analyses[index].module_exports(work)?;
-            let interface = ModuleInterface::new(&exports, work)?;
-            interfaces.push(interface);
-        }
+        let interfaces = interfaces(&analyses, graph.dependencies(module.name()).iter(), work)?;
         let analysis = analyze_module_with_purity(
             sources,
             module,
@@ -772,7 +780,7 @@ pub fn analyze_sources_with_graph_with_contracts<'s>(
     let dependencies = graph
         .root_dependencies(config.command)
         .ok_or(Failure::InvalidHandle)?;
-    let analyses = analyze_graph_modules(
+    let mut analyses = analyze_graph_modules(
         sources,
         graph,
         ModuleAnalysisConfig {
@@ -785,22 +793,147 @@ pub fn analyze_sources_with_graph_with_contracts<'s>(
         contracts,
         work,
     )?;
-    let mut interfaces = Vec::new();
-    interfaces
-        .try_reserve_exact(dependencies.len())
-        .map_err(|_| Failure::Resource(Error::Allocation))?;
-    for dependency in dependencies {
-        let index = analyses
-            .iter()
-            .position(|analysis| {
-                analysis
-                    .module_identity()
-                    .is_some_and(|identity| identity.name() == dependency)
-            })
-            .ok_or(Failure::InvalidHandle)?;
-        let exports = analyses[index].module_exports(work)?;
-        let interface = ModuleInterface::new(&exports, work)?;
-        interfaces.push(interface);
+    let interfaces = interfaces(&analyses, dependencies.iter(), work)?;
+    let mut command =
+        analyze_sources_with_modules_with_contracts(sources, config, &interfaces, contracts, work)?;
+    // A shared graph can serve several commands. Preserve checking of the
+    // graph, but never schedule another command's initializers for this one.
+    if graph.multiple_roots() {
+        let mut needed = std::collections::HashSet::new();
+        needed
+            .try_reserve(analyses.len())
+            .map_err(|_| Failure::Resource(Error::Allocation))?;
+        needed.extend(dependencies.iter().map(String::as_str));
+        for module in analyses.iter().rev() {
+            let name = module
+                .module_identity()
+                .ok_or(Failure::InvalidHandle)?
+                .name();
+            charge(work, 1 + name.len())?;
+            if needed.contains(name) {
+                for dependency in graph.dependencies(name) {
+                    charge(work, 1 + dependency.len())?;
+                    needed.insert(dependency);
+                }
+            }
+        }
+        analyses.retain(|module| {
+            module
+                .module_identity()
+                .is_some_and(|id| needed.contains(id.name()))
+        });
     }
-    analyze_sources_with_modules_with_contracts(sources, config, &interfaces, contracts, work)
+    command
+        .meta
+        .as_mut()
+        .ok_or(Failure::InvalidHandle)?
+        .dependencies = analyses;
+    Ok(command)
+}
+
+/// Immediate producer of one linked binding. Interpret the binding, definition,
+/// types and expressions only in this analysis. The instance at the reference
+/// (including its replay evidence) still belongs to the consumer.
+#[derive(Clone, Copy)]
+pub struct ResolvedImport<'a, 's> {
+    pub analysis: &'a Analysis<'s>,
+    pub binding: BindingId,
+}
+
+impl<'s> Analysis<'s> {
+    /// Checked command dependencies, once each in initialization order.
+    /// Individual producers and interface-only checks own no nested copies.
+    pub fn dependencies(&self) -> &[Analysis<'s>] {
+        self.meta.as_ref().map_or(&[], |meta| &meta.dependencies)
+    }
+
+    /// Resolve a consumer-local handle using this command's retained closure.
+    /// Supply the command itself for a direct import. A valid local binding
+    /// returns None. A foreign analysis or a missing producer is invalid.
+    #[allow(clippy::result_large_err)]
+    pub fn resolve_import<'a>(
+        &'a self,
+        consumer: &Analysis<'_>,
+        binding: BindingId,
+        work: &mut u32,
+    ) -> Result<Option<ResolvedImport<'a, 's>>, Failure> {
+        let modules = self.dependencies();
+        if !std::ptr::eq(self, consumer) {
+            return resolve_dependency(modules, consumer, binding, work);
+        }
+        resolve_link(
+            modules,
+            consumer.graph(),
+            consumer.meta.as_ref().and_then(|m| m.linked.as_deref()),
+            binding,
+            work,
+        )
+    }
+}
+
+pub(super) fn resolve_dependency<'a, 's>(
+    modules: &'a [Analysis<'s>],
+    consumer: &Analysis<'_>,
+    binding: BindingId,
+    work: &mut u32,
+) -> Result<Option<ResolvedImport<'a, 's>>, Failure> {
+    charge(work, modules.len().max(1))?;
+    if !modules.iter().any(|module| std::ptr::eq(module, consumer)) {
+        return Err(Failure::InvalidHandle);
+    }
+    resolve_link(
+        modules,
+        consumer.graph(),
+        consumer.meta.as_ref().and_then(|m| m.linked.as_deref()),
+        binding,
+        work,
+    )
+}
+
+pub(super) fn resolve_link<'a, 's>(
+    modules: &'a [Analysis<'s>],
+    graph: &Graph,
+    links: Option<&[LinkedModule]>,
+    binding: BindingId,
+    work: &mut u32,
+) -> Result<Option<ResolvedImport<'a, 's>>, Failure> {
+    charge(work, 1)?;
+    graph
+        .initializer(binding)
+        .map_err(|_| Failure::InvalidHandle)?;
+    for link in links.unwrap_or_default() {
+        // import_schemes allocates one fresh binding per request in source order.
+        charge(
+            work,
+            1 + (usize::BITS - link.exports.len().leading_zeros()) as usize,
+        )?;
+        let Ok(index) = link
+            .exports
+            .binary_search_by_key(&binding.index, |e| e.binding.index)
+        else {
+            continue;
+        };
+        let export = &link.exports[index];
+        charge(work, modules.len() + link.module.len())?;
+        let analysis = modules
+            .iter()
+            .find(|analysis| analysis.origin_source() == export.origin.source)
+            .ok_or(Failure::InvalidHandle)?;
+        let id = analysis.module_identity().ok_or(Failure::InvalidHandle)?;
+        let producer = analysis
+            .binding(export.producer)
+            .ok_or(Failure::InvalidHandle)?;
+        if export.binding != binding
+            || id.name() != link.module
+            || !producer.top_level
+            || producer.span != export.origin.span
+        {
+            return Err(Failure::InvalidHandle);
+        }
+        return Ok(Some(ResolvedImport {
+            analysis,
+            binding: producer.id,
+        }));
+    }
+    Ok(None)
 }

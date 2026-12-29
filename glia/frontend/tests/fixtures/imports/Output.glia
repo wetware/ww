@@ -1,0 +1,2 @@
+let convert n = Byte::of_i32 n
+let emit text = perform IO::write_string text

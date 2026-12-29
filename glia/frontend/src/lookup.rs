@@ -3,18 +3,61 @@
 //! session mutation or separate inventory exists here.
 use crate::analysis::{
     analyze_with_modules_with_contracts, ExportKind, Failure, ModuleAnalysisConfig,
-    ModuleSelection, Retention, SourceSelection, Visibility,
+    ModuleSelection, OperationDeclaration, OrdinaryDeclaration, Retention, SourceSelection,
+    Visibility,
 };
 use crate::ir::{
     library_declarations_at, library_operation_declarations_at, library_operations_source,
     library_ordinary_source,
 };
-use crate::source::{resolve_module, FhsLibrary, ResolveError, SourceLimits, SourceTable};
+use crate::source::{
+    resolve_module, FhsLibrary, ResolveError, SourceError, SourceLimits, SourceTable,
+};
 use crate::types::{Error, Planning};
 use std::fmt;
 
 /// Source bounds used by the command compiler and this shared module lookup.
 pub const MODULE_LIMITS: SourceLimits = SourceLimits::new(64, 64 * 1024, 256 * 1024);
+
+/// Bootstrap a bounded module source table for lookup or shell admission.
+/// Resolve modules into this table before checking against the paired prelude.
+pub fn library_sources() -> Result<(SourceTable, LibraryPrelude), SourceError> {
+    let mut sources = SourceTable::new(MODULE_LIMITS);
+    let operations = sources.push_auxiliary(library_operations_source())?;
+    let ordinary = sources.push_auxiliary(library_ordinary_source())?;
+    Ok((
+        sources,
+        LibraryPrelude {
+            operations,
+            declarations: library_declarations_at(ordinary),
+            contracts: library_operation_declarations_at(operations),
+        },
+    ))
+}
+
+/// Ordinary declarations and operation contracts anchored to the source slots
+/// allocated by [`library_sources`].
+pub struct LibraryPrelude {
+    operations: u32,
+    declarations: [OrdinaryDeclaration; 3],
+    contracts: [OperationDeclaration; 3],
+}
+
+impl LibraryPrelude {
+    pub fn config(&self, revision: u32) -> ModuleAnalysisConfig<'_> {
+        ModuleAnalysisConfig {
+            revision,
+            planning: Planning::Guarded,
+            retention: Retention::Conservative,
+            prelude: Some(self.operations),
+            selection: SourceSelection::Ordinary(&self.declarations),
+        }
+    }
+
+    pub fn contracts(&self) -> &[OperationDeclaration] {
+        &self.contracts
+    }
+}
 
 /// One checked public export. `arity` counts declared parameters for a
 /// function and is zero for values and aliases.
@@ -95,15 +138,8 @@ impl FhsLibrary {
         module: &str,
         work: &mut u32,
     ) -> Result<CheckedModuleExports, ModuleLookupError> {
-        let mut sources = SourceTable::new(MODULE_LIMITS);
-        let operations_slot = sources
-            .push_auxiliary(library_operations_source())
+        let (mut sources, prelude) = library_sources()
             .map_err(|error| ModuleLookupError::Resolve(ResolveError::Source(error)))?;
-        let ordinary_slot = sources
-            .push_auxiliary(library_ordinary_source())
-            .map_err(|error| ModuleLookupError::Resolve(ResolveError::Source(error)))?;
-        let declarations = library_declarations_at(ordinary_slot);
-        let contracts = library_operation_declarations_at(operations_slot);
         let mut resource = None;
         let graph = resolve_module(&mut sources, module, |name, limit| {
             self.load_for_lookup(name, limit, &mut resource)
@@ -117,15 +153,9 @@ impl FhsLibrary {
                 &graph,
                 ModuleSelection {
                     entry: module,
-                    config: ModuleAnalysisConfig {
-                        revision: 1,
-                        planning: Planning::Guarded,
-                        retention: Retention::Conservative,
-                        prelude: Some(operations_slot),
-                        selection: SourceSelection::Ordinary(&declarations),
-                    },
+                    config: prelude.config(1),
                 },
-                &contracts,
+                prelude.contracts(),
                 work,
             )?;
             let entry = set.entry();

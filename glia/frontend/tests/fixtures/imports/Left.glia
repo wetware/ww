@@ -1,0 +1,2 @@
+let alias = Base::add
+let step x = alias x
