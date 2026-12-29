@@ -70,7 +70,7 @@ mod tests {
     const ECHO: &str = include_str!("../../../tests/glia/conformance/m1/echo-byte.glia");
 
     #[test]
-    fn fhs_library_path_preserves_bootstrap_entries_and_reports_lowering_boundary() {
+    fn fhs_library_path_lowers_imports_and_preserves_bootstrap_entries() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("Leaf.glia"), "pub let value = 1\n").unwrap();
         let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
@@ -86,7 +86,7 @@ mod tests {
         }
 
         let mut work = WORK;
-        let diagnostic = compile(
+        let wat = compile(
             &library,
             "let main () = let _ = Leaf::value in ()",
             1,
@@ -94,12 +94,8 @@ mod tests {
             PLAN,
             EMIT,
         )
-        .unwrap_err();
-        let diagnostic = String::from_utf8(diagnostic).unwrap();
-        assert!(
-            diagnostic.contains("IR") && diagnostic.contains("InconsistentAnalysis"),
-            "{diagnostic}"
-        );
+        .unwrap();
+        assert!(wat.contains("i32.const 1"));
     }
 
     #[test]
@@ -118,12 +114,8 @@ mod tests {
             PLAN,
             EMIT,
         )
-        .unwrap_err();
-        let program = String::from_utf8(program).unwrap();
-        assert!(
-            program.contains("InconsistentAnalysis") && !program.contains("IR Unsupported"),
-            "{program}"
-        );
+        .unwrap();
+        assert!(program.contains("i32.const 1"));
         std::fs::write(
             directory.path().join("Option.glia"),
             "pub let other x = x\n",
@@ -174,6 +166,40 @@ mod tests {
         .unwrap_err();
         let shadowed = String::from_utf8(shadowed).unwrap();
         assert!(shadowed.contains("Unsupported"), "{shadowed}");
+    }
+
+    #[test]
+    fn linked_primitive_aliases_require_real_calls_and_keep_producer_diagnostics() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = FhsLibrary::new(directory.path().to_str().unwrap()).unwrap();
+        let base = directory.path().join("Base.glia");
+        std::fs::write(&base, "pub let convert = Byte::of_i32").unwrap();
+        std::fs::write(
+            directory.path().join("Bridge.glia"),
+            "pub let make = Base::convert",
+        )
+        .unwrap();
+        let compile = |source| {
+            let mut work = WORK;
+            compile(&library, source, 1, &mut work, PLAN, EMIT)
+                .map_err(|d| String::from_utf8(d).unwrap())
+        };
+        let source = "let main () = let _ = Bridge::make 42 in ()";
+        compile(source).unwrap();
+        let unused =
+            compile("let unused = Byte::of_i32 let main () = let _ = Bridge::make 42 in ()")
+                .unwrap_err();
+        assert!(unused.contains("IR Unsupported"), "{unused}");
+        let alias = "let unused = Base::convert let main () = let _ = Bridge::make 42 in ()";
+        let unused = compile(alias).unwrap_err();
+        assert!(unused.contains("IR Unsupported 13..26"), "{unused}");
+        compile("let used = Bridge::make let main () = let _ = used 42 in ()").unwrap();
+        std::fs::write(&base, "pub let convert n = let f = Byte::of_i32 in n").unwrap();
+        let unused = compile(source).unwrap_err();
+        assert!(
+            unused.contains("Base.glia") && unused.contains("IR Unsupported"),
+            "{unused}"
+        );
     }
 
     fn legacy_compile(source: &str) -> Result<String, Vec<u8>> {
@@ -270,12 +296,8 @@ mod tests {
             PLAN,
             EMIT,
         )
-        .unwrap_err();
-        let wrapper = String::from_utf8(wrapper).unwrap();
-        assert!(
-            !wrapper.contains("cycle") && !wrapper.contains("parse"),
-            "{wrapper}"
-        );
+        .unwrap();
+        assert!(wrapper.contains("write"));
     }
 
     #[test]
@@ -290,12 +312,8 @@ mod tests {
         std::fs::write(directory.path().join("Leaf.glia"), &text).unwrap();
         let source = "let main () = let _ = Leaf::value in ()";
         let mut work = WORK;
-        let accepted = compile(&library, source, 1, &mut work, PLAN, EMIT).unwrap_err();
-        let accepted = String::from_utf8(accepted).unwrap();
-        assert!(
-            accepted.contains("InconsistentAnalysis") && !accepted.contains("source table"),
-            "{accepted}"
-        );
+        let accepted = compile(&library, source, 1, &mut work, PLAN, EMIT).unwrap();
+        assert!(accepted.contains("i32.const 1"));
 
         text.push(' ');
         std::fs::write(directory.path().join("Leaf.glia"), &text).unwrap();

@@ -331,7 +331,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                             }
                             if !def.discard {
                                 let poly = PolyDef {
-                                    binding: def.binding,
+                                    binding: program.symbol(def.binding),
                                     body: def.body,
                                     declared_ty: body.judgment.ty,
                                 };
@@ -368,7 +368,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         span: &Span,
     ) -> Result<()> {
         // Only the command retains its type table for subsequent emission.
-        if self.program.entry.is_none() && subst.is_empty() {
+        if self.root.entry.is_none() && subst.is_empty() {
             let (_, shape) = self.program.graph.resolve(ty, self.budget.work)?;
             return match (expected, shape) {
                 (ValueKind::Scalar(Scalar::I32), Shape::I32)
@@ -383,16 +383,22 @@ impl<'p, 'w> Planner<'p, 'w> {
         Ok(())
     }
 
-    fn resolve_ordinary(&mut self, callee: Id) -> Result<Option<(BindingId, OrdinaryKind)>> {
+    fn resolve_ordinary(&mut self, callee: Id) -> Result<Option<(Symbol, OrdinaryKind)>> {
         let program = self.program;
         let mut current = callee;
         loop {
             match program.node(current).op {
                 Op::Group(child) => current = child,
-                Op::Ordinary { declaration, kind, .. } => return Ok(Some((declaration, kind))),
+                Op::Ordinary {
+                    declaration, kind, ..
+                } => return Ok(Some((program.symbol(declaration), kind))),
                 Op::Reference(instance) => {
                     let binding = self.canonical_binding(instance.binding)?;
-                    return Ok(program.ordinary_kind(binding).map(|kind| (binding, kind)));
+                    return Ok(self
+                        .root
+                        .unit(binding.owner)
+                        .ordinary_kind(binding)
+                        .map(|kind| (binding, kind)));
                 }
                 _ => return Ok(None),
             }
@@ -401,14 +407,16 @@ impl<'p, 'w> Planner<'p, 'w> {
 
     fn bind_local_functions(&mut self, context: u32, local: Local) -> Result<()> {
         for def in self.program.locals(local) {
-            self.storage(size_of::<BindingId>() + 8)?;
-            self.budget
-                .push(&mut self.contexts[context as usize].functions, def.binding)?;
+            self.storage(size_of::<Symbol>() + 8)?;
+            self.budget.push(
+                &mut self.contexts[context as usize].functions,
+                self.program.symbol(def.binding),
+            )?;
         }
         Ok(())
     }
 
-    fn callback_parameter(&mut self, context: u32, binding: BindingId) -> Result<Option<usize>> {
+    fn callback_parameter(&mut self, context: u32, binding: Symbol) -> Result<Option<usize>> {
         let mut current = Some(context);
         while let Some(id) = current {
             self.charge(1)?;
@@ -461,7 +469,10 @@ impl<'p, 'w> Planner<'p, 'w> {
     // a forwarded static callback has no runtime storage.
     fn closed_literal(&mut self, literal: Id) -> Result<bool> {
         let span = &self.program.node(literal).span;
-        for node in self.program.nodes()[..literal.0].iter().rev() {
+        for node in self.program.nodes()[..self.program.position(literal)]
+            .iter()
+            .rev()
+        {
             self.charge(1)?;
             if node.span.start < span.start {
                 break;
@@ -471,8 +482,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                 // environment, including any transitive global captures.
                 let target = self.canonical_binding(instance.binding)?;
                 if self.definition_map.get(&target).is_some_and(|&index| {
-                    index < self.program.roots().len()
-                        && matches!(self.program.definitions[index].kind, DefinitionKind::Function(_))
+                    let unit = self.root.unit(target.owner);
+                    index < unit.roots().len()
+                        && matches!(unit.definitions[index].kind, DefinitionKind::Function(_))
                 }) {
                     continue;
                 }
@@ -834,6 +846,13 @@ impl<'p, 'w> Planner<'p, 'w> {
         Ok(())
     }
 
+    fn require_closed(&mut self, target: usize, span: &Span) -> Result<()> {
+        self.storage(size_of::<ClosedCheck>() + 16)?;
+        let origin = self.origin(span);
+        self.budget
+            .push(&mut self.closed_checks, ClosedCheck { target, origin })
+    }
+
     fn plan_callback_target(
         &mut self,
         draft: &mut Draft<'p>,
@@ -869,14 +888,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         let target = self.call_target(callable, params, result, draft.context, &callback_span)?;
         self.ensure_target_captures(draft, target, &callback_span)?;
         if require_closed {
-            self.storage(size_of::<ClosedCheck>() + 16)?;
-            self.budget.push(
-                &mut self.closed_checks,
-                ClosedCheck {
-                    target,
-                    span: callback_span,
-                },
-            )?;
+            self.require_closed(target, &callback_span)?;
         }
         Ok((target, prefixes))
     }

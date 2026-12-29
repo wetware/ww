@@ -142,13 +142,17 @@ fn allocation_failure(failure: &LowerFailure) -> bool {
 
 fn fault_sweep(source: &str, profile: Profile) {
     let analysis = analyze(source, profile, Planning::Guarded);
+    sweep_analysis(&analysis, source);
+}
+
+fn sweep_analysis(analysis: &Analysis<'_>, source: &str) {
     let mut work = u32::MAX;
-    let expected = command::core_wat(&analysis, &mut work, PLAN, EMIT).unwrap();
+    let expected = command::core_wat(analysis, &mut work, PLAN, EMIT).unwrap();
     let cost = u32::MAX - work;
     assert!(cost > 0);
     TRIAL.set(Some((0, 0)));
     let mut counted = cost;
-    let baseline = command::core_wat(&analysis, &mut counted, PLAN, EMIT).unwrap();
+    let baseline = command::core_wat(analysis, &mut counted, PLAN, EMIT).unwrap();
     let requests = TRIAL.take().unwrap().0;
     assert_eq!(baseline, expected);
     assert_eq!(counted, 0);
@@ -156,7 +160,7 @@ fn fault_sweep(source: &str, profile: Profile) {
     for fail in 1..=requests {
         let mut work = cost;
         TRIAL.set(Some((0, fail)));
-        let result = command::core_wat(&analysis, &mut work, PLAN, EMIT);
+        let result = command::core_wat(analysis, &mut work, PLAN, EMIT);
         let (attempts, _) = TRIAL.take().unwrap();
         assert_eq!(attempts, fail, "{source}");
         match result {
@@ -165,7 +169,7 @@ fn fault_sweep(source: &str, profile: Profile) {
         }
         let mut retry = cost;
         assert_eq!(
-            command::core_wat(&analysis, &mut retry, PLAN, EMIT).unwrap(),
+            command::core_wat(analysis, &mut retry, PLAN, EMIT).unwrap(),
             expected
         );
         assert_eq!(retry, 0);
@@ -334,7 +338,10 @@ fn local_mutual_group_forwards_a_capture_across_the_cycle() {
     for (index, body) in plan.bodies.iter().enumerate() {
         if index != plan.entry {
             assert_eq!(body.captures.len(), 1);
-            assert_eq!(body.captures[0].binding, program.local(outer).binding);
+            assert_eq!(
+                body.captures[0].binding,
+                program.symbol(program.local(outer).binding)
+            );
             assert_eq!(body.captures[0].kind, ValueKind::Scalar(Scalar::I32));
         }
     }
@@ -707,18 +714,18 @@ fn assert_plan_boundaries(
 #[test]
 fn planner_limits_have_independent_boundaries() {
     let inc = "let inc x = x + 1 let main () = let v = inc 3 in ()";
-    assert_plan_boundaries("inc", inc, Profile::Plain, 2, 4, 8, 1, 3824);
+    assert_plan_boundaries("inc", inc, Profile::Plain, 2, 4, 8, 1, 3864);
     let conditional = "let main () = if true then () else ()";
     assert_plan_boundaries("conditional", conditional, Profile::Plain, 1, 6, 6, 0, 2972);
     let nested = "let main () = if true then (if true then () else ()) else ()";
     assert_plan_boundaries("nested", nested, Profile::Plain, 1, 9, 11, 0, 4380);
     let wide = "let main () = let xs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] in \
         let s = List::fold (func acc x -> acc + x) 0 xs in if s == 55 then () else ()";
-    assert_plan_boundaries("wide_list", wide, Profile::List, 2, 23, 41, 1, 11980);
+    assert_plan_boundaries("wide_list", wide, Profile::List, 2, 23, 41, 1, 12060);
     let captures = "let main () = let a = 1 in let f1 x = x + a in \
         let f2 x = f1 x in let f3 x = f2 x in let f4 x = f3 x in \
         let _ = f4 0 in ()";
-    assert_plan_boundaries("captures", captures, Profile::Plain, 5, 4, 16, 4, 9676);
+    assert_plan_boundaries("captures", captures, Profile::Plain, 5, 4, 16, 4, 9740);
 }
 
 fn assert_emitter_boundaries(
@@ -1425,9 +1432,9 @@ fn unused_ordinary_declarations_keep_fixed_costs() {
                 let expected = baseline.get_or_insert(cost);
                 assert_eq!(cost, *expected, "{planner:?} count={count} {source}");
                 let fixed = if source == "let main () = ()" {
-                    (7, 24, 215, 2224, 1, 16, 98)
+                    (7, 25, 215, 2224, 1, 16, 98)
                 } else {
-                    (47, 132, 535, 5044, 3, 48, 218)
+                    (47, 136, 535, 5092, 3, 48, 218)
                 };
                 assert_eq!(cost, fixed, "{planner:?} count={count} {source}");
             }
@@ -1544,8 +1551,8 @@ fn alias_membership_scales_linearly_with_calls() {
         let _ = wat;
         (check, ir, plan_work, emit_work, requested)
     }
-    assert_eq!(measure(2048, 1), (40044, 26124, 2115, 598, 100740));
-    assert_eq!(measure(2048, 64), (42816, 285177, 134100, 23089, 123924));
+    assert_eq!(measure(2048, 1), (40044, 26124, 4165, 598, 100740));
+    assert_eq!(measure(2048, 64), (42816, 285177, 136213, 23089, 123924));
 }
 
 #[test]
@@ -1613,8 +1620,8 @@ fn context_bindings_scale_linearly_with_distinct_roots() {
         .is_ok());
         (check, ir, plan_work, emit_work, requested)
     }
-    assert_eq!(measure(3000), (18028, 20191, 63304, 395885, 1124508));
-    assert_eq!(measure(6000), (36028, 40383, 126592, 794885, 2246940));
+    assert_eq!(measure(3000), (18028, 20191, 66305, 395885, 1124508));
+    assert_eq!(measure(6000), (36028, 40383, 132593, 794885, 2246940));
 }
 
 #[test]
@@ -1645,7 +1652,7 @@ fn distinct_permitted_callees_scale_with_indexed_membership() {
     let wat = command::emit(&plan, &mut work, EMIT).unwrap();
     let emit_work = before - work;
     assert_eq!(wat.len(), 585110);
-    assert_eq!(ir_work + plan_work + emit_work, 2127957);
+    assert_eq!(ir_work + plan_work + emit_work, 2132958);
     assert_eq!(wat, command::emit(&plan, &mut 10_000_000, EMIT).unwrap());
 }
 
@@ -1774,3 +1781,4 @@ fn checked_sites_retain_their_owners_and_ordered_effects() {
         .unwrap();
     assert_eq!(a.pinned(pinned.binding).unwrap().kind, PinnedKind::ListMap);
 }
+mod linked;

@@ -3,6 +3,7 @@
 //! function bodies, assigns captures, and emits representation-neutral actions.
 //! Evaluation order, effects, failure propagation and resource charging are
 //! decided here once; emission only maps typed actions to machine layouts.
+use super::Symbol;
 use super::{
     Definition, DefinitionKind, Id, Local, Node, Op, PipeInput, Program, Step, TypeKey, ValueKind,
 };
@@ -26,9 +27,9 @@ pub(crate) struct PatternId(pub(crate) u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BodyOrigin {
-    Declaration(BindingId),
-    Literal(u32),
-    Value(BindingId),
+    Declaration(Symbol),
+    Literal(Symbol),
+    Value(Symbol),
 }
 
 // Static callback parameters specialize the body but do not cross the
@@ -49,13 +50,13 @@ struct Key {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Param {
-    pub binding: Option<BindingId>,
+    pub binding: Option<Symbol>,
     pub kind: ValueKind,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Capture {
-    pub binding: BindingId,
+    pub binding: Symbol,
     pub kind: ValueKind,
 }
 
@@ -74,7 +75,7 @@ pub(crate) enum PatternPlanKind {
 pub(crate) struct PatternPlan {
     pub kind: PatternPlanKind,
     pub value: ValueKind,
-    pub binding: Option<BindingId>,
+    pub binding: Option<Symbol>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -101,10 +102,10 @@ pub(crate) enum Action<'p> {
         call: Option<(&'p Node<'p>, bool)>,
     },
     Reference {
-        binding: BindingId,
+        binding: Symbol,
         kind: ValueKind,
     },
-    Bind(&'p Definition, ValueKind),
+    Bind(Option<Symbol>, ValueKind),
     Discard(ValueKind),
     SaveLeft(&'p Node<'p>),
     FinishPair(&'p Node<'p>, ValueKind),
@@ -266,17 +267,17 @@ impl<'p> Plan<'p> {
 
 #[derive(Clone, Debug)]
 struct PolyDef {
-    binding: BindingId,
+    binding: Symbol,
     body: Id,
     declared_ty: Ty,
 }
 
 struct Context {
     parent: Option<u32>,
-    bindings: Vec<(BindingId, ValueKind)>,
-    binding_index: Option<std::collections::HashMap<BindingId, usize>>,
+    bindings: Vec<(Symbol, ValueKind)>,
+    binding_index: Option<std::collections::HashMap<Symbol, usize>>,
     polies: Vec<PolyDef>,
-    functions: Vec<BindingId>,
+    functions: Vec<Symbol>,
     subst: Vec<(Ty, ValueKind)>,
     wrapper: bool,
 }
@@ -291,7 +292,7 @@ struct Draft<'p> {
 
 #[derive(Clone, Copy)]
 struct ParamSpec {
-    binding: Option<BindingId>,
+    binding: Option<Symbol>,
     declared: Ty,
     actual: Argument,
 }
@@ -301,7 +302,8 @@ struct Job {
     params: Vec<ParamSpec>,
     declared_result: Ty,
     actual_result: ValueKind,
-    body: Id,
+    owner: u32,
+    body: u32,
     lexical_parent: Option<u32>,
     span: Span,
 }
@@ -310,7 +312,7 @@ struct Job {
 struct Edge {
     caller: Option<usize>,
     target: usize,
-    span: Span,
+    origin: Origin,
     available: usize,
     applied: usize,
     next_same_target: Option<usize>,
@@ -341,7 +343,7 @@ fn action_cause(action: &Action<'_>) -> ActionCause {
 #[derive(Clone)]
 struct ClosedCheck {
     target: usize,
-    span: Span,
+    origin: Origin,
 }
 
 #[derive(Clone, Copy)]
@@ -360,6 +362,7 @@ enum Task<'p> {
 }
 
 struct Planner<'p, 'w> {
+    root: &'p Program<'p>,
     program: &'p Program<'p>,
     budget: Budget<'w>,
     types: TypeTable,
@@ -367,8 +370,8 @@ struct Planner<'p, 'w> {
     temps: Vec<ValueKind>,
     bodies: Vec<Body<'p>>,
     body_cache: std::collections::HashMap<Key, usize>,
-    callbacks: std::collections::HashMap<(u32, BindingId), usize>,
-    definition_map: std::collections::HashMap<BindingId, usize>,
+    callbacks: std::collections::HashMap<(u32, Symbol), usize>,
+    definition_map: std::collections::HashMap<Symbol, usize>,
     contexts: Vec<Context>,
     call_args: Vec<TempId>,
     root_polies: Vec<PolyDef>,
