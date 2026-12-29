@@ -234,6 +234,7 @@ pub struct Checked<'a, V> {
     pub effect: JoinOperand,
     /// Only a named top-level definition can publish a value.
     pub target: Option<BindingId>,
+    pending: Option<&'a Pending>,
     tables: &'a Tables,
     directory: &'a Directory<V>,
 }
@@ -330,6 +331,16 @@ impl<V> Checked<'_, V> {
 
     pub fn pair<'a>(&'a self, expr: Expr<'a>) -> Option<PairConstruction<'a>> {
         self.tables.pair(expr, self.fact(expr)?)
+    }
+
+    /// Return the previous published identity displaced on successful publication.
+    /// No change to the directory occurs during admission.
+    pub fn shadowed(&self, work: &mut u32) -> Result<Option<BindingId>, Error> {
+        let history = self.directory.history();
+        let (Some(pending), Some(head)) = (self.pending, history.head()) else {
+            return Ok(None);
+        };
+        history.resolve(head, &pending.entry.name, |cost| types::charge(work, cost))
     }
 
     /// Published entries remain sorted by graph slot, with gaps for locals
@@ -535,6 +546,7 @@ impl<V> Session<V> {
                 graph,
                 judgment,
                 effect,
+                pending: pending.as_ref(),
                 target: pending.as_ref().map(|b| b.entry.id),
                 tables: &tables,
                 directory: &self.directory,

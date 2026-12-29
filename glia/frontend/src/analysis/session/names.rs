@@ -97,6 +97,15 @@ impl History<'_> {
         head: BindingId,
         name: &str,
     ) -> Result<Option<BindingId>, Error> {
+        self.resolve(head, name, |cost| tx.charge(cost))
+    }
+
+    pub(super) fn resolve(
+        &self,
+        head: BindingId,
+        name: &str,
+        mut charge: impl FnMut(usize) -> Result<(), Error>,
+    ) -> Result<Option<BindingId>, Error> {
         // Only the current published scope can use this index. Historical
         // captures and aliases always retain their original full IDs.
         let mut scope = Some(head);
@@ -104,9 +113,9 @@ impl History<'_> {
             if Some(entry.id) != scope {
                 return Err(Error::InvalidHandle);
             }
-            tx.charge(1)?;
+            charge(1)?;
             if entry.name.len() == name.len() {
-                tx.charge(name.len())?;
+                charge(name.len())?;
                 if entry.name == name {
                     return Ok(scope);
                 }
@@ -114,7 +123,7 @@ impl History<'_> {
             // Try the newest publication first. On a saturated miss resume
             // the original charged parent walk without revisiting the head.
             if i == 0 {
-                match self.search(name, |cost| tx.charge(cost))? {
+                match self.search(name, &mut charge)? {
                     Position::Occupied(at) => {
                         return Ok(Some(self.entries[self.slots[at] as usize].id))
                     }
