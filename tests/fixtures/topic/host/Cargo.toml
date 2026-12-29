@@ -10,6 +10,10 @@ publish = false
 name = "fanout"
 path = "fanout.rs"
 
+[[test]]
+name = "stock_lan_probe"
+path = "stock_lan_probe.rs"
+
 [dev-dependencies]
 authority = { package = "wetware-authority", path = "../../../../crates/authority" }
 cache = { package = "ww-cache", path = "../../../../crates/cache" }
