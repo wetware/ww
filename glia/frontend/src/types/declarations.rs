@@ -5,12 +5,10 @@ use super::{push, Error, Origin, Shape, Transaction, Ty};
 mod resolve;
 #[cfg(test)]
 mod tests;
-use crate::Span;
+use crate::{source::ModuleGeneration, Span};
 
-/// Nominal identity within one source table or session. Imported modules
-/// carry their source table identity so that a slot cannot alias another
-/// table's slot or a session revision. Keep the defining owner with the ID
-/// for access to checked definitions and spans.
+/// Nominal identity within one source table or session. Keep the defining
+/// analysis for access to its current diagnostic slots and spans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DeclarationId {
     table: u64,
@@ -27,15 +25,24 @@ impl DeclarationId {
         }
     }
 
-    pub(crate) fn in_table(mut self, table: &crate::source::SourceTable) -> Self {
-        self.table = table.identity();
-        self
+    pub(crate) fn in_module(generation: ModuleGeneration, ordinal: u32) -> Self {
+        Self {
+            table: generation.owner,
+            source: generation.slot,
+            ordinal,
+        }
+    }
+
+    pub(crate) fn belongs_to(self, generation: ModuleGeneration) -> bool {
+        self.same_group(Self::in_module(generation, 0))
     }
 
     pub(super) fn same_group(self, other: Self) -> bool {
         self.source == other.source && self.table == other.table
     }
 
+    /// Submission revision or defining owner's slot. For a session import
+    /// use ModuleIdentity::slot for diagnostics in the current source table.
     pub const fn source(self) -> u32 {
         self.source
     }
