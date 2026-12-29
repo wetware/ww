@@ -48,6 +48,9 @@ impl<E> From<Error> for Rejected<E> {
 }
 
 struct Entry {
+    // The target of this immediate alias is a checked import scheme. Unlike
+    // an ordinary alias target it never enters the published directory.
+    import_alias: bool,
     id: BindingId,
     parent: Option<BindingId>,
     name: String,
@@ -601,6 +604,16 @@ impl<'s, V> Checked<'s, V> {
         self.tables.pair(expr, self.fact(expr)?)
     }
 
+    /// Return the prior binding displaced by the target at this source ordinal.
+    /// No change to the directory occurs during admission.
+    pub fn shadowed(&self, ordinal: usize, work: &mut u32) -> Result<Option<BindingId>, Error> {
+        let history = self.directory.history();
+        let (Some(pending), Some(head)) = (self.pending.get(ordinal), history.head()) else {
+            return Ok(None);
+        };
+        history.resolve(head, &pending.entry.name, |cost| types::charge(work, cost))
+    }
+
     /// Published entries remain sorted by graph slot, with gaps for locals
     /// and failed evaluations. Charge a search bound even on a miss.
     pub fn published(
@@ -608,6 +621,16 @@ impl<'s, V> Checked<'s, V> {
         id: BindingId,
         work: &mut u32,
     ) -> Result<Option<Published<'_, V>>, Error> {
+        Ok(self
+            .published_with_import(id, work)?
+            .map(|(entry, _)| entry))
+    }
+
+    pub(crate) fn published_with_import(
+        &self,
+        id: BindingId,
+        work: &mut u32,
+    ) -> Result<Option<(Published<'_, V>, bool)>, Error> {
         let entries = &self.directory.entries;
         types::charge(
             work,
@@ -620,11 +643,14 @@ impl<'s, V> Checked<'s, V> {
         if entry.id != id {
             return Ok(None);
         }
-        Ok(Some(Published {
-            name: &entry.name,
-            value: &self.directory.values[i],
-            parameters: entry.parameters.as_deref(),
-        }))
+        Ok(Some((
+            Published {
+                name: &entry.name,
+                value: &self.directory.values[i],
+                parameters: entry.parameters.as_deref(),
+            },
+            entry.import_alias,
+        )))
     }
 }
 
@@ -681,6 +707,7 @@ impl Pending {
             None
         };
         let entry = Entry {
+            import_alias: false,
             id: binding.id,
             parent: binding.parent,
             name: owned,
@@ -959,14 +986,28 @@ impl<V> Session<V> {
                         pending
                             .try_reserve_exact(1)
                             .map_err(|_| Error::Allocation)?;
-                        pending.push(Pending::reserve(
+                        let mut item = Pending::reserve(
                             work,
                             name,
                             binding,
                             &tables,
                             &self.directory.history(),
                             available,
-                        )?);
+                        )?;
+                        if let (BindingKind::Alias(target), Some(links)) =
+                            (binding.kind, linked.as_deref())
+                        {
+                            item.entry.import_alias = modules::resolve_link(
+                                dependencies,
+                                graph,
+                                Some(links),
+                                target,
+                                work,
+                            )
+                            .map_err(Rejected::Check)?
+                            .is_some();
+                        }
+                        pending.push(item);
                     }
                     let judgment = graph.initializer(binding.id)?.0;
                     let effect = match binding.kind {

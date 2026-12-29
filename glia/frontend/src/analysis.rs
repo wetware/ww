@@ -208,7 +208,7 @@ pub struct Binding {
     pub recursive: bool,
     /// First member of the recursive group that introduced this binding.
     pub group: Option<BindingId>,
-    top_level: bool,
+    pub(crate) top_level: bool,
 }
 
 /// One invocation, including the prefix ending at this argument.

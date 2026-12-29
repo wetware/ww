@@ -1,0 +1,9 @@
+[package]
+name = "glia-shell-compose"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+wit-component = "=0.259.0"

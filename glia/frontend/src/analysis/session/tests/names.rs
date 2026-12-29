@@ -242,6 +242,27 @@ fn exact_cost_includes_initialization_shifts_and_failed_searches() {
 }
 
 #[test]
+fn displaced_identity_uses_the_prepublication_directory_even_after_saturation() {
+    let mut state = State::default();
+    let ids: Vec<_> = (0..70)
+        .map(|n| bind(&mut state, &format!("let item{n} = 1")))
+        .collect();
+    for (n, index) in [0, 65, 65].into_iter().enumerate() {
+        let parsed = parse_phrase(&format!("let item{index} = 2")).unwrap();
+        let mut work = 10000;
+        let prepared = state
+            .prepare(&parsed, 71 + n as u32, &mut work, |view, work| {
+                assert_eq!(view.shadowed(0, &mut 0), Err(Error::WorkLimit));
+                assert_eq!(view.shadowed(0, work)?, Some(ids[index]));
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        // Abandonment must leave the previous publication current.
+        drop(prepared.begin_evaluation());
+    }
+}
+
+#[test]
 fn recursive_group_stages_all_names_and_publishes_without_allocation() {
     for count in [0, 62, 63, 64, 65] {
         let mut s = State::default();
