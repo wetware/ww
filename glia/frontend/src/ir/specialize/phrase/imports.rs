@@ -12,6 +12,13 @@ type Result<T> = std::result::Result<T, Failure>;
 /// the session graph nor a new check of the same text owns these handles.
 #[derive(Debug)]
 pub struct Producer {
+    /// Together with ordinal, identifies a definition across submissions of
+    /// this session. A new generation is provisional until evaluation starts.
+    pub generation: crate::source::ModuleGeneration,
+    /// Zero-based position in Analysis::definitions(), including discarded
+    /// initializers and definitions omitted from this plan.
+    pub ordinal: usize,
+    /// Source table for diagnostics in this check.
     pub table: u64,
     pub declaration: Declaration,
     pub discard: bool,
@@ -150,6 +157,7 @@ impl<'a, V> Input<'a, V> {
 
 struct Slot {
     owner: usize,
+    ordinal: usize,
     binding: BindingId,
     range: Range<usize>,
     discard: bool,
@@ -168,7 +176,7 @@ impl Queue {
         for (owner, a) in checked.dependencies().iter().enumerate() {
             budget.charge(1 + a.bindings().len())?;
             let mut start = 0;
-            for (def, binding) in a.definitions() {
+            for (ordinal, (def, binding)) in a.definitions().enumerate() {
                 let end = def.body.index() + 1;
                 if queue
                     .slots
@@ -180,6 +188,7 @@ impl Queue {
                 }
                 let slot = Slot {
                     owner,
+                    ordinal,
                     binding: binding.id,
                     range: start..end,
                     discard: def.binder.value.is_none(),
@@ -253,6 +262,7 @@ impl Queue {
                 .binding(slot.binding)
                 .ok_or(Failure::InconsistentAnalysis)?;
             let discard = slot.discard;
+            let ordinal = slot.ordinal;
             let root = a
                 .file()
                 .expressions()
@@ -274,6 +284,11 @@ impl Queue {
             budget.push(
                 &mut producers,
                 Producer {
+                    generation: a
+                        .module_identity()
+                        .ok_or(Failure::InconsistentAnalysis)?
+                        .generation(),
+                    ordinal,
                     table,
                     declaration,
                     discard,
