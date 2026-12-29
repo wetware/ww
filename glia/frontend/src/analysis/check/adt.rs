@@ -8,14 +8,14 @@ impl Checker<'_, '_, '_> {
     pub(super) fn declare_types(
         &mut self,
         syntax: &[crate::TypeSyntax],
-        table: Option<&crate::source::SourceTable>,
+        generation: Option<crate::source::ModuleGeneration>,
     ) -> Result<()> {
         if syntax.is_empty() {
             return Ok(());
         }
         let context = &self.context;
         let declarations =
-            TypeDeclaration::resolve(self.tx, self.source, table, syntax, |tx, name| {
+            TypeDeclaration::resolve(self.tx, self.source, generation, syntax, |tx, name| {
                 for group in context.groups(tx, name.module.as_ref().map(|m| m.value.as_str()))? {
                     for decl in group.iter() {
                         tx.charge(1 + decl.name.len())?;

@@ -261,7 +261,7 @@ pub(super) fn command_with_links(
 /// Check a complete module in library mode. No `main` definition is required.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn module_at(
-    sources: &crate::source::SourceTable,
+    generation: crate::source::ModuleGeneration,
     tx: &mut Transaction<'_>,
     file: &File,
     source: &str,
@@ -294,7 +294,7 @@ pub(super) fn module_at(
         declarations.selection,
         links,
     )?;
-    checker.declare_types(file.types(), Some(sources))?;
+    checker.declare_types(file.types(), Some(generation))?;
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
     checker.check_file(file, &closed)?;
