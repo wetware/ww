@@ -84,8 +84,30 @@ pub(crate) struct CallbackIr {
     pub body: Id,
 }
 
+/// All indices are local to the defining Program. Type and effect handles
+/// borrow its checked graph. A declaration ID carries its source-table identity.
+#[derive(Default)]
+struct Algebraic<'a> {
+    declarations: &'a [crate::types::TypeDeclaration],
+    constructors: Vec<ConstructorUse>,
+    fields: Vec<TupleField>,
+    patterns: Vec<u32>,
+}
+
+struct ConstructorUse {
+    id: crate::types::ConstructorId,
+    arguments: crate::types::ArgumentSetId,
+}
+
+struct TupleField {
+    expr: Id,
+    prefix: JoinOperand,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PatternKindIr {
+    Constructor { site: u32, payload: Option<u32> },
+    Tuple { start: u32, len: u32 },
     Bind { named: bool },
     Bool(bool),
     None,
@@ -105,6 +127,7 @@ pub(crate) struct PatternIr {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MatchArmIr {
+    pub effect: JoinOperand,
     pub pattern: u32,
     pub body: Id,
 }
@@ -145,6 +168,7 @@ struct Import {
 }
 
 pub(crate) struct Program<'a> {
+    algebraic: Algebraic<'a>,
     owner: u32,
     modules: Vec<Program<'a>>,
     imports: std::collections::HashMap<BindingId, Import>,
@@ -341,6 +365,16 @@ pub(crate) struct PipeStage<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Op<'a> {
+    // Constructor heads retain their ordinary Apply stages. Direct Some
+    // syntax carries its payload child here instead.
+    Constructor {
+        site: u32,
+        payload: Option<Id>,
+    },
+    Tuple {
+        start: u32,
+        len: u32,
+    },
     Unit,
     Integer(i32),
     Bool(bool),
