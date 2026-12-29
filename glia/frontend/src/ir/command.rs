@@ -70,6 +70,11 @@ pub fn core_wat(
     limits: Limits,
 ) -> std::result::Result<String, Failure> {
     let ir = Program::build(analysis, work).map_err(Failure::Ir)?;
+    // Retain the command diagnostic phase until these checked forms have
+    // executable operations. Their slots refer to the defining source.
+    if let Some(origin) = ir.algebraic.first_site {
+        return Err(Failure::Ir(IrFailure::Unsupported(origin)));
+    }
     let plan = Plan::build(&ir, work, specialization).map_err(Failure::Specialization)?;
     emit(&plan, work, limits).map_err(Failure::Emission)
 }

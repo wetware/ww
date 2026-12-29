@@ -12,6 +12,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         let op = node.op;
         let judgment = node.judgment;
         match op {
+            Op::Constructor { .. } | Op::Tuple { .. } => Err(self.unsupported(&span)),
             Op::Unit => {
                 self.verify_kind(judgment.ty, ValueKind::UNIT, &draft.subst, &span)?;
                 self.push_action(draft, Action::Value(node, ValueKind::UNIT))

@@ -1786,6 +1786,7 @@ fn checked_sites_retain_their_owners_and_ordered_effects() {
         .unwrap();
     assert_eq!(a.pinned(pinned.binding).unwrap().kind, PinnedKind::ListMap);
 }
+mod algebraic;
 mod linked;
 
 #[test]

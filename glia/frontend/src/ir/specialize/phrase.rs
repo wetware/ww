@@ -665,6 +665,7 @@ fn build<'a, V>(
         )?;
     }
     let program = Program {
+        algebraic: Default::default(),
         owner: 0,
         modules: Vec::new(),
         imports: std::collections::HashMap::new(),
