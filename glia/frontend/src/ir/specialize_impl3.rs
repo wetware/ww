@@ -236,6 +236,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                     let ir = program.pattern(pattern).clone();
                     let value = self.kind_of_ty(ir.ty, subst, &ir.span)?;
                     let leaf = match ir.kind {
+                        super::PatternKindIr::Tuple { .. } | super::PatternKindIr::Constructor { .. } => return Err(self.unsupported(&ir.span)),
                         super::PatternKindIr::Bind { named } => {
                             if named {
                                 if let Some(binding) = ir.binding {

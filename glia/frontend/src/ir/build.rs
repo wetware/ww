@@ -1,6 +1,7 @@
 //! Build the shared checked IR once from committed analysis facts. Only this
 //! builder reads syntax and analysis views; planning and emission consume the
 //! normalized IR and never re-infer types or effects.
+mod algebraic;
 mod linked;
 use super::{
     resolve_alias, CallbackIr, Definition, DefinitionKind, Failure, Id, Local, MatchArmIr, Node,
@@ -139,6 +140,8 @@ enum AliasUse {
 }
 
 struct Builder<'a, 's, 'w> {
+    first_site: &'w mut Option<Origin>,
+    algebraic: super::Algebraic<'a>,
     analysis: &'a Analysis<'s>,
     work: &'w mut u32,
     revision: u32,
@@ -162,20 +165,40 @@ struct Builder<'a, 's, 'w> {
 
 impl<'a> Program<'a> {
     pub fn build(analysis: &'a Analysis<'_>, work: &mut u32) -> Result<Self, Failure> {
-        if analysis.dependencies().is_empty() {
-            Builder::new(analysis, work).build(None, &mut [])
+        // A later unsupported form must not mask an earlier checked form
+        // awaiting specialization. Keep the existing consumer-first order.
+        let mut first_site = None;
+        let result = if analysis.dependencies().is_empty() {
+            Builder::new(analysis, work, &mut first_site).build(None, &mut [])
         } else {
-            linked::build(analysis, work)
+            linked::build(analysis, work, &mut first_site)
+        };
+        match (result, first_site) {
+            (Ok(mut program), site) => {
+                program.algebraic.first_site = site;
+                Ok(program)
+            }
+            (Err(Failure::Unsupported(_)), Some(site)) => Err(Failure::Unsupported(site)),
+            (Err(error), _) => Err(error),
         }
     }
 }
 
 impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
-    fn new(analysis: &'a Analysis<'s>, work: &'w mut u32) -> Self {
+    fn new(
+        analysis: &'a Analysis<'s>,
+        work: &'w mut u32,
+        first_site: &'w mut Option<Origin>,
+    ) -> Self {
         Self {
+            first_site,
             analysis,
             work,
             revision: analysis.source_key(),
+            algebraic: super::Algebraic {
+                declarations: analysis.type_declarations(),
+                ..Default::default()
+            },
             definitions: Vec::new(),
             nodes: Vec::new(),
             steps: Vec::new(),
@@ -429,11 +452,23 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     span: span.clone(),
                 })
             };
-            if fact.constructor.is_some() {
-                return Err(unsupported());
+            if fact.constructor.is_some() || matches!(expr.kind(), Expression::Tuple(_)) {
+                self.first_site.get_or_insert_with(|| Origin {
+                    source: revision,
+                    span: span.clone(),
+                });
             }
             let op = match expr.kind() {
-                Expression::Tuple(_) | Expression::Map(..) => return Err(unsupported()),
+                Expression::Name(_) | Expression::OptionNone if fact.constructor.is_some() => {
+                    let id = fact.constructor.ok_or_else(inconsistent)?;
+                    let site = self.constructor(id, fact.judgment.ty, None, &span)?;
+                    Op::Constructor {
+                        site,
+                        payload: None,
+                    }
+                }
+                Expression::Tuple(fields) => self.tuple(expr, fields)?,
+                Expression::Map(..) => return Err(unsupported()),
                 Expression::List(items, tail) => {
                     let Some(observed) = analysis.list(expr) else {
                         return Err(inconsistent());
@@ -469,27 +504,63 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     if child.index() >= expr.index() || analysis.fact(child).is_none() {
                         return Err(inconsistent());
                     }
-                    Op::OptionSome(Id(child.index()))
+                    if let Some(id) = fact.constructor {
+                        if analysis.effect(child) != analysis.effect(expr) {
+                            return Err(inconsistent());
+                        }
+                        let site = self.constructor(id, fact.judgment.ty, Some(true), &span)?;
+                        Op::Constructor {
+                            site,
+                            payload: Some(Id(child.index())),
+                        }
+                    } else {
+                        Op::OptionSome(Id(child.index()))
+                    }
                 }
                 Expression::Match(subject, arms) => {
                     if subject.index() >= expr.index() || analysis.fact(subject).is_none() {
                         return Err(inconsistent());
                     }
                     let start = self.match_arms.len() as u32;
-                    self.charge(arms.iter().len() + 1)?;
-                    for (pattern, body) in arms.iter() {
+                    let len = arms.iter().len();
+                    self.charge(len + 1)?;
+                    let mut prefix = analysis.effect(subject).ok_or_else(inconsistent)?;
+                    for (index, (pattern, body)) in arms.iter().enumerate() {
                         if body.index() >= expr.index() || analysis.fact(body).is_none() {
                             return Err(inconsistent());
                         }
+                        let effect = analysis
+                            .pattern(pattern)
+                            .and_then(|p| p.arm_effect)
+                            .ok_or_else(inconsistent)?;
+                        let end = if index + 1 == len {
+                            span.end
+                        } else {
+                            body.span().end
+                        };
+                        let site = Origin {
+                            source: revision,
+                            span: span.start..end,
+                        };
+                        let join = checked_join(analysis.graph(), effect, &site, effect.row())
+                            .ok_or_else(inconsistent)?;
+                        if join.left != prefix || Some(join.right) != analysis.effect(body) {
+                            return Err(inconsistent());
+                        }
+                        prefix = effect;
                         let pattern = self.build_pattern(pattern)?;
                         push(
                             self.work,
                             &mut self.match_arms,
                             MatchArmIr {
+                                effect,
                                 pattern,
                                 body: Id(body.index()),
                             },
                         )?;
+                    }
+                    if Some(prefix) != analysis.effect(expr) {
+                        return Err(inconsistent());
                     }
                     Op::Match {
                         subject: Id(subject.index()),
@@ -737,6 +808,22 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                 Expression::Negate(_, first) | Expression::Infix(first, _) => {
                     self.arithmetic(expr, first, fact.judgment)?
                 }
+                Expression::Let(def, tail) if fact.constructor.is_some() => {
+                    let pattern = expr.let_pattern().ok_or_else(inconsistent)?;
+                    if analysis.pattern(pattern).and_then(|p| p.constructor) != fact.constructor
+                        || def.body.index() >= expr.index()
+                        || tail.index() >= expr.index()
+                        || analysis.fact(def.body).is_none()
+                        || analysis.fact(tail).is_none()
+                    {
+                        return Err(inconsistent());
+                    }
+                    Op::Destructure {
+                        pattern: self.build_pattern(pattern)?,
+                        value: Id(def.body.index()),
+                        body: Id(tail.index()),
+                    }
+                }
                 Expression::Let(def, tail) => {
                     if tail.index() >= expr.index() {
                         return Err(inconsistent());
@@ -924,6 +1011,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
 
         let linked::Selection { owner, imports, .. } = selection.unwrap_or_default();
         Ok(Program {
+            algebraic: self.algebraic,
             owner,
             modules: Vec::new(),
             imports,
@@ -1081,15 +1169,44 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     })?;
                     let span = pattern.span();
                     self.charge(1)?;
+                    if fact.constructor.is_some() || matches!(pattern.kind(), PatternKind::Tuple(_))
+                    {
+                        self.first_site.get_or_insert_with(|| Origin {
+                            source: revision,
+                            span: span.clone(),
+                        });
+                    }
                     let leaf = match pattern.kind() {
-                        PatternKind::Constructor(..) | PatternKind::Tuple(_) => {
-                            return Err(Failure::Unsupported(Origin {
-                                source: revision,
-                                span,
-                            }))
+                        PatternKind::Tuple(fields) => {
+                            self.charge(fields.iter().len())?;
+                            fallible_push(&mut tasks, PatternTask::Finish(pattern))?;
+                            for field in fields.iter().rev() {
+                                fallible_push(&mut tasks, PatternTask::Visit(field))?;
+                            }
+                            None
                         }
-                        _ if fact.constructor.is_some() => {
-                            return Err(Failure::Unsupported(Origin {
+                        PatternKind::Constructor(_, Some(child)) | PatternKind::Some(child) => {
+                            fallible_push(&mut tasks, PatternTask::Finish(pattern))?;
+                            fallible_push(&mut tasks, PatternTask::Visit(child))?;
+                            None
+                        }
+                        PatternKind::Constructor(_, None) | PatternKind::None
+                            if fact.constructor.is_some() =>
+                        {
+                            let id = fact.constructor.ok_or_else(|| {
+                                Failure::InconsistentAnalysis(Origin {
+                                    source: revision,
+                                    span: span.clone(),
+                                })
+                            })?;
+                            let site = self.constructor(id, fact.ty, Some(false), &span)?;
+                            Some(PatternKindIr::Constructor {
+                                site,
+                                payload: None,
+                            })
+                        }
+                        PatternKind::Constructor(..) => {
+                            return Err(Failure::InconsistentAnalysis(Origin {
                                 source: revision,
                                 span,
                             }))
@@ -1100,11 +1217,6 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                         PatternKind::Bool(value) => Some(PatternKindIr::Bool(value)),
                         PatternKind::None => Some(PatternKindIr::None),
                         PatternKind::EmptyList => Some(PatternKindIr::EmptyList),
-                        PatternKind::Some(child) => {
-                            fallible_push(&mut tasks, PatternTask::Finish(pattern))?;
-                            fallible_push(&mut tasks, PatternTask::Visit(child))?;
-                            None
-                        }
                         PatternKind::Pair(left, right) => {
                             fallible_push(&mut tasks, PatternTask::Finish(pattern))?;
                             fallible_push(&mut tasks, PatternTask::Visit(right))?;
@@ -1155,14 +1267,44 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     })?;
                     let span = pattern.span();
                     let kind = match pattern.kind() {
-                        PatternKind::Some(_) => {
+                        PatternKind::Tuple(fields) => {
+                            let len = fields.iter().len();
+                            let start = self.algebraic.patterns.len() as u32;
+                            let first = results.len().checked_sub(len).ok_or_else(|| {
+                                Failure::InconsistentAnalysis(Origin {
+                                    source: revision,
+                                    span: span.clone(),
+                                })
+                            })?;
+                            for child in results.drain(first..) {
+                                push(self.work, &mut self.algebraic.patterns, child)?;
+                            }
+                            PatternKindIr::Tuple {
+                                start,
+                                len: len as u32,
+                            }
+                        }
+                        PatternKind::Constructor(_, Some(_)) | PatternKind::Some(_) => {
                             let child = results.pop().ok_or_else(|| {
                                 Failure::InconsistentAnalysis(Origin {
                                     source: revision,
-                                    span: pattern.span(),
+                                    span: span.clone(),
                                 })
                             })?;
-                            PatternKindIr::Some(child)
+                            if let Some(id) = fact.constructor {
+                                let site = self.constructor(id, fact.ty, Some(true), &span)?;
+                                PatternKindIr::Constructor {
+                                    site,
+                                    payload: Some(child),
+                                }
+                            } else if matches!(pattern.kind(), PatternKind::Some(_)) {
+                                PatternKindIr::Some(child)
+                            } else {
+                                return Err(Failure::InconsistentAnalysis(Origin {
+                                    source: revision,
+                                    span,
+                                }));
+                            }
                         }
                         PatternKind::Pair(..) => {
                             let right = results.pop().ok_or_else(|| {
