@@ -159,9 +159,9 @@ impl WasmtimeCacheMetrics {
 
     /// Return the snapshot and the number of successful canonical calls
     /// unaccounted for by a cache hit or store. Only meaningful with a cache.
-    /// Wasmtime publishes hits and stores before returning. Read successes
-    /// first so a concurrent store cannot look like a persistence failure.
-    /// In-flight operations can temporarily mask a gap.
+    /// Wasmtime records hits and stores before returning. Sample successes
+    /// first to reduce skew. The counters have no joint ordering across
+    /// threads, so concurrent observations can overstate or mask a gap.
     pub fn snapshot_with_persistence_gap(&self) -> (WasmtimeCacheSnapshot, Option<u64>) {
         let successes = self.factory.compilation.snapshot().success;
         let cache = self.snapshot();

@@ -267,7 +267,8 @@ subtracts hits and successful stores from successful canonical component calls,
 with a floor of zero. A normal miss followed by a store leaves the gap unchanged.
 An invalid component does not add a success. The calculation assumes that the
 Host uses the canonical compilation path for all accesses to this cache.
-Concurrent calls can temporarily mask a gap. Check again after compilation stops.
+Concurrent calls can temporarily inflate or mask a gap because the counters
+are sampled independently. Check again after compilation stops.
 
 A positive gap indicates that some successful calls lack a recorded hit or store
 since startup. Check free space and write access to `WW_CWASM_DIR`. The response
