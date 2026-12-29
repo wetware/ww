@@ -47,8 +47,7 @@ Architecture (three layers):
   `discovery.connectivity` extras; absence or opt-out disables launch. The
   Host resolves explicit `--discover` before `WW_DISCOVER` and the default
   `228.8.8.8:8822`, includes the component in the stock FHS, and honors
-  effective whiteout removal. Interactive `WW_TTY` execution can end on stdin
-  EOF.
+  effective whiteout removal.
 - **Ordinary children**: spawned with the `Membrane` reference selected by the
   parent. The host forwards that object as the child bootstrap.
 

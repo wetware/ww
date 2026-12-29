@@ -750,7 +750,6 @@ async fn production_pid0_opt_out_skips_discovery_without_extras() -> Result<()> 
                 .with_env(vec![
                     "PATH=/bin".to_string(),
                     format!("WW_ROOT=/ipfs/{}", image.root),
-                    "WW_TTY=1".to_string(),
                     format!("WW_DISCOVER={discover}"),
                 ])
                 .build()
@@ -773,7 +772,7 @@ async fn production_pid0_opt_out_skips_discovery_without_extras() -> Result<()> 
                 network_state,
                 mpsc::channel(1).0,
                 epoch_rx,
-                gate,
+                gate.clone(),
                 Some(signing_key),
                 libp2p_stream::Behaviour::new().new_control(),
                 None,
@@ -783,12 +782,37 @@ async fn production_pid0_opt_out_skips_discovery_without_extras() -> Result<()> 
                 guard.issued_seq,
                 scope_rx,
             );
-            let mut worker =
-                tokio::task::spawn_local(async move { pid0.run_status_borrowed(|| {}).await });
-            let status = timeout(Duration::from_secs(30), &mut worker)
+            let (initialized_tx, initialized_rx) = oneshot::channel();
+            let worker = tokio::task::spawn_local(async move {
+                pid0.run_status_borrowed(|| {
+                    let _ = initialized_tx.send(());
+                })
                 .await
-                .context("PID0 did not exit after opt-out")???;
-            assert_eq!(status, 0, "PID0 failed while discovery was opted out");
+            });
+            // Opt-out must disable discovery launch before the invalid
+            // component is opened: PID0 initializes normally and commits
+            // readiness. A daemon PID0 then stays alive, so stop the test
+            // worker the same way a generation teardown stops a guest.
+            timeout(Duration::from_secs(30), initialized_rx)
+                .await
+                .context("PID0 did not initialize with discovery opted out")?
+                .context("PID0 initialization signal was dropped")?;
+            assert!(gate.is_ready(), "opt-out PID0 did not commit readiness");
+            worker.abort();
+            // The daemon PID0 must still be running when the test stops it;
+            // a completed worker would mean PID0 exited on its own.
+            match worker.await {
+                Ok(Ok(status)) => {
+                    panic!("PID0 exited with status {status} before the test stopped it")
+                }
+                Ok(Err(error)) => {
+                    panic!("PID0 failed before the test stopped it: {error}")
+                }
+                Err(error) => assert!(
+                    error.is_cancelled(),
+                    "PID0 worker failed before the test stopped it: {error}"
+                ),
+            }
             let _ = rpc.shutdown_and_join().await?;
             filesystem.wait().await?;
             Ok::<_, anyhow::Error>(())

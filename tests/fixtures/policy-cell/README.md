@@ -151,7 +151,6 @@ principal. An unknown key receives no session.
 Invalid Wasm, missing configuration, failed policy setup and the wrong
 bootstrap interface all fail before readiness. Other cases trigger policy exit with status 42 or 0
 while Alice holds a live session. PID0 exits with failure in both cases.
-Interactive EOF ends a healthy generation normally.
 
 ## Test PID0 capability graph
 
