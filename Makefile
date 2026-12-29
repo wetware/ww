@@ -484,7 +484,7 @@ glia-production-package:
 				cat "$$log"; rm -f "$$log"; exit 1; \
 			fi; \
 			cat "$$log"; \
-			if test "$$(grep -Fxc "test $$name ... ok" "$$log")" -ne 1; then \
+			if test "$$(grep -Fc "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;" "$$log")" -ne 1; then \
 				rm -f "$$log"; exit 1; \
 			fi; \
 			rm -f "$$log"; \
