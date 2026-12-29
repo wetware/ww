@@ -1,7 +1,12 @@
 //! Exercise the packaged kernel and policy over separate effective FHS layers.
 use super::{policy_client::*, *};
 use anyhow::{bail, ensure, Context, Result};
-use authority::{auth_capnp::LoginStatus, call_failure_code, CallFailureCode};
+use authority::{
+    auth_capnp::LoginStatus,
+    call_failure_code,
+    system_capnp::{executor, membrane, runtime},
+    CallFailureCode,
+};
 use futures::StreamExt;
 use libp2p::{
     swarm::{dial_opts::DialOpts, SwarmEvent},
@@ -83,6 +88,70 @@ async fn run_cli(
     args: &[&str],
 ) -> Result<(std::process::ExitStatus, String, String)> {
     run_cli_env(home, port, args, None, None).await
+}
+
+async fn command_output(
+    home: &Path,
+    args: &[&str],
+) -> Result<(std::process::ExitStatus, String, String)> {
+    command_output_env(home, args, None).await
+}
+
+async fn command_output_env(
+    home: &Path,
+    args: &[&str],
+    ipfs_api: Option<&str>,
+) -> Result<(std::process::ExitStatus, String, String)> {
+    let mut command = tokio::process::Command::new(ww_bin());
+    command
+        .args(args)
+        .env("HOME", home.canonicalize()?)
+        .env("NO_COLOR", "1")
+        .env_remove("WW_PATH")
+        .env_remove("WW_FHS_ROOT")
+        .env_remove("WW_IDENTITY")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    match ipfs_api {
+        Some(url) => command.env("IPFS_API", url),
+        None => command.env_remove("IPFS_API"),
+    };
+    let output = tokio::time::timeout(EXIT_TIMEOUT, command.output())
+        .await
+        .with_context(|| format!("ww {args:?} timed out"))??;
+    Ok((
+        output.status,
+        String::from_utf8(output.stdout)?,
+        String::from_utf8(output.stderr)?,
+    ))
+}
+
+async fn expect_ww(home: &Path, args: &[&str], error: Option<&str>) -> Result<String> {
+    let (status, stdout, stderr) = command_output(home, args).await?;
+    if let Some(message) = error {
+        ensure!(
+            !status.success() && stdout.is_empty() && stderr.contains(message),
+            "expected ww {args:?} to fail with {message:?}, got {status} {stdout:?} {stderr:?}"
+        );
+    } else {
+        ensure!(status.success(), "ww {args:?} failed: {stderr}");
+    }
+    Ok(stdout)
+}
+
+fn write_host_profile(home: &Path, name: &str, content: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = home.canonicalize()?;
+    let ww = home.join(".ww");
+    let hosts = ww.join("hosts");
+    std::fs::create_dir_all(&hosts)?;
+    std::fs::set_permissions(&ww, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::set_permissions(&hosts, std::fs::Permissions::from_mode(0o700))?;
+    let path = hosts.join(name);
+    std::fs::write(&path, content)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
 }
 
 async fn check_cli(home: &Path, port: u16, pin: PeerId) -> Result<()> {
@@ -439,6 +508,768 @@ async fn rust_pid0_policy_startup_failure_never_ready() -> Result<()> {
                 && count_event_code(&logs, 1) == 1,
             "{case}: {logs}"
         );
+    }
+    Ok(())
+}
+
+async fn ipns_stem_endpoint(
+    key: &libp2p::identity::Keypair,
+    initial: Vec<u8>,
+) -> (
+    String,
+    tokio::sync::watch::Sender<Vec<u8>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::http::{header, StatusCode};
+    use axum::routing::get;
+
+    let (sender, record) = watch::channel(initial);
+    let name = ww::ipns::canonical_name(key.public().to_peer_id());
+    let router = axum::Router::new()
+        .route(
+            "/routing/v1/ipns/not-an-ipns-name",
+            get(|| async { StatusCode::BAD_REQUEST }),
+        )
+        .route(
+            &format!("/routing/v1/ipns/{name}"),
+            get(move || {
+                let raw = record.borrow().clone();
+                async move {
+                    (
+                        [(header::CONTENT_TYPE, ww::ipns::IPNS_RECORD_MEDIA_TYPE)],
+                        raw,
+                    )
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (url, sender, server)
+}
+
+fn ipns_binding(key: &libp2p::identity::Keypair, cid: &str, seq: u64) -> Vec<u8> {
+    rust_ipns::Record::new(
+        key,
+        format!("/ipfs/{cid}"),
+        chrono::Utc::now() + chrono::Duration::hours(1),
+        seq,
+        Duration::from_millis(200),
+    )
+    .unwrap()
+    .encode()
+    .unwrap()
+}
+
+async fn publish_policy_layer(kubo: SocketAddr, mode: &str) -> Result<cid::Cid> {
+    let layer = tempfile::tempdir()?;
+    for (destination, source) in [
+        ("boot/kernel.wasm", "std/kernel/bin/main.wasm"),
+        ("boot/auth.wasm", "target/policy-cell/policy.wasm"),
+        ("bin/status.wasm", "std/status/bin/status.wasm"),
+    ] {
+        let path = layer.path().join(destination);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::copy(source, path).with_context(|| format!("copy {source}"))?;
+    }
+    let etc = layer.path().join("etc");
+    std::fs::create_dir_all(&etc)?;
+    std::fs::write(etc.join("users"), config())?;
+    std::fs::write(etc.join("mode"), mode)?;
+    let root = ww::ipfs::HttpClient::new(format!("http://{kubo}"))
+        .add_dir(layer.path())
+        .await?;
+    Ok(root.parse()?)
+}
+
+async fn wait_epoch(
+    client: &reqwest::Client,
+    admin: SocketAddr,
+    node: &mut RunningNode,
+    seq: u64,
+) -> Result<()> {
+    let deadline = Instant::now() + BOOT_TIMEOUT;
+    loop {
+        if let Some(status) = node.try_wait() {
+            bail!("Host exited before epoch {seq}: {status}\n{}", node.logs());
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for epoch {seq}\n{}", node.logs());
+        }
+        let ready = client
+            .get(format!("http://{admin}/readyz"))
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success());
+        if ready {
+            if let Ok(response) = client.get(format!("http://{admin}/version")).send().await {
+                if response.status().is_success() {
+                    if let Ok(version) = response.json::<serde_json::Value>().await {
+                        if version["kernel_epoch_seq"] == seq {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn open_leaf(
+    session: &membrane::Client,
+    stat: bool,
+    runtime_grant: bool,
+    peer: &[u8],
+) -> Result<(fixture_capnp::leaf::Client, Option<runtime::Client>)> {
+    let response = session.graft_request().send().promise.await?;
+    let grant = response.get()?;
+    ensure!(grant.get_peer_id()? == peer);
+    ensure!(grant.has_stat() == stat);
+    ensure!(grant.has_runtime() == runtime_grant);
+    ensure!(!grant.has_identity() && !grant.has_authority());
+    ensure!(!grant.has_network() && !grant.has_routing());
+    let extras = grant.get_extras()?;
+    ensure!(extras.len() == 1);
+    let service: fixture_capnp::service::Client = authority::get_extra(&extras, "service")?;
+    let runtime = grant
+        .has_runtime()
+        .then(|| grant.get_runtime())
+        .transpose()?;
+    let leaf = service
+        .open_request()
+        .send()
+        .promise
+        .await?
+        .get()?
+        .get_leaf()?;
+    Ok((leaf, runtime))
+}
+
+async fn spawn_counted(
+    runtime: &runtime::Client,
+    peer: PeerId,
+) -> Result<([u8; 32], executor::Client)> {
+    let wasm = wat::parse_str(include_str!("../fixtures/counted-start-component.wat"))?;
+    let mut load = runtime.load_request();
+    load.get().init_executable().set_bytecode(&wasm);
+    let executor = cell::executable::loaded_bytecode(&wasm, load.send().promise.await?.get()?)?;
+    let (_epoch, receiver) = watch::channel(authority::Epoch::zero());
+    let mut spawn = executor.spawn_request();
+    spawn
+        .get()
+        .set_membrane(authority::membrane_client(receiver, peer.to_bytes()));
+    let child = spawn.send().promise.await?;
+    let id: [u8; 32] = child.get()?.get_instance_id()?.get_bytes()?.try_into()?;
+    let exit = child
+        .get()?
+        .get_process()?
+        .wait_request()
+        .send()
+        .promise
+        .await?;
+    ensure!(exit.get()?.get_exit_code() == 0);
+    Ok((id, executor))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn exercise_live_replacement(
+    home: &Path,
+    port: u16,
+    address: libp2p::Multiaddr,
+    pin: PeerId,
+    admin: SocketAddr,
+    client: &reqwest::Client,
+    node: &mut RunningNode,
+    stem_key: &libp2p::identity::Keypair,
+    records: &watch::Sender<Vec<u8>>,
+    new_root: &cid::Cid,
+) -> Result<()> {
+    check_cli(home, port, pin).await?;
+    let stat = cli(home, port, &["stat"], None).await?;
+    ensure!(
+        stat.contains(&pin.to_string()) && stat.contains("Listen"),
+        "unexpected Stat output: {stat:?}"
+    );
+    let component = wat::parse_str(include_str!("../fixtures/counted-start-component.wat"))?;
+    let local = home.canonicalize()?.join("explicit.wasm");
+    std::fs::write(&local, &component)?;
+    let local = local.to_str().context("local path")?.to_owned();
+    let (status, stdout, stderr) = run_cli(home, port, &[&local, "--flag", "two words"]).await?;
+    ensure!(
+        status.success() && stdout.is_empty() && stderr.is_empty(),
+        "owner CLI run failed: {status} stdout={stdout:?} stderr={stderr:?}"
+    );
+
+    let mut alice_swarm = client_swarm(address.clone(), pin).await?;
+    let mut alice_control = alice_swarm.behaviour().new_control();
+    let _alice_driver =
+        tokio::task::spawn_local(async move { while alice_swarm.next().await.is_some() {} });
+    let alice_connection = terminal(&mut alice_control, pin).await?;
+    let alice = login(&alice_connection.bootstrap, pin, 3)
+        .await
+        .expect("Alice admitted");
+    let (alice_leaf, alice_runtime) = open_leaf(&alice, true, true, &pin.to_bytes()).await?;
+    let runtime = alice_runtime.context("Alice missing Runtime")?;
+    ensure!(read(&alice_leaf).await? == 7);
+    let (old_id, old_executor) = spawn_counted(&runtime, pin).await?;
+
+    {
+        let future_credential = terminal(&mut alice_control, pin).await?;
+        ensure!(
+            login(&future_credential.bootstrap, pin, 6).await.err() == Some(LoginStatus::Denied),
+            "replacement credential admitted before policy replacement"
+        );
+    }
+
+    let mut bob_swarm = client_swarm(address.clone(), pin).await?;
+    let mut bob_control = bob_swarm.behaviour().new_control();
+    let _bob_driver =
+        tokio::task::spawn_local(async move { while bob_swarm.next().await.is_some() {} });
+    let bob_connection = terminal(&mut bob_control, pin).await?;
+    let bob = login(&bob_connection.bootstrap, pin, 5)
+        .await
+        .expect("Bob admitted");
+    let (bob_leaf, bob_runtime) = open_leaf(&bob, false, false, &pin.to_bytes()).await?;
+    ensure!(bob_runtime.is_none());
+    ensure!(read(&bob_leaf).await? == 7);
+    let error = write(&bob_leaf, 99).await.unwrap_err();
+    ensure!(
+        call_failure_code(&error) == Some(CallFailureCode::PermissionDenied),
+        "Bob direct write: {error:?}"
+    );
+
+    // Independent native CLI credentials against one Host: Bob has its own
+    // default credential, profile with an explicit address, and direct
+    // multiaddr selection. The profile credential for Alice's replacement key
+    // is distinct from both the Host PeerID and that HOME's default identity.
+    let bob_home = tempfile::tempdir()?;
+    ww::keys::save(
+        &SigningKey::from_bytes(&[5; 32]),
+        &bob_home.path().join(".ww/identity"),
+    )?;
+    write_host_profile(
+        bob_home.path(),
+        "office",
+        &format!("peer_id={pin}\naddress=/ip4/127.0.0.1/tcp/{port}\n"),
+    )?;
+    let bob_auth = expect_ww(
+        bob_home.path(),
+        &["auth", "check", "--host", "office"],
+        None,
+    )
+    .await?;
+    ensure!(
+        bob_auth.contains("Authenticated") && bob_auth.contains(&pin.to_string()),
+        "unexpected Bob profile authentication output: {bob_auth:?}"
+    );
+    expect_ww(
+        bob_home.path(),
+        &["stat", "--host", "office"],
+        Some("session lacks Stat"),
+    )
+    .await?;
+    let (status, stdout, stderr) = command_output(
+        bob_home.path(),
+        &[
+            "run",
+            "--host",
+            "office",
+            "--ipfs-url",
+            "http://127.0.0.1:1",
+            &local,
+        ],
+    )
+    .await?;
+    ensure!(
+        !status.success()
+            && stdout.is_empty()
+            && stderr.contains("session lacks execution authority"),
+        "Bob profile run: {status} stdout={stdout:?} stderr={stderr:?}"
+    );
+    let direct = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{pin}");
+    expect_ww(bob_home.path(), &["auth", "check", "--host", &direct], None).await?;
+
+    // Explicit addresses are exclusive; bare PeerID and address-less profile
+    // failures do not fall back to localhost.
+    let offline = "http://127.0.0.1:1";
+    let bare = pin.to_string();
+    let (status, stdout, stderr) = command_output(
+        bob_home.path(),
+        &["auth", "check", "--host", &bare, "--ipfs-url", offline],
+    )
+    .await?;
+    ensure!(
+        !status.success() && stdout.is_empty() && stderr.contains("cannot resolve Host PeerID"),
+        "bare PeerID offline routing: {status} stdout={stdout:?} stderr={stderr:?}"
+    );
+    write_host_profile(bob_home.path(), "routed", &format!("peer_id={pin}\n"))?;
+    let (status, stdout, stderr) = command_output(
+        bob_home.path(),
+        &["auth", "check", "--host", "routed", "--ipfs-url", offline],
+    )
+    .await?;
+    ensure!(
+        !status.success() && stdout.is_empty() && stderr.contains("cannot resolve Host PeerID"),
+        "profile offline routing: {status} stdout={stdout:?} stderr={stderr:?}"
+    );
+    expect_ww(
+        bob_home.path(),
+        &["auth", "check", "--host", "../bad"],
+        Some("Host profile name"),
+    )
+    .await?;
+    write_host_profile(
+        bob_home.path(),
+        "writable",
+        &format!("peer_id={pin}\naddress=/ip4/127.0.0.1/tcp/{port}\n"),
+    )?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = bob_home.path().canonicalize()?.join(".ww/hosts/writable");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664))?;
+    }
+    expect_ww(
+        bob_home.path(),
+        &["auth", "check", "--host", "writable"],
+        Some("must not be writable"),
+    )
+    .await?;
+    let wrong_pin = ww::keys::to_libp2p(&SigningKey::from_bytes(&[10; 32]))?
+        .public()
+        .to_peer_id();
+    write_host_profile(
+        bob_home.path(),
+        "wrong",
+        &format!("peer_id={wrong_pin}\naddress=/ip4/127.0.0.1/tcp/{port}\n"),
+    )?;
+    expect_ww(
+        bob_home.path(),
+        &["auth", "check", "--host", "wrong"],
+        Some("Host identity mismatch"),
+    )
+    .await?;
+    let wrong_direct = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{wrong_pin}");
+    expect_ww(
+        bob_home.path(),
+        &["auth", "check", "--host", &wrong_direct],
+        Some("Host identity mismatch"),
+    )
+    .await?;
+
+    let alice2_home = tempfile::tempdir()?;
+    ww::keys::save(
+        &SigningKey::from_bytes(&[9; 32]),
+        &alice2_home.path().join(".ww/identity"),
+    )?;
+    ww::keys::save(
+        &SigningKey::from_bytes(&[6; 32]),
+        &alice2_home.path().join(".ww/credentials/office"),
+    )?;
+    write_host_profile(
+        alice2_home.path(),
+        "office",
+        &format!("peer_id={pin}\naddress=/ip4/127.0.0.1/tcp/{port}\ncredential=~/.ww/credentials/office\n"),
+    )?;
+    let before = command_output(alice2_home.path(), &["auth", "check", "--host", "office"]).await?;
+    ensure!(
+        !before.0.success() && before.1.is_empty() && before.2.contains("authentication denied"),
+        "future credential admitted before policy replacement: {} {:?} {:?}",
+        before.0,
+        before.1,
+        before.2
+    );
+
+    let delegate_wasm = std::fs::read("target/policy-cell/delegate.wasm")?;
+    let mut load = runtime.load_request();
+    load.get().init_executable().set_bytecode(&delegate_wasm);
+    let delegate_executor =
+        cell::executable::loaded_bytecode(&delegate_wasm, load.send().promise.await?.get()?)?;
+    let mut spawn = delegate_executor.spawn_request();
+    spawn.get().set_membrane(bob.clone());
+    let child = spawn.send().promise.await?;
+    let _delegate_process = child.get()?.get_process()?;
+    let bootstrap = _delegate_process.bootstrap_request().send().promise.await?;
+    let delegate: fixture_capnp::delegate::Client =
+        bootstrap.get()?.get_cap().get_as_capability()?;
+    let reply = delegate.check_request().send().promise.await?;
+    ensure!(reply.get()?.get_value() == 7);
+    let delegated_leaf = reply.get()?.get_leaf()?;
+    let error = write(&delegated_leaf, 88).await.unwrap_err();
+    ensure!(
+        call_failure_code(&error) == Some(CallFailureCode::PermissionDenied),
+        "Bob delegated write: {error:?}"
+    );
+    ensure!(read(&delegated_leaf).await? == 7);
+    write(&alice_leaf, 41).await?;
+    ensure!(read(&bob_leaf).await? == 41);
+    ensure!(read(&delegated_leaf).await? == 41);
+
+    let mut pending_swarm = client_swarm(address.clone(), pin).await?;
+    let mut pending_control = pending_swarm.behaviour().new_control();
+    let _pending_driver =
+        tokio::task::spawn_local(async move { while pending_swarm.next().await.is_some() {} });
+    let pending_connection = terminal(&mut pending_control, pin).await?;
+    let pending_login = async move {
+        let mut request = pending_connection.bootstrap.login_request();
+        request.get().set_signer(signer(pin, 4));
+        match request.send().promise.await {
+            Ok(response) => {
+                let result = response.get()?;
+                let status = result.get_status()?;
+                ensure!(!result.has_session());
+                ensure!(
+                    matches!(
+                        status,
+                        LoginStatus::StaleEpoch | LoginStatus::BackendUnavailable
+                    ),
+                    "pending login status: {status:?}"
+                );
+                Ok::<(), anyhow::Error>(())
+            }
+            Err(error) if error.kind == capnp::ErrorKind::Disconnected => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    };
+    tokio::pin!(pending_login);
+    {
+        let marker = async {
+            loop {
+                if read(&alice_leaf).await? == 42 {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::pin!(marker);
+        tokio::select! {
+            result = &mut pending_login => bail!("pending login ended before replacement: {result:?}"),
+            result = &mut marker => result?,
+        }
+    }
+    records.send(ipns_binding(stem_key, &new_root.to_string(), 1))?;
+    tokio::time::timeout(Duration::from_secs(30), pending_login)
+        .await
+        .context("pending login did not retire after policy replacement")??;
+
+    let stale = tokio::time::timeout(Duration::from_secs(5), async {
+        let session = alice.graft_request().send().promise.await;
+        let direct = read(&alice_leaf).await;
+        let bob_direct = read(&bob_leaf).await;
+        let delegated = read(&delegated_leaf).await;
+        let executor = old_executor.bytecode_cid_request().send().promise.await;
+        Ok::<bool, anyhow::Error>(
+            session.is_err()
+                && direct.is_err()
+                && bob_direct.is_err()
+                && delegated.is_err()
+                && executor.is_err(),
+        )
+    })
+    .await
+    .context("stale reference check timed out")??;
+    ensure!(stale, "old authority survived policy replacement");
+
+    wait_epoch(client, admin, node, 1).await?;
+
+    let removed = terminal(&mut alice_control, pin).await?;
+    ensure!(
+        login(&removed.bootstrap, pin, 3).await.err() == Some(LoginStatus::Denied),
+        "removed credential admitted"
+    );
+    let unknown = terminal(&mut alice_control, pin).await?;
+    ensure!(
+        login(&unknown.bootstrap, pin, 9).await.err() == Some(LoginStatus::Denied),
+        "unknown credential admitted"
+    );
+
+    let key6_connection = terminal(&mut alice_control, pin).await?;
+    let key6 = login(&key6_connection.bootstrap, pin, 6)
+        .await
+        .expect("replacement credential admitted");
+    let (key6_leaf, key6_runtime) = open_leaf(&key6, true, true, &pin.to_bytes()).await?;
+    let key6_runtime = key6_runtime.context("key6 missing Runtime")?;
+    ensure!(read(&key6_leaf).await? == 7);
+    write(&key6_leaf, 43).await?;
+    let (key6_id, _key6_executor) = spawn_counted(&key6_runtime, pin).await?;
+    ensure!(key6_id != old_id);
+
+    let key4_connection = terminal(&mut alice_control, pin).await?;
+    let key4 = login(&key4_connection.bootstrap, pin, 4)
+        .await
+        .expect("rotated second Alice credential admitted");
+    let (key4_leaf, key4_runtime) = open_leaf(&key4, true, true, &pin.to_bytes()).await?;
+    let key4_runtime = key4_runtime.context("key4 missing Runtime")?;
+    ensure!(read(&key4_leaf).await? == 43);
+    let (key4_id, _key4_executor) = spawn_counted(&key4_runtime, pin).await?;
+    ensure!(key4_id != old_id && key4_id != key6_id);
+
+    let bob_new_connection = terminal(&mut alice_control, pin).await?;
+    let bob_new = login(&bob_new_connection.bootstrap, pin, 5)
+        .await
+        .expect("Bob reregistered");
+    let (bob_new_leaf, bob_new_runtime) =
+        open_leaf(&bob_new, false, false, &pin.to_bytes()).await?;
+    ensure!(bob_new_runtime.is_none());
+    ensure!(read(&bob_new_leaf).await? == 43);
+    let error = write(&bob_new_leaf, 99).await.unwrap_err();
+    ensure!(
+        call_failure_code(&error) == Some(CallFailureCode::PermissionDenied),
+        "Bob fresh write: {error:?}"
+    );
+
+    let bob_after = expect_ww(
+        bob_home.path(),
+        &["auth", "check", "--host", "office"],
+        None,
+    )
+    .await?;
+    ensure!(
+        bob_after.contains(&pin.to_string()),
+        "unexpected Bob fresh authentication output: {bob_after:?}"
+    );
+    expect_ww(
+        bob_home.path(),
+        &["stat", "--host", "office"],
+        Some("session lacks Stat"),
+    )
+    .await?;
+    let (status, stdout, stderr) =
+        command_output(bob_home.path(), &["run", "--host", "office", &local]).await?;
+    ensure!(
+        !status.success()
+            && stdout.is_empty()
+            && stderr.contains("session lacks execution authority"),
+        "Bob fresh run: {status} stdout={stdout:?} stderr={stderr:?}"
+    );
+    let alice2_auth = expect_ww(
+        alice2_home.path(),
+        &["auth", "check", "--host", "office"],
+        None,
+    )
+    .await?;
+    ensure!(
+        alice2_auth.contains(&pin.to_string()),
+        "unexpected Alice2 fresh authentication output: {alice2_auth:?}"
+    );
+    let alice2_stat = expect_ww(alice2_home.path(), &["stat", "--host", "office"], None).await?;
+    ensure!(
+        alice2_stat.contains("Connected peers"),
+        "unexpected Alice2 Stat output: {alice2_stat:?}"
+    );
+    let (status, stdout, stderr) = command_output(
+        alice2_home.path(),
+        &["run", "--host", "office", &local, "--flag", "two words"],
+    )
+    .await?;
+    ensure!(
+        status.success() && stdout.is_empty() && stderr.is_empty(),
+        "Alice2 profile run failed after replacement: {status} stdout={stdout:?} stderr={stderr:?}"
+    );
+
+    cli(
+        home,
+        port,
+        &["auth", "check"],
+        Some("authentication denied"),
+    )
+    .await?;
+    cli(home, port, &["stat"], Some("authentication denied")).await?;
+    let (status, stdout, stderr) = run_cli(home, port, &[&local]).await?;
+    ensure!(
+        !status.success() && stdout.is_empty() && stderr.contains("authentication denied"),
+        "removed CLI run: {status} stdout={stdout:?} stderr={stderr:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires make std policy-cell-probes and online Kubo"]
+async fn rust_pid0_policy_cli_resolves_peer_id_and_profile_through_kubo() -> Result<()> {
+    let _guard = e2e_lock().await;
+    let (kubo, client) = require_kubo().await;
+    let home = tempfile::tempdir()?;
+    let host_key = SigningKey::from_bytes(&[9; 32]);
+    ww::keys::save(&host_key, &home.path().join(".ww/identity"))?;
+    let pin = ww::keys::to_libp2p(&host_key)?.public().to_peer_id();
+    let admin = unused_addr().await;
+    let listen = unused_addr().await;
+    let mut options = policy_options()?;
+    options.insecure_ephemeral = false;
+    options.listen_addr = Some(listen);
+    options.http_addr = Some(unused_addr().await);
+    let _config_layer = mount_config(&mut options, "normal")?;
+    let mut node = RunningNode::spawn(home.path(), admin, kubo, &options);
+    wait_for_ready(&client, &format!("http://{admin}/readyz"), &mut node).await;
+    let kubo_client = ww::ipfs::HttpClient::new(format!("http://{kubo}"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if kubo_client
+            .find_peer(&pin)
+            .await
+            .is_ok_and(|addresses| !addresses.is_empty())
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "online Kubo routing/findpeer did not resolve Host {pin}\n{}",
+            node.logs()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let bob_home = tempfile::tempdir()?;
+    ww::keys::save(
+        &SigningKey::from_bytes(&[5; 32]),
+        &bob_home.path().join(".ww/identity"),
+    )?;
+    write_host_profile(bob_home.path(), "routed", &format!("peer_id={pin}\n"))?;
+    write_host_profile(
+        bob_home.path(),
+        "hinted",
+        &format!(
+            "peer_id={pin}\naddress=/ip4/127.0.0.1/tcp/{}\n",
+            listen.port()
+        ),
+    )?;
+    write_host_profile(
+        bob_home.path(),
+        "multi",
+        &format!(
+            "peer_id={pin}\naddress=/ip4/127.0.0.1/tcp/1\naddress=/ip4/127.0.0.1/tcp/{}\n",
+            listen.port()
+        ),
+    )?;
+    let kubo_url = format!("http://{kubo}");
+    let bare = pin.to_string();
+    let (status, stdout, stderr) = command_output_env(
+        bob_home.path(),
+        &["auth", "check", "--host", &bare],
+        Some(&kubo_url),
+    )
+    .await?;
+    ensure!(
+        status.success() && stdout.contains(&pin.to_string()),
+        "bare PeerID env resolution: {status} stdout={stdout:?} stderr={stderr:?}"
+    );
+    expect_ww(
+        bob_home.path(),
+        &["stat", "--host", &bare, "--ipfs-url", &kubo_url],
+        Some("session lacks Stat"),
+    )
+    .await?;
+    let stdout = expect_ww(
+        bob_home.path(),
+        &["auth", "check", "--host", "routed", "--ipfs-url", &kubo_url],
+        None,
+    )
+    .await?;
+    ensure!(
+        stdout.contains(&pin.to_string()),
+        "routed profile output: {stdout:?}"
+    );
+    expect_ww(
+        bob_home.path(),
+        &[
+            "auth",
+            "check",
+            "--host",
+            "routed",
+            "--ipfs-url",
+            "http://127.0.0.1:1",
+        ],
+        Some("cannot resolve Host PeerID"),
+    )
+    .await?;
+    let stdout = expect_ww(
+        bob_home.path(),
+        &[
+            "auth",
+            "check",
+            "--host",
+            "hinted",
+            "--ipfs-url",
+            "http://127.0.0.1:1",
+        ],
+        None,
+    )
+    .await?;
+    ensure!(
+        stdout.contains(&pin.to_string()),
+        "hinted profile output: {stdout:?}"
+    );
+    let stdout = expect_ww(
+        bob_home.path(),
+        &[
+            "auth",
+            "check",
+            "--host",
+            "multi",
+            "--ipfs-url",
+            "http://127.0.0.1:1",
+        ],
+        None,
+    )
+    .await?;
+    ensure!(
+        stdout.contains(&pin.to_string()),
+        "multi-address profile output: {stdout:?}"
+    );
+    node.close_stdin();
+    ensure!(node.wait(EXIT_TIMEOUT).await.success(), "{}", node.logs());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires make std policy-cell-probes and Kubo"]
+async fn rust_pid0_policy_live_replacement_cli_two_users() -> Result<()> {
+    let _guard = e2e_lock().await;
+    let (kubo, client) = require_kubo().await;
+    let home = tempfile::tempdir()?;
+    let host_key = SigningKey::from_bytes(&[3; 32]);
+    ww::keys::save(&host_key, &home.path().join(".ww/identity"))?;
+    let pin = ww::keys::to_libp2p(&host_key)?.public().to_peer_id();
+    let admin = unused_addr().await;
+    let listen = unused_addr().await;
+    let old_root = publish_policy_layer(kubo, "pending-general").await?;
+    let new_root = publish_policy_layer(kubo, "rotated-general").await?;
+    let stem_key = libp2p::identity::Keypair::generate_ed25519();
+    let (routing, records, server) =
+        ipns_stem_endpoint(&stem_key, ipns_binding(&stem_key, &old_root.to_string(), 0)).await;
+    let mut options = NodeOptions::installed(None);
+    options.insecure_ephemeral = false;
+    options.listen_addr = Some(listen);
+    options.ipns_stem = Some((stem_key.public().to_peer_id().to_string(), routing));
+    let mut node = RunningNode::spawn(home.path(), admin, kubo, &options);
+    if let Err(error) = wait_epoch(&client, admin, &mut node, 0).await {
+        server.abort();
+        return Err(error.context(node.logs()));
+    }
+    let address: libp2p::Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", listen.port()).parse()?;
+    let result = tokio::time::timeout(
+        Duration::from_secs(180),
+        tokio::task::LocalSet::new().run_until(exercise_live_replacement(
+            home.path(),
+            listen.port(),
+            address,
+            pin,
+            admin,
+            &client,
+            &mut node,
+            &stem_key,
+            &records,
+            &new_root,
+        )),
+    )
+    .await;
+    server.abort();
+    let logs = node.logs();
+    drop(node);
+    match result {
+        Ok(outcome) => outcome.context(logs)?,
+        Err(_) => bail!("live policy replacement timed out\n{logs}"),
     }
     Ok(())
 }

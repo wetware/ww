@@ -54,24 +54,73 @@ export WASM_TOOLS=/path/to/wasm-tools
 `rustup target add wasm32-wasip3`. The build compiles the Tier 3 standard
 library from `rust-src`.
 
+## Host selection and profiles
+
+`ww auth check`, `ww stat`, `ww run`, and Glia shell/compile select the same
+authenticated Host. Without `--host`, the CLI preserves the personal Host
+behavior: it derives the expected Host PeerID from `~/.ww/identity`, uses that
+key for login, and connects to `127.0.0.1` on `--port` (`2025` by default).
+`--host` and `--port` cannot be used together.
+
+`--host` accepts one of three forms:
+
+- A profile name under `~/.ww/hosts/<name>`.
+- A libp2p PeerID whose addresses are resolved through the configured Kubo
+  `POST /api/v0/routing/findpeer` API.
+- A multiaddr with a terminal `/p2p/<peer-id>`, used directly without Kubo.
+
+A profile is a simple `key=value` file. `peer_id` is required once; `address`
+may repeat and supplies explicit multiaddrs; `credential` optionally names a
+mode-restricted Ed25519 key file created with `ww keygen`. Without `credential`,
+the default login credential remains `~/.ww/identity`. The profile PeerID is
+the trusted Host pin; existing credential validation applies to the selected
+key. The Host identity and login credential are independent.
+
+```text
+# ~/.ww/hosts/office
+peer_id=12D3KooW...
+address=/ip4/203.0.113.10/tcp/2025
+address=/ip4/203.0.113.10/udp/2025/quic-v1
+credential=~/.ww/credentials/office
+```
+
+Explicit addresses are used exclusively when present. An address-less profile
+or bare PeerID resolves through Kubo at `--ipfs-url` or `IPFS_API` (default
+`http://localhost:5001`), using the same 30-second budget as dialing. Multiple
+addresses pass to stock libp2p dialing. Kubo addresses are untrusted routing
+hints: the CLI verifies the expected Host PeerID before presenting the signer.
+There is no fallback to localhost, another credential, or another routing
+mechanism after a failure.
+
+Host profiles reject unsafe names, symlinks, non-regular files, unexpected
+ownership, and group/world-writable profile files or profile directories
+(`~/.ww` and `~/.ww/hosts`). A profile credential may be absolute or start
+with `~/`. A configured multiaddr must contain exactly one terminal
+`/p2p/<peer-id>`; profile address hints may omit `/p2p` or include a matching
+terminal `/p2p`. Profile discovery does not require a profile-management
+command.
+
 ## ww auth check
 
-Authenticate to the local [user Terminal](capabilities.md#user-terminal-login).
+Authenticate to the selected [user Terminal](capabilities.md#user-terminal-login).
 The command calls `Membrane.graft` and checks that the returned `peerId`
 matches the pinned Host. Success prints the authenticated Host PeerID.
 
 ```sh
 ww auth check
 ww auth check --port 3025
+ww auth check --host office
+ww auth check --host 12D3KooW...
+ww auth check --host /ip4/127.0.0.1/tcp/2025/p2p/12D3KooW...
 ```
 
 Both `ww auth check` and `ww stat` connect to `127.0.0.1` on TCP port
-`2025` by default. Use `--port` for another local libp2p TCP listener.
-Changing the port leaves the expected Host PeerID unchanged.
-The CLI derives the Host pin from `~/.ww/identity` and uses the same
-principal for login. Each invocation creates a fresh transport identity,
-verifies the Host before presenting a signer and closes the session on exit.
-Ctrl-C cancels a pending RPC and closes the session without retrying.
+`2025` by default when `--host` is absent. Use `--port` for another local
+libp2p TCP listener. Changing the port leaves the expected Host PeerID
+unchanged. With `--host`, the trusted Host pin and login credential follow
+the Host-selection rules above. Each invocation creates a fresh transport
+identity, verifies the Host before presenting a signer and closes the session
+on exit. Ctrl-C cancels a pending RPC and closes the session without retrying.
 The commands do not consult command search configuration and require no HTTP admin endpoint.
 
 The effective FHS must select a policy at `/boot/auth.wasm`. Signed R3
@@ -96,6 +145,7 @@ policy's credential mapping. A stale epoch requires a new invocation.
 ```sh
 ww stat
 ww stat --port 3025
+ww stat --host office
 ```
 
 After the same login and graft checks, `ww stat` calls `Stat.snapshot` once.
@@ -115,12 +165,19 @@ ww run SOURCE [ARG...]
 
 On Unix, run one WASI P3 command Cell on an already-running Host.
 
-All ordinary `ww run` operands authenticate to the local Host's
-[user Terminal](capabilities.md#user-terminal-login) with `~/.ww/identity`.
-`--port` selects a local Host port other than 2025. The session supplies
-policy-issued execution authority. `Runtime` and a unique image-bound
-`command.executor` extra are mutually exclusive; duplicate, empty or ambiguous
-designations are refused.
+All ordinary `ww run` operands authenticate to the selected Host's
+[user Terminal](capabilities.md#user-terminal-login). Without `--host` the
+CLI uses `~/.ww/identity` and the local `--port`; with `--host` it follows the
+Host-selection and profile rules above. The session supplies policy-issued
+execution authority. `Runtime` and a unique image-bound `command.executor`
+extra are mutually exclusive; duplicate, empty or ambiguous designations are
+refused.
+
+`--host` and `--port` select the Host and cannot be combined. `--ipfs-url`
+(or `IPFS_API`) configures Kubo for PeerID resolution and for explicit
+IPNS/UnixFS resolution when the session lacks general `Runtime`. Arguments
+after SOURCE belong to the Cell, including `--host`, `--port` and
+`--ipfs-url`.
 
 A bare command name such as `welcome` searches `WW_PATH`. When `WW_PATH` is
 unset it implicitly equals `@host`. A set-but-empty `WW_PATH` disables named
@@ -173,7 +230,7 @@ session. For example, `ww run /ipfs/CID --namespace lab` and
 pass `--namespace` and `lab` to the Cell. A missing entry or a directory at
 that entry path fails resolution. The CLI reads at most 8 MiB of component data.
 
-The CLI trusts the configured Kubo (`IPFS_API`, default
+The CLI trusts the configured Kubo (`--ipfs-url`/`IPFS_API`, default
 `http://localhost:5001`) for IPNS resolution and UnixFS path and file
 retrieval. The CLI resolves an IPNS name once and appends the requested
 subpath to the resulting immutable path. It checks the raw BLAKE3 CID of

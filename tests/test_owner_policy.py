@@ -53,8 +53,16 @@ def main():
             'stock_auth::owner::rust_pid0_policy_absent_disables_terminal',
             'stock_auth::owner::rust_pid0_whiteout_masked_auth_disables_admission_and_withdrawal_restores_it',
             'stock_auth::rust_pid0_policy_replacement_selects_execution',
+            'stock_auth::rust_pid0_policy_live_replacement_cli_two_users',
             'stock_auth::rust_pid0_policy_cli_distinguishes_denial_from_missing_stat',
             'whiteout_masked_kernel_never_falls_back_to_installed_kernel',
+        ], env, release=args.cold_release)
+    with isolated_kubo(online=True) as kubo:
+        env = dict(os.environ, WW_TEST_KUBO_ADDR=kubo['IPFS_API'].removeprefix('http://'))
+        if args.cold_release:
+            env.pop('WW_CWASM_DIR', None)
+        run_cases(root, ['--test', 'pid0_e2e'], [
+            'stock_auth::rust_pid0_policy_cli_resolves_peer_id_and_profile_through_kubo',
         ], env, release=args.cold_release)
 
 
