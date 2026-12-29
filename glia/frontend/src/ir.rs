@@ -12,6 +12,23 @@ mod build;
 pub mod command;
 #[path = "../../byte_prelude.rs"]
 mod sites;
+
+pub(crate) fn library_operations_source() -> &'static str {
+    sites::OPERATIONS.source
+}
+
+pub(crate) fn library_ordinary_source() -> &'static str {
+    sites::ORDINARY_SOURCE
+}
+
+pub(crate) fn library_declarations_at(source: u32) -> [OrdinaryDeclaration; 3] {
+    sites::declarations_at(source)
+}
+
+pub(crate) fn library_operation_declarations_at(source: u32) -> [OperationDeclaration; 3] {
+    sites::operation_declarations_at(source)
+}
+
 pub(crate) mod specialize;
 #[cfg(test)]
 mod tests;
@@ -40,8 +57,12 @@ pub(crate) fn resolve_alias<E>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Id(pub(crate) usize);
 
+/// One ordinary definition or the functions in one local recursive group.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Local(pub(crate) usize);
+pub(crate) struct Local {
+    start: usize,
+    len: usize,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ParamRange {
@@ -104,6 +125,7 @@ pub(crate) struct Definition {
     pub binding: BindingId,
     pub span: Span,
     pub discard: bool,
+    pub recursive: bool,
     pub kind: DefinitionKind,
     pub body: Id,
 }
@@ -138,7 +160,11 @@ impl<'a> Program<'a> {
     }
 
     pub fn local(&self, id: Local) -> &Definition {
-        &self.definitions[id.0]
+        &self.definitions[id.start]
+    }
+
+    pub fn locals(&self, id: Local) -> &[Definition] {
+        &self.definitions[id.start..id.start + id.len]
     }
 
     pub fn definition(&self, binding: BindingId) -> Option<&Definition> {

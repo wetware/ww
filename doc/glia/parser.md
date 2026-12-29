@@ -67,7 +67,7 @@ all actions, including EOF, against the unmodified generator's simulated
 reductions. Popping k symbols and pushing one changes length by 1−k.
 Every zero-pop reduction must shift the same lookahead immediately or
 accept at EOF. The combined grammar includes variant declarations, qualified patterns,
-arbitrary tuples and explicit visibility. The main table has 48 terminals
+arbitrary tuples, recursive function groups and explicit visibility. The main table has 50 terminals
 and two-byte state indices. The prelude has 12 terminals and one-byte
 state indices. The lexer distinguishes angle brackets from multi-character
 comparisons. `{case` keeps match bodies distinct from map literals.
@@ -109,12 +109,13 @@ of at most 131,072 and can overlap their previous half-size allocation.
 |---|---|---:|
 | Source, buffering and identifier text | 4 × 1 MiB | 4 |
 | LR states and one diagnostic simulation copy | (196,608 + 3 × 131,072) indices | 1.13 file/phrase, 0.57 prelude |
-| Diagnostic text and headers | At most 40 terminals of 32 bytes, vector growth and 48 Unicode scalars of excerpt | 0.02 |
+| Diagnostic text and headers | At most 42 terminals of 32 bytes, vector growth and 48 Unicode scalars of excerpt | 0.02 |
 | File/phrase LR triples | 196,608 × 36 bytes | 6.75 |
 | Expressions | (6N+4) × 28 bytes | 10.51 |
-| Names and patterns together | (3N+4) × 40 bytes | 7.51 |
-| Definitions | (N+4) × 56 bytes | 3.51 |
+| Names, patterns and groups together | (3N+4) × 40 bytes | 7.51 |
+| Definitions | (N+4) × 60 bytes | 3.76 |
 | Parameters, arguments, signs, infix terms, cases and roots | 4N × 20 bytes | 5 |
+| Additional group and member IDs | 4N × 4 bytes | 1 |
 | List operands and temporary list pattern IDs | 4N × 4 bytes | 1 |
 | Map entries | 4N × 24 bytes | 6 |
 | Prelude LR triples | 196,608 × 140 bytes | 26.25 |
@@ -122,14 +123,15 @@ of at most 131,072 and can overlap their previous half-size allocation.
 | Effects | 4N × 48 bytes | 12 |
 
 The first three rows apply to either parser. Files and phrases request
-under 46 MiB. Preludes request under 46 MiB. The two tables never run
+under 47 MiB. Preludes request under 46 MiB. The two tables never run
 together. These bounds cover requested payloads, excluding allocator
 metadata and inaccessible free space.
 
 Charge each expression to its opening token, operator or keyword, plus
 at most one application node per argument's first token. A definition
-uses at least `let`, its binder and `=`. Names and patterns share a
-40-byte slot. Charge each name to its first identifier and each pattern
+uses at least `let` or `and`, its binder and `=`. Names, patterns and
+groups share a 40-byte slot. Charge each group to its `let` and each
+additional member ID to its `and`. Charge each name to its first identifier and each pattern
 to a distinct binder, literal, constructor or opening pair parenthesis.
 Charge a list pattern's first cons to `[`, subsequent cons nodes to
 commas and an implicit empty tail to `]`. Each list operand or temporary

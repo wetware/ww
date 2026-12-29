@@ -212,3 +212,33 @@ fn admission_resolves_the_original_constructor_after_redefinition() {
         .unwrap();
     drop(prepared);
 }
+
+#[test]
+fn recursive_results_discharge_equality_before_group_freeze() {
+    let source = "type box<'a> { Box 'a }
+        let rec make x = let _ = make x == make x in Box x";
+    assert_eq!(
+        check(&format!("{source} let main () = let _ = make 1 in ()")),
+        None
+    );
+    assert!(matches!(
+        check(&format!(
+            "{source} let main () = let _ = make (func n -> n) in ()"
+        )),
+        Some(Failure::Unsupported(_))
+    ));
+}
+
+#[test]
+fn recursive_tree_search_generalizes_the_element() {
+    let source = "type tree<'a> { Empty Leaf 'a Fork (tree<'a>, tree<'a>) }
+        let rec contains needle t = match t {
+            case Empty -> false
+            case Leaf v -> v == needle
+            case Fork (l,r) -> contains needle l || contains needle r
+        }
+        let main () =
+            let _ = contains 2 (Fork (Leaf 2, Empty)) in
+            let _ = contains true (Leaf true) in ()";
+    assert_eq!(check(source), None);
+}

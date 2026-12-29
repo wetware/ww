@@ -27,6 +27,7 @@ members = [
     "glia/shell",
     "glia/shell-cell",
     "glia/stdio",
+    "tests/fixtures/stdlib-probe",
     "tests/glia/parser",
     "tests/glia/stage",
     "examples/chess",
@@ -114,7 +115,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
 nu-ansi-term.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
-nix = { version = "0.30.1", features = ["socket", "net", "uio"] }
+nix = { version = "0.30.1", features = ["socket", "net", "uio", "fs"] }
 socket2 = { version = "0.6.3", features = ["all"] }
 wasmtime = { workspace = true, features = ["call-hook"] }
 capnp = { workspace = true }

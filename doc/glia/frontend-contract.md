@@ -21,6 +21,8 @@ field      = variable | "()" | "(" field { "," field } ")"
            | [ upper "::" ] lower [ "<" field { "," field } ">" ]
 variable   = "'" lower
 definition = "let" binder [ parameter { parameter } [ "!pure" ] ] "=" expr
+           | "let" "rec" function { "and" function }
+function   = identifier parameter { parameter } [ "!pure" ] "=" expr
 binder     = identifier | "_"
 parameter  = binder | "(" ")"
 expr       = definition "in" expr | "func" parameter { parameter } "->" expr
@@ -58,7 +60,7 @@ effect     = identifier [ "(" identifier ")" ]
 
 Identifiers match `[A-Za-z][A-Za-z0-9_]*`. Reserve `let`, `in`, `func`,
 `perform` and `operation`. In source expressions and binders, also reserve
-`true`, `false`, `if`, `then`, `else`, `type`, `opaque`, `pub`, `match`, `case` and
+`true`, `false`, `if`, `then`, `else`, `type`, `opaque`, `pub`, `rec`, `and`, `match`, `case` and
 `record`. A `lower` identifier starts with a lowercase ASCII letter.
 An `upper` identifier starts with an uppercase ASCII letter. These additional words remain available as members after `::`.
 Recognize `!pure` as one token. `||` and `&&` are short-circuit tokens and
@@ -151,7 +153,8 @@ parameters in order. The rule also applies under an ordinary container.
 See the [tree](../../glia/frontend/tests/fixtures/adt/tree.glia) and
 [plan](../../glia/frontend/tests/fixtures/adt/plan.glia) examples.
 
-An ordinary module exports only declarations marked `pub`. Clients qualify
+An ordinary module exports only declarations marked `pub`. A `pub let rec`
+declaration exports all functions in its `and` group. Clients qualify
 constructors as `Module::Constructor`. A `pub type opaque` exposes its name
 and arity. Only the owner can construct, destructure or compare its values.
 The bootstrap constructors `Some` and `None` have ordinary shadowing rules.
@@ -221,6 +224,23 @@ the body effects. Without the annotation the checker infers the row, including c
 effects. Generalize eligible explicit-argument definitions and function values.
 Keep a bound partial application monomorphic even when constructing it is pure.
 The command entry is `let main () = ...` with unit body result.
+
+Use `let rec` for direct recursion and `and` for mutual recursion. The
+checker requires distinct names and at least one explicit parameter per
+member. Ordinary `let` keeps its sequential scope. A local group shares
+one `in` expression.
+
+```glia
+let rec even n = if n == 0 then true else odd (n - 1)
+and odd n = if n == 0 then false else even (n - 1)
+```
+
+All bodies see the same monomorphic member types. The checker unifies
+results and solves the final arrow effects before generalizing the group
+against its enclosing scope. Each later use can instantiate its own type.
+For direct recursive calls the least effect contains the reachable operation
+and callback rows. Divergence alone contributes no effect. `!pure` still
+constrains the body on every path.
 
 For example, the command prelude can declare the following signatures.
 
@@ -468,6 +488,14 @@ saturation, a miss proves absence. At saturation, a miss resumes the
 reverse lexical walk after the newest entry. Repeated fallback can still
 cost quadratic cumulative work. Earlier closures, aliases and published
 value lookups continue to use their original full IDs.
+
+**Recursive publication.** The scalar shell admits named `i32 -> i32`
+members, including integer comparisons in conditionals. It stages the
+whole group before publishing any name. A rejected or cancelled group
+leaves prior names and function bodies available. Later shadowing does
+not change calls between previously published members. The evaluator
+replaces a frame on a tail call after evaluating its argument. Ordinary
+calls consume frame slots. Both paths charge fuel and poll for cancellation.
 
 **Charging and rollback.** Charge one unit per visited lexical link, one
 per index search, one per probe and the spelling length for each equal-length

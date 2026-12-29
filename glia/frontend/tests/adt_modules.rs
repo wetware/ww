@@ -225,3 +225,31 @@ fn captured_callback_row_is_not_an_exported_parameter() {
     .unwrap_err();
     assert!(matches!(*failure, Failure::Unsupported(_)), "{failure:?}");
 }
+
+#[test]
+fn visibility_applies_to_the_whole_recursive_group() {
+    let library = [(
+        "Parity",
+        "pub type nat { Zero Succ nat }
+        pub let rec even n = match n { case Zero -> true case Succ m -> odd m }
+        and odd n = match n { case Zero -> false case Succ m -> even m }
+        let rec hidden n = other n and other n = even n",
+    )];
+    check(
+        &library,
+        "let main () = let _ = Parity::even Parity::Zero in
+        let _ = Parity::odd (Parity::Succ Parity::Zero) in ()",
+    )
+    .unwrap();
+    for name in ["hidden", "other"] {
+        let rejected = check(
+            &library,
+            &format!("let main () = let _ = Parity::{name} Parity::Zero in ()"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(*rejected, Failure::Unsupported(ref site) if site.span == (22..30 + name.len())),
+            "{rejected:?}"
+        );
+    }
+}

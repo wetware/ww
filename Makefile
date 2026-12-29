@@ -372,6 +372,12 @@ GLIA_FIXTURE = $(P3_BUILD) --manifest tests/glia/stage/Cargo.toml \
 	--artifact glia_stage_fixture --target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS) $(P3_TRANSPORT)
 
 GLIA_LIBRARY_IMPORTS = $(GLIA_P3_IMPORTS) --allow-import wasi:filesystem/types@0.3.0 --allow-import wasi:filesystem/preopens@0.3.0
+.PHONY: glia-stdlib-probe
+glia-stdlib-probe:
+	$(P3_BUILD) --manifest tests/fixtures/stdlib-probe/Cargo.toml --artifact stdlib_probe \
+		--target-dir $(P3_TARGET_DIR) $(GLIA_LIBRARY_IMPORTS) \
+		--name stdlib-probe --output target/glia/stdlib-probe.wasm
+
 GLIA_FRONTEND = $(P3_BUILD) --manifest glia/frontend-cell/Cargo.toml --artifact glia_frontend_cell \
 	--target-dir $(P3_TARGET_DIR) $(GLIA_LIBRARY_IMPORTS)
 
@@ -396,14 +402,19 @@ glia-stage-fixtures:
 	$(GLIA_FIXTURE) --name driver --output target/glia/driver.wasm
 	$(GLIA_FIXTURE) --name tool --features tool --output target/glia/tool.wasm
 
+# Both tests build the same Host. Changing sha2 between them also rebuilds
+# Cranelift and Wasmtime. Optimize Host hashing and cold component compilation.
+GLIA_TEST_PROFILE := --config 'profile.test.package."sha2:0.10".opt-level=3' \
+                     --config 'profile.test.package.blake3.opt-level=3' \
+                     --config 'profile.test.package.cranelift-codegen.opt-level=1'
+
 test-glia-stage: glia-stage-fixtures
-	cargo test --locked -p ww --test glia_stage -- --include-ignored
+	cargo test --locked $(GLIA_TEST_PROFILE) -p ww --test glia_stage -- --include-ignored
 
 .PHONY: test-glia-installation
 # The test stages its own signed inventories from these component outputs.
-# Speed up repeated verification of the debug Host only in this test invocation.
 test-glia-installation: $(FHS_COMPONENTS) glia-stage-fixtures
-	WW_TEST_REQUIRE_KUBO=1 cargo test --locked --config 'profile.test.package."sha2:0.10".opt-level=3' \
+	WW_TEST_REQUIRE_KUBO=1 cargo test --locked $(GLIA_TEST_PROFILE) \
 		-p ww --test cli_image_update -- \
 		--ignored --exact glia_installation::signed_tools_follow_the_running_host_root \
 		--test-threads=1 --format pretty --color never

@@ -15,6 +15,7 @@ use crate::{Definition, Expr, Expression, File, Parameter, Span};
 mod adt;
 use adt::ResolvedConstructor;
 mod patterns;
+mod recursion;
 
 type Scope = Option<BindingId>;
 type Result<T> = std::result::Result<T, Problem>;
@@ -95,6 +96,8 @@ enum Task<'f> {
     Perform(Expr<'f>, Expr<'f>, OperationId),
     Func(Expr<'f>, Scope, Parameters, Position),
     Let(Expr<'f>, Expr<'f>, BindingId, JoinOperand),
+    LetGroup(Expr<'f>, Expr<'f>, usize, usize),
+    BindGroup(recursion::Group<'f>),
     Bind {
         def: Definition<'f>,
         scope: Scope,
@@ -187,17 +190,7 @@ pub(super) fn command(
     checker.declare_types(file.types())?;
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
-    for (index, def) in file.definitions().enumerate() {
-        checker.joins = if !file.arena.has_pure {
-            Joins::Ordinary
-        } else if def.pure.is_none() && closed.get(index) == Some(&true) {
-            Joins::SharedEmpty
-        } else {
-            Joins::Binary
-        };
-        checker.define(def, checker.top, None)?;
-        checker.drain()?;
-    }
+    checker.check_file(file, &closed)?;
     let entry = checker.entry.ok_or(Problem::Entry)?;
     if let Some(anchor) = file.expressions().next() {
         checker
@@ -246,17 +239,7 @@ pub(super) fn command_with_links(
     checker.declare_types(file.types())?;
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
-    for (index, def) in file.definitions().enumerate() {
-        checker.joins = if !file.arena.has_pure {
-            Joins::Ordinary
-        } else if def.pure.is_none() && closed.get(index) == Some(&true) {
-            Joins::SharedEmpty
-        } else {
-            Joins::Binary
-        };
-        checker.define(def, checker.top, None)?;
-        checker.drain()?;
-    }
+    checker.check_file(file, &closed)?;
     let entry = checker.entry.ok_or(Problem::Entry)?;
     if let Some(anchor) = file.expressions().next() {
         checker
@@ -310,17 +293,7 @@ pub(super) fn module_at(
     checker.declare_types(file.types())?;
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
-    for (index, def) in file.definitions().enumerate() {
-        checker.joins = if !file.arena.has_pure {
-            Joins::Ordinary
-        } else if def.pure.is_none() && closed.get(index) == Some(&true) {
-            Joins::SharedEmpty
-        } else {
-            Joins::Binary
-        };
-        checker.define(def, checker.top, None)?;
-        checker.drain()?;
-    }
+    checker.check_file(file, &closed)?;
     // A type-only module has no value initializer. Keep a private unit
     // judgment as the analysis root, outside the value and export tables.
     let entry = match checker.entry {
@@ -488,6 +461,9 @@ pub(super) fn phrase_at(
             return Ok(checker.tables);
         }
         crate::Phrase::Definition(def) => checker.define(def, checker.top, None)?,
+        crate::Phrase::Group(group) => {
+            checker.define_recursive_members(group.definitions(), checker.top, None)?
+        }
         crate::Phrase::Expression(expr) => push(
             &mut checker.tasks,
             Task::Eval(expr, checker.top, Position::Ordinary),
@@ -498,6 +474,11 @@ pub(super) fn phrase_at(
         crate::Phrase::Expression(expr) => expr,
         crate::Phrase::Definition(def) => def.body,
         crate::Phrase::Types(_) => unreachable!(),
+        crate::Phrase::Group(group) => group
+            .definitions()
+            .last()
+            .map(|def| def.body)
+            .ok_or(Problem::Unsupported)?,
     };
     checker
         .tables
@@ -597,11 +578,33 @@ impl Fact {
 }
 
 impl<'f> Checker<'_, 'f, '_> {
+    fn check_file(&mut self, file: &'f File, closed: &[bool]) -> Result<()> {
+        let mut index = 0;
+        for group in file.groups() {
+            let first = group.definitions().next().ok_or(Problem::Unsupported)?;
+            self.joins = if !file.arena.has_pure {
+                Joins::Ordinary
+            } else if !first.recursive && first.pure.is_none() && closed.get(index) == Some(&true) {
+                Joins::SharedEmpty
+            } else {
+                Joins::Binary
+            };
+            if first.recursive {
+                self.define_recursive_members(group.definitions(), self.top, None)?;
+            } else {
+                self.define(first, self.top, None)?;
+            }
+            self.drain()?;
+            index += group.len();
+        }
+        Ok(())
+    }
+
     fn drain(&mut self) -> Result<()> {
         while let Some(task) = self.tasks.pop() {
             self.tx.charge(1)?;
-            // Dispatch evaluation and binding here so their stack frames
-            // never overlap the remaining continuation dispatcher.
+            // Dispatch evaluation and continuations as siblings. In debug
+            // builds their match temporaries otherwise share the native stack.
             match task {
                 Task::Eval(expr, scope, position) => {
                     if let Some((expr, fact)) = self.eval_step(expr, scope, position)? {
@@ -614,7 +617,10 @@ impl<'f> Checker<'_, 'f, '_> {
                     start,
                     rhs,
                     local,
-                } => self.bind(def, scope, start, rhs, local)?,
+                } => {
+                    self.bind(def, scope, start, rhs, local)?;
+                }
+                Task::BindGroup(group) => self.bind_group(group)?,
                 other => self.step(other)?,
             }
             self.equality()?;
@@ -668,6 +674,8 @@ impl<'f> Checker<'_, 'f, '_> {
                 kind,
                 top_level,
                 allocation,
+                recursive: false,
+                group: None,
             },
         )?;
         Ok(())
@@ -769,6 +777,9 @@ impl<'f> Checker<'_, 'f, '_> {
         scope: Scope,
         local: Option<(Expr<'f>, Expr<'f>)>,
     ) -> Result<()> {
+        if def.recursive {
+            return self.define_recursive_members(std::iter::once(def), scope, local);
+        }
         *self.span = def.binder.span.clone();
         let start = self.allocated();
         if self.context.is_command()
@@ -1124,6 +1135,10 @@ impl<'f> Checker<'_, 'f, '_> {
                 self.start_pipe(expr, scope, first, links.len())?;
                 return Ok(None);
             }
+            Expression::LetGroup(group, tail) => {
+                self.define_recursive_members(group.definitions(), scope, Some((expr, tail)))?;
+                return Ok(None);
+            }
             Expression::Let(def, tail) => {
                 if let Some(pattern) = expr.let_pattern() {
                     let crate::PatternKind::Constructor(name, _) = pattern.kind() else {
@@ -1159,7 +1174,7 @@ impl<'f> Checker<'_, 'f, '_> {
 
     fn step(&mut self, task: Task<'f>) -> Result<()> {
         let (expr, fact) = match task {
-            Task::Eval(..) | Task::Bind { .. } => unreachable!(),
+            Task::Eval(..) | Task::Bind { .. } | Task::BindGroup(_) => unreachable!(),
             Task::List {
                 expr,
                 index,
@@ -1439,6 +1454,18 @@ impl<'f> Checker<'_, 'f, '_> {
                 if left.nonexpansive() && right.nonexpansive() {
                     fact.detail = Detail::NonexpansiveProduct;
                 }
+                (expr, fact)
+            }
+            Task::LetGroup(expr, tail, start, len) => {
+                let id = self.tables.group_bindings[start];
+                let tail = self.fact(tail);
+                let effect = self.join(self.empty.into(), tail.effect, self.origin(expr.span()))?;
+                let mut fact = Fact::new(
+                    self.tables.binding(id).ok_or(Error::InvalidHandle)?.parent,
+                    tail.judgment.ty,
+                    effect,
+                );
+                fact.detail = Detail::LetGroup { start, len };
                 (expr, fact)
             }
             Task::Let(expr, tail, id, initializer) => {

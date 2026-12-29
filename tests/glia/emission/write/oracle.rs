@@ -106,6 +106,7 @@ pub(super) fn trace(engine: &Engine, text: &str) -> Vec<Event> {
         }
         if let Some(target) = op
             .strip_prefix("call ")
+            .or_else(|| op.strip_prefix("return_call "))
             .and_then(|t| t.parse::<usize>().ok())
         {
             if target < imported_funcs {

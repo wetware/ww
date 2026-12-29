@@ -2364,4 +2364,205 @@ mod tests {
         let edit = editor.edit.as_ref().expect("accepted edit");
         assert_eq!(edit.text, "ok");
     }
+
+    #[test]
+    fn qualified_completion_replaces_only_the_prefix_in_the_middle_of_a_draft() {
+        let mut client = ready_client(22);
+        let text = "let x = List::fo + 1";
+        let start = text.find("List::fo").unwrap() + "List::".len();
+        let end = start + "fo".len();
+        let cursor = end;
+        let mut editor = Editor {
+            text: text.into(),
+            cursor,
+            completion: Some(Completion {
+                query: 1,
+                cursor,
+                text_len: text.len(),
+                range: start..end,
+                candidates: vec![candidate("fold", true, 3)],
+                selected: 0,
+                truncated: false,
+            }),
+            ..Editor::default()
+        };
+        let mut out = String::new();
+        editor
+            .event(
+                &mut client,
+                Event::Candidates {
+                    query: 1,
+                    range: start..end,
+                    candidates: vec![candidate("fold", true, 3)],
+                    truncated: false,
+                },
+                80,
+                &mut out,
+            )
+            .unwrap();
+        assert!(editor.completion.is_none());
+        let edit = editor.edit.as_ref().expect("auto-accepted edit");
+        assert_eq!(edit.range, start..end);
+        assert_eq!(edit.text, "fold");
+        assert!(!edit.history);
+        let frame = client.next_write().unwrap().expect("outgoing edit frame");
+        assert_eq!(
+            frame[3], 2,
+            "acceptance must send Edit, not Enter or Submit"
+        );
+        editor
+            .event(&mut client, Event::Draft(Change::Applied), 80, &mut out)
+            .unwrap();
+        assert_eq!(editor.text, "let x = List::fold + 1");
+        assert_eq!(editor.cursor, end + 2);
+        assert!(editor.history.is_empty());
+        assert!(editor.edit.is_none());
+    }
+
+    #[test]
+    fn qualified_empty_range_inserts_the_export_at_the_cursor() {
+        let mut client = ready_client(23);
+        let text = "let x = List:: + 1";
+        let cursor = text.find("List::").unwrap() + "List::".len();
+        let mut editor = Editor {
+            text: text.into(),
+            cursor,
+            completion: Some(Completion {
+                query: 1,
+                cursor,
+                text_len: text.len(),
+                range: cursor..cursor,
+                candidates: vec![candidate("map", true, 2)],
+                selected: 0,
+                truncated: false,
+            }),
+            ..Editor::default()
+        };
+        let mut out = String::new();
+        editor
+            .event(
+                &mut client,
+                Event::Candidates {
+                    query: 1,
+                    range: cursor..cursor,
+                    candidates: vec![candidate("map", true, 2)],
+                    truncated: false,
+                },
+                80,
+                &mut out,
+            )
+            .unwrap();
+        assert!(editor.completion.is_none());
+        let edit = editor.edit.as_ref().expect("auto-accepted edit");
+        assert_eq!(edit.range, cursor..cursor);
+        assert_eq!(edit.text, "map");
+        editor
+            .event(&mut client, Event::Draft(Change::Applied), 80, &mut out)
+            .unwrap();
+        assert_eq!(editor.text, "let x = List::map + 1");
+        assert_eq!(editor.cursor, cursor + "map".len());
+    }
+
+    #[test]
+    fn qualified_module_prefix_acceptance_preserves_the_member_suffix() {
+        let mut client = ready_client(25);
+        let text = "let x = Li::map + 1";
+        let start = text.find("Li::").unwrap();
+        let end = start + "Li".len();
+        let cursor = end;
+        let mut editor = Editor {
+            text: text.into(),
+            cursor,
+            completion: Some(Completion {
+                query: 1,
+                cursor,
+                text_len: text.len(),
+                range: start..end,
+                candidates: vec![candidate("List", false, 0)],
+                selected: 0,
+                truncated: false,
+            }),
+            ..Editor::default()
+        };
+        let mut out = String::new();
+        editor
+            .event(
+                &mut client,
+                Event::Candidates {
+                    query: 1,
+                    range: start..end,
+                    candidates: vec![candidate("List", false, 0)],
+                    truncated: false,
+                },
+                80,
+                &mut out,
+            )
+            .unwrap();
+        assert!(editor.completion.is_none());
+        let edit = editor.edit.as_ref().expect("auto-accepted edit");
+        assert_eq!(edit.range, start..end);
+        assert_eq!(edit.text, "List");
+        editor
+            .event(&mut client, Event::Draft(Change::Applied), 80, &mut out)
+            .unwrap();
+        assert_eq!(editor.text, "let x = List::map + 1");
+        assert_eq!(editor.cursor, start + "List".len());
+        assert!(editor.history.is_empty());
+    }
+
+    #[test]
+    fn qualified_truncated_singleton_does_not_auto_accept() {
+        let mut client = ready_client(24);
+        let text = "let x = List::ma + 1";
+        let start = text.find("List::ma").unwrap() + "List::".len();
+        let end = start + "ma".len();
+        let cursor = end;
+        let mut editor = Editor {
+            text: text.into(),
+            cursor,
+            completion: Some(Completion {
+                query: 1,
+                cursor,
+                text_len: text.len(),
+                range: start..end,
+                candidates: vec![candidate("many", true, 1)],
+                selected: 0,
+                truncated: false,
+            }),
+            ..Editor::default()
+        };
+        let mut out = String::new();
+        editor
+            .event(
+                &mut client,
+                Event::Candidates {
+                    query: 1,
+                    range: start..end,
+                    candidates: vec![candidate("many", true, 1)],
+                    truncated: true,
+                },
+                80,
+                &mut out,
+            )
+            .unwrap();
+        assert!(editor.completion.is_some());
+        assert!(editor.completion.as_ref().unwrap().truncated);
+        assert!(editor.edit.is_none());
+        editor.key(&mut client, Key::Enter).unwrap();
+        assert!(editor.completion.is_none());
+        let edit = editor.edit.as_ref().expect("accepted edit");
+        assert_eq!(edit.range, start..end);
+        assert_eq!(edit.text, "many");
+        let frame = client.next_write().unwrap().expect("outgoing edit frame");
+        assert_eq!(
+            frame[3], 2,
+            "acceptance must send Edit, not Enter or Submit"
+        );
+        editor
+            .event(&mut client, Event::Draft(Change::Applied), 80, &mut out)
+            .unwrap();
+        assert_eq!(editor.text, "let x = List::many + 1");
+        assert_eq!(editor.cursor, start + "many".len());
+        assert!(editor.history.is_empty());
+    }
 }

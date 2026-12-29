@@ -486,7 +486,7 @@ P3_REQUIRED_MARKERS = {
     ],
     'Test owner admission and native CLI grants through stock PID0': [
         'python3 tests/test_owner_policy.py',
-        'cargo test --locked -p ww --bin ww auth_cmd::tests::',
+        'cargo test --locked -p ww --bin ww auth_cmd::\n',
         'cargo test --locked -p ww --bin ww run_cmd::',
     ],
     'Test Composer whiteout admission and retention': [
@@ -847,13 +847,19 @@ for case in ('attenuated_runtime_recursively_denies_returned_executor_through_re
 stage = 'real_cell_stage'
 signed = 'glia_installation::signed_tools_follow_the_running_host_root'
 makefile = Path(sys.argv[4]).read_text()
+glia_profile = r"""GLIA_TEST_PROFILE := --config 'profile.test.package."sha2:0.10".opt-level=3' \
+                     --config 'profile.test.package.blake3.opt-level=3' \
+                     --config 'profile.test.package.cranelift-codegen.opt-level=1'"""
+require(glia_profile + '\n' in makefile and makefile.count('GLIA_TEST_PROFILE') == 3,
+        'scope the shared compiler and hash optimizations to the two Glia test commands')
+
 # real_cell_stage is ignored by default. The two core_commands::emission
 # tests are ordinary tests. A filter can drop them while the stage marker
 # still passes, so check the entire rule, including any continuation lines.
 def full_stage_suite(source):
     rules = re.findall(r'^test-glia-stage[ \t]*:.*(?:\n\t.*)*', source, re.M)
     return rules == ['test-glia-stage: glia-stage-fixtures\n'
-                     '\tcargo test --locked -p ww --test glia_stage -- --include-ignored']
+                     '\tcargo test --locked $(GLIA_TEST_PROFILE) -p ww --test glia_stage -- --include-ignored']
 
 require(full_stage_suite(makefile), 'test-glia-stage must run the full unfiltered glia_stage suite')
 for flags in ('--ignored', '--include-ignored --exact real_cell_stage',
@@ -862,7 +868,7 @@ for flags in ('--ignored', '--include-ignored --exact real_cell_stage',
     require(not full_stage_suite(filtered), 'accepted filtered glia_stage recipe: ' + flags)
 
 installation = makefile.split('\ntest-glia-installation: ', 1)[1].split('\n\n', 1)[0]
-for required in ('$(FHS_COMPONENTS) glia-stage-fixtures', 'WW_TEST_REQUIRE_KUBO=1 cargo test',
+for required in ('$(FHS_COMPONENTS) glia-stage-fixtures', 'WW_TEST_REQUIRE_KUBO=1 cargo test --locked $(GLIA_TEST_PROFILE)',
                  '--test cli_image_update', '--ignored --exact ' + signed, '--test-threads=1'):
     require(required in installation, 'signed installation target requires ' + required)
 

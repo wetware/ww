@@ -88,7 +88,7 @@ impl RunArgs {
             .enable_all()
             .build()?;
         let result = runtime.block_on(tokio::task::LocalSet::new().run_until(async move {
-            let host = self.host;
+            let host = self.host.clone();
             host.with_session(tokio::signal::ctrl_c(), async move |session| {
                 let mut stdin = tokio::io::stdin();
                 let mut stdout = tokio::io::stdout();

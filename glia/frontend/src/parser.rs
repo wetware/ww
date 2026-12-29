@@ -32,7 +32,10 @@ enum Token<'a> {
 }
 
 enum Parsed {
-    File(Vec<DefId>),
+    File {
+        roots: Vec<DefId>,
+        groups: Vec<GroupId>,
+    },
     Phrase(Root),
 }
 
@@ -82,7 +85,7 @@ impl ParseFailure {
 
 /// Parse zero or more definitions. Entry-point checks belong to the checker.
 pub fn parse_file(source: &str) -> Result<File, Diagnostic> {
-    let (arena, Parsed::File(roots)) =
+    let (arena, Parsed::File { roots, groups }) =
         parse(source, Token::File, false).map_err(|e| e.diagnostic)?
     else {
         unreachable!()
@@ -97,15 +100,23 @@ pub fn parse_file(source: &str) -> Result<File, Diagnostic> {
         .any(|c| c.name.value == "Some")
         && arena.ambiguous_some()
     {
-        drop((arena, roots));
-        let (arena, Parsed::File(roots)) =
+        drop((arena, roots, groups));
+        let (arena, Parsed::File { roots, groups }) =
             parse(source, Token::File, true).map_err(|e| e.diagnostic)?
         else {
             unreachable!()
         };
-        return Ok(File { arena, roots });
+        return Ok(File {
+            arena,
+            roots,
+            groups,
+        });
     }
-    Ok(File { arena, roots })
+    Ok(File {
+        arena,
+        roots,
+        groups,
+    })
 }
 
 /// Parse exactly one definition or expression.
@@ -134,6 +145,45 @@ pub fn parse_phrase_with_status(source: &str) -> Result<ParsedPhrase, ParseFailu
             .push(ParsedPhrase::new(arena, root).map_err(failure)?);
     }
     Ok(phrase)
+}
+
+fn file(arena: &mut Arena, groups: Vec<GroupId>) -> Result<Parsed, Failure> {
+    let total = groups.iter().map(|&g| arena.group_len(g)).sum();
+    let at = groups
+        .first()
+        .map(|&g| arena[arena[g].first].span.start)
+        .unwrap_or(0);
+    let mut roots = Vec::new();
+    roots
+        .try_reserve_exact(total)
+        .map_err(|_| Failure::Allocation(at))?;
+    for &group in &groups {
+        roots.extend(arena.group_definitions(group));
+    }
+    Ok(Parsed::File { roots, groups })
+}
+
+fn phrase_group(arena: &Arena, group: GroupId) -> Root {
+    if arena.group_len(group) == 1 {
+        Root::Definition(arena[group].first)
+    } else {
+        Root::Group(group)
+    }
+}
+
+fn local_group(
+    arena: &mut Arena,
+    start: usize,
+    group: GroupId,
+    body: ExprId,
+) -> Result<ExprId, Failure> {
+    let end = arena[body].span.end;
+    if arena.group_len(group) == 1 {
+        let def = arena[group].first;
+        arena.push(start..end, Node::Let(def, body))
+    } else {
+        arena.push(start..end, Node::LetGroup(group, body))
+    }
 }
 
 fn parse(
@@ -402,6 +452,7 @@ fn upper_definition(
 ) -> Result<DefId, Failure> {
     arena.define(Def {
         public: false,
+        recursive: false,
         span: start..arena[body].span.end,
         binder: crate::Binder {
             span: id.span,

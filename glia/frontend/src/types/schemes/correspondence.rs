@@ -211,6 +211,9 @@ impl Graph {
 impl Store {
     pub(super) fn declaration(&self, usage: &Use) -> Result<&Binding, Error> {
         let binding = self.binding(self.binding(usage.instance.binding)?.original)?;
+        if usage.monomorphic {
+            return Ok(binding);
+        }
         let count = binding.plan.as_ref().map_or(0, |p| self.emitted(p));
         if count != usage.equalities.len() {
             return Err(Error::InvalidHandle);
@@ -224,9 +227,18 @@ impl<'g> Correspondence<'g, '_> {
         self.declaration.id
     }
 
-    /// The resolved root at freeze time. Weak bindings have no frozen plan.
+    // A group member can acquire a plan after this use. Only instances
+    // created by replay may inspect the plan's fresh slots and children.
+    fn plan(&self) -> Option<&'g super::Plan> {
+        self.declaration
+            .plan
+            .as_ref()
+            .filter(|_| !self.usage.monomorphic)
+    }
+
+    /// The resolved root at freeze time. Weak and pre-plan uses have none.
     pub fn root(&self) -> Option<Ty> {
-        self.declaration.plan.as_ref().map(|plan| plan.root)
+        self.plan().map(|plan| plan.root)
     }
 
     /// Prepay the entire visit before emitting types, rows and obligations,
@@ -242,7 +254,7 @@ impl<'g> Correspondence<'g, '_> {
         &mut self,
         mut emit: impl FnMut(Mapping<'g>, &mut u32) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let Some(plan) = &self.declaration.plan else {
+        let Some(plan) = self.plan() else {
             return Ok(());
         };
         charge(
@@ -279,7 +291,7 @@ impl<'g> Correspondence<'g, '_> {
 
     /// Recover both operand roles without expanding any child history.
     pub fn endpoint(&mut self) -> Result<Option<super::Endpoint>, Error> {
-        let Some(plan) = &self.declaration.plan else {
+        let Some(plan) = self.plan() else {
             return Ok(None);
         };
         if plan.reduction != super::Reduction::Endpoint {
@@ -317,9 +329,7 @@ impl<'g> Correspondence<'g, '_> {
         mut emit: impl FnMut(&'g RowEquality, super::Derivation),
     ) -> Result<(), Error> {
         if self
-            .declaration
-            .plan
-            .as_ref()
+            .plan()
             .is_some_and(|p| matches!(p.reduction, super::Reduction::Projection(_)))
         {
             charge(self.work, self.usage.equalities.len())?;
@@ -340,7 +350,7 @@ impl<'g> Correspondence<'g, '_> {
         &mut self,
         mut emit: impl FnMut(&'g Instance, std::ops::Range<usize>),
     ) -> Result<(), Error> {
-        if let Some(plan) = &self.declaration.plan {
+        if let Some(plan) = self.plan() {
             charge(self.work, plan.nested.len())?;
             let base = plan.equalities.start;
             for i in plan.nested.clone() {
@@ -360,7 +370,7 @@ impl<'g> Correspondence<'g, '_> {
         &mut self,
         mut emit: impl FnMut(&'g super::Join, usize, usize),
     ) -> Result<(), Error> {
-        if let Some(plan) = &self.declaration.plan {
+        if let Some(plan) = self.plan() {
             charge(self.work, self.declaration.joins.len())?;
             for i in self.declaration.joins.clone() {
                 let join = &self.graph.joins()[i as usize];
@@ -479,7 +489,7 @@ impl<'g> Correspondence<'g, '_> {
         mut emit: impl FnMut(Obligation<'g>),
     ) -> Result<bool, Error> {
         charge(self.work, 1)?;
-        let Some(plan) = &self.declaration.plan else {
+        let Some(plan) = self.plan() else {
             return Ok(false);
         };
         if ordinal >= plan.equalities.len() {

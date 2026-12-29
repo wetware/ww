@@ -9,6 +9,7 @@ pub mod diagnostic;
 #[cfg(test)]
 #[path = "../tests/fixtures/faults.rs"]
 mod faults;
+pub mod lookup;
 pub mod source;
 pub use ir::command;
 #[cfg_attr(not(test), allow(dead_code))]

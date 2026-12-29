@@ -887,3 +887,91 @@ let main () = let _ = helper () in perform IO::write_string "after""#;
         );
     }
 }
+
+#[test]
+fn recursion_preserves_results_and_bounds_tail_stack_use() {
+    let engine = wasm_engine().unwrap();
+    let sum = compile(
+        r#"let rec sum n = if n == 0 then 0 else n + sum (n - 1)
+        let main () = if sum 100 == 5050 then perform IO::write_string "sum" else ()"#,
+        "byte",
+    );
+    assert_eq!(run(&engine, &sum, b"", false, false, false).1, b"sum");
+    let mutual = compile(
+        r#"let main () =
+          let answer = "even" in
+          let rec even n = if n == 0 then answer else odd (n - 1)
+          and odd n = if n == 0 then "odd" else even (n - 1) in
+          let answer = "wrong" in perform IO::write_string (even 100000)"#,
+        "byte",
+    );
+    assert_eq!(mutual.matches("return_call ").count(), 2);
+    assert_eq!(run(&engine, &mutual, b"", false, false, false).1, b"even");
+    let (mut store, _, main) = instantiate(&engine, &mutual, State::default());
+    store.set_fuel(1000).unwrap();
+    let err = main.call(&mut store, ()).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<wasmtime::Trap>(),
+        Some(&wasmtime::Trap::OutOfFuel)
+    );
+    assert!(store.data().output.is_empty());
+}
+
+#[test]
+fn recursive_read_to_eof_and_failure_stop_at_the_call() {
+    let engine = wasm_engine().unwrap();
+    let text = compile(
+        r#"let rec consume () =
+          match perform IO::read_byte () {
+            case None -> ()
+            case Some b -> consume ()
+          }
+        let main () = let _ = consume () in perform IO::write_string "done""#,
+        "byte",
+    );
+    assert!(text.contains("return_call "));
+    let input = vec![42; 100000];
+    for fail_read in [false, true] {
+        let (mut store, _, main) = instantiate(
+            &engine,
+            &text,
+            State {
+                input: input.clone(),
+                fail_read,
+                ..State::default()
+            },
+        );
+        assert_eq!(main.call(&mut store, ()).unwrap(), i32::from(fail_read));
+        assert_eq!(
+            store.data().input_pos,
+            if fail_read { 0 } else { input.len() }
+        );
+        assert_eq!(
+            store.data().output,
+            if fail_read { b"".as_slice() } else { b"done" }
+        );
+    }
+}
+
+#[test]
+fn recursive_traversal_specializes_each_callback_and_retains_managed_values() {
+    let engine = wasm_engine().unwrap();
+    let text = compile(
+        r#"let rec walk f xs =
+          match xs {
+            case [] -> ()
+            case [n, ..rest] -> let _ = f n in walk f rest
+          }
+        let quiet n = let _ = n + 1 in ()
+        let loud n = perform IO::write_string (if n == 1 then "a" else "b")
+        let main () =
+          let _ = walk quiet [1, 2, 3] in
+          let _ = walk loud [1, 2] in
+          perform IO::write_string "end""#,
+        "byte",
+    );
+    let (status, out, gc, _) = run(&engine, &text, b"", false, false, true);
+    assert_eq!((status, out.as_slice(), gc), (0, b"abend".as_slice(), 3));
+    let (status, out, gc, _) = run(&engine, &text, b"", true, false, true);
+    assert_eq!((status, out.len(), gc), (1, 0, 1));
+}

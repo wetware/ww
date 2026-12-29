@@ -29,7 +29,7 @@ const DIR_CACHE_CAPACITY: usize = 1024;
 /// Raw DAG-PB blocks. Legacy decoded JSON listings have no CID proof.
 const DIRLIST_SUFFIX: &str = ".unixfs-block";
 const MAX_PATH_DEPTH: usize = 128;
-const MAX_DIRECTORY_LINKS: usize = 4096;
+pub(crate) const MAX_DIRECTORY_LINKS: usize = 4096;
 const MAX_LISTING_METADATA_BYTES: usize = 64 * 1024 * 1024;
 
 // ── Directory entry types ─────────────────────────────────────────

@@ -31,6 +31,7 @@ fn bind(editor: &mut Session, state: &mut Scalars<Token>, text: &str) -> Handle 
         .unwrap();
     editor.finish(input, Outcome::Consumed).unwrap();
     Handle {
+        member: 0,
         index: state.store.revisions.len() - 1,
         id,
     }
@@ -141,6 +142,7 @@ fn owns_original_formal_body_and_both_call_joins_across_rejection() {
             latent,
             evaluated,
             invoked,
+            ..
         } = &call.op
         else {
             panic!()
@@ -159,7 +161,7 @@ fn owns_original_formal_body_and_both_call_joins_across_rejection() {
         );
         assert_eq!(call.judgment, running.body.judgment);
         assert_eq!(call.effect, running.body.effect);
-        assert_eq!(running.store().lookup(x).unwrap().1, &Token(1));
+        assert_eq!(running.store().lookup(x).unwrap().1, Some(&Token(1)));
         assert_eq!(running.publish(&e, Token(999)), Err(Token(999)));
         e.finish(input, Outcome::Consumed).unwrap();
     }
@@ -210,7 +212,7 @@ fn aliases_and_captures_keep_original_slots_after_shadow_and_history_eviction() 
         Initializer::Alias(id) if id == f.id)
     );
     assert_eq!(s.source(1), Some("let x = 21"));
-    assert_eq!(s.store.lookup(x).unwrap().1, &Token(1));
+    assert_eq!(s.store.lookup(x).unwrap().1, Some(&Token(1)));
 }
 
 #[test]
@@ -241,6 +243,7 @@ fn cancellation_before_start_and_abandonment_after_start_release_source() {
     assert!(s
         .store
         .lookup(Handle {
+            member: 0,
             index: 1,
             id: abandoned
         })
@@ -472,7 +475,7 @@ fn allocation_and_work_cutoffs_do_not_publish_or_damage_earlier_handles() {
             }
         );
         assert_eq!(s.store.revisions.len(), 2);
-        assert_eq!(s.store.lookup(x).unwrap().1, &Token(1));
+        assert_eq!(s.store.lookup(x).unwrap().1, Some(&Token(1)));
         e.finish(input, Outcome::Rejected).unwrap();
         let retry = e.submit().unwrap().unwrap();
         assert_eq!(retry.ticket().revision(), 4);
@@ -486,4 +489,78 @@ fn allocation_and_work_cutoffs_do_not_publish_or_damage_earlier_handles() {
         assert_eq!(exact, 0);
         e.finish(retry, Outcome::Consumed).unwrap();
     }
+}
+
+#[test]
+fn completion_uses_module_library_exports_without_evaluating_initializers() {
+    let directory =
+        std::env::temp_dir().join(format!("ww-glia-shell-completion-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join("Alpha.glia"),
+        "pub let answer = 21\npub let double x = x * 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("Output.glia"),
+        "pub let greeting = perform IO::write_string \"not evaluated\"\n",
+    )
+    .unwrap();
+    let library = FhsLibrary::new(directory.to_str().unwrap()).unwrap();
+
+    let mut e = editor();
+    let mut s: Scalars<Token> = Scalars::new(&e);
+    s.library = Some(library);
+    let prior = bind(&mut e, &mut s, "let previous = 42");
+    let before = (s.store.revisions.len(), s.store.bytes, s.store.records);
+    e.edit(0..0, "let x = Al + 1").unwrap();
+    let module = s.completion(&e, 10);
+    assert_eq!(module.range, 8..10);
+    assert_eq!(
+        module.candidates,
+        vec![Candidate {
+            name: "Alpha".into(),
+            function: false,
+            arity: 0,
+        }]
+    );
+    assert!(!module.truncated);
+
+    e.edit(0..e.draft().len(), "let x = Alpha::dou + 1")
+        .unwrap();
+    let export = s.completion(&e, 18);
+    assert_eq!(export.range, 15..18);
+    assert_eq!(
+        export.candidates,
+        vec![Candidate {
+            name: "double".into(),
+            function: true,
+            arity: 1,
+        }]
+    );
+    assert!(!export.truncated);
+
+    e.edit(0..e.draft().len(), "Output::gr").unwrap();
+    let impure = s.completion(&e, e.draft().len());
+    assert_eq!(impure.range, 8..10);
+    assert_eq!(
+        impure.candidates,
+        vec![Candidate {
+            name: "greeting".into(),
+            function: false,
+            arity: 0,
+        }]
+    );
+    assert!(!impure.truncated);
+    assert_eq!(
+        s.completion(&e, e.draft().len()).candidates,
+        impure.candidates
+    );
+    assert_eq!(
+        (s.store.revisions.len(), s.store.bytes, s.store.records),
+        before
+    );
+    assert_eq!(s.store.lookup(prior).unwrap().1, Some(&Token(1)));
+    let _ = std::fs::remove_dir_all(&directory);
 }

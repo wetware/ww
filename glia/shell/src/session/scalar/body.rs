@@ -9,7 +9,7 @@ use glia_frontend::types::{
     BindingId, Error, Graph, Instance, JoinOperand, JoinSource, Judgment, Origin, Row, Shape, Slot,
     Ty,
 };
-use glia_frontend::{Expr, Expression, Parameter, Phrase, Span};
+use glia_frontend::{Comparison, Expr, Expression, Parameter, Phrase, Span};
 
 type View<'a> = Checked<'a, Handle>;
 type Result<T> = std::result::Result<T, Failure>;
@@ -63,12 +63,16 @@ pub(super) enum Op {
         scheme: Option<(Ty, Option<Slot<Ty>>)>,
     },
     Group,
+    Compare(Comparison),
+    BranchFalse(usize),
+    Jump(usize),
     Arithmetic {
         operator: ArithmeticOperator,
         site: Origin,
         inputs: Option<Inputs>,
     },
     Apply {
+        tail: bool,
         callee: Judgment,
         argument: Judgment,
         latent: Row,
@@ -108,6 +112,16 @@ fn reference<V>(
     let instance = view.graph.instance(id)?.clone();
     let prior = if Some(instance.binding) == formal {
         None
+    } else if let Some(member) = view.target_position(instance.binding) {
+        let binding = view.binding(instance.binding).ok_or(Error::InvalidHandle)?;
+        if !binding.recursive {
+            return Err(Error::InvalidHandle.into());
+        }
+        Some(Handle {
+            index: store.revisions.len(),
+            member,
+            id: instance.binding,
+        })
     } else {
         let binding = view
             .published(instance.binding, work)?
@@ -138,9 +152,13 @@ fn reference<V>(
 }
 
 enum Task<'a> {
-    Visit(Expr<'a>),
+    Visit(Expr<'a>, bool),
+    Compare(Expr<'a>, Comparison),
+    Branch(Expr<'a>, Expr<'a>, Expr<'a>, bool),
+    Else(Expr<'a>, usize, Expr<'a>, bool),
+    End(usize),
     Group(Expr<'a>),
-    Apply(Expr<'a>),
+    Apply(Expr<'a>, bool),
     Step(Expr<'a>, usize),
 }
 
@@ -154,44 +172,67 @@ fn schedule<'a>(tasks: &mut Vec<Task<'a>>, task: Task<'a>, work: &mut u32) -> Re
 }
 
 impl Body {
-    pub(super) fn admit<V>(view: &View<'_>, store: &Store<V>, work: &mut u32) -> Result<Self> {
+    pub(super) fn admit<V>(
+        view: &View<'_>,
+        store: &Store<V>,
+        work: &mut u32,
+        member_def: Option<glia_frontend::Definition<'_>>,
+        member: usize,
+        records: usize,
+    ) -> Result<Self> {
         let site = |span: Span| Origin {
             source: view.revision,
             span,
         };
-        let shape = view.graph.resolve(view.judgment.ty, work)?.1;
-        let (root, definition) = match view.parsed.root() {
-            Phrase::Types(group) => return Err(Failure::Unsupported(site(group[0].span.clone()))),
-            Phrase::Expression(expr) => (expr, None),
-            Phrase::Definition(def) => {
-                let b = view.definition().ok_or(Error::InvalidHandle)?;
-                let (_, binder, alias) = view.graph.initializer(b.id)?;
-                let initializer = match (b.kind, def.parameters) {
-                    (BindingKind::Function { .. }, [Parameter::Bind(param)]) => {
-                        let Some([formal]) = view.parameters(b.id) else {
-                            return Err(Error::InvalidHandle.into());
-                        };
-                        Initializer::Function {
-                            formal: *formal,
-                            site: site(param.span.clone()),
-                        }
-                    }
-                    (BindingKind::Alias(id), []) if alias == Some(id) => Initializer::Alias(id),
-                    (BindingKind::Value, []) => Initializer::Value,
-                    _ => return Err(Failure::Unsupported(site(def.span))),
-                };
-                (
-                    def.body,
-                    Some(Definition {
-                        id: b.id,
-                        binder: binder.clone(),
-                        site: site(def.span),
-                        parent: b.parent,
-                        initializer,
-                    }),
-                )
-            }
+        let target = view.target_at(member);
+        let (judgment, effect) = if member == 0 {
+            (view.judgment, view.effect)
+        } else {
+            let judgment = view
+                .graph
+                .initializer(target.ok_or(Error::InvalidHandle)?)?
+                .0;
+            (judgment, judgment.evaluation.into())
         };
+        let shape = view.graph.resolve(judgment.ty, work)?.1;
+        let (root, definition) =
+            match member_def.map_or_else(|| view.parsed.root(), Phrase::Definition) {
+                Phrase::Types(ts) => return Err(Failure::Unsupported(site(ts[0].span.clone()))),
+                Phrase::Group(_) => return Err(Error::InvalidHandle.into()),
+                Phrase::Expression(expr) => (expr, None),
+                Phrase::Definition(def) => {
+                    let b = match target {
+                        Some(id) => view.binding(id),
+                        None => view.definition(),
+                    }
+                    .ok_or(Error::InvalidHandle)?;
+                    let (_, binder, alias) = view.graph.initializer(b.id)?;
+                    let initializer = match (b.kind, def.parameters) {
+                        (BindingKind::Function { .. }, [Parameter::Bind(param)]) => {
+                            let Some([formal]) = view.parameters(b.id) else {
+                                return Err(Error::InvalidHandle.into());
+                            };
+                            Initializer::Function {
+                                formal: *formal,
+                                site: site(param.span.clone()),
+                            }
+                        }
+                        (BindingKind::Alias(id), []) if alias == Some(id) => Initializer::Alias(id),
+                        (BindingKind::Value, []) => Initializer::Value,
+                        _ => return Err(Failure::Unsupported(site(def.span))),
+                    };
+                    (
+                        def.body,
+                        Some(Definition {
+                            id: b.id,
+                            binder: binder.clone(),
+                            site: site(def.span),
+                            parent: b.parent,
+                            initializer,
+                        }),
+                    )
+                }
+            };
         match shape {
             Shape::I32 | Shape::Unit => {}
             Shape::Arrow {
@@ -205,18 +246,29 @@ impl Body {
             _ => None,
         };
         let mut tasks = Vec::new();
-        let mut code = Vec::new();
-        schedule(&mut tasks, Task::Visit(root), work)?;
+        let mut code: Vec<Record> = Vec::new();
+        schedule(&mut tasks, Task::Visit(root, formal.is_some()), work)?;
         while let Some(task) = tasks.pop() {
             let expr = match task {
-                Task::Visit(e) | Task::Group(e) | Task::Apply(e) | Task::Step(e, _) => e,
+                Task::Visit(e, _)
+                | Task::Group(e)
+                | Task::Apply(e, _)
+                | Task::Step(e, _)
+                | Task::Compare(e, _)
+                | Task::Branch(e, ..)
+                | Task::Else(e, ..) => e,
+                Task::End(jump) => {
+                    let skip = code.len() - jump - 1;
+                    code[jump].op = Op::Jump(skip);
+                    continue;
+                }
             };
             let fact = view.fact(expr).ok_or(Error::InvalidHandle)?;
             let mut origin = site(expr.span());
             let mut judgment = fact.judgment;
             let mut effect = view.effect(expr).ok_or(Error::InvalidHandle)?;
             let op = match task {
-                Task::Visit(e) => match e.kind() {
+                Task::Visit(e, tail) => match e.kind() {
                     Expression::Unit => Op::Unit,
                     Expression::Integer(i) => Op::Integer(i),
                     Expression::Name(name) if name.module.is_none() => reference(
@@ -227,8 +279,30 @@ impl Body {
                         work,
                     )?,
                     Expression::Group(child) => {
-                        schedule(&mut tasks, Task::Group(e), work)?;
-                        schedule(&mut tasks, Task::Visit(child), work)?;
+                        // Charge grouping before a tail transfer which has
+                        // no continuation. Other groups retain postorder.
+                        if !tail {
+                            schedule(&mut tasks, Task::Group(e), work)?;
+                        }
+                        schedule(&mut tasks, Task::Visit(child, tail), work)?;
+                        if !tail {
+                            continue;
+                        }
+                        Op::Group
+                    }
+                    Expression::If(test, yes, no) => {
+                        schedule(&mut tasks, Task::Branch(e, yes, no, tail), work)?;
+                        schedule(&mut tasks, Task::Visit(test, false), work)?;
+                        continue;
+                    }
+                    Expression::Compare(left, op, right) => {
+                        let lhs = view.fact(left).ok_or(Error::InvalidHandle)?;
+                        if view.graph.resolve(lhs.judgment.ty, work)?.1 != Shape::I32 {
+                            return Err(Failure::Unsupported(origin));
+                        }
+                        schedule(&mut tasks, Task::Compare(e, op.value), work)?;
+                        schedule(&mut tasks, Task::Visit(right, false), work)?;
+                        schedule(&mut tasks, Task::Visit(left, false), work)?;
                         continue;
                     }
                     Expression::Apply(callee, args) if args.iter().len() == 1 => {
@@ -236,9 +310,9 @@ impl Body {
                             .stages(e)
                             .and_then(|mut s| s.next())
                             .ok_or(Error::InvalidHandle)?;
-                        schedule(&mut tasks, Task::Apply(e), work)?;
-                        schedule(&mut tasks, Task::Visit(arg), work)?;
-                        schedule(&mut tasks, Task::Visit(callee), work)?;
+                        schedule(&mut tasks, Task::Apply(e, tail), work)?;
+                        schedule(&mut tasks, Task::Visit(arg, false), work)?;
+                        schedule(&mut tasks, Task::Visit(callee, false), work)?;
                         continue;
                     }
                     Expression::Negate(_, first) | Expression::Infix(first, _) => {
@@ -248,16 +322,29 @@ impl Body {
                         for (i, step) in steps.enumerate().rev() {
                             schedule(&mut tasks, Task::Step(e, i), work)?;
                             if let Some(right) = step.right {
-                                schedule(&mut tasks, Task::Visit(right), work)?;
+                                schedule(&mut tasks, Task::Visit(right, false), work)?;
                             }
                         }
-                        schedule(&mut tasks, Task::Visit(first), work)?;
+                        schedule(&mut tasks, Task::Visit(first, false), work)?;
                         continue;
                     }
                     _ => return Err(Failure::Unsupported(origin)),
                 },
                 Task::Group(_) => Op::Group,
-                Task::Apply(e) => {
+                Task::Compare(_, op) => Op::Compare(op),
+                Task::Branch(e, yes, no, tail) => {
+                    schedule(&mut tasks, Task::Else(e, code.len(), no, tail), work)?;
+                    schedule(&mut tasks, Task::Visit(yes, tail), work)?;
+                    Op::BranchFalse(0)
+                }
+                Task::Else(_, branch, no, tail) => {
+                    code[branch].op = Op::BranchFalse(code.len() - branch);
+                    schedule(&mut tasks, Task::End(code.len()), work)?;
+                    schedule(&mut tasks, Task::Visit(no, tail), work)?;
+                    Op::Jump(0)
+                }
+                Task::End(_) => unreachable!(),
+                Task::Apply(e, tail) => {
                     let (_, stage) = view
                         .stages(e)
                         .and_then(|mut s| s.next())
@@ -272,6 +359,7 @@ impl Body {
                         return Err(Error::InvalidHandle.into());
                     }
                     Op::Apply {
+                        tail,
                         callee: stage.callee,
                         argument: stage.argument,
                         latent: stage.latent,
@@ -305,7 +393,7 @@ impl Body {
                 return Err(Failure::Limit);
             }
             reserve(&mut code, work)?;
-            if view.target.is_some() && code.capacity() > MAX_RECORDS - store.records {
+            if view.target.is_some() && code.capacity() > MAX_RECORDS - records {
                 return Err(Failure::Limit);
             }
             code.push(Record {
@@ -317,10 +405,10 @@ impl Body {
             });
         }
         Ok(Self {
-            target: view.target,
+            target,
             definition,
-            judgment: view.judgment,
-            effect: view.effect,
+            judgment,
+            effect,
             shape,
             code,
         })

@@ -3,6 +3,88 @@ use super::*;
 const FAMILY: DeclarationId = DeclarationId::new(4, 7);
 
 #[test]
+fn recursive_inputs_follow_tuple_and_nominal_arguments() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = 10_000;
+    let mut tx = graph.begin(&mut work)?;
+    let outer = tx.alloc(Shape::Variable)?;
+    let boundary = tx.node_count();
+    let scalar = tx.alloc(Shape::I32)?;
+    let outer_row = tx.unknown()?;
+    let parameter_row = tx.unknown()?;
+    let unrelated = tx.unknown()?;
+    let mut wrap = |latent| {
+        let callback = tx.alloc(Shape::Arrow {
+            argument: scalar,
+            latent,
+            result: scalar,
+        })?;
+        let tuple = tx.alloc_tuple(&[scalar, scalar, callback])?;
+        tx.alloc_nominal(FAMILY, &[tuple])
+    };
+    let refined = wrap(outer_row)?;
+    let parameter = wrap(parameter_row)?;
+    tx.unify(outer, refined, 0..1)?;
+    let is_input = tx.recursive_inputs(boundary, 0, [parameter].into_iter())?;
+    assert!(is_input(outer_row));
+    assert!(is_input(parameter_row));
+    assert!(!is_input(unrelated));
+    Ok(())
+}
+
+#[test]
+fn recursive_equality_replays_only_for_uses_after_freeze() -> Result<(), Error> {
+    for planning in [Planning::Full, Planning::Guarded] {
+        let mut graph = Graph::default();
+        let mut work = 100_000;
+        let mut tx = graph.begin_with_planning(&mut work, planning)?;
+        let start = tx.declaration()?;
+        let evaluation = tx.concrete([], 0..1)?;
+        let x = tx.alloc(Shape::Variable)?;
+        let family = tx.alloc_nominal(FAMILY, &[x])?;
+        let tuple = tx.alloc_tuple(&[family; 3])?;
+        let ty = tx.alloc(Shape::Arrow {
+            argument: tuple,
+            latent: evaluation,
+            result: tuple,
+        })?;
+        let id = tx.declare_recursive(ty, evaluation, 0..1)?;
+        let early = tx.instantiate(id, 1..2)?;
+        let summary = EqualitySummary {
+            comparable: true,
+            parameters: vec![0],
+        };
+        tx.require_equality(tuple)?;
+        assert!(tx.check_equality(|id, _| Ok((id == FAMILY).then_some(&summary)))?);
+        tx.freeze_group(
+            start,
+            [(
+                id,
+                Initializer::Function,
+                Judgment { ty, evaluation },
+                (0..1).into(),
+            )],
+        )?;
+        let late = tx.instantiate(id, 2..3)?;
+        tx.commit()?;
+
+        let mut mono = graph.correspondence(early.id, &mut work)?;
+        assert_eq!(mono.root(), None);
+        assert_eq!(mono.type_slot(x)?, None);
+        mono.visit(|_| panic!("recursive use acquired replay slots"))?;
+        let Some(Slot::Fresh(fresh)) = graph.correspondence(late.id, &mut work)?.type_slot(x)?
+        else {
+            unreachable!()
+        };
+        assert_ne!(fresh, x);
+        let mut tx = graph.begin(&mut work)?;
+        tx.unify(fresh, ty, 3..4)?;
+        assert!(!tx.check_equality(|_, _| Ok(None))?);
+    }
+    Ok(())
+}
+
+#[test]
 fn applications_preserve_owner_arity_and_finiteness() -> Result<(), Error> {
     let mut graph = Graph::default();
     let mut work = 10_000;

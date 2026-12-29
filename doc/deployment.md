@@ -73,8 +73,8 @@ Deployment drains queued Source updates after preparation and teardown. A
 newer update supersedes the prepared root. If the prepared root remains current,
 deployment waits for old PID0 to stop, calls `CidTree::swap_root`, and publishes
 `root: Some(...)` without an intervening await. The CLI then requests the next
-ordinary generation through deployment. The CLI retains interactive behavior,
-exit codes, signals, and teardown-timeout process policy.
+ordinary generation through deployment. The CLI retains exit codes, signals,
+and teardown-timeout process policy.
 
 Generation construction uses the prepared component for the same effective root.
 The final admission fence rejects superseded candidates before guest launch or

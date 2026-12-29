@@ -26,6 +26,7 @@ fn one_handoff_per_complete_phrase_including_correction_after_rejection() {
         let (kind, span) = match phrase.parsed().root() {
             Phrase::Definition(d) => ("definition", d.span),
             Phrase::Types(group) => ("types", group[0].span.start..group.last().unwrap().span.end),
+            Phrase::Group(group) => ("group", group.span()),
             Phrase::Expression(e) => ("expression", e.span()),
         };
         assert_eq!(span, 0..phrase.source().len());
@@ -59,6 +60,10 @@ fn one_handoff_per_complete_phrase_including_correction_after_rejection() {
     let phrase = s.submit().unwrap().unwrap();
     observe(&phrase);
     s.finish(phrase, Outcome::Consumed).unwrap();
+    append(&mut s, "let rec f n = g n and g n = n");
+    let phrase = enter(&mut s).unwrap();
+    observe(&phrase);
+    s.finish(phrase, Outcome::Consumed).unwrap();
     assert_eq!(
         seen,
         [
@@ -67,6 +72,7 @@ fn one_handoff_per_complete_phrase_including_correction_after_rejection() {
             (3, "expression", "double x".into()),
             (4, "expression", "double ()".into()),
             (5, "expression", "double x".into()),
+            (6, "group", "let rec f n = g n and g n = n".into()),
         ]
     );
 }

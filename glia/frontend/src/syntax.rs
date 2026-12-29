@@ -63,6 +63,7 @@ pub enum Parameter {
 pub struct File {
     pub(crate) arena: Arena,
     pub(crate) roots: Vec<DefId>,
+    pub(crate) groups: Vec<GroupId>,
 }
 
 impl File {
@@ -88,6 +89,16 @@ impl File {
         &self,
     ) -> impl ExactSizeIterator<Item = Definition<'_>> + DoubleEndedIterator {
         self.roots.iter().map(|&id| self.arena.definition(id))
+    }
+
+    /// Top-level definition groups in source order.
+    pub fn groups(
+        &self,
+    ) -> impl ExactSizeIterator<Item = DefinitionGroup<'_>> + DoubleEndedIterator {
+        self.groups.iter().map(|&id| DefinitionGroup {
+            arena: &self.arena,
+            id,
+        })
     }
 }
 
@@ -146,6 +157,10 @@ impl ParsedPhrase {
         match self.root {
             Root::Types => Phrase::Types(self.types()),
             Root::Definition(id) => Phrase::Definition(self.arena().definition(id)),
+            Root::Group(id) => Phrase::Group(DefinitionGroup {
+                arena: self.arena(),
+                id,
+            }),
             Root::Expression(id) => Phrase::Expression(self.arena().expr(id)),
         }
     }
@@ -154,6 +169,7 @@ impl ParsedPhrase {
 pub enum Phrase<'a> {
     Types(&'a [TypeSyntax]),
     Definition(Definition<'a>),
+    Group(DefinitionGroup<'a>),
     Expression(Expr<'a>),
 }
 
@@ -164,6 +180,47 @@ pub struct Definition<'a> {
     pub parameters: &'a [Parameter],
     pub pure: Option<Span>,
     pub body: Expr<'a>,
+    pub recursive: bool,
+}
+
+/// One top-level definition or an explicit `let rec ... and ...` group.
+#[derive(Clone, Copy)]
+pub struct DefinitionGroup<'a> {
+    arena: &'a Arena,
+    id: GroupId,
+}
+
+impl<'a> DefinitionGroup<'a> {
+    pub fn len(self) -> usize {
+        self.arena.group_len(self.id)
+    }
+
+    pub fn is_empty(self) -> bool {
+        false
+    }
+
+    pub fn recursive(self) -> bool {
+        self.arena[self.arena[self.id].first].recursive
+    }
+
+    pub fn span(self) -> Span {
+        let first = self.arena[self.id].first;
+        let last = self
+            .arena
+            .group_definitions(self.id)
+            .last()
+            .expect("group is nonempty");
+        self.arena[first].span.start..self.arena[last].span.end
+    }
+
+    pub fn definitions(
+        self,
+    ) -> impl ExactSizeIterator<Item = Definition<'a>> + DoubleEndedIterator + 'a {
+        let arena = self.arena;
+        arena
+            .group_definitions(self.id)
+            .map(move |id| arena.definition(id))
+    }
 }
 
 impl Arena {
@@ -176,6 +233,7 @@ impl Arena {
             parameters: &def.parameters,
             pure: def.pure.clone(),
             body: self.expr(def.body),
+            recursive: def.recursive,
         }
     }
 
@@ -293,6 +351,7 @@ impl<'a> Expr<'a> {
             Node::Tuple(args) => Tuple(Arguments { arena, args }),
             Node::Pair(l, r) => Pair(arena.expr(*l), arena.expr(*r)),
             Node::Let(d, e) | Node::UpperLet(d, _, e) => Let(arena.definition(*d), arena.expr(*e)),
+            Node::LetGroup(g, e) => LetGroup(DefinitionGroup { arena, id: *g }, arena.expr(*e)),
             Node::Func(params, e) => Func(params, arena.expr(*e)),
             Node::Perform(n, e) => Perform(&arena[*n], arena.expr(*e)),
             Node::Apply(f, args) => Apply(arena.expr(*f), Arguments { arena, args }),
@@ -328,6 +387,7 @@ pub enum Expression<'a> {
     Pair(Expr<'a>, Expr<'a>),
     Tuple(Arguments<'a>),
     Let(Definition<'a>, Expr<'a>),
+    LetGroup(DefinitionGroup<'a>, Expr<'a>),
     Func(&'a [Parameter], Expr<'a>),
     Perform(&'a Name, Expr<'a>),
     /// Apply one argument at a time in source order.
@@ -652,6 +712,7 @@ mod tests {
                 parameters: vec![],
                 pure: None,
                 body,
+                recursive: false,
             })?;
             let name = arena.name(Name {
                 module: None,

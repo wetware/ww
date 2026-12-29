@@ -1,5 +1,8 @@
 //! One authenticated user Terminal session per invocation.
-use crate::client_transport::{dial, SETUP_TIMEOUT};
+mod host;
+#[cfg(test)]
+use crate::client_transport::dial;
+use crate::client_transport::{dial_addresses, SETUP_TIMEOUT};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use authority::{
     auth_capnp::{terminal, LoginStatus},
@@ -8,28 +11,38 @@ use authority::{
 use futures::StreamExt;
 use libp2p::{identity::Keypair, swarm::DialError, Multiaddr, PeerId};
 use libp2p_stream::OpenStreamError;
-use std::{fmt::Write, future::Future, num::NonZeroU16, path::PathBuf, pin::Pin};
+use std::{fmt::Write, future::Future, num::NonZeroU16, pin::Pin};
 use tokio::time::{timeout, timeout_at, Instant};
 use ww::system_capnp::membrane;
 
 #[derive(clap::Subcommand)]
 pub(super) enum AuthAction {
-    /// Authenticate and verify the Host identity in the session grant.
+    /// Authenticate to the selected Host through its user Terminal.
     Check(LocalHost),
 }
 
 const DEFAULT_PORT: NonZeroU16 = NonZeroU16::new(2025).unwrap();
 
-#[derive(clap::Args, Clone, Copy, Debug)]
+#[derive(clap::Args, Clone, Debug)]
 pub(super) struct LocalHost {
-    /// Local Host TCP port on 127.0.0.1.
+    /// Authenticated Host selection: profile name, PeerID, or multiaddr with terminal /p2p.
+    #[arg(long, value_name = "HOST", conflicts_with = "port")]
+    pub(super) host: Option<String>,
+    /// Local Host TCP port on 127.0.0.1 when --host is absent.
     #[arg(long, default_value_t = DEFAULT_PORT)]
     pub(super) port: NonZeroU16,
+    /// Kubo HTTP API endpoint used for routing/findpeer when --host needs resolution.
+    #[arg(long, default_value = host::DEFAULT_IPFS_URL, env = "IPFS_API", hide_env_values = true)]
+    pub(super) ipfs_url: String,
 }
 
 impl Default for LocalHost {
     fn default() -> Self {
-        Self { port: DEFAULT_PORT }
+        Self {
+            host: None,
+            port: DEFAULT_PORT,
+            ipfs_url: host::DEFAULT_IPFS_URL.to_owned(),
+        }
     }
 }
 
@@ -53,20 +66,6 @@ pub(super) enum Operation {
 
 type Terminal = terminal::Client<membrane::Owned>;
 
-fn local_key() -> Result<Keypair> {
-    let home =
-        PathBuf::from(std::env::var_os("HOME").context("set HOME to locate ~/.ww/identity")?);
-    ensure!(
-        home.is_absolute(),
-        "HOME must be absolute to locate ~/.ww/identity"
-    );
-    let path = home.join(".ww/identity");
-    let key = ww::keys::load(path.to_str().context("identity path is not UTF-8")?).context(
-        "cannot load ~/.ww/identity. Check the local Host identity and file permissions",
-    )?;
-    ww::keys::to_libp2p(&key)
-}
-
 impl LocalHost {
     pub(super) async fn invoke(self, operation: Operation) -> Result<()> {
         let output = self
@@ -86,16 +85,32 @@ impl LocalHost {
         interrupt: impl Future<Output = std::io::Result<()>>,
         operation: impl AsyncFnOnce(UserSession<'_>) -> Result<T>,
     ) -> Result<T> {
-        let key = local_key()?;
+        let home = host::home_dir()?;
+        let host::Selection {
+            kind,
+            pin,
+            addresses,
+            credential,
+            ipfs_url,
+        } = host::select(self.host.as_deref(), self.port, &self.ipfs_url, &home)?;
+        let key = host::load_credential(&home, &credential)?;
         // Never learn the expected PeerID from the server or admin endpoint.
-        let pin = key.public().to_peer_id();
-        let address = format!("/ip4/127.0.0.1/tcp/{}", self.port).parse()?;
+        let pin = pin.unwrap_or_else(|| key.public().to_peer_id());
+        let deadline = Instant::now() + SETUP_TIMEOUT;
         tokio::pin!(interrupt);
         let mut swarm = interruptible(interrupt.as_mut(), async {
-            timeout(SETUP_TIMEOUT, dial(address, pin))
+            let addresses = match addresses {
+                Some(addresses) => addresses,
+                None => timeout_at(deadline, host::resolve_peer(&ipfs_url, &pin))
+                    .await
+                    .context(
+                        "Host address resolution timed out. Check Kubo and the Host PeerID",
+                    )??,
+            };
+            timeout_at(deadline, dial_addresses(addresses, pin))
                 .await
-                .context("Host unavailable. Connection timed out. Check ww boot and --port")?
-                .map_err(|error| self.dial_error(pin, error))
+                .context("Host unavailable. Connection timed out. Check ww boot and --host/--port")?
+                .map_err(|error| self.dial_error(pin, error, kind))
         })
         .await?;
         let mut control = swarm.behaviour().new_control();
@@ -123,19 +138,41 @@ impl LocalHost {
         }).await
     }
 
-    fn dial_error(&self, pin: PeerId, error: anyhow::Error) -> anyhow::Error {
+    fn dial_error(
+        &self,
+        pin: PeerId,
+        error: anyhow::Error,
+        kind: host::SelectionKind,
+    ) -> anyhow::Error {
         match error.downcast_ref::<DialError>() {
-            Some(DialError::WrongPeerId { obtained, .. }) => anyhow!(
-                "Host identity mismatch. Expected {pin}, received {obtained}. Check ~/.ww/identity and --port"
-            ),
+            Some(DialError::WrongPeerId { obtained, .. }) => {
+                if kind == host::SelectionKind::Personal {
+                    anyhow!(
+                        "Host identity mismatch. Expected {pin}, received {obtained}. Check ~/.ww/identity and --port"
+                    )
+                } else {
+                    anyhow!(
+                        "Host identity mismatch. Expected {pin}, received {obtained}. Check --host selection, profile peer_id, and address /p2p"
+                    )
+                }
+            }
             Some(DialError::Transport(errors))
                 if !errors.iter().any(|(_, cause)| handshake_failed(cause)) =>
             {
-                error.context(format!(
-                    "Host unavailable at 127.0.0.1:{}. Check ww boot and --port", self.port
-                ))
+                if kind == host::SelectionKind::Personal {
+                    error.context(format!(
+                        "Host unavailable at 127.0.0.1:{}. Check ww boot and --port",
+                        self.port
+                    ))
+                } else {
+                    error.context(
+                        "Host unavailable at the selected Host address. Check --host, the Host profile or address, and network",
+                    )
+                }
             }
-            _ => error.context("transport failure connecting to the local Host. Check the libp2p TCP port"),
+            _ => {
+                error.context("transport failure connecting to the Host. Check the libp2p address")
+            }
         }
     }
 }
@@ -236,7 +273,7 @@ async fn login_and_graft(
     let grant = response.get()?;
     ensure!(
         grant.get_peer_id()? == pin.to_bytes(),
-        "Host identity mismatch in session grant. Check the Host policy and ~/.ww/identity"
+        "Host identity mismatch in session grant. Check the Host policy and selected Host credential"
     );
     Ok(response)
 }
@@ -299,7 +336,7 @@ fn check_login(status: LoginStatus) -> Result<()> {
     match status {
         LoginStatus::Granted => Ok(()),
         LoginStatus::Denied => {
-            bail!("authentication denied. Check that the Host policy admits ~/.ww/identity")
+            bail!("authentication denied. Check that the Host policy admits the selected login credential")
         }
         LoginStatus::StaleEpoch => bail!(STALE),
         LoginStatus::BackendUnavailable => {

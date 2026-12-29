@@ -11,6 +11,8 @@ pub(crate) struct ExprId(pub(super) usize);
 pub(crate) struct NameId(usize);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PatId(pub(super) usize);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GroupId(pub(super) usize);
 
 #[derive(Debug)]
 pub(crate) enum Pat {
@@ -29,6 +31,7 @@ pub(crate) enum Pat {
 pub(crate) enum Root {
     Types,
     Definition(DefId),
+    Group(GroupId),
     Expression(ExprId),
 }
 
@@ -40,6 +43,13 @@ pub(crate) struct Def {
     pub parameters: Vec<Parameter>,
     pub pure: Option<Span>,
     pub body: ExprId,
+    pub recursive: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct Group {
+    pub first: DefId,
+    pub rest: Vec<DefId>,
 }
 
 #[derive(Debug)]
@@ -71,6 +81,7 @@ pub(crate) enum Node {
     Tuple(Vec<ExprId>),
     Let(DefId, ExprId),
     UpperLet(DefId, PatId, ExprId),
+    LetGroup(GroupId, ExprId),
     Func(Vec<Parameter>, ExprId),
     Perform(NameId, ExprId),
     Apply(ExprId, Vec<ExprId>),
@@ -79,9 +90,10 @@ pub(crate) enum Node {
     Pipe(ExprId, Vec<(Span, ExprId)>),
 }
 
-// Names and patterns share storage. Only patterns need checker facts.
+// Names, patterns and groups share storage. Only patterns need checker facts.
 #[derive(Debug)]
 enum Auxiliary {
+    Group(Group),
     Name(Name),
     Pattern(Spanned<Pat>, u32),
 }
@@ -122,6 +134,62 @@ impl Arena {
         (index < self.definitions.len()).then(|| self.definition(DefId(index)))
     }
 
+    pub(crate) fn group(
+        &mut self,
+        start: usize,
+        first: DefId,
+        recursive: bool,
+    ) -> Result<GroupId, Failure> {
+        self.definitions[first.0].span.start = start;
+        self.definitions[first.0].recursive = recursive;
+        self.auxiliary
+            .try_reserve(1)
+            .map_err(|_| Failure::Allocation(self[first].span.start))?;
+        let id = GroupId(self.auxiliary.len());
+        self.auxiliary.push(Auxiliary::Group(Group {
+            first,
+            rest: Vec::new(),
+        }));
+        Ok(id)
+    }
+
+    pub(crate) fn extend_group(
+        &mut self,
+        id: GroupId,
+        start: usize,
+        member: DefId,
+    ) -> Result<(), Failure> {
+        self.definitions[member.0].span.start = start;
+        self.definitions[member.0].recursive = true;
+        let Auxiliary::Group(group) = &mut self.auxiliary[id.0] else {
+            unreachable!()
+        };
+        group
+            .rest
+            .try_reserve(1)
+            .map_err(|_| Failure::Allocation(start))?;
+        group.rest.push(member);
+        Ok(())
+    }
+
+    pub(crate) fn group_len(&self, id: GroupId) -> usize {
+        1 + self[id].rest.len()
+    }
+
+    pub(crate) fn group_definitions(
+        &self,
+        id: GroupId,
+    ) -> impl ExactSizeIterator<Item = DefId> + DoubleEndedIterator + '_ {
+        let group = &self[id];
+        (0..1 + group.rest.len()).map(move |i| {
+            if i == 0 {
+                group.first
+            } else {
+                group.rest[i - 1]
+            }
+        })
+    }
+
     pub(crate) fn define(&mut self, def: Def) -> Result<DefId, Failure> {
         self.definitions
             .try_reserve(1)
@@ -145,10 +213,15 @@ impl Arena {
         matches!(self.auxiliary[index], Auxiliary::Pattern(..))
     }
 
-    pub(crate) fn publish(&mut self, id: DefId, start: usize) -> DefId {
-        let def = &mut self.definitions[id.0];
-        def.public = true;
-        def.span.start = start;
+    pub(crate) fn publish(&mut self, id: GroupId, start: usize) -> GroupId {
+        let Auxiliary::Group(group) = &self.auxiliary[id.0] else {
+            unreachable!()
+        };
+        self.definitions[group.first.0].span.start = start;
+        self.definitions[group.first.0].public = true;
+        for member in &group.rest {
+            self.definitions[member.0].public = true;
+        }
         id
     }
 
@@ -228,6 +301,16 @@ impl std::ops::Index<DefId> for Arena {
     type Output = Def;
     fn index(&self, id: DefId) -> &Def {
         &self.definitions[id.0]
+    }
+}
+
+impl std::ops::Index<GroupId> for Arena {
+    type Output = Group;
+    fn index(&self, id: GroupId) -> &Group {
+        let Auxiliary::Group(group) = &self.auxiliary[id.0] else {
+            unreachable!()
+        };
+        group
     }
 }
 
