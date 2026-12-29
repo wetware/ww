@@ -555,7 +555,7 @@ jobs:
         WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm
       run: |
         python3 tests/test_owner_policy.py
-        cargo test --locked -p ww --bin ww auth_cmd::tests::
+        cargo test --locked -p ww --bin ww auth_cmd::
         cargo test --locked -p ww --bin ww run_cmd::
 
     - name: Test Composer whiteout admission and retention

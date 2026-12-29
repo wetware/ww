@@ -136,13 +136,20 @@ impl auth_policy::Server for Policy {
         let [alice, bob, first, second, third, replacement] = &self.users;
         let params = params.get()?;
         let key = params.get_verifying_key()?;
-        let grant_execution = matches!(self.mode.as_str(), "general" | "images" | "shared");
+        let grant_execution = matches!(
+            self.mode.as_str(),
+            "general" | "images" | "shared" | "pending-general" | "rotated-general"
+        );
         if params.has_execution() != (self.stock || grant_execution) {
             return Err(failed("unexpected execution offer presence"));
         }
         // Signal the harness through Alice's existing service, then keep
         // her second authorization in flight until policy exit or epoch retirement.
-        if matches!(self.mode.as_str(), "exit" | "recovery") && key == second {
+        if matches!(
+            self.mode.as_str(),
+            "exit" | "recovery" | "pending-general"
+        ) && key == second
+        {
             let response = source.service.open_request().send().promise.await?;
             let mut write = response.get()?.get_leaf()?.write_request();
             write.get().set_value(42);
@@ -156,7 +163,7 @@ impl auth_policy::Server for Policy {
                 _ => {}
             }
         }
-        let active = if self.mode == "rotated" {
+        let active = if matches!(self.mode.as_str(), "rotated" | "rotated-general") {
             replacement
         } else {
             first
