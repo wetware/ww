@@ -25,6 +25,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 self.verify_kind(judgment.ty, kind, &draft.subst, &span)?;
                 self.push_action(draft, Action::Value(node, kind))
             }
+            Op::Session(_) => self.push_action(draft, Action::Session { reference: node, call: None }),
             Op::Reference(instance) => self.plan_reference(draft, node, instance, id),
             Op::Pinned(_) | Op::Ordinary { .. } | Op::Callback(_) => Err(self.unsupported(&span)),
             Op::Group(child) => self.schedule(tasks, Task::Eval(child)),
@@ -418,12 +419,19 @@ impl<'p, 'w> Planner<'p, 'w> {
             .get(start as usize..(start + len) as usize)
             .ok_or(Failure::InconsistentAnalysis)?;
         let mut actual_params: Vec<ValueKind> = Vec::new();
-        actual_params
-            .try_reserve_exact(stages.len())
-            .map_err(|_| Failure::Allocation)?;
-        for stage in stages {
-            let arg_ty = program.node(stage.argument).judgment.ty;
-            actual_params.push(self.kind_of_ty(arg_ty, &draft.subst, span)?);
+        if program.entry.is_none() {
+            let [stage] = stages else { return Err(self.unsupported(span)) };
+            let kind = ValueKind::Scalar(Scalar::I32);
+            self.verify_kind(program.node(stage.argument).judgment.ty, kind, &draft.subst, span)?;
+            self.verify_kind(node.judgment.ty, kind, &draft.subst, span)?;
+        } else {
+            actual_params
+                .try_reserve_exact(stages.len())
+                .map_err(|_| Failure::Allocation)?;
+            for stage in stages {
+                let arg_ty = program.node(stage.argument).judgment.ty;
+                actual_params.push(self.kind_of_ty(arg_ty, &draft.subst, span)?);
+            }
         }
         let callable = self.resolve_callable(callee, draft.context, span)?;
         self.budget.call()?;
@@ -470,6 +478,14 @@ impl<'p, 'w> Planner<'p, 'w> {
     ) -> Result<()> {
         let program = self.program;
         let span = node.span.clone();
+        // The ordinary argument scheduler has already evaluated the argument.
+        // A retained body is addressed by binding, never by a new body index.
+        if let Callable::Published(id) = callable {
+            return self.push_action(draft, Action::Session {
+                reference: program.node(id),
+                call: Some(node),
+            });
+        }
         let Op::Apply { start, len, .. } = node.op else {
             return Err(Failure::InconsistentAnalysis);
         };
@@ -487,6 +503,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         }
         let actual_result = self.kind_of_ty(node.judgment.ty, &draft.subst, &span)?;
         let target = match callable {
+            Callable::Published(_) => return Err(Failure::InconsistentAnalysis),
             Callable::Named(binding) => self.intern_named_body_in(
                 binding,
                 &actual_params,

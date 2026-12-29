@@ -5,8 +5,11 @@
 use super::{Action, Budget, Id, Node, Op, Planner, Program, Scalar, Task, ValueKind};
 pub use super::{Failure, Limits};
 use crate::analysis::{session::Checked, ArithmeticOperator};
-use crate::types::{JoinOperand, Judgment, Origin};
+use crate::ir::{build::checked_join, Stage};
+use crate::types::{BindingId, Graph, InstanceId, JoinOperand, Judgment, Origin, Ty};
+mod bindings;
 use crate::{Expression, Phrase, Span};
+pub use bindings::{Call, Declaration, Dependency, Reference};
 
 #[cfg(test)]
 mod tests;
@@ -16,6 +19,8 @@ mod tests;
 #[non_exhaustive]
 pub enum Kind {
     I32(i32),
+    Load(Reference),
+    Call(Reference),
     Arithmetic(ArithmeticOperator),
 }
 
@@ -31,6 +36,9 @@ pub struct Operation {
 #[derive(Debug)]
 pub struct Plan {
     operations: Vec<Operation>,
+    declaration: Option<Declaration>,
+    dependencies: Vec<Dependency>,
+    calls: Vec<Call>,
     judgment: Judgment,
     effect: JoinOperand,
     requested: usize,
@@ -39,6 +47,20 @@ pub struct Plan {
 impl Plan {
     pub fn operations(&self) -> &[Operation] {
         &self.operations
+    }
+
+    pub fn definition(&self) -> Option<&Declaration> {
+        self.declaration.as_ref()
+    }
+
+    /// Unique prior bindings, including intermediate aliases and their targets.
+    /// For a function, these are the values to retain before publication.
+    pub fn dependencies(&self) -> &[Dependency] {
+        &self.dependencies
+    }
+
+    pub fn calls(&self) -> &[Call] {
+        &self.calls
     }
 
     pub fn judgment(&self) -> Judgment {
@@ -53,6 +75,8 @@ impl Plan {
     /// session graph. The caller accounts for the containing storage.
     pub fn retained_bytes(&self) -> usize {
         self.operations.capacity() * size_of::<Operation>()
+            + self.dependencies.capacity() * size_of::<Dependency>()
+            + self.calls.capacity() * size_of::<Call>()
     }
 
     /// Cumulative bytes requested during admission, including scratch space.
@@ -65,7 +89,14 @@ impl Plan {
 /// evaluation and never reads the caller's opaque runtime values.
 pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Result<Plan, Failure> {
     let mut budget = Budget::new(work, limits);
-    let (program, root) = build(checked, &mut budget)?;
+    let declaration = bindings::declaration(checked, &mut budget)?;
+    let parameter = declaration.as_ref().and_then(|d| d.parameter);
+    let mut dependencies = Vec::new();
+    let (program, root) = build(checked, &mut budget, parameter, &mut dependencies)?;
+    let n = dependencies.len();
+    budget.charge(n.saturating_mul(1 + (usize::BITS - n.leading_zeros()) as usize))?;
+    dependencies.sort_unstable_by_key(|d| d.binding.index);
+    dependencies.dedup_by_key(|d| d.binding);
     let mut planner = Planner::new(&program, budget.work, limits);
     planner.budget.usage = budget.usage;
     let mut draft = planner.root_draft()?;
@@ -74,6 +105,7 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
     planner.drain(&mut draft, &mut tasks)?;
 
     let mut operations = Vec::new();
+    let mut calls = Vec::new();
     for action in draft.actions {
         let op = match action {
             // The owned operand stack already preserves the left value.
@@ -85,6 +117,55 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
                 Operation {
                     kind: Kind::I32(value),
                     origin: planner.origin(&node.span),
+                    result: node.judgment,
+                    arithmetic: None,
+                }
+            }
+            Action::Session { reference, call } => {
+                let Op::Session(instance) = reference.op else {
+                    return Err(Failure::InconsistentAnalysis);
+                };
+                let operand = Reference {
+                    binding: instance.binding,
+                    original: program.graph.original(instance.binding)?,
+                    instance: instance.id,
+                };
+                let node = call.unwrap_or(reference);
+                let origin = planner.origin(&node.span);
+                let kind = if let Some(call) = call {
+                    let Op::Apply { start, len: 1, .. } = call.op else {
+                        return Err(Failure::InconsistentAnalysis);
+                    };
+                    let stage = program.stage(start).call;
+                    let join = checked_join(
+                        program.graph,
+                        stage.effect,
+                        &origin,
+                        stage.result.evaluation,
+                    )
+                    .ok_or(Failure::InconsistentAnalysis)?;
+                    if stage.latent != join.right.row() {
+                        return Err(Failure::InconsistentAnalysis);
+                    }
+                    planner.budget.push(
+                        &mut calls,
+                        Call {
+                            operation: operations.len(),
+                            reference_origin: instance.origin.clone(),
+                            callee: stage.callee,
+                            argument: stage.argument,
+                            evaluated: join.left,
+                            latent: join.right,
+                            effect: stage.effect,
+                        },
+                    )?;
+                    Kind::Call(operand)
+                } else {
+                    Kind::Load(operand)
+                };
+                Operation {
+                    kind,
+                    origin,
                     result: node.judgment,
                     arithmetic: None,
                 }
@@ -101,6 +182,9 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
     }
     Ok(Plan {
         operations,
+        declaration,
+        dependencies,
+        calls,
         judgment: checked.judgment,
         effect: checked.effect,
         requested: planner.budget.usage.requested,
@@ -111,6 +195,8 @@ pub fn plan<V>(checked: &Checked<'_, V>, work: &mut u32, limits: Limits) -> Resu
 fn build<'a, V>(
     checked: &'a Checked<'_, V>,
     budget: &mut Budget<'_>,
+    parameter: Option<BindingId>,
+    dependencies: &mut Vec<Dependency>,
 ) -> Result<(Program<'a>, Id), Failure> {
     let revision = checked.revision;
     let unsupported = |span| {
@@ -121,15 +207,58 @@ fn build<'a, V>(
     };
     let root = match checked.parsed.root() {
         Phrase::Expression(expr) => expr,
-        Phrase::Definition(def) => return Err(unsupported(def.span)),
+        Phrase::Definition(def) => def.body,
     };
     let mut nodes = Vec::new();
+    let mut stages = Vec::new();
     let mut steps = Vec::new();
     for expr in checked.parsed.expressions() {
         budget.charge(1)?;
         let fact = checked.fact(expr).ok_or(Failure::InconsistentAnalysis)?;
         let op = match expr.kind() {
             Expression::Integer(value) => Op::Integer(value),
+            Expression::Name(name) if name.module.is_none() => {
+                let instance = checked
+                    .graph
+                    .instance(fact.reference.ok_or(Failure::InconsistentAnalysis)?)?;
+                if instance.ty != fact.judgment.ty
+                    || instance.origin.source != revision
+                    || instance.origin.span != expr.span()
+                {
+                    return Err(Failure::InconsistentAnalysis);
+                }
+                bindings::reference(checked, instance, parameter, dependencies, budget)?
+            }
+            Expression::Apply(callee, args) => {
+                if args.iter().len() != 1 {
+                    return Err(unsupported(expr.span()));
+                }
+                let mut observed = checked.stages(expr).ok_or(Failure::InconsistentAnalysis)?;
+                let (arg, call) = observed.next().ok_or(Failure::InconsistentAnalysis)?;
+                if observed.len() != 0
+                    || arg.index() >= expr.index()
+                    || callee.index() >= expr.index()
+                    || checked.fact(callee).map(|f| f.judgment) != Some(call.callee)
+                    || checked.fact(arg).map(|f| f.judgment) != Some(call.argument)
+                    || call.result != fact.judgment
+                    || checked.effect(expr) != Some(call.effect)
+                {
+                    return Err(Failure::InconsistentAnalysis);
+                }
+                let start = u32::try_from(stages.len()).map_err(|_| Failure::StorageLimit)?;
+                budget.push(
+                    &mut stages,
+                    Stage {
+                        argument: Id(arg.index()),
+                        call,
+                    },
+                )?;
+                Op::Apply {
+                    callee: Id(callee.index()),
+                    start,
+                    len: 1,
+                }
+            }
             Expression::Group(child) if child.index() < expr.index() => {
                 Op::Group(Id(child.index()))
             }
@@ -175,7 +304,7 @@ fn build<'a, V>(
         top_level: 0,
         nodes,
         steps,
-        stages: Vec::new(),
+        stages,
         pipes: Vec::new(),
         parameters: Vec::new(),
         callbacks: Vec::new(),

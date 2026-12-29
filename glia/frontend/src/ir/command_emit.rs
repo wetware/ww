@@ -41,6 +41,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
 
     fn emit_action(&mut self, ctx: &mut FunctionCtx, action: &Action<'p>) -> EmitResult<()> {
         match action {
+            Action::Session { .. } => Err(self.invalid(ctx)),
             Action::Value(node, kind) => self.emit_value(ctx, node, *kind),
             Action::Reference { binding, kind } => {
                 let storage = self.lookup_binding_storage(ctx, *binding)?;

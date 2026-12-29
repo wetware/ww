@@ -1,6 +1,7 @@
 #[derive(Clone, Copy)]
 enum Callable {
     Named(BindingId),
+    Published(Id),
     Literal { node: Id, callback: u32 },
 }
 
@@ -79,6 +80,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         loop {
             match program.node(current).op {
                 Op::Group(child) => current = child,
+                Op::Session(_) => return Ok(Callable::Published(current)),
                 Op::Callback(callback) => {
                     return Ok(Callable::Literal {
                         node: current,

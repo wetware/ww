@@ -114,3 +114,113 @@ fn unsupported_evidence_survives_rejection() {
         Err(Rejected::Admission(Failure::Unsupported(Origin {source:3, span}))) if span == (0..4))
     );
 }
+
+fn submit(session: &mut Session<()>, revision: u32, text: &str) -> Plan {
+    let parsed = parse_phrase(text).unwrap();
+    let mut budget = 100000;
+    let prepared = session
+        .prepare(&parsed, revision, &mut budget, |v, w| {
+            plan(v, w, Limits::default())
+        })
+        .unwrap();
+    let (owned, evaluation) = prepared.begin_evaluation();
+    let target = evaluation.target();
+    assert_eq!(evaluation.publish(()).ok(), target);
+    owned
+}
+
+#[test]
+fn retained_operands_distinguish_formal_from_earlier_value() {
+    let mut s = Session::default();
+    let x = submit(&mut s, 1, "let x = 21");
+    let double = submit(&mut s, 2, "let double x = x * 2");
+    let answer = submit(&mut s, 3, "double x");
+    let x_id = x.definition().unwrap().binding;
+    let function = double.definition().unwrap();
+    assert_ne!(function.parameter, Some(x_id));
+    assert!(double.dependencies().is_empty());
+    let [load, two, mul] = double.operations() else {
+        panic!()
+    };
+    let Kind::Load(formal) = load.kind else {
+        panic!()
+    };
+    assert_eq!(Some(formal.binding), function.parameter);
+    let [arg, apply] = answer.operations() else {
+        panic!()
+    };
+    let (Kind::Load(value), Kind::Call(call)) = (arg.kind, apply.kind) else {
+        panic!()
+    };
+    assert_eq!(value.binding, x_id);
+    assert_eq!(call.original, function.binding);
+    assert_eq!(answer.dependencies().len(), 2);
+    let site = &answer.calls()[0];
+    assert_eq!(site.operation, 1);
+    assert_eq!(site.effect, answer.effect());
+    assert_eq!(
+        site.reference_origin,
+        Origin {
+            source: 3,
+            span: 0..6
+        }
+    );
+    assert_eq!(
+        site.latent.source(),
+        crate::types::JoinSource::Call(call.instance)
+    );
+    let (
+        Kind::I32(n),
+        Kind::I32(k),
+        Kind::Arithmetic(ArithmeticOperator::Infix(Operator::Multiply)),
+    ) = (x.operations()[0].kind, two.kind, mul.kind)
+    else {
+        panic!()
+    };
+    assert_eq!(n.wrapping_mul(k), 42);
+}
+
+#[test]
+fn closure_and_alias_keep_original_capture_through_shadowing() {
+    let mut s = Session::default();
+    let old = submit(&mut s, 1, "let x = 21");
+    let add = submit(&mut s, 2, "let add n = x + n");
+    let alias = submit(&mut s, 3, "let alias = add");
+    let again = submit(&mut s, 4, "let again = alias");
+    let new = submit(&mut s, 5, "let x = 99");
+    let answer = submit(&mut s, 6, "add 21");
+    let via_alias = submit(&mut s, 7, "again 21");
+    let [dep] = add.dependencies() else { panic!() };
+    assert_eq!(dep.binding, old.definition().unwrap().binding);
+    assert_eq!(dep.origin, old.definition().unwrap().origin);
+    assert_ne!(dep.binding, new.definition().unwrap().binding);
+    let [capture, formal, plus] = add.operations() else {
+        panic!()
+    };
+    assert!(matches!(capture.kind,Kind::Load(r) if r.binding == dep.binding));
+    assert!(
+        matches!(formal.kind,Kind::Load(r) if Some(r.binding) == add.definition().unwrap().parameter)
+    );
+    let decl = add.definition().unwrap().binding;
+    assert_eq!(alias.definition().unwrap().alias, Some(decl));
+    assert_eq!(
+        again.definition().unwrap().alias,
+        Some(alias.definition().unwrap().binding)
+    );
+    assert_eq!(via_alias.dependencies().len(), 3);
+    for result in [&answer, &via_alias] {
+        let [arg, apply] = result.operations() else {
+            panic!()
+        };
+        assert!(matches!(apply.kind,Kind::Call(r) if r.original == decl));
+        let (
+            Kind::I32(x),
+            Kind::I32(n),
+            Kind::Arithmetic(ArithmeticOperator::Infix(Operator::Add)),
+        ) = (old.operations()[0].kind, arg.kind, plus.kind)
+        else {
+            panic!()
+        };
+        assert_eq!(x.wrapping_add(n), 42);
+    }
+}
