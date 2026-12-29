@@ -80,28 +80,34 @@ fn private_directory(root: &Path, uid: u32) -> Result<PathBuf> {
         #[cfg(target_os = "macos")]
         check_acl(&path)?;
     }
-    ensure!(
-        fs::symlink_metadata(root)?.uid() == uid,
-        "foreign installation directory"
-    );
-    open_cache(&path.join(cache::PRIVATE_WASMTIME_DIRECTORY), uid)
+    open_cache(root, uid)
 }
 
-fn open_cache(path: &Path, uid: u32) -> Result<PathBuf> {
-    match fs::DirBuilder::new().mode(0o700).create(path) {
+fn require_private(path: &Path, uid: u32) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700,
+        "expected private mode 0700 directory at {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn open_cache(root: &Path, uid: u32) -> Result<PathBuf> {
+    // After cache removal Wasmtime can recreate the path using the process
+    // umask. Keep a second private boundary outside Wasmtime's control.
+    require_private(root, uid)?;
+    let path = root.join(cache::PRIVATE_WASMTIME_DIRECTORY);
+    match fs::DirBuilder::new().mode(0o700).create(&path) {
         Ok(()) => (),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
         Err(e) => return Err(e.into()),
     }
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700,
-        "expected private mode 0700 Wasmtime directory"
-    );
+    require_private(&path, uid)?;
     #[cfg(target_os = "macos")]
-    check_acl(path)?;
-    check_contents(path, uid, 0)?;
-    Ok(path.to_owned())
+    check_acl(&path)?;
+    check_contents(&path, uid, 0)?;
+    Ok(path)
 }
 
 // Reject pre-existing redirects and foreign files. Concurrent Wasmtime
@@ -195,34 +201,40 @@ mod tests {
     fn private_root_rejects_replacement_and_never_repairs_permissions() {
         let home = tempfile::tempdir().unwrap();
         let uid = home.path().metadata().unwrap().uid();
-        let path = home.path().join("cache");
-        open_cache(&path, uid).unwrap();
+        let root = home.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(open_cache(root, uid).is_err());
+        assert!(!root.join(cache::PRIVATE_WASMTIME_DIRECTORY).exists());
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = open_cache(root, uid).unwrap();
         assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o700);
-        assert!(open_cache(&path, uid.wrapping_add(1)).is_err());
+        assert!(open_cache(root, uid.wrapping_add(1)).is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(open_cache(&path, uid).is_err());
+        assert!(open_cache(root, uid).is_err());
         assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o755);
         fs::remove_dir(&path).unwrap();
         symlink(home.path(), &path).unwrap();
-        assert!(open_cache(&path, uid).is_err());
+        assert!(open_cache(root, uid).is_err());
     }
 
     #[test]
     fn private_tree_rejects_redirects_and_shared_files() {
         let dir = tempfile::tempdir().unwrap();
         let uid = dir.path().metadata().unwrap().uid();
-        let path = open_cache(&dir.path().join("cache"), uid).unwrap();
+        let root = dir.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = open_cache(root, uid).unwrap();
         let entries = path.join("modules/engine");
         fs::create_dir_all(&entries).unwrap();
         let file = entries.join("key");
         fs::write(&file, b"opaque").unwrap();
-        open_cache(&path, uid).unwrap();
+        open_cache(root, uid).unwrap();
         let other = dir.path().join("other");
         fs::hard_link(&file, &other).unwrap();
-        assert!(open_cache(&path, uid).is_err());
+        assert!(open_cache(root, uid).is_err());
         fs::remove_file(file).unwrap();
         symlink(other, entries.join("key")).unwrap();
-        assert!(open_cache(&path, uid).is_err());
+        assert!(open_cache(root, uid).is_err());
     }
 
     #[test]

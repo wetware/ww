@@ -504,8 +504,10 @@ software with the account's filesystem authority shares that trust. Give
 separate services separate accounts and homes. Never share a cache with an
 untrusted writer or restore one from an untrusted backup.
 
-The automatic directory must belong to the account and have mode `0700`.
-The Host rejects symlinks, foreign or writable-by-others ancestors, and
+Both `$HOME/.ww` and the automatic directory must belong to the account
+and have mode `0700`. The parent keeps files private if Wasmtime recreates
+a missing directory with the process umask. Stop the Host before removing
+the cache. The Host rejects symlinks, foreign or writable-by-others ancestors, and
 macOS ACLs that grant extra access. Root-owned ancestors are allowed.
 Local mounts and image uploads reject files under the reserved name
 `.ww-wasmtime-v1` even with caching disabled. Keep this directory out of
