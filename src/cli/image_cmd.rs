@@ -349,6 +349,9 @@ impl Preparation {
 
     async fn run(mut self, immutable_mounts: bool) -> Result<Report> {
         let _telemetry_guard = ww::config::init_tracing();
+        if !immutable_mounts {
+            ww::cell::engine::init_installed_cache(super::compilation_cache::installed_directory);
+        }
         // Resolve local configuration before any backend effects.
         let authoritative = self.stem.is_some() || self.ipns_stem.is_some();
         let local_base = self.fhs_root.is_some();
