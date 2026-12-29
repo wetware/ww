@@ -928,6 +928,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
             modules: Vec::new(),
             imports,
             positions,
+            node_base: 0,
             source: analysis.source(),
             revision: self.revision,
             graph: analysis.graph(),

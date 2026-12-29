@@ -51,12 +51,12 @@ pub(super) fn declaration<V>(
 ) -> Result<Option<Declaration>> {
     checked
         .definition()
-        .map(|binding| describe(checked, binding, budget))
+        .map(|binding| describe(&Input::session(checked), binding, budget))
         .transpose()
 }
 
-fn describe<V>(
-    checked: &Checked<'_, V>,
+pub(super) fn describe<V>(
+    checked: &Input<'_, V>,
     binding: &crate::analysis::Binding,
     budget: &mut Budget<'_>,
 ) -> Result<Declaration> {
@@ -75,9 +75,6 @@ fn describe<V>(
     };
     match binding.kind {
         BindingKind::Function { .. } => {
-            if budget.limits.bodies == 0 {
-                return Err(Failure::BodyLimit);
-            }
             let [param] = checked
                 .parameters(binding.id)
                 .ok_or(Failure::InconsistentAnalysis)?
@@ -117,7 +114,7 @@ pub(super) fn member<V>(
     {
         return Err(Failure::InconsistentAnalysis);
     }
-    let declaration = describe(checked, binding, budget)?;
+    let declaration = describe(&Input::session(checked), binding, budget)?;
     if declaration.parameter.is_none() {
         return Err(Failure::InconsistentAnalysis);
     }
@@ -166,12 +163,12 @@ pub(super) fn reference<'a, V>(
         ) {
             return Err(Failure::InconsistentAnalysis);
         }
-        return Ok(Op::Session(instance));
+        return Ok(Op::Session(instance, None));
     }
     if checked.target_position(binding).is_some()
         && checked.binding(binding).is_some_and(|b| b.recursive)
     {
-        return Ok(Op::Session(instance));
+        return Ok(Op::Session(instance, None));
     }
     if checked.binding(binding).is_some() {
         return Err(Failure::Unsupported(instance.origin.clone()));
@@ -184,7 +181,7 @@ pub(super) fn reference<'a, V>(
             site: &instance.origin,
         },
     )?;
-    Ok(Op::Session(instance))
+    Ok(Op::Session(instance, None))
 }
 
 // Within one graph, an alias always points to an earlier declaration. Process
@@ -227,8 +224,8 @@ pub(super) fn dependencies<V>(
         if result.last().is_some_and(|last| last.binding == binding) {
             continue;
         }
-        let published = checked
-            .published(binding, budget.work)?
+        let (published, import_alias) = checked
+            .published_with_import(binding, budget.work)?
             .ok_or(Failure::InconsistentAnalysis)?;
         let original = graph.original(binding)?;
         let (judgment, origin, alias) = graph.initializer(binding)?;
@@ -244,6 +241,19 @@ pub(super) fn dependencies<V>(
         if let Some(target) = alias {
             if target.index >= binding.index || graph.original(target)? != original {
                 return Err(Failure::InconsistentAnalysis);
+            }
+            if import_alias {
+                if target != original {
+                    return Err(Failure::InconsistentAnalysis);
+                }
+                // The published alias owns the value. Its imported target is
+                // a scheme in this graph, never a published session name.
+                match graph.resolve(judgment.ty, budget.work)?.1 {
+                    Shape::Arrow { .. } => function(graph, judgment.ty, site, budget)?,
+                    Shape::I32 | Shape::Unit => {}
+                    _ => return Err(Failure::Unsupported(site.clone())),
+                }
+                continue;
             }
             // Reuse the slot just popped. No growth or additional live task.
             queue.push(Prior {
