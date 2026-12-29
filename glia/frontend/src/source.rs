@@ -227,6 +227,10 @@ pub struct SourceTable {
 }
 
 impl SourceTable {
+    pub(crate) fn identity(&self) -> u64 {
+        self.id
+    }
+
     pub(crate) fn fresh_owner() -> u64 {
         NEXT_SOURCE_TABLE_ID.fetch_add(1, Ordering::Relaxed)
     }
