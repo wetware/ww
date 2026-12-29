@@ -56,7 +56,7 @@ impl TypeTable {
     }
 
     pub(crate) fn key(&self, id: TypeId) -> TypeKey {
-        self.keys[id.0 as usize]
+        self.keys[id.index()]
     }
 
     pub(crate) fn get_key(&self, key: TypeKey) -> Option<TypeId> {
@@ -64,8 +64,8 @@ impl TypeTable {
     }
 
     pub(crate) fn intern_key(&mut self, key: TypeKey) -> Result<TypeId, ()> {
-        if let Some(id) = self.map.get(&key) {
-            return Ok(*id);
+        if let Some(id) = self.get_key(key) {
+            return Ok(id);
         }
         let id = TypeId(self.keys.len() as u32);
         self.keys.try_reserve(1).map_err(|_| ())?;
@@ -73,11 +73,6 @@ impl TypeTable {
         self.keys.push(key);
         self.map.insert(key, id);
         Ok(id)
-    }
-
-    pub(crate) fn value_kind(&mut self, key: TypeKey) -> Result<ValueKind, ()> {
-        let id = self.intern_key(key)?;
-        Ok(self.kind_of_id(id))
     }
 
     pub(crate) fn kind_of_id(&self, id: TypeId) -> ValueKind {
@@ -194,9 +189,5 @@ impl ValueKind {
             Self::OptionByte => TypeKey::OptionByte,
             Self::Managed(id) => types.key(id),
         }
-    }
-
-    pub(crate) fn is_managed(self) -> bool {
-        matches!(self, Self::Managed(_))
     }
 }

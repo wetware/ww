@@ -2,6 +2,8 @@
 //! launcher and 64 KiB child pipes. Only the harness can load images.
 #[path = "glia/command_driver.rs"]
 mod command_driver;
+#[path = "glia/compiler.rs"]
+mod compiler;
 #[path = "glia/core.rs"]
 mod core_commands;
 #[path = "glia/pipes.rs"]

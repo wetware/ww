@@ -842,7 +842,7 @@ helpers and named/top-level or lexical captures use the same shared call and
 capture lowering as other representations; closed `List::map`/`List::fold`
 callback captures remain rejected. The [focused frontend tests](../../glia/frontend/src/ir/tests.rs)
 cover contract validation, exact limits, retry and deterministic output; the
-[execution tests](../../tests/glia_compiler.rs) cover byte and mixed programs.
+[execution tests](../../tests/glia/compiler.rs) cover byte and mixed programs.
 the [command emitter](core-emission.md#byte-output) and production emission
 suite qualify ABI v2 reads/writes and failure prefixes.
 
@@ -895,7 +895,7 @@ saved-left suspension and pair projection/destructuring selectors are owned
 by the shared plan. Products containing function values, arrows or other
 non-ground runtime types remain `Unsupported` during specialization
 ([managed values](managed-values.md)). The [focused frontend tests](../../glia/frontend/src/ir/tests.rs)
-and [execution tests](../../tests/glia_compiler.rs) observe pair order,
+and [execution tests](../../tests/glia/compiler.rs) observe pair order,
 projection and layout; forced collection, failure and component behavior are
 qualified by the managed emission tests ([managed values](managed-values.md)).
 

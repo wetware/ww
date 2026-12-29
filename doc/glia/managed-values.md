@@ -106,7 +106,7 @@ Run the focused frontend checks with:
 
 ```sh
 cargo test --locked --offline -p glia-frontend --lib ir::tests
-cargo test --locked --offline -p ww --test glia_compiler
+cargo test --locked --offline -p ww --test glia_stage compiler::
 cargo test --locked --offline -p glia-frontend
 ```
 
@@ -117,7 +117,7 @@ branches, wide lists and transitive captures, unused declaration cost
 stability, the stage output ceiling, malformed plans and control/pattern/pipe
 markers, scoped aliases and cycle rejection, all work cutoffs,
 allocation-failure retry sweeps, deterministic WAT and small-stack deep
-lowering/emission. `tests/glia_compiler.rs` executes scalar, byte, string, list,
+lowering/emission. `tests/glia/compiler.rs` executes scalar, byte, string, list,
 pair, Option, collection, callback, capture, control-order, failure-prefix,
 read-cursor reuse (including initializer reads) and forced-GC programs with
 Wasmtime.

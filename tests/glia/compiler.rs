@@ -29,13 +29,13 @@ const EMIT: Limits = Limits {
 const IO: &str = "operation IO::read_byte : unit -> Option Byte !{input,suspend,fail(ReadError)}\noperation IO::write_byte : Byte -> unit !{output,suspend,fail(WriteError)}\noperation IO::write_string : string -> unit !{output,suspend,fail(WriteError)}";
 const ORD: &str = "Byte::of_i32\nByte::to_i32\nOption::fold";
 const LIST_PRELUDE: &str = concat!(
-    include_str!("../glia/frontend/tests/fixtures/collections/preludes/collections.prelude"),
+    include_str!("../../glia/frontend/tests/fixtures/collections/preludes/collections.prelude"),
     "operation IO::read_byte : unit -> Option Byte !{input,suspend,fail(ReadError)}\n",
     "operation IO::write_byte : Byte -> unit !{output,suspend,fail(WriteError)}\n",
     "operation IO::write_string : string -> unit !{output,suspend,fail(WriteError)}\n"
 );
 const SCHEMES: &str =
-    include_str!("../glia/frontend/tests/fixtures/collections/preludes/collections.schemes.tsv");
+    include_str!("../../glia/frontend/tests/fixtures/collections/preludes/collections.schemes.tsv");
 
 fn list_contracts() -> &'static [OperationDeclaration] {
     static CONTRACTS: OnceLock<Vec<OperationDeclaration>> = OnceLock::new();
@@ -292,7 +292,8 @@ fn run(
 #[test]
 fn executes_scalar_byte_string_and_managed_programs() {
     let engine = wasm_engine().unwrap();
-    let cases: &[(&str, &str, &str, &[u8], &[u8])] = &[
+    type Case<'a> = (&'a str, &'a str, &'a str, &'a [u8], &'a [u8]);
+    let cases: &[Case<'_>] = &[
         ("unit", "let main () = ()", "plain", b"", b""),
         (
             "scalar_call",

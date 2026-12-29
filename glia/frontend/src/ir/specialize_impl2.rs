@@ -61,7 +61,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 let ValueKind::Managed(type_id) = pair_kind else {
                     return Err(self.unsupported(&span));
                 };
-                let TypeKey::Pair(left_key, right_key) = self.types.key(type_id).clone() else {
+                let TypeKey::Pair(left_key, right_key) = self.types.key(type_id) else {
                     return Err(self.unsupported(&span));
                 };
                 let left_kind = self.types.kind_of_id(left_key);
@@ -89,7 +89,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                     self.kind_of_ty(program.node(child).judgment.ty, &draft.subst, &span)?;
                 match result_kind {
                     ValueKind::OptionByte if child_kind == ValueKind::Byte => {}
-                    ValueKind::Managed(type_id) => match self.types.key(type_id).clone() {
+                    ValueKind::Managed(type_id) => match self.types.key(type_id) {
                         TypeKey::Option(inner) => {
                             let expected = self.types.kind_of_id(inner);
                             if child_kind != expected {
@@ -118,7 +118,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 let ValueKind::Managed(list_id) = result_kind else {
                     return Err(self.unsupported(&span));
                 };
-                let TypeKey::List(elem_key) = self.types.key(list_id).clone() else {
+                let TypeKey::List(elem_key) = self.types.key(list_id) else {
                     return Err(self.unsupported(&span));
                 };
                 let elem_kind = self.types.kind_of_id(elem_key);
@@ -393,6 +393,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn plan_apply(
         &mut self,
         draft: &mut Draft<'p>,
@@ -504,6 +505,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn plan_ordinary_apply(
         &mut self,
         draft: &mut Draft<'p>,
@@ -536,7 +538,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 let ValueKind::Managed(type_id) = pair_kind else {
                     return Err(self.unsupported(span));
                 };
-                let TypeKey::Pair(left, right) = self.types.key(type_id).clone() else {
+                let TypeKey::Pair(left, right) = self.types.key(type_id) else {
                     return Err(self.unsupported(span));
                 };
                 let selected = match field {
@@ -623,7 +625,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         let payload_kind = match option_kind {
             ValueKind::OptionByte => ValueKind::Byte,
             ValueKind::Managed(type_id) => {
-                let TypeKey::Option(inner) = self.types.key(type_id).clone() else {
+                let TypeKey::Option(inner) = self.types.key(type_id) else {
                     return Err(self.unsupported(span));
                 };
                 self.types.kind_of_id(inner)
