@@ -367,15 +367,6 @@ impl<'p, 'w> Planner<'p, 'w> {
         subst: &[(Ty, ValueKind)],
         span: &Span,
     ) -> Result<()> {
-        // Only the command retains its type table for subsequent emission.
-        if self.root.entry.is_none() && subst.is_empty() {
-            let (_, shape) = self.program.graph.resolve(ty, self.budget.work)?;
-            return match (expected, shape) {
-                (ValueKind::Scalar(Scalar::I32), Shape::I32)
-                | (ValueKind::UNIT, Shape::Unit) => Ok(()),
-                _ => Err(self.unsupported(span)),
-            };
-        }
         let actual = self.kind_of_ty(ty, subst, span)?;
         if actual != expected {
             return Err(self.unsupported(span));
