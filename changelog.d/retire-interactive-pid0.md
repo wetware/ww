@@ -6,4 +6,5 @@
   daemon invocations now share equivalent generation-replacement semantics: a
   successful replacement keeps the invocation alive and logs
   `generation_replaced`. Event code 5 (`interactive_replaced`) is retired and
-  must not be reused. Terminal-aware stderr logging is unchanged.
+  must not be reused
+  ([#1368](https://github.com/wetware/ww/pull/1368)). Terminal-aware stderr logging is unchanged.
