@@ -220,19 +220,21 @@ fn groups_call_recursive_producers_and_preserve_unused_values_and_discards() {
 
 #[test]
 fn producer_failure_has_a_distinct_owner_even_when_numbers_overlap() {
+    for (body, site) in [
+        ("pub let bad x = if true then x + 1 else x", "true"),
+        ("pub let bad n = let x = 1 in x + n", "x"),
+    ] {
+        check_producer_rejection(body, site);
+    }
+}
+
+fn check_producer_rejection(body: &str, site: &str) {
     use crate::analysis::session::{ImportRejected, Rejected};
     let mut session = Session::<()>::default();
     let mut table = SourceTable::new(MODULE_LIMITS);
     let parsed = parse_phrase("Other::bad 3").unwrap();
     let resolved = resolve_phrase(&mut table, &parsed, |name, _| {
-        Ok::<_, ()>(Some(
-            Module::new(
-                name,
-                "Other.glia",
-                "pub let bad x = if true then x + 1 else x",
-            )
-            .unwrap(),
-        ))
+        Ok::<_, ()>(Some(Module::new(name, "Other.glia", body).unwrap()))
     })
     .unwrap();
     let config = ModuleAnalysisConfig {
@@ -243,10 +245,18 @@ fn producer_failure_has_a_distinct_owner_even_when_numbers_overlap() {
         selection: SourceSelection::Empty,
     };
     let mut work = 1 << 20;
-    let rejected = session.prepare_with_imports(&table,&resolved,config,&[],&mut work,|v,w| {
-        assert!(matches!(plan(v,w,Limits::default()),Err(Failure::Unsupported(Origin{source:0,span})) if span==(0..12)));
-        plan_with_imports(v,w,Limits::default())
-    });
+    let rejected =
+        session.prepare_with_imports(&table, &resolved, config, &[], &mut work, |v, w| {
+            let expected = Origin {
+                source: 0,
+                span: 0..12,
+            };
+            assert_eq!(
+                plan(v, w, Limits::default()).unwrap_err(),
+                Failure::Unsupported(expected)
+            );
+            plan_with_imports(v, w, Limits::default())
+        });
     let Err(ImportRejected::Submission(Rejected::Admission(Rejection::UnsupportedProducer {
         table: owner,
         ref origin,
@@ -256,7 +266,8 @@ fn producer_failure_has_a_distinct_owner_even_when_numbers_overlap() {
     };
     assert_eq!(origin.source, 0);
     assert_eq!(owner, table.identity());
-    assert_eq!(table.resolve(origin), Some("true"));
+    assert_eq!(origin.span.start, body.rfind(site).unwrap());
+    assert_eq!(table.resolve(origin), Some(site));
     drop(rejected);
     submit(&mut session, 2, "21 * 2");
 }

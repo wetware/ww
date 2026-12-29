@@ -118,6 +118,11 @@ impl<'a, V> Input<'a, V> {
                     }
                     return Ok(Op::Session(instance, None));
                 }
+                // Postorder can visit a lexical use before its unsupported
+                // enclosing let or pattern. It has no module slot.
+                if !local.top_level {
+                    return Err(Failure::Unsupported(instance.origin.clone()));
+                }
                 let index = queue.select(owner, binding, prior.len(), budget)?;
                 return Ok(Op::Session(instance, Some(index)));
             }
