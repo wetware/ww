@@ -252,5 +252,9 @@ define no production configuration format.
   Native adapter tests cover missing fields, a disconnected service and
   a policy deadline.
 
-These tests omit native CLI identity management. Native launcher tests
-check the administrative owner, which the Process interface does not expose.
+These tests exercise native Host selection and independent login credentials
+through the CLI on one running Host, including explicit addresses, named
+profiles, bare PeerIDs, offline routing failures and wrong Host identities.
+See [the CLI reference](../../../doc/cli.md#host-selection-and-profiles).
+Native launcher tests check the administrative owner, which the Process
+interface does not expose.

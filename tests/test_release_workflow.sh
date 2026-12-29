@@ -428,7 +428,7 @@ P3_REQUIRED_MARKERS = {
     ],
     'Test owner admission and native CLI grants through stock PID0': [
         'python3 tests/test_owner_policy.py',
-        'cargo test --locked -p ww --bin ww auth_cmd::tests::',
+        'cargo test --locked -p ww --bin ww auth_cmd::\n',
         'cargo test --locked -p ww --bin ww run_cmd::',
     ],
     'Test Composer whiteout admission and retention': [

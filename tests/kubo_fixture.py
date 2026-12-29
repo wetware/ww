@@ -11,7 +11,7 @@ import time
 
 
 @contextmanager
-def isolated_kubo():
+def isolated_kubo(online=False):
     executable = shutil.which('ipfs')
     if not executable:
         raise RuntimeError('required Kubo executable ipfs is unavailable')
@@ -31,7 +31,9 @@ def isolated_kubo():
         config['Discovery']['MDNS']['Enabled'] = False
         (path / 'config').write_text(json.dumps(config))
         with (path / 'log').open('w') as log:
-            daemon = subprocess.Popen([executable, 'daemon', '--offline'], env=env,
+            daemon = subprocess.Popen([executable, 'daemon']
+                                      + ([] if online else ['--offline']),
+                                      env=env,
                                       stdout=log, stderr=subprocess.STDOUT)
         try:
             for _ in range(150):
