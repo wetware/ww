@@ -811,6 +811,27 @@ fn cancelled_before_start_module_preparation_leaves_no_initializer() {
 }
 
 #[test]
+fn selected_module_function_initializes_once_and_isolates_replacements() {
+    let directory = module_directory();
+    let original = "let f n = n + 1\nlet g n = n - 1\npub let h = if 1 == 1 then f else g\n";
+    std::fs::write(directory.join("Mod.glia"), original).unwrap();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(d.run("Mod::h 41", 10_000).result, Ok(Scalar::I32(42)));
+    assert_eq!(
+        d.run("let saved = Mod::h", 10_000).result,
+        Ok(Scalar::Function)
+    );
+    let replaced = "let f n = n + 10\nlet g n = n - 10\npub let h = if 1 == 1 then f else g\n";
+    std::fs::write(directory.join("Mod.glia"), replaced).unwrap();
+    assert_eq!(d.run("Mod::h 41", 10_000).result, Ok(Scalar::I32(51)));
+    assert_eq!(d.run("saved 41", 10_000).result, Ok(Scalar::I32(42)));
+    std::fs::write(directory.join("Mod.glia"), original).unwrap();
+    assert_eq!(d.run("Mod::h 41", 10_000).result, Ok(Scalar::I32(42)));
+    assert_eq!(d.run("saved 41", 10_000).result, Ok(Scalar::I32(42)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
 fn module_function_body_selects_and_applies_a_module_function() {
     let directory = module_directory();
     std::fs::write(
