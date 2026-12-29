@@ -112,19 +112,22 @@ fn byte_profile() -> (Prelude<'static>, Vec<OrdinaryDeclaration>) {
 }
 
 fn list_declarations() -> Vec<PinnedDeclaration> {
-    [(PinnedKind::ListMap, "List::map"), (PinnedKind::ListFold, "List::fold")]
-        .into_iter()
-        .map(|(kind, name)| {
-            let start = SCHEMES.find(name).unwrap();
-            PinnedDeclaration {
-                kind,
-                origin: Origin {
-                    source: 7,
-                    span: start..start + name.len(),
-                },
-            }
-        })
-        .collect()
+    [
+        (PinnedKind::ListMap, "List::map"),
+        (PinnedKind::ListFold, "List::fold"),
+    ]
+    .into_iter()
+    .map(|(kind, name)| {
+        let start = SCHEMES.find(name).unwrap();
+        PinnedDeclaration {
+            kind,
+            origin: Origin {
+                source: 7,
+                span: start..start + name.len(),
+            },
+        }
+    })
+    .collect()
 }
 
 fn compile(source: &str, profile: &str) -> String {
@@ -183,7 +186,11 @@ fn instantiate(
     engine: &Engine,
     wat: &str,
     state: State,
-) -> (Store<State>, wasmtime::Instance, wasmtime::TypedFunc<(), i32>) {
+) -> (
+    Store<State>,
+    wasmtime::Instance,
+    wasmtime::TypedFunc<(), i32>,
+) {
     let module = Module::new(engine, wat).unwrap();
     let mut store = Store::new(engine, state);
     store.set_fuel(100_000_000).unwrap();
@@ -516,6 +523,23 @@ let main () = if id 42 == 42 then perform IO::write_string "Y" else perform IO::
             b"Y",
         ),
         (
+            "control_effect_order",
+            r#"let mark n = let _ = perform IO::write_string n in n
+let main () =
+  let a = if 1 + 2 * 3 == 7 && (mark "a" == "a" || mark "b" == "b") then mark "t" else mark "f" in
+  let _ = a in
+  let r =
+    (let _ = perform IO::write_string "I" in 10)
+      | (let _ = perform IO::write_string "A" in
+         func x -> let _ = perform IO::write_string "a" in x + 1)
+      | (let _ = perform IO::write_string "B" in
+         func x -> let _ = perform IO::write_string "b" in x * 2) in
+  let _ = r in ()"#,
+            "byte",
+            b"",
+            b"atIAaBb",
+        ),
+        (
             "byte_to_i32",
             r#"let main () =
   let yes = Option::fold 0 (func b -> Byte::to_i32 b) (Byte::of_i32 255) in
@@ -590,11 +614,30 @@ let main () =
   if sum == 44 && again == 44 then perform IO::write_string "Y" else perform IO::write_string "N""#,
         "list",
     );
-    let (status, output, gc_calls, capacity) =
-        run(&engine, &managed, b"", false, false, true);
+    let (status, output, gc_calls, capacity) = run(&engine, &managed, b"", false, false, true);
     assert_eq!((status, output.as_slice()), (0, b"ggggggggY".as_slice()));
     assert_eq!(gc_calls, 9);
     assert!(capacity > 0);
+
+    let mixed = compile(
+        r#"let pair = (1,"z")
+let say s = let _ = perform IO::write_string s in 1
+let main () =
+ let visit n =
+    let (a,t) = pair in
+    let x = say t in
+    let q = perform IO::read_byte () in
+    Option::fold (n+a) (func b -> let _ = perform IO::write_byte b in x + n + a) q
+ in
+ let n = (say "a") | visit in
+ if n == 3 && true then perform IO::write_string "Y" else perform IO::write_string "N""#,
+        "byte",
+    );
+    let (status, output, gc_calls, _) = run(&engine, &mixed, b"M", false, false, true);
+    assert_eq!((status, output.as_slice()), (0, b"azMY".as_slice()));
+    assert!(gc_calls > 0);
+    let (status, output, _, _) = run(&engine, &mixed, b"", false, true, true);
+    assert_eq!((status, output.as_slice()), (1, b"az".as_slice()));
 
     let failure_source = r#"let main () =
   let xs = List::map (func x -> x + 1) [1, 2, 3] in
@@ -620,4 +663,69 @@ let main () =
     assert_eq!(main.call(&mut store, ()).unwrap(), 0);
     assert_eq!(store.data().output.as_slice(), b"fffY");
     assert_eq!(store.data().gc_calls, 4);
+}
+
+#[test]
+fn read_cursor_resets_between_invocations_and_is_shared_within_one() {
+    let engine = wasm_engine().unwrap();
+    let main_source = "let main () = Option::fold () (func b -> perform IO::write_byte b) (perform IO::read_byte ())";
+    let wat = compile(main_source, "byte");
+    for fail_first in [false, true] {
+        let (mut store, _, main) = instantiate(
+            &engine,
+            &wat,
+            State {
+                input: b"AB".to_vec(),
+                fail_write: fail_first,
+                ..State::default()
+            },
+        );
+        let status = main.call(&mut store, ()).unwrap();
+        if fail_first {
+            assert_eq!(status, 1);
+            assert!(store.data().output.is_empty());
+        } else {
+            assert_eq!(status, 0);
+            assert_eq!(store.data().output.as_slice(), b"A");
+        }
+        assert_eq!(store.data().input_pos, 2);
+        store.data_mut().fail_write = false;
+        store.data_mut().input = b"Z".to_vec();
+        store.data_mut().input_pos = 0;
+        store.data_mut().output.clear();
+        assert_eq!(main.call(&mut store, ()).unwrap(), 0);
+        assert_eq!(store.data().output.as_slice(), b"Z");
+        assert_eq!(store.data().input_pos, 1);
+    }
+
+    let init_source = "let _ = Option::fold () (func b -> perform IO::write_byte b) (perform IO::read_byte ()) \
+        let main () = Option::fold () (func b -> perform IO::write_byte b) (perform IO::read_byte ())";
+    let wat = compile(init_source, "byte");
+    for fail_first in [false, true] {
+        let (mut store, _, main) = instantiate(
+            &engine,
+            &wat,
+            State {
+                input: b"AB".to_vec(),
+                fail_write: fail_first,
+                ..State::default()
+            },
+        );
+        let status = main.call(&mut store, ()).unwrap();
+        let expected_status = i32::from(fail_first);
+        assert_eq!(status, expected_status);
+        if fail_first {
+            assert!(store.data().output.is_empty());
+        } else {
+            assert_eq!(store.data().output.as_slice(), b"AB");
+        }
+        assert_eq!(store.data().input_pos, 2);
+        store.data_mut().fail_write = false;
+        store.data_mut().input = b"CD".to_vec();
+        store.data_mut().input_pos = 0;
+        store.data_mut().output.clear();
+        assert_eq!(main.call(&mut store, ()).unwrap(), 0);
+        assert_eq!(store.data().output.as_slice(), b"CD");
+        assert_eq!(store.data().input_pos, 2);
+    }
 }

@@ -32,7 +32,6 @@ impl TypeKey {
     pub(crate) fn is_managed(self) -> bool {
         matches!(self, Self::Option(_) | Self::List(_) | Self::Pair(..))
     }
-
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -108,10 +107,7 @@ impl TypeTable {
                 debug_assert!(index < 2);
                 Machine::I32
             }
-            TypeKey::I32
-            | TypeKey::Bool
-            | TypeKey::Byte
-            | TypeKey::OptionByte => Machine::I32,
+            TypeKey::I32 | TypeKey::Bool | TypeKey::Byte | TypeKey::OptionByte => Machine::I32,
             TypeKey::Option(_) | TypeKey::List(_) | TypeKey::Pair(..) => Machine::Ref(id),
         }
     }

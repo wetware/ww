@@ -3,14 +3,15 @@
 //! through type-directed layouts; there is no whole-program backend router.
 pub use super::specialize::Failure as SpecializationFailure;
 pub use super::specialize::Limits as SpecializationLimits;
-pub use super::Failure as IrFailure;
 use super::specialize::{
     Action, ByteAction, CallArgs, IfAction, PatternPlanKind, Plan, ShortCircuitAction, TempId,
 };
+pub use super::Failure as IrFailure;
 use super::{Machine, Node, Op, Program, TypeId, TypeKey, ValueKind};
 use crate::analysis::{Analysis, ProjectionField};
 use crate::types::BindingId;
 use crate::Comparison;
+use std::collections::HashMap;
 use std::fmt;
 
 mod equal;
@@ -55,6 +56,7 @@ pub enum EmitFailure {
 use EmitFailure::*;
 
 const STRING_START: usize = 32 + 4096;
+const SCRATCH_ENTRY: usize = 16;
 
 type EmitResult<T> = std::result::Result<T, EmitFailure>;
 
@@ -85,24 +87,33 @@ struct Storage {
 #[derive(Clone, Copy)]
 enum Frame {
     If {
+        node: usize,
         base: usize,
         kind: ValueKind,
         else_seen: bool,
     },
     ShortCircuit {
+        node: usize,
         base: usize,
         else_seen: bool,
     },
     Match {
+        node: usize,
         base: usize,
         result: ValueKind,
         done: usize,
         subject: TempId,
+        next_arm: u32,
     },
     Arm {
+        node: usize,
+        arm: u32,
         base: usize,
-        fail: usize,
     },
+}
+
+fn node_key(node: &Node<'_>) -> usize {
+    node as *const Node<'_> as usize
 }
 
 struct FunctionCtx {
@@ -110,11 +121,13 @@ struct FunctionCtx {
     locals: Vec<Machine>,
     next_local: usize,
     body: String,
-    bindings: Vec<(BindingId, Storage)>,
-    temps: Vec<(TempId, Storage)>,
+    bindings: HashMap<BindingId, Storage>,
+    temps: HashMap<TempId, Storage>,
     stack: Vec<ValueKind>,
     frames: Vec<Frame>,
     byte_temp: Option<Storage>,
+    scratch_limit: usize,
+    scratch_live: usize,
     wrapper: bool,
     result: ValueKind,
     current_action: usize,
@@ -122,7 +135,23 @@ struct FunctionCtx {
 }
 
 impl FunctionCtx {
+    fn claim(&mut self, units: usize) -> EmitResult<()> {
+        let bytes = units.checked_mul(SCRATCH_ENTRY).ok_or(ScratchLimit)?;
+        let live = self.scratch_live.checked_add(bytes).ok_or(ScratchLimit)?;
+        if live > self.scratch_limit {
+            return Err(ScratchLimit);
+        }
+        self.scratch_live = live;
+        Ok(())
+    }
+
+    fn release(&mut self, units: usize) {
+        let bytes = units.saturating_mul(SCRATCH_ENTRY);
+        self.scratch_live = self.scratch_live.saturating_sub(bytes);
+    }
+
     fn push_stack(&mut self, kind: ValueKind) -> EmitResult<()> {
+        self.claim(1)?;
         if self.stack.len() == self.stack.capacity() {
             self.stack.try_reserve(1).map_err(|_| Allocation)?;
         }
@@ -130,12 +159,33 @@ impl FunctionCtx {
         Ok(())
     }
 
+    fn pop_stack(&mut self) -> Option<ValueKind> {
+        let kind = self.stack.pop()?;
+        self.release(1);
+        Some(kind)
+    }
+
+    fn truncate_stack(&mut self, len: usize) {
+        if len < self.stack.len() {
+            let removed = self.stack.len() - len;
+            self.stack.truncate(len);
+            self.release(removed);
+        }
+    }
+
     fn push_frame(&mut self, frame: Frame) -> EmitResult<()> {
+        self.claim(1)?;
         if self.frames.len() == self.frames.capacity() {
             self.frames.try_reserve(1).map_err(|_| Allocation)?;
         }
         self.frames.push(frame);
         Ok(())
+    }
+
+    fn pop_frame(&mut self) -> Option<Frame> {
+        let frame = self.frames.pop()?;
+        self.release(1);
+        Some(frame)
     }
 }
 
@@ -280,11 +330,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
         }
     }
 
-    fn append_result_header(
-        &mut self,
-        target: &mut String,
-        kind: ValueKind,
-    ) -> EmitResult<()> {
+    fn append_result_header(&mut self, target: &mut String, kind: ValueKind) -> EmitResult<()> {
         let width = self.width(kind);
         if width == 0 {
             return Ok(());
@@ -304,18 +350,14 @@ impl<'p, 'w> Emitter<'p, 'w> {
         if needed > self.limits.locals {
             return Err(LocalLimit);
         }
-        if needed.saturating_mul(16) > self.limits.scratch_bytes {
-            return Err(ScratchLimit);
-        }
+        ctx.claim(width)?;
         let mut locals = [0usize; 2];
         for index in 0..width {
             let id = ctx.next_local;
             ctx.next_local += 1;
             locals[index] = id;
             let machine = self.machine_slot(kind, index);
-            ctx.locals
-                .try_reserve(1)
-                .map_err(|_| Allocation)?;
+            ctx.locals.try_reserve(1).map_err(|_| Allocation)?;
             ctx.locals.push(machine);
         }
         self.charge(width + 1)?;
@@ -336,9 +378,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
         if needed > self.limits.locals {
             return Err(LocalLimit);
         }
-        if needed.saturating_mul(16) > self.limits.scratch_bytes {
-            return Err(ScratchLimit);
-        }
+        ctx.claim(width)?;
         let mut locals = [0usize; 2];
         for index in 0..width {
             let id = ctx.next_local;
@@ -362,34 +402,29 @@ impl<'p, 'w> Emitter<'p, 'w> {
         binding: BindingId,
         kind: ValueKind,
     ) -> EmitResult<Storage> {
-        if let Some((_, storage)) = ctx.bindings.iter().find(|(id, _)| *id == binding) {
+        if let Some(storage) = ctx.bindings.get(&binding).copied() {
             if storage.kind != kind {
                 return Err(self.invalid(ctx));
             }
-            return Ok(*storage);
+            return Ok(storage);
         }
         let storage = self.alloc_storage(ctx, kind)?;
-        ctx.bindings
-            .try_reserve(1)
-            .map_err(|_| Allocation)?;
-        ctx.bindings.push((binding, storage));
+        ctx.claim(1)?;
+        ctx.bindings.try_reserve(1).map_err(|_| Allocation)?;
+        ctx.bindings.insert(binding, storage);
         Ok(storage)
     }
 
-    fn lookup_binding_storage(
-        &self,
-        ctx: &FunctionCtx,
-        binding: BindingId,
-    ) -> EmitResult<Storage> {
+    fn lookup_binding_storage(&self, ctx: &FunctionCtx, binding: BindingId) -> EmitResult<Storage> {
         ctx.bindings
-            .iter()
-            .find_map(|&(id, storage)| (id == binding).then_some(storage))
+            .get(&binding)
+            .copied()
             .ok_or_else(|| self.invalid(ctx))
     }
 
     fn ensure_temp(&mut self, ctx: &mut FunctionCtx, temp: TempId) -> EmitResult<Storage> {
-        if let Some((_, storage)) = ctx.temps.iter().find(|(id, _)| *id == temp) {
-            return Ok(*storage);
+        if let Some(storage) = ctx.temps.get(&temp).copied() {
+            return Ok(storage);
         }
         let kind = *self
             .plan
@@ -397,8 +432,9 @@ impl<'p, 'w> Emitter<'p, 'w> {
             .get(temp.0 as usize)
             .ok_or_else(|| self.invalid(ctx))?;
         let storage = self.alloc_storage(ctx, kind)?;
+        ctx.claim(1)?;
         ctx.temps.try_reserve(1).map_err(|_| Allocation)?;
-        ctx.temps.push((temp, storage));
+        ctx.temps.insert(temp, storage);
         Ok(storage)
     }
 
@@ -426,7 +462,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
     }
 
     fn pop(&self, ctx: &mut FunctionCtx) -> EmitResult<ValueKind> {
-        ctx.stack.pop().ok_or_else(|| self.invalid(ctx))
+        ctx.pop_stack().ok_or_else(|| self.invalid(ctx))
     }
 
     fn pop_expect(&self, ctx: &mut FunctionCtx, expected: ValueKind) -> EmitResult<ValueKind> {
@@ -477,11 +513,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
         let offset = STRING_START
             .checked_add(self.data.len())
             .ok_or(OutputLimit)?;
-        let needed = self
-            .data
-            .len()
-            .checked_add(text.len())
-            .ok_or(OutputLimit)?;
+        let needed = self.data.len().checked_add(text.len()).ok_or(OutputLimit)?;
         let encoded = encoded_len(text.as_bytes()).ok_or(OutputLimit)?;
         if needed > self.limits.output_bytes.min(STAGE_LIMIT) {
             return Err(OutputLimit);
@@ -507,11 +539,13 @@ impl<'p, 'w> Emitter<'p, 'w> {
             locals: Vec::new(),
             next_local: 0,
             body: String::new(),
-            bindings: Vec::new(),
-            temps: Vec::new(),
+            bindings: HashMap::new(),
+            temps: HashMap::new(),
             stack: Vec::new(),
             frames: Vec::new(),
             byte_temp: None,
+            scratch_limit: self.limits.scratch_bytes,
+            scratch_live: 0,
             wrapper: false,
             result: body.result,
             current_action: 0,
@@ -526,12 +560,14 @@ impl<'p, 'w> Emitter<'p, 'w> {
         for param in &body.params {
             let storage = self.alloc_param_storage(&mut ctx, param.kind)?;
             if let Some(binding) = param.binding {
-                ctx.bindings.push((binding, storage));
+                ctx.claim(1)?;
+                ctx.bindings.insert(binding, storage);
             }
         }
         for capture in &body.captures {
             let storage = self.alloc_param_storage(&mut ctx, capture.kind)?;
-            ctx.bindings.push((capture.binding, storage));
+            ctx.claim(1)?;
+            ctx.bindings.insert(capture.binding, storage);
         }
         Ok(ctx)
     }
@@ -544,7 +580,10 @@ impl<'p, 'w> Emitter<'p, 'w> {
     ) -> EmitResult<String> {
         let mut out = String::new();
         if let Some(name) = export {
-            self.fmt_append(&mut out, format_args!("  (func (export \"{name}\") (result i32)"))?;
+            self.fmt_append(
+                &mut out,
+                format_args!("  (func (export \"{name}\") (result i32)"),
+            )?;
         } else {
             let _ = index.ok_or_else(|| self.invalid(ctx))?;
             self.append_str(&mut out, "  (func")?;
@@ -610,7 +649,8 @@ impl<'p, 'w> Emitter<'p, 'w> {
         kind.key(&self.plan.types)
     }
 
-    fn note_requirements(&mut self, action: &Action<'_>) {
+    fn note_requirements(&mut self, action: &Action<'_>) -> EmitResult<()> {
+        self.charge(1)?;
         match action {
             Action::Value(node, kind)
                 if *kind == ValueKind::Scalar(crate::ir::Scalar::Text)
@@ -618,19 +658,20 @@ impl<'p, 'w> Emitter<'p, 'w> {
             {
                 self.uses_memory = true;
             }
-            Action::Byte(ByteAction::ReadOrFail(_)) => {
+            Action::Byte(ByteAction::ReadOrFail) => {
                 self.uses_read = true;
                 self.uses_memory = true;
             }
-            Action::Byte(ByteAction::WriteOrFail(_) | ByteAction::WriteStringOrFail(_)) => {
+            Action::Byte(ByteAction::WriteOrFail | ByteAction::WriteStringOrFail) => {
                 self.uses_write = true;
                 self.uses_memory = true;
             }
-            Action::Compare(node, kind)
-                if *kind == ValueKind::Scalar(crate::ir::Scalar::Text) =>
-            {
+            Action::Compare(node, kind) if *kind == ValueKind::Scalar(crate::ir::Scalar::Text) => {
                 if let Op::Compare { comparison, .. } = node.op {
-                    if matches!(comparison, crate::Comparison::Equal | crate::Comparison::NotEqual) {
+                    if matches!(
+                        comparison,
+                        crate::Comparison::Equal | crate::Comparison::NotEqual
+                    ) {
                         self.uses_equal = true;
                         self.uses_memory = true;
                     }
@@ -638,15 +679,16 @@ impl<'p, 'w> Emitter<'p, 'w> {
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn run(mut self) -> EmitResult<String> {
         for action in &self.plan.init {
-            self.note_requirements(action);
+            self.note_requirements(action)?;
         }
         for body in &self.plan.bodies {
             for action in &body.actions {
-                self.note_requirements(action);
+                self.note_requirements(action)?;
             }
         }
         if self.plan.bodies.len() + 1 > self.limits.functions {
@@ -673,10 +715,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 ctx.current_action = action_index;
                 self.emit_action(&mut ctx, action)?;
             }
-            if ctx.frames.len() != 0
-                || ctx.stack.len() != 1
-                || ctx.stack[0] != body.result
-            {
+            if ctx.frames.len() != 0 || ctx.stack.len() != 1 || ctx.stack[0] != body.result {
                 return Err(InvalidPlan {
                     action: body.actions.len(),
                 });
@@ -734,11 +773,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                     }
                     _ => {
                         const HEX: &[u8; 16] = b"0123456789abcdef";
-                        let escape = [
-                            b'\\',
-                            HEX[(byte >> 4) as usize],
-                            HEX[(byte & 15) as usize],
-                        ];
+                        let escape = [b'\\', HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]];
                         let text = std::str::from_utf8(&escape).map_err(|_| OutputLimit)?;
                         self.append_str(&mut out, text)?;
                     }
@@ -795,16 +830,21 @@ impl<'p, 'w> Emitter<'p, 'w> {
             locals: Vec::new(),
             next_local: 0,
             body: String::new(),
-            bindings: Vec::new(),
-            temps: Vec::new(),
+            bindings: HashMap::new(),
+            temps: HashMap::new(),
             stack: Vec::new(),
             frames: Vec::new(),
             byte_temp: None,
+            scratch_limit: self.limits.scratch_bytes,
+            scratch_live: 0,
             wrapper: true,
             result: ValueKind::UNIT,
             current_action: 0,
             next_label: 0,
         };
+        if self.uses_read {
+            self.append_str(&mut ctx.body, read::RESET)?;
+        }
         if self.plan.needs_failure {
             self.instr(&mut ctx, format_args!("i32.const 0"))?;
             self.instr(&mut ctx, format_args!("global.set $failed"))?;
@@ -857,13 +897,60 @@ impl<'p, 'w> Emitter<'p, 'w> {
 fn encoded_len(bytes: &[u8]) -> Option<usize> {
     let mut len = 0usize;
     for &byte in bytes {
-        len = len.checked_add(if (32..=126).contains(&byte) && !matches!(byte, b'\\' | b'"') {
-            1
-        } else {
-            3
-        })?;
+        len = len.checked_add(
+            if (32..=126).contains(&byte) && !matches!(byte, b'\\' | b'"') {
+                1
+            } else {
+                3
+            },
+        )?;
     }
     Some(len)
 }
 
 include!("command_emit.rs");
+
+#[cfg(test)]
+mod ceiling_tests {
+    use super::*;
+    use crate::types::Planning;
+
+    #[test]
+    fn output_ceiling_applies_with_unlimited_caller_allowance() {
+        let mut work = 1_000_000;
+        let analysis = crate::analysis::analyze_with_planning(
+            "let main () = ()",
+            1,
+            &mut work,
+            Planning::Guarded,
+        )
+        .unwrap();
+        let program = super::super::Program::build(&analysis, &mut work).unwrap();
+        let plan = super::super::specialize::Plan::build(
+            &program,
+            &mut work,
+            super::super::specialize::Limits::default(),
+        )
+        .unwrap();
+        let mut work = u32::MAX;
+        let mut emitter = Emitter::new(
+            &plan,
+            &mut work,
+            Limits {
+                functions: 16,
+                locals: 16,
+                operations: 100,
+                scratch_bytes: 1 << 16,
+                output_bytes: usize::MAX,
+            },
+        );
+        let chunk = " ".repeat(8192);
+        let mut target = String::new();
+        for _ in 0..STAGE_LIMIT / chunk.len() {
+            emitter.append_str(&mut target, &chunk).unwrap();
+        }
+        assert_eq!(target.len(), STAGE_LIMIT);
+        assert_eq!(emitter.append_str(&mut target, " "), Err(OutputLimit));
+        assert_eq!(target.len(), STAGE_LIMIT);
+    }
+}

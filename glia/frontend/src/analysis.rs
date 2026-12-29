@@ -1321,7 +1321,7 @@ pub fn analyze_registered<'s>(
             Some(Prelude {
                 source,
                 revision: slot,
-                            contracts: &[],
+                contracts: &[],
             })
         }
         None => None,
@@ -1365,7 +1365,7 @@ pub fn analyze_registered_with_modules<'s>(
             Some(Prelude {
                 source,
                 revision: slot,
-                            contracts: &[],
+                contracts: &[],
             })
         }
         None => None,
@@ -1400,6 +1400,8 @@ mod ordinary_tests;
 mod pair_tests;
 #[cfg(test)]
 mod projection_tests;
+#[cfg(test)]
+mod provenance_tests;
 #[cfg(test)]
 mod purity_tests;
 #[cfg(test)]

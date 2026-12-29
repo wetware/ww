@@ -26,7 +26,7 @@ fn run<'a>(
         case.prelude.then_some(Prelude {
             source: cases::PRELUDE,
             revision: 9,
-                    contracts: &[],
+            contracts: &[],
         }),
         declarations,
         &mut (1 << 21),

@@ -27,16 +27,16 @@ impl<'p, 'w> Planner<'p, 'w> {
             }
             Op::Reference(instance) => self.plan_reference(draft, node, instance, id),
             Op::Pinned(_) | Op::Ordinary { .. } | Op::Callback(_) => Err(self.unsupported(&span)),
-            Op::Group(child) => Planner::push_task(tasks, Task::Eval(child)),
+            Op::Group(child) => self.schedule(tasks, Task::Eval(child)),
             Op::Perform {
                 argument,
                 operation,
                 ..
             } => {
                 let (arg_expected, result_expected) = match operation {
-                    super::ByteOperation::Read => (ValueKind::UNIT, ValueKind::OptionByte),
-                    super::ByteOperation::Write => (ValueKind::Byte, ValueKind::UNIT),
-                    super::ByteOperation::WriteString => {
+                    crate::analysis::OperationKind::ReadByte => (ValueKind::UNIT, ValueKind::OptionByte),
+                    crate::analysis::OperationKind::WriteByte => (ValueKind::Byte, ValueKind::UNIT),
+                    crate::analysis::OperationKind::WriteString => {
                         (ValueKind::Scalar(Scalar::Text), ValueKind::UNIT)
                     }
                 };
@@ -48,13 +48,13 @@ impl<'p, 'w> Planner<'p, 'w> {
                 )?;
                 self.verify_kind(judgment.ty, result_expected, &draft.subst, &span)?;
                 let action = match operation {
-                    super::ByteOperation::Read => ByteAction::ReadOrFail(id),
-                    super::ByteOperation::Write => ByteAction::WriteOrFail(id),
-                    super::ByteOperation::WriteString => ByteAction::WriteStringOrFail(id),
+                    crate::analysis::OperationKind::ReadByte => ByteAction::ReadOrFail,
+                    crate::analysis::OperationKind::WriteByte => ByteAction::WriteOrFail,
+                    crate::analysis::OperationKind::WriteString => ByteAction::WriteStringOrFail,
                 };
                 self.budget.call()?;
-                Planner::push_task(tasks, Task::Emit(Action::Byte(action)))?;
-                Planner::push_task(tasks, Task::Eval(argument))
+                self.schedule(tasks, Task::Emit(Action::Byte(action)))?;
+                self.schedule(tasks, Task::Eval(argument))
             }
             Op::Pair { left, right, .. } => {
                 let pair_kind = self.kind_of_ty(judgment.ty, &draft.subst, &span)?;
@@ -78,10 +78,10 @@ impl<'p, 'w> Planner<'p, 'w> {
                     &draft.subst,
                     &span,
                 )?;
-                Planner::push_task(tasks, Task::Emit(Action::FinishPair(node, pair_kind)))?;
-                Planner::push_task(tasks, Task::Eval(right))?;
-                Planner::push_task(tasks, Task::Emit(Action::SaveLeft(node)))?;
-                Planner::push_task(tasks, Task::Eval(left))
+                self.schedule(tasks, Task::Emit(Action::FinishPair(node, pair_kind)))?;
+                self.schedule(tasks, Task::Eval(right))?;
+                self.schedule(tasks, Task::Emit(Action::SaveLeft(node)))?;
+                self.schedule(tasks, Task::Eval(left))
             }
             Op::OptionSome(child) => {
                 let result_kind = self.kind_of_ty(judgment.ty, &draft.subst, &span)?;
@@ -100,8 +100,8 @@ impl<'p, 'w> Planner<'p, 'w> {
                     },
                     _ => return Err(self.unsupported(&span)),
                 }
-                Planner::push_task(tasks, Task::Emit(Action::OptionSome(result_kind)))?;
-                Planner::push_task(tasks, Task::Eval(child))
+                self.schedule(tasks, Task::Emit(Action::OptionSome(result_kind)))?;
+                self.schedule(tasks, Task::Eval(child))
             }
             Op::OptionNone => {
                 let result_kind = self.kind_of_ty(judgment.ty, &draft.subst, &span)?;
@@ -150,7 +150,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 };
                 let acc = self.alloc_temp(result_kind)?;
                 let items_start = item_temps.first().map_or(0, |temp| temp.0);
-                Planner::push_task(
+                self.schedule(
                     tasks,
                     Task::Emit(Action::ListBuild {
                         start: items_start,
@@ -161,8 +161,8 @@ impl<'p, 'w> Planner<'p, 'w> {
                     }),
                 )?;
                 if let Some((tail, temp)) = tail_temp {
-                    Planner::push_task(tasks, Task::Emit(Action::TempStore(temp)))?;
-                    Planner::push_task(tasks, Task::Eval(tail))?;
+                    self.schedule(tasks, Task::Emit(Action::TempStore(temp)))?;
+                    self.schedule(tasks, Task::Eval(tail))?;
                 }
                 for (index, item) in program
                     .list_items(start, len)
@@ -172,8 +172,8 @@ impl<'p, 'w> Planner<'p, 'w> {
                     .rev()
                 {
                     let temp = item_temps[index];
-                    Planner::push_task(tasks, Task::Emit(Action::TempStore(temp)))?;
-                    Planner::push_task(tasks, Task::Eval(item))?;
+                    self.schedule(tasks, Task::Emit(Action::TempStore(temp)))?;
+                    self.schedule(tasks, Task::Eval(item))?;
                 }
                 Ok(())
             }
@@ -216,10 +216,10 @@ impl<'p, 'w> Planner<'p, 'w> {
                     &draft.subst,
                     &span,
                 )?;
-                Planner::push_task(tasks, Task::Emit(Action::Compare(node, left_kind)))?;
-                Planner::push_task(tasks, Task::Eval(right))?;
-                Planner::push_task(tasks, Task::Emit(Action::CompareLeft(node, left_kind)))?;
-                Planner::push_task(tasks, Task::Eval(left))
+                self.schedule(tasks, Task::Emit(Action::Compare(node, left_kind)))?;
+                self.schedule(tasks, Task::Eval(right))?;
+                self.schedule(tasks, Task::Emit(Action::CompareLeft(node, left_kind)))?;
+                self.schedule(tasks, Task::Eval(left))
             }
             Op::ShortCircuit {
                 left,
@@ -241,43 +241,43 @@ impl<'p, 'w> Planner<'p, 'w> {
                     &draft.subst,
                     &span,
                 )?;
-                Planner::push_task(
+                self.schedule(
                     tasks,
                     Task::Emit(Action::ShortCircuit(ShortCircuitAction::End(node))),
                 )?;
                 match operator {
                     ShortCircuitOperator::And => {
-                        Planner::push_task(
+                        self.schedule(
                             tasks,
                             Task::Emit(Action::ShortCircuit(ShortCircuitAction::Value(node, false))),
                         )?;
-                        Planner::push_task(
+                        self.schedule(
                             tasks,
                             Task::Emit(Action::ShortCircuit(ShortCircuitAction::Else(node))),
                         )?;
-                        Planner::push_task(tasks, Task::Eval(right))?;
-                        Planner::push_task(
+                        self.schedule(tasks, Task::Eval(right))?;
+                        self.schedule(
                             tasks,
                             Task::Emit(Action::ShortCircuit(ShortCircuitAction::Begin(node))),
                         )?;
                     }
                     ShortCircuitOperator::Or => {
-                        Planner::push_task(tasks, Task::Eval(right))?;
-                        Planner::push_task(
+                        self.schedule(tasks, Task::Eval(right))?;
+                        self.schedule(
                             tasks,
                             Task::Emit(Action::ShortCircuit(ShortCircuitAction::Else(node))),
                         )?;
-                        Planner::push_task(
+                        self.schedule(
                             tasks,
                             Task::Emit(Action::ShortCircuit(ShortCircuitAction::Value(node, true))),
                         )?;
-                        Planner::push_task(
+                        self.schedule(
                             tasks,
                             Task::Emit(Action::ShortCircuit(ShortCircuitAction::Begin(node))),
                         )?;
                     }
                 }
-                Planner::push_task(tasks, Task::Eval(left))
+                self.schedule(tasks, Task::Eval(left))
             }
             Op::If { condition, yes, no, .. } => {
                 let kind = self.kind_of_ty(judgment.ty, &draft.subst, &span)?;
@@ -289,12 +289,12 @@ impl<'p, 'w> Planner<'p, 'w> {
                 )?;
                 self.verify_kind(program.node(yes).judgment.ty, kind, &draft.subst, &span)?;
                 self.verify_kind(program.node(no).judgment.ty, kind, &draft.subst, &span)?;
-                Planner::push_task(tasks, Task::Emit(Action::If(IfAction::End(node, kind))))?;
-                Planner::push_task(tasks, Task::Eval(no))?;
-                Planner::push_task(tasks, Task::Emit(Action::If(IfAction::Else(node, kind))))?;
-                Planner::push_task(tasks, Task::Eval(yes))?;
-                Planner::push_task(tasks, Task::Emit(Action::If(IfAction::Begin(node, kind))))?;
-                Planner::push_task(tasks, Task::Eval(condition))
+                self.schedule(tasks, Task::Emit(Action::If(IfAction::End(node, kind))))?;
+                self.schedule(tasks, Task::Eval(no))?;
+                self.schedule(tasks, Task::Emit(Action::If(IfAction::Else(node, kind))))?;
+                self.schedule(tasks, Task::Eval(yes))?;
+                self.schedule(tasks, Task::Emit(Action::If(IfAction::Begin(node, kind))))?;
+                self.schedule(tasks, Task::Eval(condition))
             }
             Op::Arithmetic { first, start, end } => {
                 self.verify_kind(
@@ -310,8 +310,8 @@ impl<'p, 'w> Planner<'p, 'w> {
                 if steps.is_empty() {
                     return Err(Failure::InconsistentAnalysis);
                 }
-                Planner::push_task(tasks, Task::Step(steps))?;
-                Planner::push_task(tasks, Task::Eval(first))
+                self.schedule(tasks, Task::Step(steps))?;
+                self.schedule(tasks, Task::Eval(first))
             }
             Op::Pipe { first, start, end } => self.plan_pipe(draft, tasks, node, id, first, start, end),
             Op::Let(local, tail) => {
@@ -323,9 +323,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                             &mut self.contexts[draft.context as usize].functions,
                             def.binding,
                         )?;
-                        Planner::push_task(tasks, Task::Eval(tail))
+                        self.schedule(tasks, Task::Eval(tail))
                     }
-                    DefinitionKind::Alias(_) => Planner::push_task(tasks, Task::Eval(tail)),
+                    DefinitionKind::Alias(_) => self.schedule(tasks, Task::Eval(tail)),
                     DefinitionKind::Value => {
                         let body = program.node(def.body);
                         if self.type_has_variable(body.judgment.ty, &draft.subst, &def.span)? {
@@ -344,12 +344,12 @@ impl<'p, 'w> Planner<'p, 'w> {
                                     poly,
                                 )?;
                             }
-                            return Planner::push_task(tasks, Task::Eval(tail));
+                            return self.schedule(tasks, Task::Eval(tail));
                         }
                         let kind = self.kind_of_ty(body.judgment.ty, &draft.subst, &def.span)?;
-                        Planner::push_task(tasks, Task::Eval(tail))?;
-                        Planner::push_task(tasks, Task::BindDef(def, kind))?;
-                        Planner::push_task(tasks, Task::Eval(def.body))
+                        self.schedule(tasks, Task::Eval(tail))?;
+                        self.schedule(tasks, Task::BindDef(def, kind))?;
+                        self.schedule(tasks, Task::Eval(def.body))
                     }
                 }
             }
@@ -419,8 +419,8 @@ impl<'p, 'w> Planner<'p, 'w> {
         let callable = self.resolve_callable(callee, draft.context, span)?;
         self.budget.call()?;
         if stages.len() == 1 {
-            Planner::push_task(tasks, Task::Apply(node, callable, CallArgs::Stack))?;
-            Planner::push_task(tasks, Task::Eval(stages[0].argument))
+            self.schedule(tasks, Task::Apply(node, callable, CallArgs::Stack))?;
+            self.schedule(tasks, Task::Eval(stages[0].argument))
         } else {
             let mut temps: Vec<TempId> = Vec::new();
             temps
@@ -433,7 +433,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 self.budget.push(&mut self.call_args, temp)?;
             }
             let count = temps.len() as u32;
-            Planner::push_task(
+            self.schedule(
                 tasks,
                 Task::Apply(
                     node,
@@ -445,8 +445,8 @@ impl<'p, 'w> Planner<'p, 'w> {
                 ),
             )?;
             for (index, stage) in stages.iter().enumerate().rev() {
-                Planner::push_task(tasks, Task::Emit(Action::TempStore(temps[index])))?;
-                Planner::push_task(tasks, Task::Eval(stage.argument))?;
+                self.schedule(tasks, Task::Emit(Action::TempStore(temps[index])))?;
+                self.schedule(tasks, Task::Eval(stage.argument))?;
             }
             Ok(())
         }
@@ -500,11 +500,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         self.ensure_target_captures(draft, target, &span)?;
         self.push_action(
             draft,
-            Action::Call {
-                node,
-                target,
-                args,
-            },
+            Action::Call { target, args },
         )
     }
 
@@ -551,16 +547,15 @@ impl<'p, 'w> Planner<'p, 'w> {
                 if result != selected {
                     return Err(self.unsupported(span));
                 }
-                Planner::push_task(
+                self.schedule(
                     tasks,
                     Task::Emit(Action::PairProject {
-                        site: node,
                         field,
                         pair: pair_kind,
                         result,
                     }),
                 )?;
-                Planner::push_task(tasks, Task::Eval(arg))
+                self.schedule(tasks, Task::Eval(arg))
             }
             OrdinaryKind::ByteOfI32 => {
                 if stages.len() != 1 {
@@ -574,11 +569,11 @@ impl<'p, 'w> Planner<'p, 'w> {
                     span,
                 )?;
                 self.verify_kind(node.judgment.ty, ValueKind::OptionByte, &draft.subst, span)?;
-                Planner::push_task(
+                self.schedule(
                     tasks,
-                    Task::Emit(Action::Byte(ByteAction::OfI32 { site: arg })),
+                    Task::Emit(Action::Byte(ByteAction::OfI32)),
                 )?;
-                Planner::push_task(tasks, Task::Eval(arg))
+                self.schedule(tasks, Task::Eval(arg))
             }
             OrdinaryKind::ByteToI32 => {
                 if stages.len() != 1 {
@@ -597,11 +592,11 @@ impl<'p, 'w> Planner<'p, 'w> {
                     &draft.subst,
                     span,
                 )?;
-                Planner::push_task(
+                self.schedule(
                     tasks,
-                    Task::Emit(Action::Byte(ByteAction::ByteToI32 { site: arg })),
+                    Task::Emit(Action::Byte(ByteAction::ByteToI32)),
                 )?;
-                Planner::push_task(tasks, Task::Eval(arg))
+                self.schedule(tasks, Task::Eval(arg))
             }
         }
     }
@@ -647,10 +642,9 @@ impl<'p, 'w> Planner<'p, 'w> {
         let result_temp = self.alloc_temp(result_kind)?;
         let option_temp = self.alloc_temp(option_kind)?;
         self.budget.call()?;
-        Planner::push_task(
+        self.schedule(
             tasks,
             Task::Emit(Action::OptionFold {
-                node,
                 target,
                 result: result_temp,
                 option: option_temp,
@@ -658,11 +652,11 @@ impl<'p, 'w> Planner<'p, 'w> {
                 result_kind,
             }),
         )?;
-        Planner::push_task(tasks, Task::Emit(Action::TempStore(option_temp)))?;
-        Planner::push_task(tasks, Task::Eval(option))?;
+        self.schedule(tasks, Task::Emit(Action::TempStore(option_temp)))?;
+        self.schedule(tasks, Task::Eval(option))?;
         self.push_prefix_discards(draft, tasks, &prefixes)?;
-        Planner::push_task(tasks, Task::Emit(Action::TempStore(result_temp)))?;
-        Planner::push_task(tasks, Task::Eval(fallback))
+        self.schedule(tasks, Task::Emit(Action::TempStore(result_temp)))?;
+        self.schedule(tasks, Task::Eval(fallback))
     }
 
     fn push_prefix_discards(
@@ -674,8 +668,8 @@ impl<'p, 'w> Planner<'p, 'w> {
         for &id in prefixes.iter().rev() {
             let node = self.program.node(id);
             let kind = self.kind_of_ty(node.judgment.ty, &draft.subst, &node.span)?;
-            Planner::push_task(tasks, Task::Emit(Action::Discard(kind)))?;
-            Planner::push_task(tasks, Task::Eval(id))?;
+            self.schedule(tasks, Task::Emit(Action::Discard(kind)))?;
+            self.schedule(tasks, Task::Eval(id))?;
         }
         Ok(())
     }

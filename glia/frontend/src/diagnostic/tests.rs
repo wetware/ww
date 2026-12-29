@@ -47,7 +47,7 @@ fn checking_preserves_revision_and_separates_limits_from_source_errors() {
         Prelude {
             source: "operation bad :",
             revision: 91,
-                    contracts: &[],
+            contracts: &[],
         },
         &mut 4096,
     )
@@ -157,7 +157,7 @@ fn even_an_oversized_public_proof_exposes_only_a_borrowed_prefix() {
         Prelude {
             source: "operation send : unit -> unit !{fail(WriteError)}",
             revision: 9,
-                    contracts: &[],
+            contracts: &[],
         },
         &mut 4096,
     )

@@ -28,7 +28,7 @@ fn run(
         Some(Prelude {
             source: c.prelude,
             revision: 9,
-                    contracts: &[],
+            contracts: &[],
         }),
         profile,
         work,
@@ -641,7 +641,7 @@ fn not_callable_reports_the_resolved_constructor_and_exact_callee() {
                 Some(Prelude {
                     source: "operation get : unit -> Byte !{input}",
                     revision: 91,
-                                    contracts: &[],
+                    contracts: &[],
                 }),
                 &items,
                 &mut (1 << 21),
@@ -692,7 +692,7 @@ fn abort_then_retry_does_not_revalidate_ordinary_ids() {
                 check::Declarations {
                     operations: None,
                     selection: Selection::Ordinary(&items),
-                                    contracts: &[],
+                    contracts: &[],
                 },
                 Retention::Conservative,
             )

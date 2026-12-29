@@ -1,4 +1,44 @@
+#[derive(Clone, Copy)]
+enum PatternWork {
+    Match {
+        pattern: super::specialize::PatternId,
+        storage: Storage,
+        fail: Option<usize>,
+    },
+    ExtractThenMatch {
+        source: Storage,
+        type_id: TypeId,
+        offset: usize,
+        count: usize,
+        destination: Storage,
+        pattern: super::specialize::PatternId,
+        fail: Option<usize>,
+    },
+    ConsTail {
+        source: Storage,
+        type_id: TypeId,
+        offset: usize,
+        kind: ValueKind,
+        pattern: super::specialize::PatternId,
+        fail: Option<usize>,
+    },
+}
+
 impl<'p, 'w> Emitter<'p, 'w> {
+    fn push_pattern_work(
+        &mut self,
+        ctx: &mut FunctionCtx,
+        tasks: &mut Vec<PatternWork>,
+        work: PatternWork,
+    ) -> EmitResult<()> {
+        if tasks.len() == tasks.capacity() {
+            tasks.try_reserve(1).map_err(|_| Allocation)?;
+        }
+        ctx.claim(1)?;
+        tasks.push(work);
+        Ok(())
+    }
+
     fn emit_action(&mut self, ctx: &mut FunctionCtx, action: &Action<'p>) -> EmitResult<()> {
         match action {
             Action::Value(node, kind) => self.emit_value(ctx, node, *kind),
@@ -27,8 +67,8 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 let actual = self.pop_expect(ctx, *kind)?;
                 self.drop_kind(ctx, actual)
             }
-            Action::SaveLeft(_) => {
-                if ctx.stack.is_empty() {
+            Action::SaveLeft(node) => {
+                if !matches!(node.op, Op::Pair { .. }) || ctx.stack.is_empty() {
                     return Err(self.invalid(ctx));
                 }
                 Ok(())
@@ -43,13 +83,6 @@ impl<'p, 'w> Emitter<'p, 'w> {
                     return Err(self.invalid(ctx));
                 }
                 self.store_storage(ctx, storage)
-            }
-            Action::TempLoad(temp) => {
-                let storage = self.ensure_temp(ctx, *temp)?;
-                let kind = storage.kind;
-                self.load_storage(ctx, storage)?;
-                ctx.push_stack(kind)?;
-                Ok(())
             }
             Action::ListBuild {
                 start,
@@ -70,10 +103,14 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 self.emit_pattern(ctx, *pattern, storage, None)
             }
             Action::MatchStart {
-                node: _,
+                node,
                 subject,
                 result,
             } => {
+                if !matches!(node.op, Op::Match { .. }) {
+                    return Err(self.invalid(ctx));
+                }
+                let _ = self.ensure_temp(ctx, *subject)?;
                 let base = ctx.stack.len();
                 let done = ctx.next_label;
                 ctx.next_label += 1;
@@ -82,81 +119,139 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 self.append_result_header(&mut ctx.body, *result)?;
                 self.append_str(&mut ctx.body, "\n")?;
                 ctx.push_frame(Frame::Match {
+                    node: node_key(node),
                     base,
                     result: *result,
                     done,
                     subject: *subject,
+                    next_arm: 0,
                 })?;
                 Ok(())
             }
             Action::MatchArmStart {
-                node: _,
-                arm: _,
+                node,
+                arm,
                 pattern,
-                subject: _,
+                subject,
             } => {
-                let Some(Frame::Match { base, subject, .. }) = ctx.frames.last().copied() else {
+                let Some(Frame::Match {
+                    node: match_node,
+                    base,
+                    subject: subject_temp,
+                    next_arm,
+                    ..
+                }) = ctx.frames.last().copied()
+                else {
                     return Err(self.invalid(ctx));
                 };
+                if !matches!(node.op, Op::Match { .. })
+                    || node_key(node) != match_node
+                    || next_arm != *arm
+                {
+                    return Err(self.invalid(ctx));
+                }
+                let storage = self.ensure_temp(ctx, subject_temp)?;
+                if storage.kind != *subject {
+                    return Err(self.invalid(ctx));
+                }
+                let Some(next) = next_arm.checked_add(1) else {
+                    return Err(self.invalid(ctx));
+                };
+                if let Some(Frame::Match { next_arm, .. }) = ctx.frames.last_mut() {
+                    *next_arm = next;
+                } else {
+                    return Err(self.invalid(ctx));
+                }
                 let fail = ctx.next_label;
                 ctx.next_label += 1;
                 self.instr(ctx, format_args!("block $a{fail}"))?;
-                ctx.push_frame(Frame::Arm { base, fail })?;
-                let storage = self.ensure_temp(ctx, subject)?;
+                ctx.push_frame(Frame::Arm {
+                    node: match_node,
+                    arm: *arm,
+                    base,
+                })?;
                 self.emit_pattern(ctx, *pattern, storage, Some(fail))
             }
-            Action::MatchArmEnd {
-                node: _,
-                arm: _,
-                result,
-            } => {
+            Action::MatchArmEnd { node, arm, result } => {
                 if ctx.frames.len() < 2 {
                     return Err(self.invalid(ctx));
                 }
-                let Some(Frame::Arm { base, .. }) = ctx.frames.last().copied() else {
+                let Some(Frame::Arm {
+                    node: arm_node,
+                    arm: arm_id,
+                    base,
+                    ..
+                }) = ctx.frames.last().copied()
+                else {
                     return Err(self.invalid(ctx));
                 };
-                let Frame::Match { done, .. } = ctx.frames[ctx.frames.len() - 2] else {
+                let Some(Frame::Match {
+                    node: match_node,
+                    done,
+                    result: match_result,
+                    ..
+                }) = ctx.frames.get(ctx.frames.len() - 2).copied()
+                else {
                     return Err(self.invalid(ctx));
                 };
-                if ctx.stack.len() != base + 1 || ctx.stack[base] != *result {
+                if !matches!(node.op, Op::Match { .. })
+                    || arm_id != *arm
+                    || arm_node != node_key(node)
+                    || match_node != node_key(node)
+                    || match_result != *result
+                    || ctx.stack.len() != base + 1
+                    || ctx.stack[base] != *result
+                {
                     return Err(self.invalid(ctx));
                 }
                 self.instr(ctx, format_args!("br $m{done}"))?;
                 self.instr(ctx, format_args!("end"))?;
-                ctx.stack.truncate(base);
-                ctx.frames.pop();
+                ctx.truncate_stack(base);
+                ctx.pop_frame();
                 Ok(())
             }
-            Action::MatchEnd {
-                node: _,
-                result,
-            } => {
-                let Some(Frame::Match { base, .. }) = ctx.frames.last().copied() else {
+            Action::MatchEnd { node, result } => {
+                let Some(Frame::Match {
+                    node: match_node,
+                    base,
+                    result: match_result,
+                    next_arm,
+                    ..
+                }) = ctx.frames.last().copied()
+                else {
                     return Err(self.invalid(ctx));
                 };
+                if !matches!(node.op, Op::Match { .. })
+                    || node_key(node) != match_node
+                    || match_result != *result
+                    || next_arm == 0
+                {
+                    return Err(self.invalid(ctx));
+                }
                 self.instr(ctx, format_args!("unreachable"))?;
                 self.instr(ctx, format_args!("end"))?;
-                ctx.stack.truncate(base);
+                ctx.truncate_stack(base);
                 ctx.push_stack(*result)?;
-                ctx.frames.pop();
+                ctx.pop_frame();
                 Ok(())
             }
             Action::PairProject {
-                site: _,
                 field,
                 pair,
                 result,
             } => self.emit_pair_project(ctx, *field, *pair, *result),
-            Action::BeginRhs(_) => {
-                if ctx.stack.last() != Some(&ValueKind::Scalar(crate::ir::Scalar::I32)) {
+            Action::BeginRhs(step) => {
+                if !matches!(step.operator, crate::analysis::ArithmeticOperator::Infix(_))
+                    || step.right.is_none()
+                    || ctx.stack.last() != Some(&ValueKind::Scalar(crate::ir::Scalar::I32))
+                {
                     return Err(self.invalid(ctx));
                 }
                 Ok(())
             }
             Action::Arithmetic(step) => self.emit_arithmetic(ctx, step),
-            Action::CompareLeft(_, kind) => {
-                if ctx.stack.last() != Some(kind) {
+            Action::CompareLeft(node, kind) => {
+                if !matches!(node.op, Op::Compare { .. }) || ctx.stack.last() != Some(kind) {
                     return Err(self.invalid(ctx));
                 }
                 Ok(())
@@ -164,14 +259,13 @@ impl<'p, 'w> Emitter<'p, 'w> {
             Action::Compare(node, kind) => self.emit_compare(ctx, node, *kind),
             Action::If(action) => self.emit_if(ctx, *action),
             Action::ShortCircuit(action) => self.emit_short_circuit(ctx, *action),
-            Action::PipeSuspend { stage: _, input } => {
+            Action::PipeSuspend { input } => {
                 if ctx.stack.last() != Some(input) {
                     return Err(self.invalid(ctx));
                 }
                 Ok(())
             }
             Action::PipeCall {
-                stage: _,
                 target,
                 input,
                 result,
@@ -198,7 +292,6 @@ impl<'p, 'w> Emitter<'p, 'w> {
             }
             Action::Byte(action) => self.emit_byte_action(ctx, *action),
             Action::OptionFold {
-                node: _,
                 target,
                 result,
                 option,
@@ -213,7 +306,6 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 *result_kind,
             ),
             Action::ListMap {
-                node: _,
                 target,
                 cur,
                 rev,
@@ -225,18 +317,13 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 ctx, *target, *cur, *rev, *out, *call, *input, *result,
             ),
             Action::ListFold {
-                node: _,
                 target,
                 acc,
                 cur,
                 call,
                 result,
             } => self.emit_list_fold(ctx, *target, *acc, *cur, *call, *result),
-            Action::Call {
-                node: _,
-                target,
-                args,
-            } => self.emit_call(ctx, *target, *args),
+            Action::Call { target, args } => self.emit_call(ctx, *target, *args),
         }
     }
 
@@ -290,9 +377,12 @@ impl<'p, 'w> Emitter<'p, 'w> {
     fn emit_finish_pair(
         &mut self,
         ctx: &mut FunctionCtx,
-        _node: &'p Node<'p>,
+        node: &'p Node<'p>,
         pair: ValueKind,
     ) -> EmitResult<()> {
+        if !matches!(node.op, Op::Pair { .. }) {
+            return Err(self.invalid(ctx));
+        }
         let right = self.pop(ctx)?;
         let left = self.pop(ctx)?;
         let ValueKind::Managed(type_id) = pair else {
@@ -529,21 +619,26 @@ impl<'p, 'w> Emitter<'p, 'w> {
 
     fn emit_if(&mut self, ctx: &mut FunctionCtx, action: IfAction<'p>) -> EmitResult<()> {
         match action {
-            IfAction::Begin(_node, kind) => {
+            IfAction::Begin(node, kind) => {
+                if !matches!(node.op, Op::If { .. }) {
+                    return Err(self.invalid(ctx));
+                }
                 let _ = self.pop_expect(ctx, ValueKind::Scalar(crate::ir::Scalar::Bool))?;
                 let base = ctx.stack.len();
                 self.append_str(&mut ctx.body, "    if")?;
                 self.append_result_header(&mut ctx.body, kind)?;
                 self.append_str(&mut ctx.body, "\n")?;
                 ctx.push_frame(Frame::If {
+                    node: node_key(node),
                     base,
                     kind,
                     else_seen: false,
                 })?;
                 Ok(())
             }
-            IfAction::Else(_node, kind) => {
+            IfAction::Else(node, kind) => {
                 let Some(Frame::If {
+                    node: frame_node,
                     base,
                     kind: frame_kind,
                     else_seen,
@@ -551,7 +646,9 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 else {
                     return Err(self.invalid(ctx));
                 };
-                if frame_kind != kind
+                if !matches!(node.op, Op::If { .. })
+                    || node_key(node) != frame_node
+                    || frame_kind != kind
                     || else_seen
                     || ctx.stack.len() != base + 1
                     || ctx.stack[base] != kind
@@ -559,14 +656,15 @@ impl<'p, 'w> Emitter<'p, 'w> {
                     return Err(self.invalid(ctx));
                 }
                 self.instr(ctx, format_args!("else"))?;
-                ctx.stack.truncate(base);
+                ctx.truncate_stack(base);
                 if let Some(Frame::If { else_seen, .. }) = ctx.frames.last_mut() {
                     *else_seen = true;
                 }
                 Ok(())
             }
-            IfAction::End(_node, kind) => {
+            IfAction::End(node, kind) => {
                 let Some(Frame::If {
+                    node: frame_node,
                     base,
                     kind: frame_kind,
                     else_seen,
@@ -574,7 +672,9 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 else {
                     return Err(self.invalid(ctx));
                 };
-                if frame_kind != kind
+                if !matches!(node.op, Op::If { .. })
+                    || node_key(node) != frame_node
+                    || frame_kind != kind
                     || !else_seen
                     || ctx.stack.len() != base + 1
                     || ctx.stack[base] != kind
@@ -582,9 +682,9 @@ impl<'p, 'w> Emitter<'p, 'w> {
                     return Err(self.invalid(ctx));
                 }
                 self.instr(ctx, format_args!("end"))?;
-                ctx.stack.truncate(base);
+                ctx.truncate_stack(base);
                 ctx.push_stack(kind)?;
-                ctx.frames.pop();
+                ctx.pop_frame();
                 Ok(())
             }
         }
@@ -596,17 +696,41 @@ impl<'p, 'w> Emitter<'p, 'w> {
         action: ShortCircuitAction<'p>,
     ) -> EmitResult<()> {
         match action {
-            ShortCircuitAction::Begin(_) => {
+            ShortCircuitAction::Begin(node) => {
+                if !matches!(node.op, Op::ShortCircuit { .. }) {
+                    return Err(self.invalid(ctx));
+                }
                 let _ = self.pop_expect(ctx, ValueKind::Scalar(crate::ir::Scalar::Bool))?;
                 let base = ctx.stack.len();
                 self.instr(ctx, format_args!("if (result i32)"))?;
                 ctx.push_frame(Frame::ShortCircuit {
+                    node: node_key(node),
                     base,
                     else_seen: false,
                 })?;
                 Ok(())
             }
-            ShortCircuitAction::Value(_, value) => {
+            ShortCircuitAction::Value(node, value) => {
+                let Op::ShortCircuit { operator, .. } = node.op else {
+                    return Err(self.invalid(ctx));
+                };
+                let Some(Frame::ShortCircuit {
+                    node: frame_node,
+                    base,
+                    else_seen,
+                }) = ctx.frames.last().copied()
+                else {
+                    return Err(self.invalid(ctx));
+                };
+                let expected_value = matches!(operator, crate::ShortCircuitOperator::Or);
+                let after_else = matches!(operator, crate::ShortCircuitOperator::And);
+                if node_key(node) != frame_node
+                    || value != expected_value
+                    || else_seen != after_else
+                    || ctx.stack.len() != base
+                {
+                    return Err(self.invalid(ctx));
+                }
                 self.instr(
                     ctx,
                     format_args!("i32.const {}", if value { 1 } else { 0 }),
@@ -614,37 +738,56 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 ctx.push_stack(ValueKind::Scalar(crate::ir::Scalar::Bool))?;
                 Ok(())
             }
-            ShortCircuitAction::Else(_) => {
-                let Some(Frame::ShortCircuit { base, else_seen }) = ctx.frames.last().copied()
+            ShortCircuitAction::Else(node) => {
+                let Op::ShortCircuit { .. } = node.op else {
+                    return Err(self.invalid(ctx));
+                };
+                let Some(Frame::ShortCircuit {
+                    node: frame_node,
+                    base,
+                    else_seen,
+                }) = ctx.frames.last().copied()
                 else {
                     return Err(self.invalid(ctx));
                 };
-                if else_seen
+                if node_key(node) != frame_node
+                    || else_seen
                     || ctx.stack.len() != base + 1
                     || ctx.stack[base] != ValueKind::Scalar(crate::ir::Scalar::Bool)
                 {
                     return Err(self.invalid(ctx));
                 }
                 self.instr(ctx, format_args!("else"))?;
-                ctx.stack.truncate(base);
+                ctx.truncate_stack(base);
                 if let Some(Frame::ShortCircuit { else_seen, .. }) = ctx.frames.last_mut() {
                     *else_seen = true;
                 }
                 Ok(())
             }
-            ShortCircuitAction::End(_) => {
-                let Some(Frame::ShortCircuit { base, else_seen }) = ctx.frames.last().copied()
+            ShortCircuitAction::End(node) => {
+                let Op::ShortCircuit { .. } = node.op else {
+                    return Err(self.invalid(ctx));
+                };
+                let Some(Frame::ShortCircuit {
+                    node: frame_node,
+                    base,
+                    else_seen,
+                }) = ctx.frames.last().copied()
                 else {
                     return Err(self.invalid(ctx));
                 };
                 let boolean = ValueKind::Scalar(crate::ir::Scalar::Bool);
-                if !else_seen || ctx.stack.len() != base + 1 || ctx.stack[base] != boolean {
+                if node_key(node) != frame_node
+                    || !else_seen
+                    || ctx.stack.len() != base + 1
+                    || ctx.stack[base] != boolean
+                {
                     return Err(self.invalid(ctx));
                 }
                 self.instr(ctx, format_args!("end"))?;
-                ctx.stack.truncate(base);
+                ctx.truncate_stack(base);
                 ctx.push_stack(boolean)?;
-                ctx.frames.pop();
+                ctx.pop_frame();
                 Ok(())
             }
         }
@@ -652,7 +795,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
 
     fn emit_byte_action(&mut self, ctx: &mut FunctionCtx, action: ByteAction) -> EmitResult<()> {
         match action {
-            ByteAction::OfI32 { .. } => {
+            ByteAction::OfI32 => {
                 let _ = self.pop_expect(ctx, ValueKind::Scalar(crate::ir::Scalar::I32))?;
                 let temp = match ctx.byte_temp {
                     Some(storage) => storage,
@@ -672,12 +815,12 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 ctx.push_stack(ValueKind::OptionByte)?;
                 Ok(())
             }
-            ByteAction::ByteToI32 { .. } => {
+            ByteAction::ByteToI32 => {
                 let _ = self.pop_expect(ctx, ValueKind::Byte)?;
                 ctx.push_stack(ValueKind::Scalar(crate::ir::Scalar::I32))?;
                 Ok(())
             }
-            ByteAction::ReadOrFail(_) => {
+            ByteAction::ReadOrFail => {
                 let _ = self.pop_expect(ctx, ValueKind::UNIT)?;
                 self.uses_read = true;
                 self.uses_memory = true;
@@ -696,7 +839,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 ctx.push_stack(ValueKind::OptionByte)?;
                 Ok(())
             }
-            ByteAction::WriteOrFail(_) => {
+            ByteAction::WriteOrFail => {
                 let _ = self.pop_expect(ctx, ValueKind::Byte)?;
                 self.uses_write = true;
                 self.uses_memory = true;
@@ -716,7 +859,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 ctx.push_stack(ValueKind::UNIT)?;
                 Ok(())
             }
-            ByteAction::WriteStringOrFail(_) => {
+            ByteAction::WriteStringOrFail => {
                 let _ = self.pop_expect(ctx, ValueKind::Scalar(crate::ir::Scalar::Text))?;
                 self.uses_write = true;
                 self.uses_memory = true;
@@ -1067,198 +1210,362 @@ impl<'p, 'w> Emitter<'p, 'w> {
         storage: Storage,
         fail: Option<usize>,
     ) -> EmitResult<()> {
-        let (kind, value, binding) = {
-            let plan = self
-                .plan
-                .patterns
-                .get(pattern.0 as usize)
-                .ok_or_else(|| self.invalid(ctx))?;
-            (plan.kind, plan.value, plan.binding)
-        };
-        match kind {
-            PatternPlanKind::Bind { named } => {
-                if named {
-                    let Some(binding) = binding else {
-                        return Err(self.invalid(ctx));
+        let mut tasks: Vec<PatternWork> = Vec::new();
+        self.push_pattern_work(
+            ctx,
+            &mut tasks,
+            PatternWork::Match {
+                pattern,
+                storage,
+                fail,
+            },
+        )?;
+        while let Some(work) = tasks.pop() {
+            ctx.release(1);
+            match work {
+                PatternWork::Match {
+                    pattern,
+                    storage,
+                    fail,
+                } => {
+                    let (kind, value, binding) = {
+                        let plan = self
+                            .plan
+                            .patterns
+                            .get(pattern.0 as usize)
+                            .ok_or_else(|| self.invalid(ctx))?;
+                        (plan.kind, plan.value, plan.binding)
                     };
-                    let destination = self.bind_storage(ctx, binding, value)?;
-                    self.load_storage(ctx, storage)?;
-                    self.store_storage(ctx, destination)?;
-                }
-                Ok(())
-            }
-            PatternPlanKind::Bool(expected) => {
-                let fail = fail.ok_or_else(|| self.invalid(ctx))?;
-                if value != ValueKind::Scalar(crate::ir::Scalar::Bool) {
-                    return Err(self.invalid(ctx));
-                }
-                self.load_storage(ctx, storage)?;
-                self.instr(
-                    ctx,
-                    format_args!("i32.const {}", if expected { 1 } else { 0 }),
-                )?;
-                self.instr(ctx, format_args!("i32.ne"))?;
-                self.instr(ctx, format_args!("br_if $a{fail}"))?;
-                Ok(())
-            }
-            PatternPlanKind::None => {
-                let fail = fail.ok_or_else(|| self.invalid(ctx))?;
-                match value {
-                    ValueKind::OptionByte => {
-                        self.load_storage(ctx, storage)?;
-                        self.instr(ctx, format_args!("i32.const 256"))?;
-                        self.instr(ctx, format_args!("i32.ne"))?;
+                    if value != storage.kind {
+                        return Err(self.invalid(ctx));
                     }
-                    ValueKind::Managed(type_id)
-                        if matches!(self.plan.types.key(type_id), TypeKey::Option(_)) =>
-                    {
-                        self.load_storage(ctx, storage)?;
-                        self.instr(ctx, format_args!("ref.is_null"))?;
-                        self.instr(ctx, format_args!("i32.eqz"))?;
-                    }
-                    _ => return Err(self.invalid(ctx)),
-                }
-                self.instr(ctx, format_args!("br_if $a{fail}"))?;
-                Ok(())
-            }
-            PatternPlanKind::Some(child) => {
-                let fail = fail.ok_or_else(|| self.invalid(ctx))?;
-                match value {
-                    ValueKind::OptionByte => {
-                        self.load_storage(ctx, storage)?;
-                        self.instr(ctx, format_args!("i32.const 256"))?;
-                        self.instr(ctx, format_args!("i32.eq"))?;
-                        self.instr(ctx, format_args!("br_if $a{fail}"))?;
-                        let child_kind = self.plan.patterns[child.0 as usize].value;
-                        if child_kind != ValueKind::Byte {
-                            return Err(self.invalid(ctx));
+                    match kind {
+                        PatternPlanKind::Bind { named } => {
+                            if named {
+                                let Some(binding) = binding else {
+                                    return Err(self.invalid(ctx));
+                                };
+                                let destination = self.bind_storage(ctx, binding, value)?;
+                                self.load_storage(ctx, storage)?;
+                                self.store_storage(ctx, destination)?;
+                            }
                         }
-                        let child_storage = Storage {
-                            kind: ValueKind::Byte,
-                            locals: storage.locals,
-                            len: storage.len,
-                        };
-                        self.emit_pattern(ctx, child, child_storage, Some(fail))
-                    }
-                    ValueKind::Managed(type_id) => {
-                        if !matches!(self.plan.types.key(type_id), TypeKey::Option(_)) {
-                            return Err(self.invalid(ctx));
-                        }
-                        self.load_storage(ctx, storage)?;
-                        self.instr(ctx, format_args!("ref.is_null"))?;
-                        self.instr(ctx, format_args!("br_if $a{fail}"))?;
-                        let child_kind = self.plan.patterns[child.0 as usize].value;
-                        let child_storage = self.alloc_storage(ctx, child_kind)?;
-                        let fields = self.width(child_kind);
-                        for index in 0..fields {
+                        PatternPlanKind::Bool(expected) => {
+                            let fail = fail.ok_or_else(|| self.invalid(ctx))?;
+                            if value != ValueKind::Scalar(crate::ir::Scalar::Bool) {
+                                return Err(self.invalid(ctx));
+                            }
                             self.load_storage(ctx, storage)?;
-                            self.instr(ctx, format_args!("ref.as_non_null"))?;
                             self.instr(
                                 ctx,
-                                format_args!("struct.get $t{} {}", type_id.0, index),
+                                format_args!("i32.const {}", if expected { 1 } else { 0 }),
                             )?;
-                            self.instr(
+                            self.instr(ctx, format_args!("i32.ne"))?;
+                            self.instr(ctx, format_args!("br_if $a{fail}"))?;
+                        }
+                        PatternPlanKind::None => {
+                            let fail = fail.ok_or_else(|| self.invalid(ctx))?;
+                            match value {
+                                ValueKind::OptionByte => {
+                                    self.load_storage(ctx, storage)?;
+                                    self.instr(ctx, format_args!("i32.const 256"))?;
+                                    self.instr(ctx, format_args!("i32.ne"))?;
+                                }
+                                ValueKind::Managed(type_id)
+                                    if matches!(self.plan.types.key(type_id), TypeKey::Option(_)) =>
+                                {
+                                    self.load_storage(ctx, storage)?;
+                                    self.instr(ctx, format_args!("ref.is_null"))?;
+                                    self.instr(ctx, format_args!("i32.eqz"))?;
+                                }
+                                _ => return Err(self.invalid(ctx)),
+                            }
+                            self.instr(ctx, format_args!("br_if $a{fail}"))?;
+                        }
+                        PatternPlanKind::Some(child) => {
+                            let fail = fail.ok_or_else(|| self.invalid(ctx))?;
+                            match value {
+                                ValueKind::OptionByte => {
+                                    self.load_storage(ctx, storage)?;
+                                    self.instr(ctx, format_args!("i32.const 256"))?;
+                                    self.instr(ctx, format_args!("i32.eq"))?;
+                                    self.instr(ctx, format_args!("br_if $a{fail}"))?;
+                                    if child.0 >= pattern.0 {
+                                        return Err(self.invalid(ctx));
+                                    }
+                                    let child_kind = self
+                                        .plan
+                                        .patterns
+                                        .get(child.0 as usize)
+                                        .ok_or_else(|| self.invalid(ctx))?
+                                        .value;
+                                    if child_kind != ValueKind::Byte {
+                                        return Err(self.invalid(ctx));
+                                    }
+                                    let child_storage = Storage {
+                                        kind: ValueKind::Byte,
+                                        locals: storage.locals,
+                                        len: storage.len,
+                                    };
+                                    self.push_pattern_work(
+                                        ctx,
+                                        &mut tasks,
+                                        PatternWork::Match {
+                                            pattern: child,
+                                            storage: child_storage,
+                                            fail: Some(fail),
+                                        },
+                                    )?;
+                                }
+                                ValueKind::Managed(type_id) => {
+                                    if !matches!(self.plan.types.key(type_id), TypeKey::Option(_)) {
+                                        return Err(self.invalid(ctx));
+                                    }
+                                    self.load_storage(ctx, storage)?;
+                                    self.instr(ctx, format_args!("ref.is_null"))?;
+                                    self.instr(ctx, format_args!("br_if $a{fail}"))?;
+                                    if child.0 >= pattern.0 {
+                                        return Err(self.invalid(ctx));
+                                    }
+                                    let child_kind = self
+                                        .plan
+                                        .patterns
+                                        .get(child.0 as usize)
+                                        .ok_or_else(|| self.invalid(ctx))?
+                                        .value;
+                                    let child_storage = self.alloc_storage(ctx, child_kind)?;
+                                    let fields = self.width(child_kind);
+                                    for index in 0..fields {
+                                        self.load_storage(ctx, storage)?;
+                                        self.instr(ctx, format_args!("ref.as_non_null"))?;
+                                        self.instr(
+                                            ctx,
+                                            format_args!(
+                                                "struct.get $t{} {}",
+                                                type_id.0, index
+                                            ),
+                                        )?;
+                                        self.instr(
+                                            ctx,
+                                            format_args!(
+                                                "local.set {}",
+                                                child_storage.locals[index]
+                                            ),
+                                        )?;
+                                    }
+                                    self.push_pattern_work(
+                                        ctx,
+                                        &mut tasks,
+                                        PatternWork::Match {
+                                            pattern: child,
+                                            storage: child_storage,
+                                            fail: Some(fail),
+                                        },
+                                    )?;
+                                }
+                                _ => return Err(self.invalid(ctx)),
+                            }
+                        }
+                        PatternPlanKind::Pair(left, right) => {
+                            let ValueKind::Managed(type_id) = value else {
+                                return Err(self.invalid(ctx));
+                            };
+                            if !matches!(self.plan.types.key(type_id), TypeKey::Pair(..)) {
+                                return Err(self.invalid(ctx));
+                            }
+                            if left.0 >= pattern.0 || right.0 >= pattern.0 {
+                                return Err(self.invalid(ctx));
+                            }
+                            let left_kind = self
+                                .plan
+                                .patterns
+                                .get(left.0 as usize)
+                                .ok_or_else(|| self.invalid(ctx))?
+                                .value;
+                            let right_kind = self
+                                .plan
+                                .patterns
+                                .get(right.0 as usize)
+                                .ok_or_else(|| self.invalid(ctx))?
+                                .value;
+                            let left_fields = self.width(left_kind);
+                            let right_fields = self.width(right_kind);
+                            let left_storage = self.alloc_storage(ctx, left_kind)?;
+                            let right_storage = self.alloc_storage(ctx, right_kind)?;
+                            for index in 0..left_fields {
+                                self.load_storage(ctx, storage)?;
+                                self.instr(ctx, format_args!("ref.as_non_null"))?;
+                                self.instr(
+                                    ctx,
+                                    format_args!(
+                                        "struct.get $t{} {}",
+                                        type_id.0, index
+                                    ),
+                                )?;
+                                self.instr(
+                                    ctx,
+                                    format_args!(
+                                        "local.set {}",
+                                        left_storage.locals[index]
+                                    ),
+                                )?;
+                            }
+                            self.push_pattern_work(
                                 ctx,
-                                format_args!("local.set {}", child_storage.locals[index]),
+                                &mut tasks,
+                                PatternWork::ExtractThenMatch {
+                                    source: storage,
+                                    type_id,
+                                    offset: left_fields,
+                                    count: right_fields,
+                                    destination: right_storage,
+                                    pattern: right,
+                                    fail,
+                                },
+                            )?;
+                            self.push_pattern_work(
+                                ctx,
+                                &mut tasks,
+                                PatternWork::Match {
+                                    pattern: left,
+                                    storage: left_storage,
+                                    fail,
+                                },
                             )?;
                         }
-                        self.emit_pattern(ctx, child, child_storage, Some(fail))
+                        PatternPlanKind::EmptyList => {
+                            let fail = fail.ok_or_else(|| self.invalid(ctx))?;
+                            self.load_storage(ctx, storage)?;
+                            self.instr(ctx, format_args!("ref.is_null"))?;
+                            self.instr(ctx, format_args!("i32.eqz"))?;
+                            self.instr(ctx, format_args!("br_if $a{fail}"))?;
+                        }
+                        PatternPlanKind::Cons(head, tail) => {
+                            let fail = fail.ok_or_else(|| self.invalid(ctx))?;
+                            let ValueKind::Managed(type_id) = value else {
+                                return Err(self.invalid(ctx));
+                            };
+                            if !matches!(self.plan.types.key(type_id), TypeKey::List(_)) {
+                                return Err(self.invalid(ctx));
+                            }
+                            self.load_storage(ctx, storage)?;
+                            self.instr(ctx, format_args!("ref.is_null"))?;
+                            self.instr(ctx, format_args!("br_if $a{fail}"))?;
+                            if head.0 >= pattern.0 || tail.0 >= pattern.0 {
+                                return Err(self.invalid(ctx));
+                            }
+                            let head_kind = self
+                                .plan
+                                .patterns
+                                .get(head.0 as usize)
+                                .ok_or_else(|| self.invalid(ctx))?
+                                .value;
+                            let head_fields = self.width(head_kind);
+                            let head_storage = self.alloc_storage(ctx, head_kind)?;
+                            for index in 0..head_fields {
+                                self.load_storage(ctx, storage)?;
+                                self.instr(ctx, format_args!("ref.as_non_null"))?;
+                                self.instr(
+                                    ctx,
+                                    format_args!(
+                                        "struct.get $t{} {}",
+                                        type_id.0, index
+                                    ),
+                                )?;
+                                self.instr(
+                                    ctx,
+                                    format_args!(
+                                        "local.set {}",
+                                        head_storage.locals[index]
+                                    ),
+                                )?;
+                            }
+                            self.push_pattern_work(
+                                ctx,
+                                &mut tasks,
+                                PatternWork::ConsTail {
+                                    source: storage,
+                                    type_id,
+                                    offset: head_fields,
+                                    kind: value,
+                                    pattern: tail,
+                                    fail: Some(fail),
+                                },
+                            )?;
+                            self.push_pattern_work(
+                                ctx,
+                                &mut tasks,
+                                PatternWork::Match {
+                                    pattern: head,
+                                    storage: head_storage,
+                                    fail: Some(fail),
+                                },
+                            )?;
+                        }
                     }
-                    _ => return Err(self.invalid(ctx)),
                 }
-            }
-            PatternPlanKind::Pair(left, right) => {
-                let ValueKind::Managed(type_id) = value else {
-                    return Err(self.invalid(ctx));
-                };
-                if !matches!(self.plan.types.key(type_id), TypeKey::Pair(..)) {
-                    return Err(self.invalid(ctx));
+                PatternWork::ExtractThenMatch {
+                    source,
+                    type_id,
+                    offset,
+                    count,
+                    destination,
+                    pattern,
+                    fail,
+                } => {
+                    for index in 0..count {
+                        self.load_storage(ctx, source)?;
+                        self.instr(ctx, format_args!("ref.as_non_null"))?;
+                        self.instr(
+                            ctx,
+                            format_args!("struct.get $t{} {}", type_id.0, offset + index),
+                        )?;
+                        self.instr(
+                            ctx,
+                            format_args!("local.set {}", destination.locals[index]),
+                        )?;
+                    }
+                    self.push_pattern_work(
+                        ctx,
+                        &mut tasks,
+                        PatternWork::Match {
+                            pattern,
+                            storage: destination,
+                            fail,
+                        },
+                    )?;
                 }
-                let left_kind = self.plan.patterns[left.0 as usize].value;
-                let right_kind = self.plan.patterns[right.0 as usize].value;
-                let left_fields = self.width(left_kind);
-                let right_fields = self.width(right_kind);
-                let left_storage = self.alloc_storage(ctx, left_kind)?;
-                let right_storage = self.alloc_storage(ctx, right_kind)?;
-                for index in 0..left_fields {
-                    self.load_storage(ctx, storage)?;
+                PatternWork::ConsTail {
+                    source,
+                    type_id,
+                    offset,
+                    kind,
+                    pattern,
+                    fail,
+                } => {
+                    let tail_storage = self.alloc_storage(ctx, kind)?;
+                    self.load_storage(ctx, source)?;
                     self.instr(ctx, format_args!("ref.as_non_null"))?;
                     self.instr(
                         ctx,
-                        format_args!("struct.get $t{} {}", type_id.0, index),
+                        format_args!("struct.get $t{} {}", type_id.0, offset),
                     )?;
                     self.instr(
                         ctx,
-                        format_args!("local.set {}", left_storage.locals[index]),
+                        format_args!("local.set {}", tail_storage.locals[0]),
+                    )?;
+                    self.push_pattern_work(
+                        ctx,
+                        &mut tasks,
+                        PatternWork::Match {
+                            pattern,
+                            storage: tail_storage,
+                            fail,
+                        },
                     )?;
                 }
-                self.emit_pattern(ctx, left, left_storage, fail)?;
-                for index in 0..right_fields {
-                    self.load_storage(ctx, storage)?;
-                    self.instr(ctx, format_args!("ref.as_non_null"))?;
-                    self.instr(
-                        ctx,
-                        format_args!(
-                            "struct.get $t{} {}",
-                            type_id.0,
-                            left_fields + index
-                        ),
-                    )?;
-                    self.instr(
-                        ctx,
-                        format_args!("local.set {}", right_storage.locals[index]),
-                    )?;
-                }
-                self.emit_pattern(ctx, right, right_storage, fail)
-            }
-            PatternPlanKind::EmptyList => {
-                let fail = fail.ok_or_else(|| self.invalid(ctx))?;
-                self.load_storage(ctx, storage)?;
-                self.instr(ctx, format_args!("ref.is_null"))?;
-                self.instr(ctx, format_args!("i32.eqz"))?;
-                self.instr(ctx, format_args!("br_if $a{fail}"))?;
-                Ok(())
-            }
-            PatternPlanKind::Cons(head, tail) => {
-                let fail = fail.ok_or_else(|| self.invalid(ctx))?;
-                let ValueKind::Managed(type_id) = value else {
-                    return Err(self.invalid(ctx));
-                };
-                if !matches!(self.plan.types.key(type_id), TypeKey::List(_)) {
-                    return Err(self.invalid(ctx));
-                }
-                self.load_storage(ctx, storage)?;
-                self.instr(ctx, format_args!("ref.is_null"))?;
-                self.instr(ctx, format_args!("br_if $a{fail}"))?;
-                let head_kind = self.plan.patterns[head.0 as usize].value;
-                let head_fields = self.width(head_kind);
-                let head_storage = self.alloc_storage(ctx, head_kind)?;
-                for index in 0..head_fields {
-                    self.load_storage(ctx, storage)?;
-                    self.instr(ctx, format_args!("ref.as_non_null"))?;
-                    self.instr(
-                        ctx,
-                        format_args!("struct.get $t{} {}", type_id.0, index),
-                    )?;
-                    self.instr(
-                        ctx,
-                        format_args!("local.set {}", head_storage.locals[index]),
-                    )?;
-                }
-                self.emit_pattern(ctx, head, head_storage, Some(fail))?;
-                let tail_storage = self.alloc_storage(ctx, value)?;
-                self.load_storage(ctx, storage)?;
-                self.instr(ctx, format_args!("ref.as_non_null"))?;
-                self.instr(
-                    ctx,
-                    format_args!("struct.get $t{} {}", type_id.0, head_fields),
-                )?;
-                self.instr(
-                    ctx,
-                    format_args!("local.set {}", tail_storage.locals[0]),
-                )?;
-                self.emit_pattern(ctx, tail, tail_storage, Some(fail))
             }
         }
+        Ok(())
     }
 }

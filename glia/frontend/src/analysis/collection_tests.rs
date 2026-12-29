@@ -39,7 +39,7 @@ fn run<'a>(source: &'a str, planner: Planning) -> Analysis<'a> {
         Some(Prelude {
             source: PRELUDE,
             revision: 9,
-                    contracts: &[],
+            contracts: &[],
         }),
         &declarations(),
         &mut work,
@@ -57,7 +57,7 @@ fn run_with<'a>(source: &'a str, prelude: &'a str, planner: Planning) -> Analysi
         Some(Prelude {
             source: prelude,
             revision: 9,
-                    contracts: &[],
+            contracts: &[],
         }),
         &declarations(),
         &mut work,
@@ -686,10 +686,7 @@ fn collection_ir_uses_outer_call_span_and_preserves_missing_fact_errors() {
                     None
                 }
             };
-            assert_eq!(
-                ir::Program::build(&a, &mut 10000).err(),
-                expected_err()
-            );
+            assert_eq!(ir::Program::build(&a, &mut 10000).err(), expected_err());
             let mut full = u32::MAX;
             let full_result = ir::Program::build(&a, &mut full).err();
             assert_eq!(full_result, expected_err());
@@ -718,10 +715,7 @@ fn collection_ir_uses_outer_call_span_and_preserves_missing_fact_errors() {
                 assert_eq!(attempts, fail);
                 assert_eq!(result, Some(ir::Failure::Allocation));
                 let mut retry = cost;
-                assert_eq!(
-                    ir::Program::build(&a, &mut retry).err(),
-                    expected_err()
-                );
+                assert_eq!(ir::Program::build(&a, &mut retry).err(), expected_err());
                 assert_eq!(retry, 0);
             }
         }
@@ -1031,7 +1025,7 @@ fn all_checked_bandung_collection_probes_expose_observations() {
             case.prelude.then_some(Prelude {
                 source: bandung_cases::PRELUDE,
                 revision: 9,
-                            contracts: &[],
+                contracts: &[],
             }),
             if case.schemes { &declarations } else { &[] },
             &mut work,
@@ -1213,7 +1207,7 @@ fn many_callback_precompute_work_is_linear_and_observations_stay_exact() {
             Some(Prelude {
                 source: PRELUDE,
                 revision: 9,
-                            contracts: &[],
+                contracts: &[],
             }),
             &declarations,
             &mut work,
@@ -1268,7 +1262,7 @@ fn analyze_with_fault<'s>(
         check::Declarations {
             operations: Some((9, operations)),
             selection: Selection::Pinned(declarations),
-                    contracts: &[],
+            contracts: &[],
         },
         Retention::Conservative,
     );
@@ -1297,7 +1291,7 @@ fn analyze_with_fault<'s>(
                     prelude: Some(Prelude {
                         source: PRELUDE,
                         revision: 9,
-                                            contracts: &[],
+                        contracts: &[],
                     }),
                     file,
                     graph,
@@ -1367,7 +1361,7 @@ fn many_callback_ir_observation_charges_scan_and_retries_deterministically() {
             Some(Prelude {
                 source: PRELUDE,
                 revision: 9,
-                            contracts: &[],
+                contracts: &[],
             }),
             &declarations,
             &mut analysis_work,

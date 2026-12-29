@@ -16,7 +16,7 @@ fn check(source: &str, planner: Planning) -> Result<Analysis<'_>, Failure> {
         Prelude {
             source: "operation emit : i32 -> i32 !{output}",
             revision: 23,
-                    contracts: &[],
+            contracts: &[],
         },
         &mut (1 << 21),
         planner,

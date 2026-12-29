@@ -30,7 +30,7 @@ fn check<'s>(
         Some(Prelude {
             source: cases::PRELUDE,
             revision: 9,
-                    contracts: &[],
+            contracts: &[],
         }),
         selected,
         &mut (1 << 21),
@@ -247,7 +247,7 @@ fn prepare(tx: &mut crate::types::Transaction<'_>, file: &File, src: &str) -> (B
         check::Declarations {
             operations: Some((9, crate::parse_prelude(cases::PRELUDE).unwrap())),
             selection: Selection::Projections(&declarations()),
-                    contracts: &[],
+            contracts: &[],
         },
         Retention::Conservative,
     )
@@ -288,7 +288,7 @@ fn retry_reuses_slots_but_rejects_aborted_external_ids() {
         prelude: Some(Prelude {
             source: cases::PRELUDE,
             revision: 9,
-                    contracts: &[],
+            contracts: &[],
         }),
     };
     assert_eq!(a.graph().initializer(stale), Err(Error::InvalidHandle));

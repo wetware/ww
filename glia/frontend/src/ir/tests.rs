@@ -4,8 +4,10 @@ use crate::analysis::{
     Analysis, Failure as CheckFailure, OperationDeclaration, OperationKind, Prelude, Retention,
 };
 use crate::faults::TRIAL;
-use crate::ir::command::{self, Limits as EmitLimits, EmitFailure, Failure as LowerFailure};
-use crate::ir::specialize::{self, Action, Limits as PlanLimits, Plan};
+use crate::ir::command::{self, EmitFailure, Failure as LowerFailure, Limits as EmitLimits};
+use crate::ir::specialize::{
+    self, Action, IfAction, Limits as PlanLimits, Plan, ShortCircuitAction,
+};
 use crate::types::{Origin, Planning};
 use std::sync::OnceLock;
 use PlanLimits as SpecializationLimits;
@@ -66,19 +68,22 @@ fn list_contracts() -> &'static [OperationDeclaration] {
 
 fn list_declarations() -> Vec<crate::analysis::PinnedDeclaration> {
     use crate::analysis::{PinnedDeclaration, PinnedKind};
-    [(PinnedKind::ListMap, "List::map"), (PinnedKind::ListFold, "List::fold")]
-        .into_iter()
-        .map(|(kind, name)| {
-            let start = LIST_SCHEMES.find(name).unwrap();
-            PinnedDeclaration {
-                kind,
-                origin: Origin {
-                    source: 7,
-                    span: start..start + name.len(),
-                },
-            }
-        })
-        .collect()
+    [
+        (PinnedKind::ListMap, "List::map"),
+        (PinnedKind::ListFold, "List::fold"),
+    ]
+    .into_iter()
+    .map(|(kind, name)| {
+        let start = LIST_SCHEMES.find(name).unwrap();
+        PinnedDeclaration {
+            kind,
+            origin: Origin {
+                source: 7,
+                span: start..start + name.len(),
+            },
+        }
+    })
+    .collect()
 }
 
 fn analyze<'s>(source: &'s str, profile: Profile, planner: Planning) -> Analysis<'s> {
@@ -182,10 +187,7 @@ fn named_and_callback_bodies_are_shared_by_specialized_key() {
     let program = Program::build(&analysis, &mut work).unwrap();
     let plan = Plan::build(&program, &mut work, PLAN).unwrap();
     assert_eq!(plan.bodies.len(), 3);
-    let kinds: Vec<_> = plan.bodies[1..]
-        .iter()
-        .map(|body| body.result)
-        .collect();
+    let kinds: Vec<_> = plan.bodies[1..].iter().map(|body| body.result).collect();
     assert!(kinds.contains(&ValueKind::Scalar(Scalar::I32)));
     assert!(kinds.contains(&ValueKind::Scalar(Scalar::Bool)));
 
@@ -216,7 +218,10 @@ fn captures_propagate_and_closed_callback_checks_are_exact() {
         })
         .unwrap();
     assert_eq!(plan.bodies[target].captures.len(), 1);
-    assert_eq!(plan.bodies[target].captures[0].kind, ValueKind::Scalar(Scalar::I32));
+    assert_eq!(
+        plan.bodies[target].captures[0].kind,
+        ValueKind::Scalar(Scalar::I32)
+    );
 
     let closed = "let main () = let k = 1 in \
         let _ = List::map (func x -> x + k) [1] in ()";
@@ -231,8 +236,7 @@ fn captures_propagate_and_closed_callback_checks_are_exact() {
         Err(other) => panic!("unexpected build failure {other:?}"),
     }
 
-    let pipe_capture =
-        "let main () = let k = 1 in let _ = 1 | (func x -> x + k) in ()";
+    let pipe_capture = "let main () = let k = 1 in let _ = 1 | (func x -> x + k) in ()";
     let analysis = analyze(pipe_capture, Profile::Plain, Planning::Guarded);
     let mut work = 1_000_000;
     let program = Program::build(&analysis, &mut work).unwrap();
@@ -427,7 +431,10 @@ fn work_cutoffs_phases_and_allocation_failures_retry_exactly() {
         (total - 1, LowerFailure::Emission(EmitFailure::WorkLimit)),
     ] {
         let mut work = allowance;
-        assert_eq!(command::core_wat(&analysis, &mut work, PLAN, EMIT), Err(error));
+        assert_eq!(
+            command::core_wat(&analysis, &mut work, PLAN, EMIT),
+            Err(error)
+        );
         assert_eq!(work, 0);
     }
     let mut exact = total;
@@ -454,32 +461,197 @@ let main () =
     fault_sweep(mixed, Profile::List);
 }
 
+fn assert_plan_boundaries(
+    name: &str,
+    source: &str,
+    profile: Profile,
+    bodies: usize,
+    pending: usize,
+    operations: usize,
+    calls: usize,
+    bytes: usize,
+) {
+    let analysis = analyze(source, profile, Planning::Guarded);
+    let mut work = 1_000_000;
+    let program = Program::build(&analysis, &mut work).unwrap();
+    let mut baseline_work = 1_000_000;
+    let plan = Plan::build(&program, &mut baseline_work, PLAN).unwrap();
+    let baseline_remaining = baseline_work;
+    let exact = SpecializationLimits {
+        bodies,
+        pending,
+        operations,
+        calls,
+        bytes,
+    };
+    let mut exact_work = 1_000_000;
+    assert!(
+        Plan::build(&program, &mut exact_work, exact).is_ok(),
+        "{name}"
+    );
+    assert_eq!(exact_work, baseline_remaining, "{name}");
+    let mut boundaries = Vec::new();
+    if bodies > 0 {
+        boundaries.push((
+            SpecializationLimits {
+                bodies: bodies - 1,
+                ..exact
+            },
+            specialize::Failure::BodyLimit,
+        ));
+    }
+    if pending > 0 {
+        boundaries.push((
+            SpecializationLimits {
+                pending: pending - 1,
+                ..exact
+            },
+            specialize::Failure::PendingLimit,
+        ));
+    }
+    if operations > 0 {
+        boundaries.push((
+            SpecializationLimits {
+                operations: operations - 1,
+                ..exact
+            },
+            specialize::Failure::OperationLimit,
+        ));
+    }
+    if calls > 0 {
+        boundaries.push((
+            SpecializationLimits {
+                calls: calls - 1,
+                ..exact
+            },
+            specialize::Failure::CallLimit,
+        ));
+    }
+    if bytes > 0 {
+        boundaries.push((
+            SpecializationLimits {
+                bytes: bytes - 1,
+                ..exact
+            },
+            specialize::Failure::StorageLimit,
+        ));
+    }
+    for (limits, expected) in boundaries {
+        let mut failing_work = 1_000_000;
+        assert_eq!(
+            Plan::build(&program, &mut failing_work, limits).err(),
+            Some(expected),
+            "{name}: {limits:?}"
+        );
+        let mut retry_work = 1_000_000;
+        assert!(
+            Plan::build(&program, &mut retry_work, exact).is_ok(),
+            "{name}"
+        );
+        assert_eq!(retry_work, baseline_remaining, "{name}");
+    }
+    if name == "captures" {
+        let counts: Vec<_> = plan.bodies.iter().map(|body| body.captures.len()).collect();
+        assert_eq!(counts, [0, 1, 1, 1, 1]);
+    }
+}
+
 #[test]
-fn emitter_limits_determinism_and_malformed_plans_are_exact() {
-    let source = "let inc x = x + 1 let main () = let v = inc 3 in ()";
-    let analysis = analyze(source, Profile::Plain, Planning::Guarded);
+fn planner_limits_have_independent_boundaries() {
+    let inc = "let inc x = x + 1 let main () = let v = inc 3 in ()";
+    assert_plan_boundaries("inc", inc, Profile::Plain, 2, 4, 8, 1, 3584);
+    let conditional = "let main () = if true then () else ()";
+    assert_plan_boundaries("conditional", conditional, Profile::Plain, 1, 6, 6, 0, 2812);
+    let nested = "let main () = if true then (if true then () else ()) else ()";
+    assert_plan_boundaries("nested", nested, Profile::Plain, 1, 9, 11, 0, 4220);
+    let wide = "let main () = let xs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] in \
+        let s = List::fold (func acc x -> acc + x) 0 xs in if s == 55 then () else ()";
+    assert_plan_boundaries("wide_list", wide, Profile::List, 2, 23, 41, 1, 11164);
+    let captures = "let main () = let a = 1 in let f1 x = x + a in \
+        let f2 x = f1 x in let f3 x = f2 x in let f4 x = f3 x in \
+        let _ = f4 0 in ()";
+    assert_plan_boundaries("captures", captures, Profile::Plain, 5, 4, 16, 4, 9036);
+}
+
+fn assert_emitter_boundaries(
+    name: &str,
+    source: &str,
+    profile: Profile,
+    scratch: usize,
+    output: usize,
+) {
+    let analysis = analyze(source, profile, Planning::Guarded);
     let mut work = 1_000_000;
     let program = Program::build(&analysis, &mut work).unwrap();
     let plan = Plan::build(&program, &mut work, PLAN).unwrap();
     let text = emit_unlimited(&plan, EMIT).unwrap();
-    let actions = plan.init.len()
-        + plan
-            .bodies
-            .iter()
-            .map(|body| body.actions.len())
-            .sum::<usize>();
+    assert_eq!(text.len(), output, "{name}");
+    assert!(
+        output > scratch,
+        "{name}: output must use its separate limit"
+    );
     let exact = EmitLimits {
-        functions: plan.bodies.len() + 1,
-        locals: 1,
-        operations: actions,
-        scratch_bytes: 16,
-        output_bytes: text.len(),
+        scratch_bytes: scratch,
+        output_bytes: output,
+        ..EMIT
     };
-    assert_eq!(emit_unlimited(&plan, exact).unwrap(), text);
+    assert_eq!(emit_unlimited(&plan, exact).unwrap(), text, "{name}");
+    assert_eq!(
+        emit_unlimited(
+            &plan,
+            EmitLimits {
+                scratch_bytes: scratch - 1,
+                ..exact
+            }
+        ),
+        Err(EmitFailure::ScratchLimit),
+        "{name}"
+    );
+    assert_eq!(
+        emit_unlimited(
+            &plan,
+            EmitLimits {
+                output_bytes: output - 1,
+                ..exact
+            }
+        ),
+        Err(EmitFailure::OutputLimit),
+        "{name}"
+    );
+}
+
+#[test]
+fn emitter_scratch_and_output_have_independent_boundaries() {
+    let inc = "let inc x = x + 1 let main () = let v = inc 3 in ()";
+    assert_emitter_boundaries("inc", inc, Profile::Plain, 64, 234);
+    let conditional = "let main () = if true then () else ()";
+    assert_emitter_boundaries("conditional", conditional, Profile::Plain, 32, 138);
+    let nested = "let main () = if true then (if true then () else ()) else ()";
+    assert_emitter_boundaries("nested", nested, Profile::Plain, 48, 178);
+    let wide = "let main () = let xs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] in \
+        let s = List::fold (func acc x -> acc + x) 0 xs in if s == 55 then () else ()";
+    assert_emitter_boundaries("wide_list", wide, Profile::List, 544, 2040);
+    let captures = "let main () = let a = 1 in let f1 x = x + a in \
+        let f2 x = f1 x in let f3 x = f2 x in let f4 x = f3 x in \
+        let _ = f4 0 in ()";
+    assert_emitter_boundaries("captures", captures, Profile::Plain, 96, 531);
+
+    let analysis = analyze(inc, Profile::Plain, Planning::Guarded);
+    let mut work = 1_000_000;
+    let program = Program::build(&analysis, &mut work).unwrap();
+    let plan = Plan::build(&program, &mut work, PLAN).unwrap();
+    let exact = EmitLimits {
+        functions: 3,
+        locals: 1,
+        operations: 8,
+        scratch_bytes: 64,
+        output_bytes: 234,
+    };
+    assert!(emit_unlimited(&plan, exact).is_ok());
     for (limits, error) in [
         (
             EmitLimits {
-                functions: exact.functions - 1,
+                functions: 2,
                 ..exact
             },
             EmitFailure::FunctionLimit,
@@ -487,32 +659,23 @@ fn emitter_limits_determinism_and_malformed_plans_are_exact() {
         (EmitLimits { locals: 0, ..exact }, EmitFailure::LocalLimit),
         (
             EmitLimits {
-                operations: exact.operations - 1,
+                operations: 7,
                 ..exact
             },
             EmitFailure::OperationLimit,
         ),
-        (
-            EmitLimits {
-                scratch_bytes: exact.scratch_bytes - 1,
-                ..exact
-            },
-            EmitFailure::ScratchLimit,
-        ),
-        (
-            EmitLimits {
-                output_bytes: exact.output_bytes - 1,
-                ..exact
-            },
-            EmitFailure::OutputLimit,
-        ),
     ] {
-        assert_eq!(
-            emit_unlimited(&plan, limits),
-            Err(error)
-        );
+        assert_eq!(emit_unlimited(&plan, limits), Err(error));
     }
+}
 
+#[test]
+fn emitter_work_and_allocation_failures_retry_exactly() {
+    let source = "let inc x = x + 1 let main () = let v = inc 3 in ()";
+    let analysis = analyze(source, Profile::Plain, Planning::Guarded);
+    let mut work = 1_000_000;
+    let program = Program::build(&analysis, &mut work).unwrap();
+    let plan = Plan::build(&program, &mut work, PLAN).unwrap();
     let mut work = u32::MAX;
     let expected = command::emit(&plan, &mut work, EMIT).unwrap();
     let cost = u32::MAX - work;
@@ -542,94 +705,333 @@ fn emitter_limits_determinism_and_malformed_plans_are_exact() {
         assert_eq!(command::emit(&plan, &mut retry, EMIT).unwrap(), expected);
         assert_eq!(retry, 0);
     }
+}
 
-    let mut malformed = Plan::build(&program, &mut 1_000_000, PLAN).unwrap();
-    let body_index = malformed
-        .bodies
-        .iter()
-        .position(|body| body.actions.iter().any(|action| matches!(action, Action::Call { .. })))
-        .unwrap();
-    let action_index = malformed.bodies[body_index]
-        .actions
-        .iter()
-        .position(|action| matches!(action, Action::Call { .. }))
-        .unwrap();
-    let saved = match &malformed.bodies[body_index].actions[action_index] {
-        Action::Call { target, .. } => *target,
-        _ => unreachable!(),
-    };
-    match &mut malformed.bodies[body_index].actions[action_index] {
-        Action::Call { target, .. } => *target = usize::MAX,
-        _ => unreachable!(),
-    }
-    assert!(matches!(
-        command::emit(&malformed, &mut 1_000_000, EMIT),
-        Err(EmitFailure::InvalidPlan { .. })
-    ));
-    match &mut malformed.bodies[body_index].actions[action_index] {
-        Action::Call { target, .. } => *target = saved,
-        _ => unreachable!(),
-    }
-    malformed.entry = usize::MAX;
-    assert!(matches!(
-        command::emit(&malformed, &mut 1_000_000, EMIT),
-        Err(EmitFailure::InvalidPlan { .. })
-    ));
-
-    for (source, profile) in [
-        (
-            "let id x = x let main () = let _ = id 7 in ()",
-            Profile::Plain,
-        ),
-        (
-            "let main () = Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 65)",
-            Profile::Byte,
-        ),
-        (
-            "let main () = let xs = List::map (func x -> x + 1) [1, 2] in \
-                let s = List::fold (func acc x -> acc + x) 0 xs in \
-                if s == 5 then perform IO::write_string \"ok\" else ()",
-            Profile::List,
-        ),
-    ] {
-        let mut first = None;
-        for planner in [Planning::Full, Planning::Guarded] {
-            for revision in [1, 1, 7] {
-                let mut work = 10_000_000;
-                let analysis = match profile {
-                    Profile::Plain => analyze_with_planning(source, revision, &mut work, planner).unwrap(),
-                    Profile::Byte => analyze_with_ordinary(
-                        source,
-                        revision,
-                        Some(super::sites::OPERATIONS),
-                        &super::sites::declarations(),
-                        &mut work,
-                        planner,
-                        Retention::Conservative,
-                    )
-                    .unwrap(),
-                    Profile::List => {
-                        let declarations = list_declarations();
-                        analyze_with_pinned(
-                            source,
-                            revision,
-                            Some(Prelude {
-                                source: LIST_PRELUDE,
-                                revision: 9,
-                                contracts: list_contracts(),
-                            }),
-                            &declarations,
-                            &mut work,
-                            planner,
-                            Retention::Conservative,
-                        )
-                        .unwrap()
-                    }
-                };
-                let text = command::core_wat(&analysis, &mut work, PLAN, EMIT).unwrap();
-                assert_eq!(first.get_or_insert_with(|| text.clone()), &text);
-            }
+#[test]
+fn malformed_plans_are_rejected_without_panics() {
+    let inc = "let inc x = x + 1 let main () = let v = inc 3 in ()";
+    {
+        let analysis = analyze(inc, Profile::Plain, Planning::Guarded);
+        let mut work = 1_000_000;
+        let program = Program::build(&analysis, &mut work).unwrap();
+        let mut plan = Plan::build(&program, &mut work, PLAN).unwrap();
+        let body_index = plan
+            .bodies
+            .iter()
+            .position(|body| {
+                body.actions
+                    .iter()
+                    .any(|action| matches!(action, Action::Call { .. }))
+            })
+            .unwrap();
+        let action_index = plan.bodies[body_index]
+            .actions
+            .iter()
+            .position(|action| matches!(action, Action::Call { .. }))
+            .unwrap();
+        let saved = match &plan.bodies[body_index].actions[action_index] {
+            Action::Call { target, .. } => *target,
+            _ => unreachable!(),
+        };
+        match &mut plan.bodies[body_index].actions[action_index] {
+            Action::Call { target, .. } => *target = usize::MAX,
+            _ => unreachable!(),
         }
+        assert!(matches!(
+            command::emit(&plan, &mut 1_000_000, EMIT),
+            Err(EmitFailure::InvalidPlan { .. })
+        ));
+        match &mut plan.bodies[body_index].actions[action_index] {
+            Action::Call { target, .. } => *target = saved,
+            _ => unreachable!(),
+        }
+        let saved_result = plan.bodies[0].result;
+        plan.bodies[0].result = ValueKind::Scalar(Scalar::I32);
+        assert!(matches!(
+            command::emit(&plan, &mut 1_000_000, EMIT),
+            Err(EmitFailure::InvalidPlan { .. })
+        ));
+        plan.bodies[0].result = saved_result;
+        plan.entry = usize::MAX;
+        assert!(matches!(
+            command::emit(&plan, &mut 1_000_000, EMIT),
+            Err(EmitFailure::InvalidPlan { .. })
+        ));
+    }
+
+    let wide = "let main () = let xs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] in \
+        let s = List::fold (func acc x -> acc + x) 0 xs in if s == 55 then () else ()";
+    {
+        let analysis = analyze(wide, Profile::List, Planning::Guarded);
+        let mut work = 1_000_000;
+        let program = Program::build(&analysis, &mut work).unwrap();
+        let mut plan = Plan::build(&program, &mut work, PLAN).unwrap();
+        let (body, action) = plan
+            .bodies
+            .iter()
+            .enumerate()
+            .find_map(|(bi, body)| {
+                body.actions
+                    .iter()
+                    .position(|action| matches!(action, Action::TempStore(_)))
+                    .map(|ai| (bi, ai))
+            })
+            .unwrap();
+        let saved = match &plan.bodies[body].actions[action] {
+            Action::TempStore(temp) => *temp,
+            _ => unreachable!(),
+        };
+        match &mut plan.bodies[body].actions[action] {
+            Action::TempStore(temp) => temp.0 = u32::MAX,
+            _ => unreachable!(),
+        }
+        assert!(matches!(
+            command::emit(&plan, &mut 1_000_000, EMIT),
+            Err(EmitFailure::InvalidPlan { .. })
+        ));
+        match &mut plan.bodies[body].actions[action] {
+            Action::TempStore(temp) => *temp = saved,
+            _ => unreachable!(),
+        }
+        assert!(emit_unlimited(&plan, EMIT).is_ok());
+    }
+
+    let pattern_source = "let main () = match Some 1 { case Some n -> () case None -> () }";
+    {
+        let analysis = analyze(pattern_source, Profile::Plain, Planning::Guarded);
+        let mut work = 1_000_000;
+        let program = Program::build(&analysis, &mut work).unwrap();
+        let mut plan = Plan::build(&program, &mut work, PLAN).unwrap();
+        let (body, action) = plan
+            .bodies
+            .iter()
+            .enumerate()
+            .find_map(|(bi, body)| {
+                body.actions
+                    .iter()
+                    .position(|action| matches!(action, Action::MatchArmStart { .. }))
+                    .map(|ai| (bi, ai))
+            })
+            .unwrap();
+        let saved = match &plan.bodies[body].actions[action] {
+            Action::MatchArmStart { pattern, .. } => *pattern,
+            _ => unreachable!(),
+        };
+        match &mut plan.bodies[body].actions[action] {
+            Action::MatchArmStart { pattern, .. } => *pattern = specialize::PatternId(u32::MAX),
+            _ => unreachable!(),
+        }
+        assert!(matches!(
+            command::emit(&plan, &mut 1_000_000, EMIT),
+            Err(EmitFailure::InvalidPlan { .. })
+        ));
+        match &mut plan.bodies[body].actions[action] {
+            Action::MatchArmStart { pattern, .. } => *pattern = saved,
+            _ => unreachable!(),
+        }
+        assert!(emit_unlimited(&plan, EMIT).is_ok());
+    }
+
+    let conditional = "let main () = if true then () else ()";
+    {
+        let analysis = analyze(conditional, Profile::Plain, Planning::Guarded);
+        let mut work = 1_000_000;
+        let program = Program::build(&analysis, &mut work).unwrap();
+        let mut plan = Plan::build(&program, &mut work, PLAN).unwrap();
+        let (body, action) = plan
+            .bodies
+            .iter()
+            .enumerate()
+            .find_map(|(bi, body)| {
+                body.actions
+                    .iter()
+                    .position(|action| matches!(action, Action::If(IfAction::Begin(..))))
+                    .map(|ai| (bi, ai))
+            })
+            .unwrap();
+        let saved = match &plan.bodies[body].actions[action] {
+            Action::If(IfAction::Begin(_, kind)) => *kind,
+            _ => unreachable!(),
+        };
+        match &mut plan.bodies[body].actions[action] {
+            Action::If(IfAction::Begin(_, kind)) => *kind = ValueKind::Scalar(Scalar::I32),
+            _ => unreachable!(),
+        }
+        assert!(matches!(
+            command::emit(&plan, &mut 1_000_000, EMIT),
+            Err(EmitFailure::InvalidPlan { .. })
+        ));
+        match &mut plan.bodies[body].actions[action] {
+            Action::If(IfAction::Begin(_, kind)) => *kind = saved,
+            _ => unreachable!(),
+        }
+        assert!(emit_unlimited(&plan, EMIT).is_ok());
+    }
+}
+
+#[test]
+fn malformed_control_markers_patterns_and_pipes_are_rejected() {
+    let nested_if = "let main () = if true then (if true then () else ()) else ()";
+    {
+        let analysis = analyze(nested_if, Profile::Plain, Planning::Guarded);
+        let mut work = 1_000_000;
+        let program = Program::build(&analysis, &mut work).unwrap();
+        let mut plan = Plan::build(&program, &mut work, PLAN).unwrap();
+        let body = plan
+            .bodies
+            .iter()
+            .position(|body| {
+                body.actions
+                    .iter()
+                    .any(|action| matches!(action, Action::If(IfAction::Begin(..))))
+            })
+            .unwrap();
+        let outer = plan.bodies[body]
+            .actions
+            .iter()
+            .find_map(|action| match action {
+                Action::If(IfAction::Begin(node, _)) => Some(*node),
+                _ => None,
+            })
+            .unwrap();
+        let else_index = plan.bodies[body]
+            .actions
+            .iter()
+            .position(|action| matches!(action, Action::If(IfAction::Else(..))))
+            .unwrap();
+        let saved = match plan.bodies[body].actions[else_index] {
+            Action::If(IfAction::Else(node, kind)) => (node, kind),
+            _ => unreachable!(),
+        };
+        plan.bodies[body].actions[else_index] = Action::If(IfAction::Else(outer, saved.1));
+        assert!(matches!(
+            command::emit(&plan, &mut 1_000_000, EMIT),
+            Err(EmitFailure::InvalidPlan { .. })
+        ));
+        plan.bodies[body].actions[else_index] = Action::If(IfAction::Else(saved.0, saved.1));
+        assert!(emit_unlimited(&plan, EMIT).is_ok());
+    }
+
+    let short = "let main () = let _ = false || true in ()";
+    {
+        let analysis = analyze(short, Profile::Plain, Planning::Guarded);
+        let mut work = 1_000_000;
+        let program = Program::build(&analysis, &mut work).unwrap();
+        let mut plan = Plan::build(&program, &mut work, PLAN).unwrap();
+        let (body, action) = plan
+            .bodies
+            .iter()
+            .enumerate()
+            .find_map(|(bi, body)| {
+                body.actions
+                    .iter()
+                    .position(|action| {
+                        matches!(action, Action::ShortCircuit(ShortCircuitAction::Value(..)))
+                    })
+                    .map(|ai| (bi, ai))
+            })
+            .unwrap();
+        let saved = plan.bodies[body].actions[action];
+        let Action::ShortCircuit(ShortCircuitAction::Value(node, value)) = saved else {
+            unreachable!()
+        };
+        plan.bodies[body].actions[action] =
+            Action::ShortCircuit(ShortCircuitAction::Value(node, !value));
+        assert!(matches!(
+            command::emit(&plan, &mut 1_000_000, EMIT),
+            Err(EmitFailure::InvalidPlan { .. })
+        ));
+        plan.bodies[body].actions[action] = saved;
+        assert!(emit_unlimited(&plan, EMIT).is_ok());
+    }
+
+    let matched = "let main () = match Some 1 { case Some n -> () case None -> () }";
+    {
+        let analysis = analyze(matched, Profile::Plain, Planning::Guarded);
+        let mut work = 1_000_000;
+        let program = Program::build(&analysis, &mut work).unwrap();
+        let mut plan = Plan::build(&program, &mut work, PLAN).unwrap();
+        let (body, action) = plan
+            .bodies
+            .iter()
+            .enumerate()
+            .find_map(|(bi, body)| {
+                body.actions
+                    .iter()
+                    .position(|action| matches!(action, Action::MatchArmStart { arm: 0, .. }))
+                    .map(|ai| (bi, ai))
+            })
+            .unwrap();
+        let saved = plan.bodies[body].actions[action];
+        let Action::MatchArmStart {
+            node,
+            pattern,
+            subject,
+            ..
+        } = saved
+        else {
+            unreachable!()
+        };
+        plan.bodies[body].actions[action] = Action::MatchArmStart {
+            node,
+            arm: 1,
+            pattern,
+            subject,
+        };
+        assert!(matches!(
+            command::emit(&plan, &mut 1_000_000, EMIT),
+            Err(EmitFailure::InvalidPlan { .. })
+        ));
+        plan.bodies[body].actions[action] = saved;
+        assert!(emit_unlimited(&plan, EMIT).is_ok());
+
+        let index = plan
+            .patterns
+            .iter()
+            .position(|pattern| matches!(pattern.kind, specialize::PatternPlanKind::Some(_)))
+            .unwrap();
+        let saved = plan.patterns[index].kind;
+        plan.patterns[index].kind =
+            specialize::PatternPlanKind::Some(specialize::PatternId(index as u32));
+        assert!(matches!(
+            command::emit(&plan, &mut 1_000_000, EMIT),
+            Err(EmitFailure::InvalidPlan { .. })
+        ));
+        plan.patterns[index].kind = saved;
+        assert!(emit_unlimited(&plan, EMIT).is_ok());
+    }
+
+    let piped = "let inc x = x + 1 let main () = let _ = 1 | inc in ()";
+    {
+        let analysis = analyze(piped, Profile::Plain, Planning::Guarded);
+        let mut work = 1_000_000;
+        let program = Program::build(&analysis, &mut work).unwrap();
+        let mut plan = Plan::build(&program, &mut work, PLAN).unwrap();
+        let (body, action) = plan
+            .bodies
+            .iter()
+            .enumerate()
+            .find_map(|(bi, body)| {
+                body.actions
+                    .iter()
+                    .position(|action| matches!(action, Action::PipeSuspend { .. }))
+                    .map(|ai| (bi, ai))
+            })
+            .unwrap();
+        let saved = plan.bodies[body].actions[action];
+        let Action::PipeSuspend { input } = saved else {
+            unreachable!()
+        };
+        plan.bodies[body].actions[action] = Action::PipeSuspend {
+            input: ValueKind::Scalar(Scalar::Bool),
+        };
+        assert!(matches!(
+            command::emit(&plan, &mut 1_000_000, EMIT),
+            Err(EmitFailure::InvalidPlan { .. })
+        ));
+        plan.bodies[body].actions[action] = saved;
+        assert_eq!(input, ValueKind::Scalar(Scalar::I32));
+        assert!(emit_unlimited(&plan, EMIT).is_ok());
     }
 }
 
@@ -664,63 +1066,223 @@ fn deep_programs_build_and_drop_on_a_small_stack() {
 }
 
 #[test]
-fn planner_limits_and_storage_report_exact_boundaries() {
-    let source = "let inc x = x + 1 let main () = let v = inc 3 in ()";
+fn used_local_ordinary_aliases_and_long_chains_lower() {
+    let local = "let main () = let f = Byte::of_i32 in let _ = f 1 in ()";
+    assert!(compile(local, Profile::Byte).is_ok());
+    let top = "let f = Byte::of_i32 let main () = let _ = f 1 in ()";
+    assert!(compile(top, Profile::Byte).is_ok());
+    for depth in [63usize, 64, 100] {
+        let mut local = String::from("let main () = let f0 = Byte::of_i32 in ");
+        for index in 1..=depth {
+            local.push_str(&format!("let f{index} = f{} in ", index - 1));
+        }
+        local.push_str(&format!("let _ = f{depth} 1 in ()"));
+        assert!(
+            compile(&local, Profile::Byte).is_ok(),
+            "local built-in {depth}"
+        );
+
+        let mut top = String::from("let f0 x = x\n");
+        for index in 1..=depth {
+            top.push_str(&format!("let f{index} = f{}\n", index - 1));
+        }
+        top.push_str(&format!("let main () = f{depth} ()\n"));
+        let analysis = analyze(&top, Profile::Plain, Planning::Guarded);
+        let mut work = 1_000_000;
+        let program = Program::build(&analysis, &mut work).unwrap();
+        let plan = Plan::build(&program, &mut work, PLAN).unwrap();
+        assert_eq!(plan.bodies.len(), 2, "top user {depth}");
+        assert!(emit_unlimited(&plan, EMIT).unwrap().ends_with(")\n"));
+
+        let mut local = String::from("let main () = let f0 x = x in ");
+        for index in 1..=depth {
+            local.push_str(&format!("let f{index} = f{} in ", index - 1));
+        }
+        local.push_str(&format!("let _ = f{depth} () in ()"));
+        let analysis = analyze(&local, Profile::Plain, Planning::Guarded);
+        let mut work = 1_000_000;
+        let program = Program::build(&analysis, &mut work).unwrap();
+        let plan = Plan::build(&program, &mut work, PLAN).unwrap();
+        assert_eq!(plan.bodies.len(), 2, "local user {depth}");
+        assert!(emit_unlimited(&plan, EMIT).unwrap().ends_with(")\n"));
+    }
+}
+
+#[test]
+fn alias_cycles_fail_cleanly() {
+    let analysis = analyze("let main () = ()", Profile::Plain, Planning::Guarded);
+    let id = analysis.entry();
+    let mut calls = 0usize;
+    let result: Result<BindingId, specialize::Failure> = super::resolve_alias(
+        id,
+        3,
+        |current| {
+            calls += 1;
+            Ok(Some(current))
+        },
+        || specialize::Failure::InconsistentAnalysis,
+    );
+    assert_eq!(result, Err(specialize::Failure::InconsistentAnalysis));
+    assert_eq!(calls, 4);
+
+    let source = "let f0 x = x let f1 = f0 let f2 = f1 let main () = f2 ()";
     let analysis = analyze(source, Profile::Plain, Planning::Guarded);
     let mut work = 1_000_000;
+    let mut program = Program::build(&analysis, &mut work).unwrap();
+    let aliases: Vec<_> = program
+        .definitions
+        .iter()
+        .enumerate()
+        .filter(|(_, definition)| matches!(definition.kind, DefinitionKind::Alias(_)))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(aliases.len(), 2);
+    let (first, second) = (aliases[0], aliases[1]);
+    let first_binding = program.definitions[first].binding;
+    let second_binding = program.definitions[second].binding;
+    program.definitions[first].kind = DefinitionKind::Alias(second_binding);
+    program.definitions[second].kind = DefinitionKind::Alias(first_binding);
+    assert_eq!(
+        Plan::build(&program, &mut 1_000_000, PLAN).err(),
+        Some(specialize::Failure::InconsistentAnalysis)
+    );
+}
+
+#[test]
+fn deep_lowering_and_emission_fit_small_stacks() {
+    let pattern_source = |depth: usize| {
+        let repeated = "Some ".repeat(depth);
+        format!("let main () = match {repeated}() {{ case {repeated}x -> x case _ -> () }}")
+    };
+    let compile_in_thread = |stack: usize, source: String| {
+        std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn(move || {
+                let analysis = analyze(&source, Profile::Plain, Planning::Guarded);
+                let mut work = u32::MAX;
+                command::core_wat(&analysis, &mut work, PLAN, EMIT).unwrap()
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let wat = compile_in_thread(512 * 1024, pattern_source(4096));
+    assert!(wat.ends_with(")\n"));
+    let wat = compile_in_thread(256 * 1024, pattern_source(64));
+    assert!(wat.ends_with(")\n"));
+    let nested = format!(
+        "let make () = {}1 let main () = let _ = make () in ()",
+        "Some ".repeat(256)
+    );
+    let wat = compile_in_thread(256 * 1024, nested);
+    assert!(wat.ends_with(")\n"));
+    let inline = format!("let main () = let _ = {}1 in ()", "Some ".repeat(256));
+    let wat = compile_in_thread(256 * 1024, inline);
+    assert!(wat.ends_with(")\n"));
+}
+
+#[test]
+fn failure_propagation_reaches_every_transitive_caller() {
+    let mut source = String::from("let f0 x = let _ = perform IO::write_string \"x\" in x\n");
+    let depth = 64;
+    for index in 1..=depth {
+        source.push_str(&format!("let f{index} x = f{} x\n", index - 1));
+    }
+    source.push_str(&format!("let main () = let _ = f{depth} 1 in ()\n"));
+    let analysis = analyze(&source, Profile::Byte, Planning::Guarded);
+    let mut work = 10_000_000;
     let program = Program::build(&analysis, &mut work).unwrap();
     let plan = Plan::build(&program, &mut work, PLAN).unwrap();
-    let actions = plan.init.len()
-        + plan
-            .bodies
-            .iter()
-            .map(|body| body.actions.len())
-            .sum::<usize>();
-    let exact = SpecializationLimits {
-        bodies: plan.bodies.len(),
-        pending: plan.usage.peak_pending,
-        operations: actions,
-        calls: plan.usage.calls,
-        bytes: plan.usage.requested,
-    };
-    assert!(Plan::build(&program, &mut 1_000_000, exact).is_ok());
-    for (limits, expected) in [
-        (
-            SpecializationLimits {
-                bodies: exact.bodies - 1,
-                ..exact
+    assert!(plan.needs_failure);
+    assert!(plan.bodies.iter().all(|body| body.fallible));
+    assert!(emit_unlimited(&plan, EMIT)
+        .unwrap()
+        .contains("global.get $failed"));
+}
+
+#[test]
+fn unused_ordinary_declarations_keep_fixed_costs() {
+    use crate::analysis::{OrdinaryDeclaration, OrdinaryKind, ProjectionField};
+    let inventory = [
+        OrdinaryKind::ByteOfI32,
+        OrdinaryKind::ByteToI32,
+        OrdinaryKind::OptionFold,
+        OrdinaryKind::Projection(ProjectionField::First),
+        OrdinaryKind::Projection(ProjectionField::Second),
+    ];
+    let declarations: Vec<_> = inventory
+        .into_iter()
+        .enumerate()
+        .map(|(index, kind)| OrdinaryDeclaration {
+            kind,
+            origin: Origin {
+                source: 3,
+                span: index..index + 1,
             },
-            specialize::Failure::BodyLimit,
-        ),
-        (
-            SpecializationLimits {
-                pending: exact.pending - 1,
-                ..exact
-            },
-            specialize::Failure::PendingLimit,
-        ),
-        (
-            SpecializationLimits {
-                operations: exact.operations - 1,
-                ..exact
-            },
-            specialize::Failure::OperationLimit,
-        ),
-        (
-            SpecializationLimits {
-                calls: exact.calls - 1,
-                ..exact
-            },
-            specialize::Failure::CallLimit,
-        ),
-        (
-            SpecializationLimits {
-                bytes: exact.bytes - 1,
-                ..exact
-            },
-            specialize::Failure::StorageLimit,
-        ),
+        })
+        .collect();
+    for source in [
+        "let main () = ()",
+        "let id x = x let alias = id let _ = alias 42 let main () = alias ()",
     ] {
-        assert_eq!(Plan::build(&program, &mut 1_000_000, limits).err(), Some(expected));
+        let mut baseline = None;
+        for planner in [Planning::Full, Planning::Guarded] {
+            for count in [0usize, 2, 3, 5] {
+                let mut work = 10_000_000;
+                let analysis = analyze_with_ordinary(
+                    source,
+                    1,
+                    None,
+                    &declarations[..count],
+                    &mut work,
+                    planner,
+                    Retention::Conservative,
+                )
+                .unwrap();
+                let mut program_work = 10_000_000;
+                let before_ir = program_work;
+                let program = Program::build(&analysis, &mut program_work).unwrap();
+                let ir_work = before_ir - program_work;
+                let before_plan = program_work;
+                let plan = Plan::build(&program, &mut program_work, PLAN).unwrap();
+                let plan_work = before_plan - program_work;
+                let before_emit = program_work;
+                let wat = command::emit(&plan, &mut program_work, EMIT).unwrap();
+                let emit_work = before_emit - program_work;
+                let mut lo = 0usize;
+                let mut hi = 1 << 16;
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    match emit_unlimited(
+                        &plan,
+                        EmitLimits {
+                            scratch_bytes: mid,
+                            ..EMIT
+                        },
+                    ) {
+                        Ok(_) => hi = mid,
+                        Err(EmitFailure::ScratchLimit) => lo = mid + 1,
+                        Err(other) => panic!("unexpected probe failure {other:?}"),
+                    }
+                }
+                let cost = (
+                    ir_work,
+                    plan_work,
+                    emit_work,
+                    plan.usage.requested,
+                    plan.usage.peak_pending,
+                    lo,
+                    wat.len(),
+                );
+                let expected = baseline.get_or_insert_with(|| cost);
+                assert_eq!(cost, *expected, "{planner:?} count={count} {source}");
+                let fixed = if source == "let main () = ()" {
+                    (7, 20, 215, 2064, 1, 16, 98)
+                } else {
+                    (47, 105, 514, 4756, 3, 48, 211)
+                };
+                assert_eq!(cost, fixed, "{planner:?} count={count} {source}");
+            }
+        }
     }
 }

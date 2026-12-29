@@ -177,28 +177,48 @@ fn effects_match(op: &Operation, expected: &[(&str, Option<&str>)]) -> bool {
 }
 
 impl OperationKind {
-    fn contract(self) -> (&'static str, bool, &'static str, bool, &'static [(&'static str, Option<&'static str>)]) {
+    pub(crate) fn contract(
+        self,
+    ) -> (
+        &'static str,
+        bool,
+        &'static str,
+        bool,
+        &'static [(&'static str, Option<&'static str>)],
+    ) {
         match self {
             Self::ReadByte => (
                 "unit",
                 false,
                 "Byte",
                 true,
-                &[("input", None), ("suspend", None), ("fail", Some("ReadError"))],
+                &[
+                    ("input", None),
+                    ("suspend", None),
+                    ("fail", Some("ReadError")),
+                ],
             ),
             Self::WriteByte => (
                 "Byte",
                 false,
                 "unit",
                 false,
-                &[("output", None), ("suspend", None), ("fail", Some("WriteError"))],
+                &[
+                    ("output", None),
+                    ("suspend", None),
+                    ("fail", Some("WriteError")),
+                ],
             ),
             Self::WriteString => (
                 "string",
                 false,
                 "unit",
                 false,
-                &[("output", None), ("suspend", None), ("fail", Some("WriteError"))],
+                &[
+                    ("output", None),
+                    ("suspend", None),
+                    ("fail", Some("WriteError")),
+                ],
             ),
         }
     }
@@ -238,9 +258,9 @@ impl Operations {
             tx.charge(2)?;
             if contract.origin.source != source
                 || contract.origin.span.start > contract.origin.span.end
-                || contracts[..index].iter().any(|prior| {
-                    prior.kind == contract.kind || prior.origin == contract.origin
-                })
+                || contracts[..index]
+                    .iter()
+                    .any(|prior| prior.kind == contract.kind || prior.origin == contract.origin)
             {
                 return Err(invalid());
             }

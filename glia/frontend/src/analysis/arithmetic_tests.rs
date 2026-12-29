@@ -15,7 +15,7 @@ fn complete_steps_without_allocation_or_foreign_handles() {
         let prelude = Prelude {
             source: cases::PRELUDE,
             revision: 9,
-                    contracts: &[],
+            contracts: &[],
         };
         let foreign = parse_file(&src).unwrap();
         for planner in [Planning::Full, Planning::Guarded] {

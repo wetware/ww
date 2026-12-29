@@ -41,7 +41,7 @@ fn run<'a>(
         Some(Prelude {
             source: PRELUDE,
             revision: 9,
-                    contracts: &[],
+            contracts: &[],
         }),
         declarations,
         &mut work,
@@ -278,7 +278,7 @@ fn independent_uses_freshen_types_and_rows_while_partials_stay_weak() {
             Some(Prelude {
                 source: "operation emit : i32 -> unit !{output}",
                 revision: 9,
-                            contracts: &[],
+                contracts: &[],
             }),
             &declarations,
             &mut work,

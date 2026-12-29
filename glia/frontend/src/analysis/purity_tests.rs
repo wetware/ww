@@ -57,7 +57,7 @@ fn trial_with(
         check::Declarations {
             operations: Some((9, ops)),
             selection,
-                    contracts: &[],
+            contracts: &[],
         },
         retention,
     )

@@ -66,8 +66,10 @@ the contract by the exact `OperationId` and rejects a missing contract as
 or signature-only matching grants a primitive. Ordinary bootstrap primitives
 (`Byte::of_i32`, `Byte::to_i32`, `Option::fold` and projections) are likewise
 recognized by resolved binding identity; direct calls and used alias chains
-are callable, while standalone references or unused aliases are rejected by
-the IR builder with their original spans.
+(local or top-level, ordinary or user-defined) are callable, while standalone
+references or unused aliases are rejected by the IR builder with their
+original spans. Alias resolution uses one charged rule bounded by the
+declaration count; malformed cycles are rejected as `InconsistentAnalysis`.
 
 ## Evaluation, failure and resources
 
@@ -80,30 +82,45 @@ failure flag and early-return defaults. GC references live in wasm locals and
 parameters across host `write`/`read` imports, including forced collections
 in the qualification harness.
 
-The plan applies body, pending, operation, call and storage limits and the
-emitter applies function, local, operation, scratch and output limits.
-Work is charged for plan actions, graph observations, emitted text/data and
-allocation growth; failed attempts publish no text and exact retries
-reproduce the same WAT. Deep/wide programs and call chains are processed with
-explicit plan queues and action loops rather than native recursion.
+The plan applies body, pending, operation, call and storage limits; pending
+counts queued bodies and scheduled tasks, task buffers are charged before
+allocation, and capture/failure propagation plus repeated scans are charged
+worklists over indexed edges. The emitter applies function, local, operation,
+scratch and output limits. Scratch accounts for live machine locals, binding
+and temporary entries, operand stack entries, control frames and pattern work;
+final WAT text, data and temporary output use their separate stage output
+limit. Work is charged for plan actions, graph observations, repeated scans,
+emitted text/data and allocation growth; failed attempts publish no text and
+exact retries reproduce the same WAT. IR pattern building, type unification,
+pattern planning and pattern emission use bounded explicit work stacks, so
+deep checked patterns and nested constructors do not consume native recursion
+depth. Small-stack checks are native debug observations, not a release Wasm
+limit, and no tested valid program is newly rejected. A read-capable command
+emits one cursor reset at wrapper entry before initializers, so a reused
+instance starts fresh while initializers and the entry body share that
+invocation's cursor.
 
 ## Qualification coverage
 
 Run the focused frontend checks with:
 
 ```sh
-cargo test -p glia-frontend --offline --lib ir::tests
-cargo test -p glia-frontend --offline --test glia_compiler
-cargo test -p glia-frontend --offline
+cargo test --locked --offline -p glia-frontend --lib ir::tests
+cargo test --locked --offline -p ww --test glia_compiler
+cargo test --locked --offline -p glia-frontend
 ```
 
 `ir::tests` covers shared specialized bodies, capture propagation, closed
 collection callback rejection, mixed layout selection, operation-contract
-validation, exact planner/emitter limits, good/bad plan handling, all work
-cutoffs and allocation-failure retry sweeps, deterministic WAT and small-stack
-deep programs. `tests/glia_compiler.rs` executes scalar, byte, string, list,
-pair, Option, collection, callback, capture, failure-prefix and forced-GC
-programs with Wasmtime.
+validation, independent exact/one-below planner and emitter limits for nested
+branches, wide lists and transitive captures, unused declaration cost
+stability, the stage output ceiling, malformed plans and control/pattern/pipe
+markers, scoped aliases and cycle rejection, all work cutoffs,
+allocation-failure retry sweeps, deterministic WAT and small-stack deep
+lowering/emission. `tests/glia_compiler.rs` executes scalar, byte, string, list,
+pair, Option, collection, callback, capture, control-order, failure-prefix,
+read-cursor reuse (including initializer reads) and forced-GC programs with
+Wasmtime.
 
 Generated-core and production-component qualification lives in
 [`tests/glia/emission/managed.rs`](../../tests/glia/emission/managed.rs) and

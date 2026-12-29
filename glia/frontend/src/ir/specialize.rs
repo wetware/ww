@@ -4,8 +4,7 @@
 //! Evaluation order, effects, failure propagation and resource charging are
 //! decided here once; emission only maps typed actions to machine layouts.
 use super::{
-    Definition, DefinitionKind, Id, Local, Node, Op, PipeInput, PipeStage, Program, Step, TypeKey,
-    ValueKind,
+    Definition, DefinitionKind, Id, Local, Node, Op, PipeInput, Program, Step, TypeKey, ValueKind,
 };
 use crate::analysis::{ArithmeticOperator, OrdinaryKind, PinnedKind, ProjectionField};
 use crate::types::{BindingId, Error, Origin, Row, RowExpr, Shape, Ty};
@@ -71,11 +70,11 @@ pub(crate) struct PatternPlan {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ByteAction {
-    OfI32 { site: Id },
-    ByteToI32 { site: Id },
-    ReadOrFail(Id),
-    WriteOrFail(Id),
-    WriteStringOrFail(Id),
+    OfI32,
+    ByteToI32,
+    ReadOrFail,
+    WriteOrFail,
+    WriteStringOrFail,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -88,7 +87,10 @@ pub(crate) enum CallArgs {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Action<'p> {
     Value(&'p Node<'p>, ValueKind),
-    Reference { binding: BindingId, kind: ValueKind },
+    Reference {
+        binding: BindingId,
+        kind: ValueKind,
+    },
     Bind(&'p Definition, ValueKind),
     Discard(ValueKind),
     SaveLeft(&'p Node<'p>),
@@ -96,7 +98,6 @@ pub(crate) enum Action<'p> {
     OptionSome(ValueKind),
     OptionNone(ValueKind),
     TempStore(TempId),
-    TempLoad(TempId),
     ListBuild {
         start: u32,
         len: u32,
@@ -104,13 +105,32 @@ pub(crate) enum Action<'p> {
         acc: TempId,
         kind: ValueKind,
     },
-    PatternBind { pattern: PatternId, subject: TempId, kind: ValueKind },
-    MatchStart { node: &'p Node<'p>, subject: TempId, result: ValueKind },
-    MatchArmStart { node: &'p Node<'p>, arm: u32, pattern: PatternId, subject: ValueKind },
-    MatchArmEnd { node: &'p Node<'p>, arm: u32, result: ValueKind },
-    MatchEnd { node: &'p Node<'p>, result: ValueKind },
+    PatternBind {
+        pattern: PatternId,
+        subject: TempId,
+        kind: ValueKind,
+    },
+    MatchStart {
+        node: &'p Node<'p>,
+        subject: TempId,
+        result: ValueKind,
+    },
+    MatchArmStart {
+        node: &'p Node<'p>,
+        arm: u32,
+        pattern: PatternId,
+        subject: ValueKind,
+    },
+    MatchArmEnd {
+        node: &'p Node<'p>,
+        arm: u32,
+        result: ValueKind,
+    },
+    MatchEnd {
+        node: &'p Node<'p>,
+        result: ValueKind,
+    },
     PairProject {
-        site: &'p Node<'p>,
         field: ProjectionField,
         pair: ValueKind,
         result: ValueKind,
@@ -121,11 +141,16 @@ pub(crate) enum Action<'p> {
     Compare(&'p Node<'p>, ValueKind),
     If(IfAction<'p>),
     ShortCircuit(ShortCircuitAction<'p>),
-    PipeSuspend { stage: &'p PipeStage<'p>, input: ValueKind },
-    PipeCall { stage: &'p PipeStage<'p>, target: usize, input: ValueKind, result: ValueKind },
+    PipeSuspend {
+        input: ValueKind,
+    },
+    PipeCall {
+        target: usize,
+        input: ValueKind,
+        result: ValueKind,
+    },
     Byte(ByteAction),
     OptionFold {
-        node: &'p Node<'p>,
         target: usize,
         result: TempId,
         option: TempId,
@@ -133,7 +158,6 @@ pub(crate) enum Action<'p> {
         result_kind: ValueKind,
     },
     ListMap {
-        node: &'p Node<'p>,
         target: usize,
         cur: TempId,
         rev: TempId,
@@ -143,14 +167,16 @@ pub(crate) enum Action<'p> {
         result: ValueKind,
     },
     ListFold {
-        node: &'p Node<'p>,
         target: usize,
         acc: TempId,
         cur: TempId,
         call: TempId,
         result: ValueKind,
     },
-    Call { node: &'p Node<'p>, target: usize, args: CallArgs },
+    Call {
+        target: usize,
+        args: CallArgs,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -201,6 +227,7 @@ pub(crate) struct Body<'p> {
     pub actions: Vec<Action<'p>>,
     pub fallible: bool,
     context: u32,
+    capture_head: Option<usize>,
 }
 
 pub(crate) struct Plan<'p> {
@@ -220,8 +247,6 @@ impl<'p> Plan<'p> {
     pub fn build(program: &'p Program<'p>, work: &mut u32, limits: Limits) -> Result<Self> {
         Planner::new(program, work, limits).build()
     }
-
-
 }
 
 #[derive(Clone, Debug)]
@@ -271,6 +296,30 @@ struct Edge {
     target: usize,
     span: Span,
     available: usize,
+    applied: usize,
+    next_same_target: Option<usize>,
+    queued: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ActionCause {
+    Direct,
+    Target(usize),
+    None,
+}
+
+fn action_cause(action: &Action<'_>) -> ActionCause {
+    match action {
+        Action::Byte(
+            ByteAction::ReadOrFail | ByteAction::WriteOrFail | ByteAction::WriteStringOrFail,
+        ) => ActionCause::Direct,
+        Action::Call { target, .. }
+        | Action::PipeCall { target, .. }
+        | Action::OptionFold { target, .. }
+        | Action::ListMap { target, .. }
+        | Action::ListFold { target, .. } => ActionCause::Target(*target),
+        _ => ActionCause::None,
+    }
 }
 
 #[derive(Clone)]
@@ -308,6 +357,9 @@ struct Planner<'p, 'w> {
     next_job: usize,
     edges: Vec<Edge>,
     closed_checks: Vec<ClosedCheck>,
+    tasks: Vec<Task<'p>>,
+    active_tasks: usize,
+    unify_pending: Vec<(Ty, ValueKind)>,
     action_count: usize,
 }
 

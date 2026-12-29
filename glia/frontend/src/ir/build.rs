@@ -2,12 +2,12 @@
 //! builder reads syntax and analysis views; planning and emission consume the
 //! normalized IR and never re-infer types or effects.
 use super::{
-    ByteOperation, CallbackIr, Definition, DefinitionKind, Failure, Id, Local, MatchArmIr, Node, Op,
-    ParamIr, ParamRange, PatternIr, PatternKindIr, PipeInput, PipeStage, Program, Stage, Step,
+    resolve_alias, CallbackIr, Definition, DefinitionKind, Failure, Id, Local, MatchArmIr, Node,
+    Op, ParamIr, ParamRange, PatternIr, PatternKindIr, PipeInput, PipeStage, Program, Stage, Step,
 };
 use crate::analysis::{
     Analysis, Application, ArithmeticOperand, ArithmeticOperator, BindingKind, CallbackTarget,
-    CallbackTargetIssue, CollectionCall, OperationKind, OrdinaryKind, PinnedKind, PipeOperand,
+    CallbackTargetIssue, CollectionCall, OrdinaryKind, PinnedKind, PipeOperand,
 };
 use crate::syntax::PipeStages;
 use crate::types::{BindingId, Graph, Join, JoinOperand, JoinSource, Judgment, Origin, Row};
@@ -42,6 +42,14 @@ fn push<T>(work: &mut u32, values: &mut Vec<T>, value: T) -> Result<(), Failure>
         values
             .try_reserve_exact(count - values.len())
             .map_err(|_| Failure::Allocation)?;
+    }
+    values.push(value);
+    Ok(())
+}
+
+fn fallible_push<T>(values: &mut Vec<T>, value: T) -> Result<(), Failure> {
+    if values.len() == values.capacity() {
+        values.try_reserve(1).map_err(|_| Failure::Allocation)?;
     }
     values.push(value);
     Ok(())
@@ -113,7 +121,6 @@ impl<'a> Program<'a> {
     pub fn build(analysis: &'a Analysis<'_>, work: &mut u32) -> Result<Self, Failure> {
         Builder::new(analysis, work).build()
     }
-
 }
 
 impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
@@ -149,10 +156,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
         let analysis = self.analysis;
         let revision = self.revision;
         let expressions = analysis.file().expressions();
-        charge(
-            self.work,
-            analysis.bindings().len() + expressions.len(),
-        )?;
+        charge(self.work, analysis.bindings().len() + expressions.len())?;
 
         // Record direct callees of supported collection calls and ordinary
         // primitive aliases before rejecting standalone references. Collection
@@ -203,60 +207,58 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
             let Ok(instance) = analysis.graph().instance(reference) else {
                 continue;
             };
-            let mut target = instance.binding;
-            let mut alias = false;
-            for _ in 0..64 {
-                let Some(info) = analysis.binding(target) else {
-                    break;
-                };
-                match info.kind {
-                    BindingKind::Alias(next) => {
-                        alias = true;
-                        target = next;
-                    }
-                    _ => break,
-                }
-            }
-            if analysis.ordinary(target).is_none() {
+            let max_steps = analysis.bindings().len();
+            let canonical = resolve_alias(
+                instance.binding,
+                max_steps,
+                |current| {
+                    charge(self.work, 1)?;
+                    Ok(match analysis.binding(current).map(|info| info.kind) {
+                        Some(BindingKind::Alias(next)) => Some(next),
+                        _ => None,
+                    })
+                },
+                || {
+                    Failure::InconsistentAnalysis(Origin {
+                        source: revision,
+                        span: expr.span(),
+                    })
+                },
+            )?;
+            if analysis.ordinary(canonical).is_none() {
                 continue;
             }
-            if !alias {
+            if canonical == instance.binding {
                 if !self.allowed_ordinary_callees.contains(&inner.index()) {
                     push(self.work, &mut self.allowed_ordinary_callees, inner.index())?;
                 }
                 continue;
             }
-            let mut current = instance.binding;
-            for _ in 0..64 {
-                let Some(info) = analysis.binding(current) else {
-                    break;
-                };
-                match info.kind {
-                    BindingKind::Alias(next) => {
-                        if !self.used_ordinary_aliases.contains(&current) {
-                            push(self.work, &mut self.used_ordinary_aliases, current)?;
+            resolve_alias(
+                instance.binding,
+                max_steps,
+                |current| {
+                    charge(self.work, 1)?;
+                    let Some(info) = analysis.binding(current) else {
+                        return Ok(None);
+                    };
+                    match info.kind {
+                        BindingKind::Alias(next) => {
+                            if !self.used_ordinary_aliases.contains(&current) {
+                                push(self.work, &mut self.used_ordinary_aliases, current)?;
+                            }
+                            Ok(Some(next))
                         }
-                        current = next;
+                        _ => Ok(None),
                     }
-                    _ => break,
-                }
-            }
-        }
-        for (def, binding) in analysis.definitions() {
-            if !self.used_ordinary_aliases.contains(&binding.id)
-                || !matches!(binding.kind, BindingKind::Alias(_))
-            {
-                continue;
-            }
-            let mut inner = def.body;
-            while let Expression::Group(child) = inner.kind() {
-                inner = child;
-            }
-            if matches!(inner.kind(), Expression::Name(_))
-                && !self.allowed_ordinary_callees.contains(&inner.index())
-            {
-                push(self.work, &mut self.allowed_ordinary_callees, inner.index())?;
-            }
+                },
+                || {
+                    Failure::InconsistentAnalysis(Origin {
+                        source: revision,
+                        span: expr.span(),
+                    })
+                },
+            )?;
         }
 
         let analysis = self.analysis;
@@ -276,20 +278,24 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
 
         for expr in analysis.file().expressions() {
             let span = expr.span();
-            let fact = *analysis
-                .fact(expr)
-                .ok_or_else(|| Failure::InconsistentAnalysis(Origin {
+            let fact = *analysis.fact(expr).ok_or_else(|| {
+                Failure::InconsistentAnalysis(Origin {
                     source: revision,
                     span: span.clone(),
-                }))?;
-            let inconsistent = || Failure::InconsistentAnalysis(Origin {
-                source: revision,
-                span: span.clone(),
-            });
-            let unsupported = || Failure::Unsupported(Origin {
-                source: revision,
-                span: span.clone(),
-            });
+                })
+            })?;
+            let inconsistent = || {
+                Failure::InconsistentAnalysis(Origin {
+                    source: revision,
+                    span: span.clone(),
+                })
+            };
+            let unsupported = || {
+                Failure::Unsupported(Origin {
+                    source: revision,
+                    span: span.clone(),
+                })
+            };
             let op = match expr.kind() {
                 Expression::Map(..) => return Err(unsupported()),
                 Expression::List(items, tail) => {
@@ -312,9 +318,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                         push(self.work, &mut self.list_items, Id(item.index()))?;
                     }
                     if let Some(tail) = tail {
-                        if tail.index() >= expr.index()
-                            || analysis.fact(tail).is_none()
-                        {
+                        if tail.index() >= expr.index() || analysis.fact(tail).is_none() {
                             return Err(inconsistent());
                         }
                     }
@@ -326,29 +330,24 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                 }
                 Expression::OptionNone => Op::OptionNone,
                 Expression::OptionSome(child) => {
-                    if child.index() >= expr.index()
-                        || analysis.fact(child).is_none()
-                    {
+                    if child.index() >= expr.index() || analysis.fact(child).is_none() {
                         return Err(inconsistent());
                     }
                     Op::OptionSome(Id(child.index()))
                 }
                 Expression::Match(subject, arms) => {
-                    if subject.index() >= expr.index()
-                        || analysis.fact(subject).is_none()
-                    {
+                    if subject.index() >= expr.index() || analysis.fact(subject).is_none() {
                         return Err(inconsistent());
                     }
                     let start = self.match_arms.len() as u32;
                     self.charge(arms.iter().len() + 1)?;
                     for (pattern, body) in arms.iter() {
-                        if body.index() >= expr.index()
-                            || analysis.fact(body).is_none()
-                        {
+                        if body.index() >= expr.index() || analysis.fact(body).is_none() {
                             return Err(inconsistent());
                         }
                         let pattern = self.build_pattern(pattern)?;
-                        push(self.work, 
+                        push(
+                            self.work,
                             &mut self.match_arms,
                             MatchArmIr {
                                 pattern,
@@ -379,12 +378,8 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                 }
                 Expression::Name(name) => {
                     let id = fact.reference.ok_or_else(inconsistent)?;
-                    let instance = analysis
-                        .graph()
-                        .instance(id)
-                        .map_err(|_| inconsistent())?;
-                    let Ok((_, origin, _)) = analysis.graph().initializer(instance.binding)
-                    else {
+                    let instance = analysis.graph().instance(id).map_err(|_| inconsistent())?;
+                    let Ok((_, origin, _)) = analysis.graph().initializer(instance.binding) else {
                         return Err(inconsistent());
                     };
                     if let Some(binding) = analysis.binding(instance.binding) {
@@ -407,7 +402,8 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                             .iter()
                             .any(|&(id, _)| id == ordinary.id)
                         {
-                            push(self.work, 
+                            push(
+                                self.work,
                                 &mut self.ordinary_bindings,
                                 (ordinary.id, ordinary.kind),
                             )?;
@@ -424,12 +420,12 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                         {
                             return Err(inconsistent());
                         }
-                        if !self
-                            .pinned_bindings
-                            .iter()
-                            .any(|&(id, _)| id == pinned.id)
-                        {
-                            push(self.work, &mut self.pinned_bindings, (pinned.id, pinned.kind))?;
+                        if !self.pinned_bindings.iter().any(|&(id, _)| id == pinned.id) {
+                            push(
+                                self.work,
+                                &mut self.pinned_bindings,
+                                (pinned.id, pinned.kind),
+                            )?;
                         }
                         Op::Pinned(instance)
                     } else {
@@ -461,7 +457,8 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                             Parameter::Bind(binder) => binder.span.clone(),
                             Parameter::Unit(span) => span.clone(),
                         };
-                        push(self.work, 
+                        push(
+                            self.work,
                             &mut self.parameters,
                             ParamIr {
                                 binding: fact.binding,
@@ -471,7 +468,8 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                         )?;
                     }
                     let index = self.callbacks.len() as u32;
-                    push(self.work, 
+                    push(
+                        self.work,
                         &mut self.callbacks,
                         CallbackIr {
                             params: ParamRange {
@@ -531,14 +529,10 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     {
                         return Err(inconsistent());
                     }
-                    let left_fact =
-                        analysis.fact(left).ok_or_else(inconsistent)?;
-                    let right_fact =
-                        analysis.fact(right).ok_or_else(inconsistent)?;
-                    let left_effect =
-                        analysis.effect(left).ok_or_else(inconsistent)?;
-                    let right_effect =
-                        analysis.effect(right).ok_or_else(inconsistent)?;
+                    let left_fact = analysis.fact(left).ok_or_else(inconsistent)?;
+                    let right_fact = analysis.fact(right).ok_or_else(inconsistent)?;
+                    let left_effect = analysis.effect(left).ok_or_else(inconsistent)?;
+                    let right_effect = analysis.effect(right).ok_or_else(inconsistent)?;
                     if left_fact.judgment.evaluation != left_effect.row()
                         || right_fact.judgment.evaluation != right_effect.row()
                     {
@@ -548,13 +542,9 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                         source: revision,
                         span: span.clone(),
                     };
-                    let join = checked_join(
-                        analysis.graph(),
-                        effect,
-                        &origin,
-                        fact.judgment.evaluation,
-                    )
-                    .ok_or_else(inconsistent)?;
+                    let join =
+                        checked_join(analysis.graph(), effect, &origin, fact.judgment.evaluation)
+                            .ok_or_else(inconsistent)?;
                     if join.left != left_effect || join.right != right_effect {
                         return Err(inconsistent());
                     }
@@ -570,9 +560,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                 Expression::ShortCircuit(left, op, right) => {
                     self.charge(2)?;
                     let effect = analysis.effect(expr).ok_or_else(inconsistent)?;
-                    let observed = analysis
-                        .short_circuit(expr)
-                        .ok_or_else(inconsistent)?;
+                    let observed = analysis.short_circuit(expr).ok_or_else(inconsistent)?;
                     if observed.len() != 1 {
                         return Err(inconsistent());
                     }
@@ -615,13 +603,9 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                         source: revision,
                         span: span.clone(),
                     };
-                    let join = checked_join(
-                        analysis.graph(),
-                        effect,
-                        &origin,
-                        fact.judgment.evaluation,
-                    )
-                    .ok_or_else(inconsistent)?;
+                    let join =
+                        checked_join(analysis.graph(), effect, &origin, fact.judgment.evaluation)
+                            .ok_or_else(inconsistent)?;
                     if !std::ptr::eq(step.join, join)
                         || join.left != left_effect
                         || join.right != right_effect
@@ -647,12 +631,10 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     {
                         return Err(inconsistent());
                     }
-                    let condition_fact =
-                        analysis.fact(condition).ok_or_else(inconsistent)?;
+                    let condition_fact = analysis.fact(condition).ok_or_else(inconsistent)?;
                     let yes_fact = analysis.fact(yes).ok_or_else(inconsistent)?;
                     let no_fact = analysis.fact(no).ok_or_else(inconsistent)?;
-                    let condition_effect =
-                        analysis.effect(condition).ok_or_else(inconsistent)?;
+                    let condition_effect = analysis.effect(condition).ok_or_else(inconsistent)?;
                     let yes_effect = analysis.effect(yes).ok_or_else(inconsistent)?;
                     let no_effect = analysis.effect(no).ok_or_else(inconsistent)?;
                     if condition_fact.judgment.evaluation != condition_effect.row()
@@ -665,13 +647,9 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                         source: revision,
                         span: span.clone(),
                     };
-                    let outer = checked_join(
-                        analysis.graph(),
-                        effect,
-                        &origin,
-                        fact.judgment.evaluation,
-                    )
-                    .ok_or_else(inconsistent)?;
+                    let outer =
+                        checked_join(analysis.graph(), effect, &origin, fact.judgment.evaluation)
+                            .ok_or_else(inconsistent)?;
                     if outer.right != no_effect {
                         return Err(inconsistent());
                     }
@@ -725,12 +703,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                     push(self.work, &mut self.definitions, definition)?;
                     Op::Let(local, Id(tail.index()))
                 }
-                Expression::Pipe(first, links) => self.pipe(
-                    expr,
-                    first,
-                    links,
-                    fact.judgment,
-                )?,
+                Expression::Pipe(first, links) => self.pipe(expr, first, links, fact.judgment)?,
                 Expression::Apply(callee, args) => {
                     if let Some(call) = analysis.collection(expr) {
                         if !collection_supported(&call) {
@@ -771,16 +744,39 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                         }
                         let start = self.stages.len() as u32;
                         self.charge(observed_len + 1)?;
+                        let mut previous = analysis.fact(callee).ok_or_else(inconsistent)?.judgment;
                         for (arg, app) in observed {
+                            let arg_fact = analysis.fact(arg).ok_or_else(inconsistent)?;
                             if arg.index() >= expr.index()
-                                || analysis.fact(arg).is_none()
+                                || app.argument != arg_fact.judgment
+                                || app.callee != previous
+                                || app.result.evaluation != app.effect.row()
                             {
                                 return Err(inconsistent());
                             }
-                            push(self.work, &mut self.stages, Stage {
-                                argument: Id(arg.index()),
-                                call: app,
-                            })?;
+                            let origin = Origin {
+                                source: revision,
+                                span: app.span.clone(),
+                            };
+                            checked_join(
+                                analysis.graph(),
+                                app.effect,
+                                &origin,
+                                app.result.evaluation,
+                            )
+                            .ok_or_else(inconsistent)?;
+                            previous = app.result;
+                            push(
+                                self.work,
+                                &mut self.stages,
+                                Stage {
+                                    argument: Id(arg.index()),
+                                    call: app,
+                                },
+                            )?;
+                        }
+                        if previous != fact.judgment {
+                            return Err(inconsistent());
                         }
                         Op::Apply {
                             callee: Id(callee.index()),
@@ -799,10 +795,68 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
             push(self.work, &mut self.nodes, node)?;
         }
 
+        let definition_count = self.definitions.len();
+        for index in 0..definition_count {
+            let binding = self.definitions[index].binding;
+            let DefinitionKind::Alias(_) = self.definitions[index].kind else {
+                continue;
+            };
+            let body = self.definitions[index].body;
+            if self.used_ordinary_aliases.contains(&binding) {
+                let mut current = body;
+                loop {
+                    match self.nodes.get(current.0).map(|node| &node.op) {
+                        Some(Op::Group(child)) => current = *child,
+                        Some(Op::Ordinary { .. }) => {
+                            if !self.allowed_ordinary_callees.contains(&current.0) {
+                                push(self.work, &mut self.allowed_ordinary_callees, current.0)?;
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                continue;
+            }
+            let max_steps = analysis.bindings().len();
+            let bad_span = self.definitions[index].span.clone();
+            let canonical = resolve_alias(
+                binding,
+                max_steps,
+                |current| {
+                    charge(self.work, 1)?;
+                    Ok(match analysis.binding(current).map(|info| info.kind) {
+                        Some(BindingKind::Alias(next)) => Some(next),
+                        _ => None,
+                    })
+                },
+                || {
+                    Failure::InconsistentAnalysis(Origin {
+                        source: revision,
+                        span: bad_span,
+                    })
+                },
+            )?;
+            if analysis.ordinary(canonical).is_some() {
+                let span = self
+                    .nodes
+                    .get(body.0)
+                    .map(|node| node.span.clone())
+                    .ok_or_else(|| {
+                        Failure::InconsistentAnalysis(Origin {
+                            source: revision,
+                            span: self.definitions[index].span.clone(),
+                        })
+                    })?;
+                return Err(Failure::Unsupported(Origin {
+                    source: revision,
+                    span,
+                }));
+            }
+        }
+
         for (index, node) in self.nodes.iter().enumerate() {
-            if matches!(node.op, Op::Pinned(_))
-                && !self.allowed_pinned_callees.contains(&index)
-            {
+            if matches!(node.op, Op::Pinned(_)) && !self.allowed_pinned_callees.contains(&index) {
                 return Err(Failure::Unsupported(Origin {
                     source: revision,
                     span: node.span.clone(),
@@ -850,10 +904,12 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
         let revision = self.revision;
         let span = def.span.clone();
         let discard = def.binder.value.is_none();
-        let inconsistent = || Failure::InconsistentAnalysis(Origin {
-            source: revision,
-            span: def.span.clone(),
-        });
+        let inconsistent = || {
+            Failure::InconsistentAnalysis(Origin {
+                source: revision,
+                span: def.span.clone(),
+            })
+        };
         let (definition_kind, body) = match kind {
             BindingKind::Parameter => return Err(inconsistent()),
             BindingKind::Alias(target) => {
@@ -863,31 +919,11 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                 ) {
                     return Err(inconsistent());
                 }
-                let mut canonical = target;
-                for _ in 0..64 {
-                    let Some(info) = analysis.binding(canonical) else {
-                        break;
-                    };
-                    match info.kind {
-                        BindingKind::Alias(next) => canonical = next,
-                        _ => break,
-                    }
-                }
-                if analysis.ordinary(canonical).is_some()
-                    && !self.used_ordinary_aliases.contains(&binding)
-                {
-                    return Err(Failure::Unsupported(Origin {
-                        source: revision,
-                        span: def.body.span(),
-                    }));
-                }
                 (DefinitionKind::Alias(target), Id(def.body.index()))
             }
             BindingKind::Value => (DefinitionKind::Value, Id(def.body.index())),
             BindingKind::Function { .. } => {
-                let facts = analysis
-                    .parameters(binding)
-                    .ok_or_else(inconsistent)?;
+                let facts = analysis.parameters(binding).ok_or_else(inconsistent)?;
                 let (params, body) = if !def.parameters.is_empty() {
                     (def.parameters, def.body)
                 } else {
@@ -910,7 +946,8 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                         Parameter::Bind(binder) => binder.span.clone(),
                         Parameter::Unit(span) => span.clone(),
                     };
-                    push(self.work, 
+                    push(
+                        self.work,
                         &mut self.parameters,
                         ParamIr {
                             binding: fact.binding,
@@ -938,49 +975,149 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
     }
 
     fn build_pattern(&mut self, pattern: Pattern<'a>) -> Result<u32, Failure> {
+        enum PatternTask<'a> {
+            Visit(Pattern<'a>),
+            Finish(Pattern<'a>),
+        }
         let analysis = self.analysis;
         let revision = self.revision;
-        let span = pattern.span();
-        let fact = analysis
-            .pattern(pattern)
-            .ok_or_else(|| Failure::InconsistentAnalysis(Origin {
+        let mut tasks: Vec<PatternTask<'a>> = Vec::new();
+        let mut results: Vec<u32> = Vec::new();
+        fallible_push(&mut tasks, PatternTask::Visit(pattern))?;
+        while let Some(task) = tasks.pop() {
+            match task {
+                PatternTask::Visit(pattern) => {
+                    let fact = analysis.pattern(pattern).ok_or_else(|| {
+                        Failure::InconsistentAnalysis(Origin {
+                            source: revision,
+                            span: pattern.span(),
+                        })
+                    })?;
+                    let span = pattern.span();
+                    self.charge(1)?;
+                    let leaf = match pattern.kind() {
+                        PatternKind::Bind(binder) => Some(PatternKindIr::Bind {
+                            named: binder.value.is_some(),
+                        }),
+                        PatternKind::Bool(value) => Some(PatternKindIr::Bool(value)),
+                        PatternKind::None => Some(PatternKindIr::None),
+                        PatternKind::EmptyList => Some(PatternKindIr::EmptyList),
+                        PatternKind::Some(child) => {
+                            fallible_push(&mut tasks, PatternTask::Finish(pattern))?;
+                            fallible_push(&mut tasks, PatternTask::Visit(child))?;
+                            None
+                        }
+                        PatternKind::Pair(left, right) => {
+                            fallible_push(&mut tasks, PatternTask::Finish(pattern))?;
+                            fallible_push(&mut tasks, PatternTask::Visit(right))?;
+                            fallible_push(&mut tasks, PatternTask::Visit(left))?;
+                            None
+                        }
+                        PatternKind::Cons(head, tail) => {
+                            fallible_push(&mut tasks, PatternTask::Finish(pattern))?;
+                            fallible_push(&mut tasks, PatternTask::Visit(tail))?;
+                            fallible_push(&mut tasks, PatternTask::Visit(head))?;
+                            None
+                        }
+                    };
+                    if let Some(kind) = leaf {
+                        let index = self.patterns.len() as u32;
+                        push(
+                            self.work,
+                            &mut self.patterns,
+                            PatternIr {
+                                span,
+                                ty: fact.ty,
+                                binding: fact.binding,
+                                kind,
+                            },
+                        )?;
+                        fallible_push(&mut results, index)?;
+                    }
+                }
+                PatternTask::Finish(pattern) => {
+                    let fact = analysis.pattern(pattern).ok_or_else(|| {
+                        Failure::InconsistentAnalysis(Origin {
+                            source: revision,
+                            span: pattern.span(),
+                        })
+                    })?;
+                    let span = pattern.span();
+                    let kind = match pattern.kind() {
+                        PatternKind::Some(_) => {
+                            let child = results.pop().ok_or_else(|| {
+                                Failure::InconsistentAnalysis(Origin {
+                                    source: revision,
+                                    span: pattern.span(),
+                                })
+                            })?;
+                            PatternKindIr::Some(child)
+                        }
+                        PatternKind::Pair(..) => {
+                            let right = results.pop().ok_or_else(|| {
+                                Failure::InconsistentAnalysis(Origin {
+                                    source: revision,
+                                    span: pattern.span(),
+                                })
+                            })?;
+                            let left = results.pop().ok_or_else(|| {
+                                Failure::InconsistentAnalysis(Origin {
+                                    source: revision,
+                                    span: pattern.span(),
+                                })
+                            })?;
+                            PatternKindIr::Pair(left, right)
+                        }
+                        PatternKind::Cons(..) => {
+                            let tail = results.pop().ok_or_else(|| {
+                                Failure::InconsistentAnalysis(Origin {
+                                    source: revision,
+                                    span: pattern.span(),
+                                })
+                            })?;
+                            let head = results.pop().ok_or_else(|| {
+                                Failure::InconsistentAnalysis(Origin {
+                                    source: revision,
+                                    span: pattern.span(),
+                                })
+                            })?;
+                            PatternKindIr::Cons(head, tail)
+                        }
+                        _ => {
+                            return Err(Failure::InconsistentAnalysis(Origin {
+                                source: revision,
+                                span,
+                            }))
+                        }
+                    };
+                    let index = self.patterns.len() as u32;
+                    push(
+                        self.work,
+                        &mut self.patterns,
+                        PatternIr {
+                            span,
+                            ty: fact.ty,
+                            binding: fact.binding,
+                            kind,
+                        },
+                    )?;
+                    fallible_push(&mut results, index)?;
+                }
+            }
+        }
+        let root = results.pop().ok_or_else(|| {
+            Failure::InconsistentAnalysis(Origin {
                 source: revision,
-                span: span.clone(),
-            }))?;
-        self.charge(1)?;
-        let kind = match pattern.kind() {
-            PatternKind::Bind(binder) => PatternKindIr::Bind {
-                named: binder.value.is_some(),
-            },
-            PatternKind::Bool(value) => PatternKindIr::Bool(value),
-            PatternKind::None => PatternKindIr::None,
-            PatternKind::Some(child) => {
-                let child = self.build_pattern(child)?;
-                PatternKindIr::Some(child)
-            }
-            PatternKind::Pair(left, right) => {
-                let left = self.build_pattern(left)?;
-                let right = self.build_pattern(right)?;
-                PatternKindIr::Pair(left, right)
-            }
-            PatternKind::EmptyList => PatternKindIr::EmptyList,
-            PatternKind::Cons(head, tail) => {
-                let head = self.build_pattern(head)?;
-                let tail = self.build_pattern(tail)?;
-                PatternKindIr::Cons(head, tail)
-            }
-        };
-        let index = self.patterns.len() as u32;
-        push(self.work, 
-            &mut self.patterns,
-            PatternIr {
-                span,
-                ty: fact.ty,
-                binding: fact.binding,
-                kind,
-            },
-        )?;
-        Ok(index)
+                span: pattern.span(),
+            })
+        })?;
+        if !tasks.is_empty() || !results.is_empty() {
+            return Err(Failure::InconsistentAnalysis(Origin {
+                source: revision,
+                span: pattern.span(),
+            }));
+        }
+        Ok(root)
     }
 
     fn perform(
@@ -1005,15 +1142,8 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
         let kind = analysis
             .operation_kind(occurrence.declaration)
             .ok_or_else(|| Failure::Unsupported(site.clone()))?;
-        let operation = match kind {
-            OperationKind::ReadByte => ByteOperation::Read,
-            OperationKind::WriteByte => ByteOperation::Write,
-            OperationKind::WriteString => ByteOperation::WriteString,
-        };
-        let argument_judgment = analysis
-            .fact(argument)
-            .ok_or_else(inconsistent)?
-            .judgment;
+        let operation = kind;
+        let argument_judgment = analysis.fact(argument).ok_or_else(inconsistent)?.judgment;
         if name.module.as_ref().map(|m| &m.value)
             != signature.name.module.as_ref().map(|m| &m.value)
             || name.member.value != signature.name.member.value
@@ -1055,23 +1185,34 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
         else {
             return Err(inconsistent());
         };
-        let (effect, failure) = match operation {
-            ByteOperation::Read => ("input", "ReadError"),
-            ByteOperation::Write | ByteOperation::WriteString => ("output", "WriteError"),
-        };
-        let mut flags = 0;
+        let (_, _, _, _, expected) = operation.contract();
+        let mut flags = 0usize;
+        let mut count = 0usize;
         for label in labels {
-            flags |= match (label.name(), label.argument()) {
-                (name, None) if name == effect => 1,
-                ("suspend", None) => 2,
-                ("fail", Some(name)) if name == failure => 4,
-                _ => return Err(Failure::Unsupported(Origin {
+            let Some(index) = expected
+                .iter()
+                .position(|&(name, argument)| label.name() == name && label.argument() == argument)
+            else {
+                return Err(Failure::Unsupported(Origin {
                     source: revision,
                     span: span.clone(),
-                })),
+                }));
             };
+            let bit = 1usize.checked_shl(index as u32).ok_or_else(inconsistent)?;
+            if flags & bit != 0 {
+                return Err(Failure::Unsupported(Origin {
+                    source: revision,
+                    span: span.clone(),
+                }));
+            }
+            flags |= bit;
+            count += 1;
         }
-        if flags != 7 || origin.source != self.revision || origin.span != *span {
+        if flags != (1usize << expected.len()) - 1
+            || count != expected.len()
+            || origin.source != self.revision
+            || origin.span != *span
+        {
             return Err(inconsistent());
         }
         Ok(Op::Perform {
@@ -1250,10 +1391,12 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
     ) -> Result<Op<'a>, Failure> {
         let analysis = self.analysis;
         let revision = self.revision;
-        let inconsistent = || Failure::InconsistentAnalysis(Origin {
-            source: revision,
-            span: expr.span(),
-        });
+        let inconsistent = || {
+            Failure::InconsistentAnalysis(Origin {
+                source: revision,
+                span: expr.span(),
+            })
+        };
         let observed = analysis.arithmetic(expr).ok_or_else(inconsistent)?;
         let start = self.steps.len() as u32;
         let count = observed.len();
@@ -1280,9 +1423,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                 (ArithmeticOperator::Infix(_), Some(rhs)) if child(rhs) => {}
                 _ => return Err(inconsistent()),
             }
-            if step.result.ty != judgment.ty
-                || step.result.evaluation != step.effect.row()
-            {
+            if step.result.ty != judgment.ty || step.result.evaluation != step.effect.row() {
                 return Err(inconsistent());
             }
             self.steps.push(Step {

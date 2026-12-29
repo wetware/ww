@@ -47,7 +47,6 @@ impl<'p, 'w> Planner<'p, 'w> {
             return self.push_action(
                 draft,
                 Action::Call {
-                    node,
                     target,
                     args: CallArgs::Empty,
                 },
@@ -139,7 +138,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             }
             arms.push((index as u32, pattern, arm.body));
         }
-        Planner::push_task(
+        self.schedule(
             tasks,
             Task::Emit(Action::MatchEnd {
                 node,
@@ -147,7 +146,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             }),
         )?;
         for (index, pattern, body) in arms.into_iter().rev() {
-            Planner::push_task(
+            self.schedule(
                 tasks,
                 Task::Emit(Action::MatchArmEnd {
                     node,
@@ -155,8 +154,8 @@ impl<'p, 'w> Planner<'p, 'w> {
                     result: result_kind,
                 }),
             )?;
-            Planner::push_task(tasks, Task::Eval(body))?;
-            Planner::push_task(
+            self.schedule(tasks, Task::Eval(body))?;
+            self.schedule(
                 tasks,
                 Task::Emit(Action::MatchArmStart {
                     node,
@@ -166,7 +165,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 }),
             )?;
         }
-        Planner::push_task(
+        self.schedule(
             tasks,
             Task::Emit(Action::MatchStart {
                 node,
@@ -174,8 +173,8 @@ impl<'p, 'w> Planner<'p, 'w> {
                 result: result_kind,
             }),
         )?;
-        Planner::push_task(tasks, Task::Emit(Action::TempStore(subject_temp)))?;
-        Planner::push_task(tasks, Task::Eval(subject))
+        self.schedule(tasks, Task::Emit(Action::TempStore(subject_temp)))?;
+        self.schedule(tasks, Task::Eval(subject))
     }
 
     fn plan_destructure(
@@ -194,12 +193,12 @@ impl<'p, 'w> Planner<'p, 'w> {
         if self.patterns[pattern_id.0 as usize].value != value_kind {
             return Err(self.unsupported(&program.pattern(pattern).span));
         }
-        if !self.irrefutable(pattern_id) {
+        if !self.irrefutable(pattern_id)? {
             return Err(self.unsupported(&program.pattern(pattern).span));
         }
         let subject = self.alloc_temp(value_kind)?;
-        Planner::push_task(tasks, Task::Eval(body))?;
-        Planner::push_task(
+        self.schedule(tasks, Task::Eval(body))?;
+        self.schedule(
             tasks,
             Task::Emit(Action::PatternBind {
                 pattern: pattern_id,
@@ -207,18 +206,29 @@ impl<'p, 'w> Planner<'p, 'w> {
                 kind: value_kind,
             }),
         )?;
-        Planner::push_task(tasks, Task::Emit(Action::TempStore(subject)))?;
-        Planner::push_task(tasks, Task::Eval(value))
+        self.schedule(tasks, Task::Emit(Action::TempStore(subject)))?;
+        self.schedule(tasks, Task::Eval(value))
     }
 
-    fn irrefutable(&self, pattern: PatternId) -> bool {
-        match self.patterns[pattern.0 as usize].kind {
-            PatternPlanKind::Bind { .. } => true,
-            PatternPlanKind::Pair(left, right) => {
-                self.irrefutable(left) && self.irrefutable(right)
+    fn irrefutable(&mut self, pattern: PatternId) -> Result<bool> {
+        let mut pending: Vec<PatternId> = Vec::new();
+        self.budget.push(&mut pending, pattern)?;
+        while let Some(pattern) = pending.pop() {
+            self.charge(1)?;
+            let plan = self
+                .patterns
+                .get(pattern.0 as usize)
+                .ok_or(Failure::InconsistentAnalysis)?;
+            match plan.kind {
+                PatternPlanKind::Bind { .. } => {}
+                PatternPlanKind::Pair(left, right) => {
+                    self.budget.push(&mut pending, right)?;
+                    self.budget.push(&mut pending, left)?;
+                }
+                _ => return Ok(false),
             }
-            _ => false,
         }
+        Ok(true)
     }
 
     fn build_pattern_plan(
@@ -227,98 +237,177 @@ impl<'p, 'w> Planner<'p, 'w> {
         subst: &[(Ty, ValueKind)],
         context: u32,
     ) -> Result<PatternId> {
+        #[derive(Clone, Copy)]
+        enum PatternTask {
+            Visit(u32),
+            Finish(u32, ValueKind),
+        }
         let program = self.program;
-        let ir = program.pattern(pattern).clone();
-        let value = self.kind_of_ty(ir.ty, subst, &ir.span)?;
-        let kind = match ir.kind {
-            super::PatternKindIr::Bind { named } => {
-                if named {
-                    if let Some(binding) = ir.binding {
-                        self.bind_context(context, binding, value)?;
+        let mut tasks: Vec<PatternTask> = Vec::new();
+        let mut results: Vec<PatternId> = Vec::new();
+        self.budget.push(&mut tasks, PatternTask::Visit(pattern))?;
+        while let Some(task) = tasks.pop() {
+            self.charge(1)?;
+            match task {
+                PatternTask::Visit(pattern) => {
+                    let ir = program.pattern(pattern).clone();
+                    let value = self.kind_of_ty(ir.ty, subst, &ir.span)?;
+                    let leaf = match ir.kind {
+                        super::PatternKindIr::Bind { named } => {
+                            if named {
+                                if let Some(binding) = ir.binding {
+                                    self.bind_context(context, binding, value)?;
+                                }
+                            }
+                            Some(PatternPlanKind::Bind { named })
+                        }
+                        super::PatternKindIr::Bool(expected) => {
+                            self.verify_kind(ir.ty, ValueKind::Scalar(Scalar::Bool), subst, &ir.span)?;
+                            Some(PatternPlanKind::Bool(expected))
+                        }
+                        super::PatternKindIr::None => {
+                            match value {
+                                ValueKind::OptionByte => {}
+                                ValueKind::Managed(type_id)
+                                    if matches!(self.types.key(type_id), TypeKey::Option(_)) => {}
+                                _ => return Err(self.unsupported(&ir.span)),
+                            }
+                            Some(PatternPlanKind::None)
+                        }
+                        super::PatternKindIr::EmptyList => {
+                            if !matches!(
+                                value,
+                                ValueKind::Managed(type_id)
+                                    if matches!(self.types.key(type_id), TypeKey::List(_))
+                            ) {
+                                return Err(self.unsupported(&ir.span));
+                            }
+                            Some(PatternPlanKind::EmptyList)
+                        }
+                        super::PatternKindIr::Some(child) => {
+                            self.budget.push(&mut tasks, PatternTask::Finish(pattern, value))?;
+                            self.budget.push(&mut tasks, PatternTask::Visit(child))?;
+                            None
+                        }
+                        super::PatternKindIr::Pair(left, right) => {
+                            self.budget.push(&mut tasks, PatternTask::Finish(pattern, value))?;
+                            self.budget.push(&mut tasks, PatternTask::Visit(right))?;
+                            self.budget.push(&mut tasks, PatternTask::Visit(left))?;
+                            None
+                        }
+                        super::PatternKindIr::Cons(head, tail) => {
+                            self.budget.push(&mut tasks, PatternTask::Finish(pattern, value))?;
+                            self.budget.push(&mut tasks, PatternTask::Visit(tail))?;
+                            self.budget.push(&mut tasks, PatternTask::Visit(head))?;
+                            None
+                        }
+                    };
+                    if let Some(kind) = leaf {
+                        let plan = PatternPlan {
+                            kind,
+                            value,
+                            binding: ir.binding,
+                        };
+                        let id = self.push_pattern(plan)?;
+                        self.budget.push(&mut results, id)?;
                     }
                 }
-                PatternPlanKind::Bind { named }
-            }
-            super::PatternKindIr::Bool(expected) => {
-                self.verify_kind(ir.ty, ValueKind::Scalar(Scalar::Bool), subst, &ir.span)?;
-                PatternPlanKind::Bool(expected)
-            }
-            super::PatternKindIr::None => {
-                match value {
-                    ValueKind::OptionByte => {}
-                    ValueKind::Managed(type_id)
-                        if matches!(self.types.key(type_id), TypeKey::Option(_)) => {}
-                    _ => return Err(self.unsupported(&ir.span)),
+                PatternTask::Finish(pattern, value) => {
+                    let ir = program.pattern(pattern).clone();
+                    let kind = match ir.kind {
+                        super::PatternKindIr::Some(_) => {
+                            let child_id = results.pop().ok_or(Failure::InconsistentAnalysis)?;
+                            let expected = match value {
+                                ValueKind::OptionByte => ValueKind::Byte,
+                                ValueKind::Managed(type_id) => match self.types.key(type_id) {
+                                    TypeKey::Option(inner) => self.types.kind_of_id(inner),
+                                    _ => return Err(self.unsupported(&ir.span)),
+                                },
+                                _ => return Err(self.unsupported(&ir.span)),
+                            };
+                            if self
+                                .patterns
+                                .get(child_id.0 as usize)
+                                .ok_or(Failure::InconsistentAnalysis)?
+                                .value
+                                != expected
+                            {
+                                return Err(self.unsupported(&ir.span));
+                            }
+                            PatternPlanKind::Some(child_id)
+                        }
+                        super::PatternKindIr::Pair(..) => {
+                            let right_id = results.pop().ok_or(Failure::InconsistentAnalysis)?;
+                            let left_id = results.pop().ok_or(Failure::InconsistentAnalysis)?;
+                            let ValueKind::Managed(type_id) = value else {
+                                return Err(self.unsupported(&ir.span));
+                            };
+                            let TypeKey::Pair(left_key, right_key) = self.types.key(type_id) else {
+                                return Err(self.unsupported(&ir.span));
+                            };
+                            let left_expected = self.types.kind_of_id(left_key);
+                            let right_expected = self.types.kind_of_id(right_key);
+                            if self
+                                .patterns
+                                .get(left_id.0 as usize)
+                                .ok_or(Failure::InconsistentAnalysis)?
+                                .value
+                                != left_expected
+                                || self
+                                    .patterns
+                                    .get(right_id.0 as usize)
+                                    .ok_or(Failure::InconsistentAnalysis)?
+                                    .value
+                                    != right_expected
+                            {
+                                return Err(self.unsupported(&ir.span));
+                            }
+                            PatternPlanKind::Pair(left_id, right_id)
+                        }
+                        super::PatternKindIr::Cons(..) => {
+                            let tail_id = results.pop().ok_or(Failure::InconsistentAnalysis)?;
+                            let head_id = results.pop().ok_or(Failure::InconsistentAnalysis)?;
+                            let ValueKind::Managed(type_id) = value else {
+                                return Err(self.unsupported(&ir.span));
+                            };
+                            let TypeKey::List(elem_key) = self.types.key(type_id) else {
+                                return Err(self.unsupported(&ir.span));
+                            };
+                            let elem_kind = self.types.kind_of_id(elem_key);
+                            if self
+                                .patterns
+                                .get(head_id.0 as usize)
+                                .ok_or(Failure::InconsistentAnalysis)?
+                                .value
+                                != elem_kind
+                                || self
+                                    .patterns
+                                    .get(tail_id.0 as usize)
+                                    .ok_or(Failure::InconsistentAnalysis)?
+                                    .value
+                                    != value
+                            {
+                                return Err(self.unsupported(&ir.span));
+                            }
+                            PatternPlanKind::Cons(head_id, tail_id)
+                        }
+                        _ => return Err(Failure::InconsistentAnalysis),
+                    };
+                    let plan = PatternPlan {
+                        kind,
+                        value,
+                        binding: ir.binding,
+                    };
+                    let id = self.push_pattern(plan)?;
+                    self.budget.push(&mut results, id)?;
                 }
-                PatternPlanKind::None
             }
-            super::PatternKindIr::Some(child) => {
-                let child_id = self.build_pattern_plan(child, subst, context)?;
-                let expected = match value {
-                    ValueKind::OptionByte => ValueKind::Byte,
-                    ValueKind::Managed(type_id) => match self.types.key(type_id).clone() {
-                        TypeKey::Option(inner) => self.types.kind_of_id(inner),
-                        _ => return Err(self.unsupported(&ir.span)),
-                    },
-                    _ => return Err(self.unsupported(&ir.span)),
-                };
-                if self.patterns[child_id.0 as usize].value != expected {
-                    return Err(self.unsupported(&ir.span));
-                }
-                PatternPlanKind::Some(child_id)
-            }
-            super::PatternKindIr::Pair(left, right) => {
-                let left_id = self.build_pattern_plan(left, subst, context)?;
-                let right_id = self.build_pattern_plan(right, subst, context)?;
-                let ValueKind::Managed(type_id) = value else {
-                    return Err(self.unsupported(&ir.span));
-                };
-                let TypeKey::Pair(left_key, right_key) = self.types.key(type_id).clone() else {
-                    return Err(self.unsupported(&ir.span));
-                };
-                let left_expected = self.types.kind_of_id(left_key);
-                let right_expected = self.types.kind_of_id(right_key);
-                if self.patterns[left_id.0 as usize].value != left_expected
-                    || self.patterns[right_id.0 as usize].value != right_expected
-                {
-                    return Err(self.unsupported(&ir.span));
-                }
-                PatternPlanKind::Pair(left_id, right_id)
-            }
-            super::PatternKindIr::EmptyList => {
-                if !matches!(
-                    value,
-                    ValueKind::Managed(type_id)
-                        if matches!(self.types.key(type_id), TypeKey::List(_))
-                ) {
-                    return Err(self.unsupported(&ir.span));
-                }
-                PatternPlanKind::EmptyList
-            }
-            super::PatternKindIr::Cons(head, tail) => {
-                let head_id = self.build_pattern_plan(head, subst, context)?;
-                let tail_id = self.build_pattern_plan(tail, subst, context)?;
-                let ValueKind::Managed(type_id) = value else {
-                    return Err(self.unsupported(&ir.span));
-                };
-                let TypeKey::List(elem_key) = self.types.key(type_id).clone() else {
-                    return Err(self.unsupported(&ir.span));
-                };
-                let elem_kind = self.types.kind_of_id(elem_key);
-                if self.patterns[head_id.0 as usize].value != elem_kind
-                    || self.patterns[tail_id.0 as usize].value != value
-                {
-                    return Err(self.unsupported(&ir.span));
-                }
-                PatternPlanKind::Cons(head_id, tail_id)
-            }
-        };
-        let plan = PatternPlan {
-            kind,
-            value,
-            binding: ir.binding,
-        };
-        self.push_pattern(plan)
+        }
+        let root = results.pop().ok_or(Failure::InconsistentAnalysis)?;
+        if !tasks.is_empty() || !results.is_empty() {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        Ok(root)
     }
 
     fn plan_collection(
@@ -377,10 +466,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                 let out = self.alloc_temp(result_kind)?;
                 let call_temp = self.alloc_temp(out_elem)?;
                 self.budget.call()?;
-                Planner::push_task(
+                self.schedule(
                     tasks,
                     Task::Emit(Action::ListMap {
-                        node,
                         target,
                         cur,
                         rev,
@@ -390,8 +478,8 @@ impl<'p, 'w> Planner<'p, 'w> {
                         result: result_kind,
                     }),
                 )?;
-                Planner::push_task(tasks, Task::Emit(Action::TempStore(cur)))?;
-                Planner::push_task(tasks, Task::Eval(list_arg))?;
+                self.schedule(tasks, Task::Emit(Action::TempStore(cur)))?;
+                self.schedule(tasks, Task::Eval(list_arg))?;
                 self.push_prefix_discards(draft, tasks, &prefixes)
             }
             PinnedKind::ListFold => {
@@ -436,10 +524,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                 let cur = self.alloc_temp(input_kind)?;
                 let call_temp = self.alloc_temp(result_kind)?;
                 self.budget.call()?;
-                Planner::push_task(
+                self.schedule(
                     tasks,
                     Task::Emit(Action::ListFold {
-                        node,
                         target,
                         acc,
                         cur,
@@ -447,10 +534,10 @@ impl<'p, 'w> Planner<'p, 'w> {
                         result: result_kind,
                     }),
                 )?;
-                Planner::push_task(tasks, Task::Emit(Action::TempStore(cur)))?;
-                Planner::push_task(tasks, Task::Eval(list_arg))?;
-                Planner::push_task(tasks, Task::Emit(Action::TempStore(acc)))?;
-                Planner::push_task(tasks, Task::Eval(seed_arg))?;
+                self.schedule(tasks, Task::Emit(Action::TempStore(cur)))?;
+                self.schedule(tasks, Task::Eval(list_arg))?;
+                self.schedule(tasks, Task::Emit(Action::TempStore(acc)))?;
+                self.schedule(tasks, Task::Eval(seed_arg))?;
                 self.push_prefix_discards(draft, tasks, &prefixes)
             }
             _ => Err(self.unsupported(&span)),
@@ -465,7 +552,7 @@ impl<'p, 'w> Planner<'p, 'w> {
     ) -> Result<()> {
         let (step, rest) = steps.split_first().ok_or(Failure::InconsistentAnalysis)?;
         if !rest.is_empty() {
-            Planner::push_task(tasks, Task::Step(rest))?;
+            self.schedule(tasks, Task::Step(rest))?;
         }
         match (step.operator, step.right) {
             (ArithmeticOperator::Negate, None) => {
@@ -478,9 +565,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                     &draft.subst,
                     &step.span,
                 )?;
-                Planner::push_task(tasks, Task::Emit(Action::BeginRhs(step)))?;
-                Planner::push_task(tasks, Task::Combine(step))?;
-                Planner::push_task(tasks, Task::Eval(rhs))
+                self.schedule(tasks, Task::Emit(Action::BeginRhs(step)))?;
+                self.schedule(tasks, Task::Combine(step))?;
+                self.schedule(tasks, Task::Eval(rhs))
             }
             _ => Err(Failure::InconsistentAnalysis),
         }
@@ -537,8 +624,8 @@ impl<'p, 'w> Planner<'p, 'w> {
             return Err(Failure::InconsistentAnalysis);
         }
         let _ = node;
-        Planner::push_task(tasks, Task::PipeStage(node_id, 0))?;
-        Planner::push_task(tasks, Task::Eval(first))
+        self.schedule(tasks, Task::PipeStage(node_id, 0))?;
+        self.schedule(tasks, Task::Eval(first))
     }
 
     fn plan_pipe_stage(
@@ -561,9 +648,9 @@ impl<'p, 'w> Planner<'p, 'w> {
             .get(start as usize + index)
             .ok_or(Failure::InconsistentAnalysis)?;
         let input = self.kind_of_ty(stage.application.argument.ty, &draft.subst, &stage.span)?;
-        self.push_action(draft, Action::PipeSuspend { stage, input })?;
-        Planner::push_task(tasks, Task::PipeInvoke(node, index))?;
-        Planner::push_task(tasks, Task::PipeConstruct(stage.stage))
+        self.push_action(draft, Action::PipeSuspend { input })?;
+        self.schedule(tasks, Task::PipeInvoke(node, index))?;
+        self.schedule(tasks, Task::PipeConstruct(stage.stage))
     }
 
     fn plan_pipe_construct(
@@ -575,7 +662,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         let program = self.program;
         let node = program.node(id);
         match node.op {
-            Op::Group(child) => Planner::push_task(tasks, Task::PipeConstruct(child)),
+            Op::Group(child) => self.schedule(tasks, Task::PipeConstruct(child)),
             Op::Let(local, tail) => {
                 let def = program.local(local);
                 match def.kind {
@@ -585,10 +672,10 @@ impl<'p, 'w> Planner<'p, 'w> {
                             &mut self.contexts[draft.context as usize].functions,
                             def.binding,
                         )?;
-                        Planner::push_task(tasks, Task::PipeConstruct(tail))
+                        self.schedule(tasks, Task::PipeConstruct(tail))
                     }
                     DefinitionKind::Alias(_) => {
-                        Planner::push_task(tasks, Task::PipeConstruct(tail))
+                        self.schedule(tasks, Task::PipeConstruct(tail))
                     }
                     DefinitionKind::Value => {
                         let body = program.node(def.body);
@@ -608,12 +695,12 @@ impl<'p, 'w> Planner<'p, 'w> {
                                     poly,
                                 )?;
                             }
-                            return Planner::push_task(tasks, Task::PipeConstruct(tail));
+                            return self.schedule(tasks, Task::PipeConstruct(tail));
                         }
                         let kind = self.kind_of_ty(body.judgment.ty, &draft.subst, &def.span)?;
-                        Planner::push_task(tasks, Task::PipeConstruct(tail))?;
-                        Planner::push_task(tasks, Task::BindDef(def, kind))?;
-                        Planner::push_task(tasks, Task::Eval(def.body))
+                        self.schedule(tasks, Task::PipeConstruct(tail))?;
+                        self.schedule(tasks, Task::BindDef(def, kind))?;
+                        self.schedule(tasks, Task::Eval(def.body))
                     }
                 }
             }
@@ -694,14 +781,13 @@ impl<'p, 'w> Planner<'p, 'w> {
         self.push_action(
             draft,
             Action::PipeCall {
-                stage,
                 target,
                 input,
                 result,
             },
         )?;
         if index + 1 < count {
-            Planner::push_task(tasks, Task::PipeStage(node_id, index + 1))?;
+            self.schedule(tasks, Task::PipeStage(node_id, index + 1))?;
         }
         Ok(())
     }

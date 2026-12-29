@@ -15,7 +15,7 @@ fn checked(src: &str, planner: Planning) -> Analysis<'_> {
         Prelude {
             source: cases::PRELUDE,
             revision: 9,
-                    contracts: &[],
+            contracts: &[],
         },
         &mut (1 << 21),
         planner,
@@ -96,7 +96,79 @@ fn pair_views_are_ordered_local_and_allocation_free() {
                     output_bytes: 0,
                 },
             );
-            assert!(result.is_err(), "{name}: {result:?}");
+            let ir_rejected = [
+                "ordered",
+                "nested-order",
+                "same-label",
+                "different",
+                "typed",
+                "latent-mixed",
+                "same-function",
+                "latent-independent",
+                "callback",
+                "delay",
+                "effects",
+                "latent-rows",
+                "latent-shared",
+                "different-fields",
+                "once-through-alias",
+                "nested-once",
+                "delayed-effect",
+            ];
+            let plan_rejected = [
+                "closure",
+                "same-row",
+                "stored-id",
+                "stored-alias",
+                "stored-nested",
+                "stored-literal",
+                "stored-capture",
+                "poly-twice",
+                "two-weak",
+                "poly-through-alias",
+                "literal-sibling",
+            ];
+            if ir_rejected.contains(&name) {
+                match result {
+                    Err(ir::command::Failure::Ir(ir::Failure::Unsupported(origin))) => {
+                        assert_eq!(origin.source, a.revision(), "{name}");
+                        assert!(
+                            src.get(origin.span.clone())
+                                .is_some_and(|text| text.contains("perform")),
+                            "{name}: {origin:?}"
+                        );
+                    }
+                    other => {
+                        panic!("{name}: expected IR primitive contract rejection, got {other:?}")
+                    }
+                }
+            } else if plan_rejected.contains(&name) {
+                match result {
+                    Err(ir::command::Failure::Specialization(
+                        ir::specialize::Failure::Unsupported(origin),
+                    )) => {
+                        assert_eq!(origin.source, a.revision(), "{name}");
+                        assert!(origin.span.start < origin.span.end, "{name}");
+                    }
+                    other => panic!("{name}: expected specialization rejection, got {other:?}"),
+                }
+            } else if name == "deep4096" {
+                assert_eq!(
+                    result,
+                    Err(ir::command::Failure::Specialization(
+                        ir::specialize::Failure::WorkLimit
+                    )),
+                    "{name}"
+                );
+            } else {
+                assert_eq!(
+                    result,
+                    Err(ir::command::Failure::Emission(
+                        ir::command::EmitFailure::FunctionLimit
+                    )),
+                    "{name}"
+                );
+            }
         }
     }
 }

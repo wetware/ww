@@ -10,13 +10,32 @@ use crate::{Comparison, ShortCircuitOperator, Span};
 
 mod build;
 pub mod command;
-#[cfg(test)]
-mod tests;
 #[path = "../../byte_prelude.rs"]
 mod sites;
 pub(crate) mod specialize;
+#[cfg(test)]
+mod tests;
 pub(crate) mod value;
 pub(crate) use value::{Machine, Scalar, TypeId, TypeKey, ValueKind};
+
+/// Resolve an alias chain to its terminal binding, charging one unit per step.
+/// The bound is the program's declaration count, so malformed cycles fail
+/// deterministically without imposing an arbitrary language-depth limit.
+pub(crate) fn resolve_alias<E>(
+    start: BindingId,
+    max_steps: usize,
+    mut next: impl FnMut(BindingId) -> Result<Option<BindingId>, E>,
+    inconsistent: impl FnOnce() -> E,
+) -> Result<BindingId, E> {
+    let mut current = start;
+    for _ in 0..=max_steps {
+        match next(current)? {
+            Some(target) => current = target,
+            None => return Ok(current),
+        }
+    }
+    Err(inconsistent())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Id(pub(crate) usize);
@@ -245,13 +264,6 @@ pub(crate) struct PipeStage<'a> {
     pub outer: &'a Join,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ByteOperation {
-    Read,
-    Write,
-    WriteString,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Op<'a> {
     Unit,
@@ -269,7 +281,7 @@ pub(crate) enum Op<'a> {
         argument: Id,
         occurrence: &'a OperationUse,
         signature: &'a crate::Operation,
-        operation: ByteOperation,
+        operation: OperationKind,
     },
     Callback(u32),
     Group(Id),

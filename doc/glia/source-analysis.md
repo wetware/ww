@@ -775,13 +775,15 @@ remaining length without allocation. Numeric indices, spelling and
 missing source facts cannot establish external ownership.
 
 The [checked IR builder](../../glia/frontend/src/ir/build.rs) validates
-each reference and immediate alias target, including unused aliases.
-It checks the graph handle and the source binder's revision and span.
-When no source binding matches, the builder accepts only an exact registered
-ordinary or pinned declaration identity and origin; standalone ordinary
-values and unused aliases yield `Unsupported`, while direct calls and used
-ordinary alias chains lower. An unexplained gap, stale ID or origin mismatch
-yields `InconsistentAnalysis`. Operation uses require a validated
+each reference and alias edge, including unused aliases, local aliases and
+top-level alias chains. Alias resolution uses one charged rule bounded by the
+declaration count; malformed cycles yield `InconsistentAnalysis`. It checks the
+graph handle and the source binder's revision and span. When no source binding
+matches, the builder accepts only an exact registered ordinary or pinned
+declaration identity and origin; standalone ordinary values and unused aliases
+yield `Unsupported`, while direct calls and used ordinary alias chains lower.
+An unexplained gap, stale ID or origin mismatch yields
+`InconsistentAnalysis`. Operation uses require a validated
 `OperationDeclaration` contract for the exact declaration. The
 [frontend source tests](../../glia/frontend/tests/source_ordinary.rs) and
 [focused IR tests](../../glia/frontend/src/ir/tests.rs) cover these
@@ -817,7 +819,7 @@ helpers and named/top-level or lexical captures use the same shared call and
 capture lowering as other representations; closed `List::map`/`List::fold`
 callback captures remain rejected. The [focused frontend tests](../../glia/frontend/src/ir/tests.rs)
 cover contract validation, exact limits, retry and deterministic output; the
-[execution tests](../../tests/glia_compiler.rs) cover byte and mixed programs;
+[execution tests](../../tests/glia_compiler.rs) cover byte and mixed programs.
 the [command emitter](core-emission.md#byte-output) and production emission
 suite qualify ABI v2 reads/writes and failure prefixes.
 
@@ -1856,14 +1858,20 @@ conservative. No inventory control triggered planner fallback.
 | R13 | All five | 658 / 282 | 15,057 / 12,337 | 20,715 | 18 | 282,327 |
 
 Installing all five adds 22 type nodes and one flexible row, without
-adding equalities or joins. The checker pays for every selected scheme.
-Under both planners, five unused declarations added 360 requested bytes
-to the specialization plan and 120 bytes to emitter scratch for both
-R06 and R13. Planning and emission each used five additional work units.
-The [focused frontend tests](../../glia/frontend/src/ir/tests.rs) check
-contract validation, ordinary alias identity, exact planner/emitter limits,
-work and allocation retry and deterministic WAT across planners and
-revisions. Only the 512-slot stress control uses synthetic roots.
+adding equalities or joins. The checker pays for every selected scheme
+(Full/Guarded check work rises from 27/28 to 448/188 on R06 and from 149/122
+to 659/282 on R13, matching the table). With corrected lowerer and emitter
+accounting, unused ordinary declarations have zero per-declaration cost in the
+shared IR, planner and emitter: across 0, 2, 3 and 5 declarations both planners
+keep checked IR work 7/47, plan work 20/105, requested plan bytes 2,064/4,756,
+peak pending 1/3, emitter work 215/514 and minimum emitter scratch 16/48 bytes
+for R06/R13, with WAT sizes 98/211 bytes. Fixed lowering totals are 242 and 666
+work units. The [focused frontend tests](../../glia/frontend/src/ir/tests.rs)
+check contract validation, ordinary alias identity, exact planner/emitter
+limits, malformed plans and control markers, unused-declaration cost
+stability, work and allocation retry, read isolation and deterministic WAT
+across planners and revisions. Only the 512-slot stress control uses
+synthetic roots.
 
 The 72 focused cases, eight additional inventory controls and 16 original
 M1 files ran under both planners and both retention policies. All 384

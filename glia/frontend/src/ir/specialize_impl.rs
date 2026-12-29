@@ -24,6 +24,9 @@ impl<'p, 'w> Planner<'p, 'w> {
             next_job: 0,
             edges: Vec::new(),
             closed_checks: Vec::new(),
+            tasks: Vec::new(),
+            active_tasks: 0,
+            unify_pending: Vec::new(),
             action_count: 0,
         }
     }
@@ -203,55 +206,65 @@ impl<'p, 'w> Planner<'p, 'w> {
         subst: &mut Vec<(Ty, ValueKind)>,
         span: &Span,
     ) -> Result<()> {
-        let (root, shape) = self
-            .program
-            .graph
-            .resolve(declared, self.budget.work)
-            .map_err(|error| self.graph_failure(error, span))?;
-        if let Some((_, kind)) = subst.iter().rev().find(|(entry, _)| *entry == root) {
-            if *kind != actual {
-                return Err(self.unsupported(span));
-            }
-            return Ok(());
-        }
-        match shape {
-            Shape::Variable => {
-                self.storage(size_of::<(Ty, ValueKind)>() + 16)?;
-                subst.try_reserve(1).map_err(|_| Failure::Allocation)?;
-                subst.push((root, actual));
-                Ok(())
-            }
-            Shape::Unit if actual == ValueKind::UNIT => Ok(()),
-            Shape::I32 if actual == ValueKind::Scalar(Scalar::I32) => Ok(()),
-            Shape::Bool if actual == ValueKind::Scalar(Scalar::Bool) => Ok(()),
-            Shape::Byte if actual == ValueKind::Byte => Ok(()),
-            Shape::String if actual == ValueKind::Scalar(Scalar::Text) => Ok(()),
-            Shape::Option(inner) => {
-                let actual_inner = match actual.key(&self.types) {
-                    TypeKey::OptionByte => ValueKind::Byte,
-                    TypeKey::Option(child) => self.kind_of_id(child),
+        let mut pending = std::mem::take(&mut self.unify_pending);
+        pending.clear();
+        let result = (|| -> Result<()> {
+            self.budget.push(&mut pending, (declared, actual))?;
+            while let Some((declared, actual)) = pending.pop() {
+                self.charge(1)?;
+                let (root, shape) = self
+                    .program
+                    .graph
+                    .resolve(declared, self.budget.work)
+                    .map_err(|error| self.graph_failure(error, span))?;
+                if let Some((_, kind)) = subst.iter().rev().find(|(entry, _)| *entry == root) {
+                    if *kind != actual {
+                        return Err(self.unsupported(span));
+                    }
+                    continue;
+                }
+                match shape {
+                    Shape::Variable => {
+                        self.storage(size_of::<(Ty, ValueKind)>() + 16)?;
+                        subst.try_reserve(1).map_err(|_| Failure::Allocation)?;
+                        subst.push((root, actual));
+                    }
+                    Shape::Unit if actual == ValueKind::UNIT => {}
+                    Shape::I32 if actual == ValueKind::Scalar(Scalar::I32) => {}
+                    Shape::Bool if actual == ValueKind::Scalar(Scalar::Bool) => {}
+                    Shape::Byte if actual == ValueKind::Byte => {}
+                    Shape::String if actual == ValueKind::Scalar(Scalar::Text) => {}
+                    Shape::Option(inner) => {
+                        let actual_inner = match actual.key(&self.types) {
+                            TypeKey::OptionByte => ValueKind::Byte,
+                            TypeKey::Option(child) => self.kind_of_id(child),
+                            _ => return Err(self.unsupported(span)),
+                        };
+                        self.budget.push(&mut pending, (inner, actual_inner))?;
+                    }
+                    Shape::List(inner) => {
+                        let TypeKey::List(child) = actual.key(&self.types) else {
+                            return Err(self.unsupported(span));
+                        };
+                        let actual_inner = self.kind_of_id(child);
+                        self.budget.push(&mut pending, (inner, actual_inner))?;
+                    }
+                    Shape::Pair(left, right) => {
+                        let TypeKey::Pair(actual_left, actual_right) = actual.key(&self.types) else {
+                            return Err(self.unsupported(span));
+                        };
+                        let left_kind = self.kind_of_id(actual_left);
+                        let right_kind = self.kind_of_id(actual_right);
+                        self.budget.push(&mut pending, (right, right_kind))?;
+                        self.budget.push(&mut pending, (left, left_kind))?;
+                    }
                     _ => return Err(self.unsupported(span)),
-                };
-                self.unify(inner, actual_inner, subst, span)
+                }
             }
-            Shape::List(inner) => {
-                let TypeKey::List(child) = actual.key(&self.types) else {
-                    return Err(self.unsupported(span));
-                };
-                let actual_inner = self.kind_of_id(child);
-                self.unify(inner, actual_inner, subst, span)
-            }
-            Shape::Pair(left, right) => {
-                let TypeKey::Pair(actual_left, actual_right) = actual.key(&self.types) else {
-                    return Err(self.unsupported(span));
-                };
-                let left_kind = self.kind_of_id(actual_left);
-                let right_kind = self.kind_of_id(actual_right);
-                self.unify(left, left_kind, subst, span)?;
-                self.unify(right, right_kind, subst, span)
-            }
-            _ => Err(self.unsupported(span)),
-        }
+            Ok(())
+        })();
+        self.unify_pending = pending;
+        result
     }
 
     fn type_has_variable(
@@ -319,18 +332,11 @@ impl<'p, 'w> Planner<'p, 'w> {
         self.budget.push(&mut draft.actions, action)
     }
 
-    fn push_task(tasks: &mut Vec<Task<'p>>, task: Task<'p>) -> Result<()> {
-        if tasks.len() == tasks.capacity() {
-            let count = tasks
-                .len()
-                .checked_mul(2)
-                .ok_or(Failure::Allocation)?
-                .max(8);
-            tasks
-                .try_reserve_exact(count - tasks.len())
-                .map_err(|_| Failure::Allocation)?;
-        }
-        tasks.push(task);
+    fn schedule(&mut self, tasks: &mut Vec<Task<'p>>, task: Task<'p>) -> Result<()> {
+        let queued_bodies = self.jobs.len().saturating_sub(self.next_job);
+        self.budget.pending(queued_bodies, tasks.len())?;
+        self.budget.push(tasks, task)?;
+        self.active_tasks = tasks.len();
         Ok(())
     }
 
@@ -394,70 +400,165 @@ impl<'p, 'w> Planner<'p, 'w> {
         } else {
             0
         };
+        let head = self
+            .bodies
+            .get(target)
+            .ok_or(Failure::InconsistentAnalysis)?
+            .capture_head;
+        let index = self.edges.len();
         let edge = Edge {
             caller: draft.body,
             target,
             span: span.clone(),
             available,
+            applied: 0,
+            next_same_target: head,
+            queued: false,
         };
         self.storage(size_of::<Edge>() + 16)?;
-        self.budget.push(&mut self.edges, edge)
+        self.budget.push(&mut self.edges, edge)?;
+        self.bodies[target].capture_head = Some(index);
+        Ok(())
     }
 
     fn resolve_captures(&mut self, wrapper_ctx: u32) -> Result<()> {
-        loop {
-            let mut changed = false;
-            let edge_count = self.edges.len();
-            for index in 0..edge_count {
-                let caller = self.edges[index].caller;
-                let target = self.edges[index].target;
-                let available = self.edges[index].available;
-                let span = self.edges[index].span.clone();
-                let capture_count = self.bodies[target].captures.len();
-                for capture_index in 0..capture_count {
-                    let capture = self.bodies[target].captures[capture_index];
-                    match caller {
-                        Some(body) => {
-                            let context = self.bodies[body].context;
-                            if let Some(existing) = self.own_binding(context, capture.binding) {
-                                if existing != capture.kind {
-                                    return Err(self.unsupported(&span));
+        let mut queue: Vec<usize> = Vec::new();
+        let edge_count = self.edges.len();
+        for index in 0..edge_count {
+            self.charge(1)?;
+            self.edges[index].queued = true;
+            self.budget.push(&mut queue, index)?;
+        }
+        let mut cursor = 0usize;
+        while cursor < queue.len() {
+            let edge_index = queue[cursor];
+            cursor += 1;
+            self.charge(1)?;
+            self.edges[edge_index].queued = false;
+            let caller = self.edges[edge_index].caller;
+            let target = self.edges[edge_index].target;
+            let available = self.edges[edge_index].available;
+            let span = self.edges[edge_index].span.clone();
+            loop {
+                let applied = self.edges[edge_index].applied;
+                let Some(&capture) = self.bodies[target].captures.get(applied) else {
+                    break;
+                };
+                self.charge(1)?;
+                self.edges[edge_index].applied = applied + 1;
+                match caller {
+                    Some(body) => {
+                        let context = self.bodies[body].context;
+                        if let Some(existing) = self.own_binding(context, capture.binding) {
+                            if existing != capture.kind {
+                                return Err(self.unsupported(&span));
+                            }
+                        } else {
+                            self.bind_context(context, capture.binding, capture.kind)?;
+                            self.storage(size_of::<Capture>() + 16)?;
+                            self.budget.push(&mut self.bodies[body].captures, capture)?;
+                            let mut next_edge = self.bodies[body].capture_head;
+                            while let Some(edge) = next_edge {
+                                self.charge(1)?;
+                                if !self.edges[edge].queued {
+                                    self.edges[edge].queued = true;
+                                    self.budget.push(&mut queue, edge)?;
                                 }
-                            } else {
-                                self.bind_context(context, capture.binding, capture.kind)?;
-                                self.storage(size_of::<Capture>() + 16)?;
-                                self.budget.push(
-                                    &mut self.bodies[body].captures,
-                                    Capture {
-                                        binding: capture.binding,
-                                        kind: capture.kind,
-                                    },
-                                )?;
-                                changed = true;
+                                next_edge = self.edges[edge].next_same_target;
                             }
                         }
-                        None => {
-                            let position = self.contexts[wrapper_ctx as usize]
-                                .bindings
-                                .iter()
-                                .position(|&(binding, _)| binding == capture.binding);
-                            let Some(position) = position else {
-                                return Err(self.unsupported(&span));
-                            };
-                            if position >= available
-                                || self.contexts[wrapper_ctx as usize].bindings[position].1
-                                    != capture.kind
-                            {
-                                return Err(self.unsupported(&span));
+                    }
+                    None => {
+                        let mut found = None;
+                        let count = self.contexts[wrapper_ctx as usize].bindings.len();
+                        for position in 0..count {
+                            self.charge(1)?;
+                            let (binding, kind) =
+                                self.contexts[wrapper_ctx as usize].bindings[position];
+                            if binding == capture.binding {
+                                found = Some((position, kind));
+                                break;
                             }
+                        }
+                        let Some((position, kind)) = found else {
+                            return Err(self.unsupported(&span));
+                        };
+                        if position >= available || kind != capture.kind {
+                            return Err(self.unsupported(&span));
                         }
                     }
                 }
             }
-            if !changed {
-                return Ok(());
+        }
+        Ok(())
+    }
+
+    fn compute_failure(&mut self, init: &[Action<'p>]) -> Result<bool> {
+        let bodies_len = self.bodies.len();
+        let mut any = false;
+        for index in 0..bodies_len {
+            self.charge(1)?;
+            let action_len = self.bodies[index].actions.len();
+            let mut direct = false;
+            for action_index in 0..action_len {
+                self.charge(1)?;
+                if matches!(
+                    action_cause(&self.bodies[index].actions[action_index]),
+                    ActionCause::Direct
+                ) {
+                    direct = true;
+                }
+            }
+            self.bodies[index].fallible = direct;
+            any |= direct;
+        }
+        let mut queue: Vec<usize> = Vec::new();
+        for index in 0..bodies_len {
+            self.charge(1)?;
+            if self.bodies[index].fallible {
+                self.budget.push(&mut queue, index)?;
             }
         }
+        let mut cursor = 0usize;
+        while cursor < queue.len() {
+            let body = queue[cursor];
+            cursor += 1;
+            self.charge(1)?;
+            let mut edge = self.bodies[body].capture_head;
+            while let Some(index) = edge {
+                self.charge(1)?;
+                let edge_data = self.edges.get(index).ok_or(Failure::InconsistentAnalysis)?;
+                let caller = edge_data.caller;
+                edge = edge_data.next_same_target;
+                if let Some(caller) = caller {
+                    if caller >= bodies_len {
+                        return Err(Failure::InconsistentAnalysis);
+                    }
+                    if !self.bodies[caller].fallible {
+                        self.bodies[caller].fallible = true;
+                        any = true;
+                        self.budget.push(&mut queue, caller)?;
+                    }
+                }
+            }
+        }
+        let mut init_fallible = false;
+        for action in init {
+            self.charge(1)?;
+            match action_cause(action) {
+                ActionCause::Direct => init_fallible = true,
+                ActionCause::Target(target) => {
+                    let fallible = self
+                        .bodies
+                        .get(target)
+                        .ok_or(Failure::InconsistentAnalysis)?
+                        .fallible;
+                    init_fallible |= fallible;
+                }
+                ActionCause::None => {}
+            }
+        }
+        Ok(any || init_fallible)
     }
 
     fn lookup_poly(&self, mut context: u32, binding: BindingId) -> Option<PolyDef> {
@@ -482,17 +583,21 @@ impl<'p, 'w> Planner<'p, 'w> {
             .cloned()
     }
 
-    fn canonical_binding(&mut self, mut binding: BindingId) -> Result<BindingId> {
-        for _ in 0..64 {
-            let kind = self.definition(binding).map(|definition| definition.kind);
-            if let Some(DefinitionKind::Alias(target)) = kind {
+    fn canonical_binding(&mut self, binding: BindingId) -> Result<BindingId> {
+        let max_steps = self.program.definitions.len();
+        super::resolve_alias(
+            binding,
+            max_steps,
+            |current| {
+                let kind = self.definition(current).map(|definition| definition.kind);
                 self.charge(1)?;
-                binding = target;
-                continue;
-            }
-            return Ok(binding);
-        }
-        Err(Failure::InconsistentAnalysis)
+                Ok(match kind {
+                    Some(DefinitionKind::Alias(target)) => Some(target),
+                    _ => None,
+                })
+            },
+            || Failure::InconsistentAnalysis,
+        )
     }
 
     fn lookup_function_parent(
@@ -541,6 +646,8 @@ impl<'p, 'w> Planner<'p, 'w> {
             actions: Vec::new(),
             captures: Vec::new(),
         };
+        let mut wrapper_tasks = std::mem::take(&mut self.tasks);
+        self.active_tasks = 0;
         let root_count = program.roots().len();
         for index in 0..root_count {
             let def = program.local(Local(index));
@@ -564,13 +671,13 @@ impl<'p, 'w> Planner<'p, 'w> {
                         continue;
                     }
                     let kind = self.kind_of_ty(body.judgment.ty, &wrapper.subst, &def.span)?;
-                    let mut tasks = Vec::new();
-                    Planner::push_task(&mut tasks, Task::BindDef(def, kind))?;
-                    Planner::push_task(&mut tasks, Task::Eval(def.body))?;
-                    self.drain(&mut wrapper, &mut tasks)?;
+                    self.schedule(&mut wrapper_tasks, Task::BindDef(def, kind))?;
+                    self.schedule(&mut wrapper_tasks, Task::Eval(def.body))?;
+                    self.drain(&mut wrapper, &mut wrapper_tasks)?;
                 }
             }
         }
+        self.tasks = wrapper_tasks;
         let empty_span = program.source.len()..program.source.len();
         let entry_def = program
             .definition(program.entry)
@@ -601,6 +708,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         self.resolve_captures(wrapper_ctx)?;
         let closed_count = self.closed_checks.len();
         for index in 0..closed_count {
+            self.charge(1)?;
             let check = &self.closed_checks[index];
             if !self.bodies[check.target].captures.is_empty() {
                 return Err(self.unsupported(&check.span));
@@ -608,70 +716,13 @@ impl<'p, 'w> Planner<'p, 'w> {
         }
         let entry_capture_count = self.bodies[entry].captures.len();
         for index in 0..entry_capture_count {
+            self.charge(1)?;
             let capture = self.bodies[entry].captures[index];
             if self.own_binding(wrapper_ctx, capture.binding) != Some(capture.kind) {
                 return Err(self.unsupported(&empty_span));
             }
         }
-        let mut flags: Vec<bool> = Vec::new();
-        flags
-            .try_reserve_exact(self.bodies.len())
-            .map_err(|_| Failure::Allocation)?;
-        flags.resize(self.bodies.len(), false);
-        loop {
-            let mut next: Vec<bool> = Vec::new();
-            next.try_reserve_exact(flags.len())
-                .map_err(|_| Failure::Allocation)?;
-            for (index, body) in self.bodies.iter().enumerate() {
-                let mut fallible = flags[index];
-                for action in &body.actions {
-                    let action_fallible = match action {
-                        Action::Byte(
-                            ByteAction::ReadOrFail(_)
-                            | ByteAction::WriteOrFail(_)
-                            | ByteAction::WriteStringOrFail(_),
-                        ) => true,
-                        Action::Call { target, .. }
-                        | Action::PipeCall { target, .. }
-                        | Action::OptionFold { target, .. }
-                        | Action::ListMap { target, .. }
-                        | Action::ListFold { target, .. } => {
-                            flags.get(*target).copied().unwrap_or(false)
-                        }
-                        _ => false,
-                    };
-                    fallible |= action_fallible;
-                }
-                next.push(fallible);
-            }
-            if next == flags {
-                break;
-            }
-            flags = next;
-        }
-        for (body, fallible) in self.bodies.iter_mut().zip(flags.iter().copied()) {
-            body.fallible = fallible;
-        }
-        let action_fallible = |action: &Action<'p>, flags: &[bool]| match action {
-            Action::Byte(
-                ByteAction::ReadOrFail(_)
-                | ByteAction::WriteOrFail(_)
-                | ByteAction::WriteStringOrFail(_),
-            ) => true,
-            Action::Call { target, .. }
-            | Action::PipeCall { target, .. }
-            | Action::OptionFold { target, .. }
-            | Action::ListMap { target, .. }
-            | Action::ListFold { target, .. } => flags.get(*target).copied().unwrap_or(false),
-            _ => false,
-        };
-        let entry_fallible = flags.get(entry).copied().unwrap_or(false);
-        let init_fallible = wrapper
-            .actions
-            .iter()
-            .any(|action| action_fallible(action, &flags));
-        let wrapper_fallible = init_fallible || entry_fallible;
-        let needs_failure = flags.iter().any(|flag| *flag) || wrapper_fallible;
+        let needs_failure = self.compute_failure(&wrapper.actions)?;
         let usage = std::mem::take(&mut self.budget.usage);
         Ok(Plan {
             types: self.types,
@@ -818,8 +869,8 @@ impl<'p, 'w> Planner<'p, 'w> {
         if self.bodies.len() >= self.budget.limits.bodies {
             return Err(Failure::BodyLimit);
         }
-        let queued = self.jobs.len() - self.next_job;
-        self.budget.pending(queued, 0)?;
+        let queued_bodies = self.jobs.len().saturating_sub(self.next_job);
+        self.budget.pending(queued_bodies, self.active_tasks)?;
         let index = self.bodies.len();
         let mut param_plan: Vec<Param> = Vec::new();
         param_plan
@@ -841,6 +892,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 actions: Vec::new(),
                 fallible: false,
                 context: 0,
+                capture_head: None,
             },
         )?;
         self.budget.charge(1)?;
@@ -922,9 +974,11 @@ impl<'p, 'w> Planner<'p, 'w> {
             actions: Vec::new(),
             captures: Vec::new(),
         };
-        let mut tasks = Vec::new();
-        Planner::push_task(&mut tasks, Task::Eval(job.body))?;
+        let mut tasks = std::mem::take(&mut self.tasks);
+        self.active_tasks = 0;
+        self.schedule(&mut tasks, Task::Eval(job.body))?;
         self.drain(&mut draft, &mut tasks)?;
+        self.tasks = tasks;
         let body_node = self.program.node(job.body);
         let body_span = body_node.span.clone();
         let body_ty = body_node.judgment.ty;
@@ -940,6 +994,7 @@ impl<'p, 'w> Planner<'p, 'w> {
 
     fn drain(&mut self, draft: &mut Draft<'p>, tasks: &mut Vec<Task<'p>>) -> Result<()> {
         while let Some(task) = tasks.pop() {
+            self.active_tasks = tasks.len();
             self.charge(1)?;
             match task {
                 Task::Eval(id) => self.plan_eval(draft, tasks, id)?,
