@@ -871,6 +871,31 @@ fn successful_earlier_module_initializer_survives_later_initializer_failure() {
 }
 
 #[test]
+fn transitive_module_replacement_isolates_and_restores_dependency_generations() {
+    let directory = module_directory();
+    std::fs::write(directory.join("Leaf.glia"), "pub let offset = 1\n").unwrap();
+    std::fs::write(
+        directory.join("Mod.glia"),
+        "pub let add n = Leaf::offset + n\n",
+    )
+    .unwrap();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(
+        d.run("let old = Mod::add", 10_000).result,
+        Ok(Scalar::Function)
+    );
+    assert_eq!(d.run("old 0", 10_000).result, Ok(Scalar::I32(1)));
+    assert_eq!(d.run("Mod::add 0", 10_000).result, Ok(Scalar::I32(1)));
+    std::fs::write(directory.join("Leaf.glia"), "pub let offset = 10\n").unwrap();
+    assert_eq!(d.run("Mod::add 0", 10_000).result, Ok(Scalar::I32(10)));
+    assert_eq!(d.run("old 0", 10_000).result, Ok(Scalar::I32(1)));
+    std::fs::write(directory.join("Leaf.glia"), "pub let offset = 1\n").unwrap();
+    assert_eq!(d.run("Mod::add 0", 10_000).result, Ok(Scalar::I32(1)));
+    assert_eq!(d.run("old 0", 10_000).result, Ok(Scalar::I32(1)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
 fn imported_module_resolution_and_parse_errors_reject_before_start() {
     let directory = module_directory();
     std::fs::write(directory.join("Broken.glia"), "pub let value =").unwrap();
@@ -891,6 +916,14 @@ fn imported_module_resolution_and_parse_errors_reject_before_start() {
     assert!(!display.text.contains("unavailable"), "{}", display.text);
     let malformed = d.run("Broken::value", 10_000);
     assert_eq!(malformed.outcome, Outcome::Rejected);
+    let display = super::display::render(
+        &malformed,
+        malformed.ticket.revision(),
+        "Broken::value",
+        |revision| d.state.diagnostic_source(revision),
+    )
+    .unwrap();
+    assert!(display.text.contains("Broken.glia"), "{}", display.text);
     match malformed.result {
         Err(EvalError::Admission(Failure::Module(message))) => {
             assert!(message.contains("Broken"), "{message}");
