@@ -9,6 +9,7 @@
 mod body;
 mod display;
 mod evaluate;
+mod heap;
 mod shell;
 pub use shell::{EvalError, Report, Scalar, Shell};
 #[cfg(test)]
@@ -23,8 +24,7 @@ use glia_frontend::source::FhsLibrary;
 use glia_frontend::types::{BindingId, Error, Origin};
 use glia_frontend::SOURCE_BYTES;
 
-// Independent limits for a long session. The source cap includes shadows
-// and failed starts. Retained code is charged by capacity, not just length.
+// Bound checker history separately from live source and payloads. Retained code is charged by capacity, not just length.
 const MAX_STARTS: usize = 4096;
 const MAX_RECORDS: usize = 8192;
 
@@ -77,6 +77,12 @@ struct Revision<V> {
     ticket: Ticket,
     source: String,
     binding: Option<(Body, V)>,
+    // One owner per visible member, plus incoming edges from other
+    // revisions. Recursive peers share this owner without counting cycles.
+    owners: usize,
+    alias: Option<Handle>,
+    // Intrusive work list for allocation-free, nonrecursive destruction.
+    next: Option<usize>,
     siblings: Vec<Body>,
 }
 
@@ -105,7 +111,48 @@ impl<V> Store<V> {
             .revisions
             .binary_search_by_key(&revision, |r| r.ticket.revision())
             .ok()?;
-        Some(&self.revisions[index].source)
+        let rev = &self.revisions[index];
+        rev.binding.as_ref().map(|_| rev.source.as_str())
+    }
+
+    // Only earlier revisions can be dependencies. No operation can run
+    // concurrently with publication, so frames never need to own a slot.
+    fn release(&mut self, displaced: Handle) {
+        let mut pending = None;
+        let decrement = |revisions: &mut [Revision<V>], h: Handle, pending: &mut Option<usize>| {
+            let rev = &mut revisions[h.index];
+            debug_assert_eq!(
+                if h.member == 0 {
+                    rev.binding.as_ref().unwrap().0.target
+                } else {
+                    rev.siblings[h.member - 1].target
+                },
+                Some(h.id)
+            );
+            rev.owners -= 1;
+            if rev.owners == 0 {
+                rev.next = pending.replace(h.index);
+            }
+        };
+        decrement(&mut self.revisions, displaced, &mut pending);
+        while let Some(index) = pending {
+            let rev = &mut self.revisions[index];
+            pending = rev.next.take();
+            let (body, _value) = rev.binding.take().expect("live dependency");
+            let siblings = std::mem::take(&mut rev.siblings);
+            self.bytes -= rev.source.len();
+            rev.source = String::new();
+            let alias = rev.alias.take();
+            for member in std::iter::once(&body).chain(&siblings) {
+                self.records -= member.code.capacity();
+                for dependency in member.captures().filter(|h| h.index != index) {
+                    decrement(&mut self.revisions, dependency, &mut pending);
+                }
+            }
+            if let Some(alias) = alias {
+                decrement(&mut self.revisions, alias, &mut pending);
+            }
+        }
     }
 }
 
@@ -229,9 +276,33 @@ impl<V> Scalars<V> {
                     } else {
                         Body::admit(view, store, work, None, 0, records)?
                     };
+                    let mut displaced = Vec::new();
+                    for ordinal in 0..=siblings.len() {
+                        if let Some(id) = view.shadowed(ordinal, work)? {
+                            let old = *view.published(id, work)?.ok_or(Error::InvalidHandle)?.value;
+                            if old.id != id || store.lookup(old).is_none() {
+                                return Err(Error::InvalidHandle.into());
+                            }
+                            reserve(&mut displaced, work)?;
+                            displaced.push(old);
+                        }
+                    }
+                    if !displaced.is_empty() {
+                        // Each obsolete group can be released at most once.
+                        charge(work, store.records + store.revisions.len())?;
+                    }
+                    let root = if body.target.is_some()
+                        && body.shape == glia_frontend::types::Shape::I32
+                    {
+                        Some(heap::Root::reserve().ok_or(Failure::Limit)?)
+                    } else {
+                        None
+                    };
                     Ok(Admission {
                         source,
                         body,
+                        displaced,
+                        root,
                         siblings,
                         handles,
                     })
@@ -247,6 +318,8 @@ impl<V> Scalars<V> {
 struct Admission {
     source: String,
     body: Body,
+    displaced: Vec<Handle>,
+    root: Option<heap::Root>,
     siblings: Vec<Body>,
     handles: Vec<Handle>,
 }
@@ -272,6 +345,8 @@ impl<'a, V> Prepared<'a, V> {
             Admission {
                 source,
                 body,
+                displaced,
+                root,
                 siblings,
                 handles,
             },
@@ -285,6 +360,9 @@ impl<'a, V> Prepared<'a, V> {
                 ticket,
                 source,
                 binding: None,
+                owners: 1 + siblings.len(),
+                alias: None,
+                next: None,
                 siblings,
             });
             Some(index)
@@ -295,10 +373,12 @@ impl<'a, V> Prepared<'a, V> {
             body,
             handles,
             evaluation,
+            root,
             provisional: Provisional {
                 store,
                 revision,
                 committed: false,
+                displaced,
             },
         })
     }
@@ -310,6 +390,7 @@ struct Provisional<'a, V> {
     store: &'a mut Store<V>,
     revision: Option<usize>,
     committed: bool,
+    displaced: Vec<Handle>,
 }
 
 impl<V> Provisional<'_, V> {
@@ -318,13 +399,17 @@ impl<V> Provisional<'_, V> {
             return;
         };
         debug_assert_eq!(body.target, Some(id));
-        // No allocation, callback or suspension between these two writes.
-        self.store.records += body.code.capacity()
-            + self.store.revisions[index]
-                .siblings
-                .iter()
-                .map(|b| b.code.capacity())
-                .sum::<usize>();
+        let (prior, current) = self.store.revisions.split_at_mut(index);
+        let rev = &mut current[0];
+        for member in std::iter::once(&body).chain(&rev.siblings) {
+            self.store.records += member.code.capacity();
+            for dependency in member.captures().filter(|h| h.index != index) {
+                prior[dependency.index].owners += 1;
+            }
+        }
+        if let Some(alias) = rev.alias {
+            prior[alias.index].owners += 1;
+        }
         self.store.revisions[index].binding = Some((body, value));
         self.committed = true;
     }
@@ -347,6 +432,7 @@ impl<V> Drop for Provisional<'_, V> {
 #[must_use]
 pub(crate) struct Running<'a, V> {
     body: Body,
+    root: Option<heap::Root>,
     handles: Vec<Handle>,
     evaluation: session::Evaluation<'a, Handle>,
     provisional: Provisional<'a, V>,
@@ -369,6 +455,7 @@ impl<V> Running<'_, V> {
             handles,
             evaluation,
             mut provisional,
+            ..
         } = self;
         let Some(id) = evaluation.target() else {
             return Err(value);
@@ -380,7 +467,7 @@ impl<V> Running<'_, V> {
             return Err(value);
         }
         provisional.commit(body, value, id);
-        Ok(evaluation
+        let published = evaluation
             .publish_group(
                 Handle {
                     index,
@@ -389,6 +476,10 @@ impl<V> Running<'_, V> {
                 },
                 handles,
             )
-            .expect("named target"))
+            .expect("named target");
+        for old in provisional.displaced.drain(..) {
+            provisional.store.release(old);
+        }
+        Ok(published)
     }
 }

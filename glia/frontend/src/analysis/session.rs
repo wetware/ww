@@ -604,6 +604,16 @@ impl<'s, V> Checked<'s, V> {
         self.tables.pair(expr, self.fact(expr)?)
     }
 
+    /// Return the prior binding displaced by the target at this source ordinal.
+    /// No change to the directory occurs during admission.
+    pub fn shadowed(&self, ordinal: usize, work: &mut u32) -> Result<Option<BindingId>, Error> {
+        let history = self.directory.history();
+        let (Some(pending), Some(head)) = (self.pending.get(ordinal), history.head()) else {
+            return Ok(None);
+        };
+        history.resolve(head, &pending.entry.name, |cost| types::charge(work, cost))
+    }
+
     /// Published entries remain sorted by graph slot, with gaps for locals
     /// and failed evaluations. Charge a search bound even on a miss.
     pub fn published(
