@@ -764,6 +764,23 @@ fn recursive_group_publication_and_failure_are_atomic() {
 }
 
 #[test]
+fn mutual_non_tail_recursion_reaches_the_call_limit_and_preserves_bindings() {
+    let mut d = Driver::new();
+    d.succeeds("let seed = 21", Scalar::I32(21));
+    d.succeeds(
+        "let rec even n = if n == 0 then seed else 1 + odd (n - 1) and odd n = if n == 0 then 0 else even (n - 1)",
+        Scalar::Function,
+    );
+    d.succeeds("even 4", Scalar::I32(23));
+    assert!(matches!(
+        d.run("even 1000").result,
+        Err(EvalError::CallLimit(_))
+    ));
+    d.succeeds("even 4", Scalar::I32(23));
+    d.succeeds("seed", Scalar::I32(21));
+}
+
+#[test]
 fn recursive_peers_share_outer_captures_until_the_last_alias_is_displaced() {
     let mut d = Driver::new();
     d.succeeds("let x = 42", Scalar::I32(42));

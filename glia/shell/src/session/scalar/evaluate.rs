@@ -1,13 +1,14 @@
-//! Direct consumption of admitted scalar records. No syntax, spelling or
-//! checker lookup occurs here. Calls borrow the exact published body.
-use super::body::{Initializer, Op, Record};
+//! Direct consumption of compiler-admitted operations. No syntax, spelling or
+//! checker lookup occurs here. Calls borrow the exact published plan.
+use super::plan::{self, Admitted, BodyRange, Resolved};
 use super::{EvalError, Failure, Handle, Running, Scalar};
 use crate::transport::Endpoint;
 use crate::{State, Ticket};
 use glia_frontend::analysis::ArithmeticOperator;
+use glia_frontend::phrase::Kind;
 use glia_frontend::types::{BindingId, Error, Origin};
 use glia_frontend::{Comparison, Operator};
-use std::ops::AsyncFnMut;
+use std::ops::{AsyncFnMut, Range};
 
 const CALLS: usize = 128;
 const OPERANDS: usize = 1024;
@@ -36,18 +37,64 @@ pub(super) enum Stored {
     Function(Handle),
 }
 
+struct Target<'a> {
+    plan: &'a Admitted,
+    owner: usize,
+    body: BodyRange,
+}
+
 impl Running<'_, Stored> {
+    fn entry<'a>(
+        &'a self,
+        handle: Handle,
+    ) -> Result<(&'a Admitted, Option<&'a Stored>), EvalError> {
+        if self.revision() == Some(handle.index) {
+            let expected = self
+                .plan
+                .expected_id(handle.member)
+                .ok_or(EvalError::InvalidBody)?;
+            if expected != handle.id {
+                return Err(EvalError::InvalidBody);
+            }
+            Ok((&self.plan, None))
+        } else {
+            self.store().lookup(handle).ok_or(EvalError::InvalidBody)
+        }
+    }
+
     fn load(&self, handle: Handle) -> Result<Value, EvalError> {
-        Ok(
-            match self.store().lookup(handle).ok_or(EvalError::InvalidBody)?.1 {
-                None => Value::Function(Some(handle)),
-                Some(Stored::Unit) => Value::Unit,
-                Some(Stored::Function(target)) => Value::Function(Some(*target)),
-                Some(Stored::Integer(root)) => {
-                    Value::I32(root.read().ok_or(EvalError::InvalidBody)?, Some(handle))
-                }
-            },
-        )
+        let (_, value) = self.entry(handle)?;
+        Ok(match value {
+            None => Value::Function(Some(handle)),
+            Some(Stored::Unit) => Value::Unit,
+            Some(Stored::Function(target)) => Value::Function(Some(*target)),
+            Some(Stored::Integer(root)) => {
+                Value::I32(root.read().ok_or(EvalError::InvalidBody)?, Some(handle))
+            }
+        })
+    }
+
+    fn target<'a>(&'a self, handle: Handle) -> Result<Target<'a>, EvalError> {
+        let (plan, _) = self.entry(handle)?;
+        let body = plan.body(handle.member).ok_or(EvalError::InvalidBody)?;
+        Ok(Target {
+            plan,
+            owner: handle.index,
+            body,
+        })
+    }
+
+    fn callee<'a>(&'a self, handle: Handle, original: BindingId) -> Result<Target<'a>, EvalError> {
+        let (_, value) = self.entry(handle)?;
+        let closure = match value {
+            Some(Stored::Function(target)) => *target,
+            None => handle,
+            _ => return Err(EvalError::InvalidBody),
+        };
+        if closure.id != original {
+            return Err(EvalError::InvalidBody);
+        }
+        self.target(closure)
     }
 
     pub(super) fn stage(&mut self, value: Value) -> Result<Stored, EvalError> {
@@ -80,9 +127,42 @@ impl Running<'_, Stored> {
 }
 
 struct Frame<'a> {
-    remaining: &'a [Record],
-    parameter: Option<(BindingId, i32)>,
+    plan: &'a Admitted,
+    operations: Range<usize>,
+    calls: Range<usize>,
+    pc: usize,
     base: usize,
+    parameter: Option<(BindingId, i32)>,
+    owner: Option<usize>,
+}
+
+impl<'a> Frame<'a> {
+    fn new(
+        plan: &'a Admitted,
+        body: BodyRange,
+        base: usize,
+        parameter: Option<(BindingId, i32)>,
+        owner: Option<usize>,
+    ) -> Self {
+        let pc = body.operations.start;
+        Self {
+            plan,
+            operations: body.operations,
+            calls: body.calls,
+            pc,
+            base,
+            parameter,
+            owner,
+        }
+    }
+
+    fn jump(&mut self, target: usize) -> Result<(), EvalError> {
+        if target < self.operations.start || target > self.operations.end {
+            return Err(EvalError::InvalidBody);
+        }
+        self.pc = target;
+        Ok(())
+    }
 }
 
 pub(super) struct Stack<'a> {
@@ -92,7 +172,7 @@ pub(super) struct Stack<'a> {
 }
 
 impl<'a> Stack<'a> {
-    // At most one push per charged record. Never allocate after start.
+    // At most one push per charged operation. Never allocate after start.
     pub(super) fn reserve(fuel: u32) -> Result<Self, Failure> {
         let mut callers = Vec::new();
         let mut values = Vec::new();
@@ -138,43 +218,46 @@ impl<'a> Stack<'a> {
         endpoint: &mut Endpoint,
         service: &mut impl AsyncFnMut(&mut Endpoint),
     ) -> Result<Value, EvalError> {
-        if let Some(def) = &running.body.definition {
-            if matches!(def.initializer, Initializer::Function { .. }) {
-                self.charge(1, &def.binder)?;
-                for (n, handle) in running.handles.iter().enumerate() {
-                    if (n + 1) % QUANTUM == 0 {
-                        service(endpoint).await;
-                        if endpoint.editor().map(|e| e.state()) != Some(State::Pending(ticket)) {
-                            return Err(EvalError::Cancelled);
-                        }
+        if !running.plan.members().is_empty() {
+            for (index, member) in running.plan.members().iter().enumerate() {
+                if index > 0 && index % QUANTUM == 0 {
+                    service(endpoint).await;
+                    if endpoint.editor().map(|e| e.state()) != Some(State::Pending(ticket)) {
+                        return Err(EvalError::Cancelled);
                     }
-                    let sibling = &running.store().revisions[handle.index].siblings[n];
-                    let site = &sibling
-                        .definition
-                        .as_ref()
-                        .ok_or(EvalError::InvalidBody)?
-                        .binder;
-                    self.charge(1, site)?;
                 }
-                // Publication fills the provisional slot for a named function.
-                // A discarded function has no slot or handle and is display-only.
+                self.charge(1, &member.declaration.origin)?;
+            }
+            let id = running.plan.members()[0].declaration.binding;
+            return Ok(Value::Function(running.revision().map(|index| Handle {
+                index,
+                member: 0,
+                id,
+            })));
+        }
+        if let Some(declaration) = running.plan.definition() {
+            if declaration.parameter.is_some() {
+                self.charge(1, &declaration.origin)?;
                 return Ok(Value::Function(running.revision().map(|index| Handle {
                     index,
                     member: 0,
-                    id: def.id,
+                    id: declaration.binding,
                 })));
             }
         }
 
         let mut frame = Frame {
-            remaining: &running.body.code,
-            parameter: None,
+            plan: &running.plan,
+            operations: 0..running.plan.plan.operations().len(),
+            calls: 0..running.plan.calls().len(),
+            pc: 0,
             base: 0,
+            parameter: None,
+            owner: running.revision(),
         };
         let mut batch = 0;
         loop {
-            let Some((record, rest)) = frame.remaining.split_first() else {
-                // A returning body leaves its one result on the caller's stack.
+            if frame.pc >= frame.operations.end {
                 if self.values.len() != frame.base + 1 {
                     return Err(EvalError::InvalidBody);
                 }
@@ -183,7 +266,7 @@ impl<'a> Stack<'a> {
                 };
                 frame = caller;
                 continue;
-            };
+            }
             if batch == QUANTUM {
                 service(endpoint).await;
                 if endpoint.editor().map(|e| e.state()) != Some(State::Pending(ticket)) {
@@ -192,32 +275,52 @@ impl<'a> Stack<'a> {
                 batch = 0;
             }
             batch += 1;
-            frame.remaining = rest;
-            // Each record pays for itself. References also pay for lookup,
-            // and Apply pays for body lookup plus one invocation.
-            let site = &record.site;
-            self.charge(1, site)?;
-            let value = match &record.op {
-                Op::Integer(i) => Value::I32(*i, None),
-                Op::Unit => Value::Unit,
-                Op::Group => continue,
-                Op::Reference {
-                    instance, prior, ..
-                } => {
-                    self.charge(1, site)?;
-                    match prior {
-                        Some(handle) if handle.id == instance.binding => running.load(*handle)?,
-                        None => {
-                            let (id, arg) = frame.parameter.ok_or(EvalError::InvalidBody)?;
-                            if instance.binding != id {
-                                return Err(EvalError::InvalidBody);
-                            }
-                            Value::I32(arg, None)
+            let pc = frame.pc;
+            let plan = frame.plan;
+            let Some(operation) = plan.plan.operations().get(pc) else {
+                return Err(EvalError::InvalidBody);
+            };
+            let cost = match &operation.kind {
+                Kind::Load(_) => 2,
+                Kind::Call(_) | Kind::PeerCall { .. } => 5,
+                _ => 1,
+            };
+            let site = &operation.origin;
+            self.charge(cost, site)?;
+            frame.pc = pc + 1;
+            let resolved = *plan.refs.get(pc).ok_or(EvalError::InvalidBody)?;
+            let value = match &operation.kind {
+                Kind::Unit => Value::Unit,
+                Kind::I32(value) => Value::I32(*value, None),
+                Kind::Load(reference) => match resolved {
+                    Resolved::Formal => {
+                        let (id, arg) = frame.parameter.ok_or(EvalError::InvalidBody)?;
+                        if reference.binding != id {
+                            return Err(EvalError::InvalidBody);
                         }
-                        _ => return Err(EvalError::InvalidBody),
+                        Value::I32(arg, None)
                     }
-                }
-                Op::Compare(operator) => {
+                    Resolved::Current(member) => {
+                        let owner = frame.owner.ok_or(EvalError::InvalidBody)?;
+                        let id = plan.expected_id(member).ok_or(EvalError::InvalidBody)?;
+                        if reference.binding != id {
+                            return Err(EvalError::InvalidBody);
+                        }
+                        Value::Function(Some(Handle {
+                            index: owner,
+                            member,
+                            id,
+                        }))
+                    }
+                    Resolved::Prior(handle) => {
+                        if handle.id != reference.binding {
+                            return Err(EvalError::InvalidBody);
+                        }
+                        running.load(handle)?
+                    }
+                    Resolved::None => return Err(EvalError::InvalidBody),
+                },
+                Kind::Compare(operator) => {
                     let right = self.integer(frame.base)?;
                     let left = self.integer(frame.base)?;
                     let test = match operator {
@@ -230,17 +333,17 @@ impl<'a> Stack<'a> {
                     };
                     Value::I32(i32::from(test), None)
                 }
-                Op::BranchFalse(skip) => {
+                Kind::BranchFalse(target) => {
                     if self.integer(frame.base)? == 0 {
-                        frame.remaining = rest.get(*skip..).ok_or(EvalError::InvalidBody)?;
+                        frame.jump(*target)?;
                     }
                     continue;
                 }
-                Op::Jump(skip) => {
-                    frame.remaining = rest.get(*skip..).ok_or(EvalError::InvalidBody)?;
+                Kind::Jump(target) => {
+                    frame.jump(*target)?;
                     continue;
                 }
-                Op::Arithmetic { operator, .. } => {
+                Kind::Arithmetic(operator) => {
                     let right = self.integer(frame.base)?;
                     Value::I32(
                         match operator {
@@ -257,38 +360,70 @@ impl<'a> Stack<'a> {
                         None,
                     )
                 }
-                Op::Apply { tail, .. } => {
-                    self.charge(2, site)?;
+                Kind::Call(reference) => {
+                    let Resolved::Prior(handle) = resolved else {
+                        return Err(EvalError::InvalidBody);
+                    };
+                    let target = running.callee(handle, reference.original)?;
+                    let tail = plan::call_at(&plan.calls()[frame.calls.clone()], pc)
+                        .ok_or(EvalError::InvalidBody)?
+                        .tail;
+                    let arg = self.integer(frame.base)?;
                     if !tail && self.callers.len() == CALLS {
                         return Err(EvalError::CallLimit(site.clone()));
                     }
-                    let arg = self.integer(frame.base)?;
-                    let Value::Function(Some(handle)) = self.pop(frame.base)? else {
-                        return Err(EvalError::InvalidBody);
-                    };
-                    let (body, _) = running
-                        .store()
-                        .lookup(handle)
-                        .ok_or(EvalError::InvalidBody)?;
-                    let def = body.definition.as_ref().ok_or(EvalError::InvalidBody)?;
-                    let Initializer::Function { formal, .. } = def.initializer else {
-                        return Err(EvalError::InvalidBody);
-                    };
-                    let id = formal.binding.ok_or(EvalError::InvalidBody)?;
-                    if *tail {
+                    let base = if tail {
                         if self.values.len() != frame.base {
                             return Err(EvalError::InvalidBody);
                         }
+                        frame.base
                     } else {
+                        let base = self.values.len();
                         self.callers.push(frame);
-                    }
-                    frame = Frame {
-                        remaining: &body.code,
-                        parameter: Some((id, arg)),
-                        base: self.values.len(),
+                        base
                     };
+                    let parameter = target.body.parameter;
+                    frame = Frame::new(
+                        target.plan,
+                        target.body,
+                        base,
+                        Some((parameter, arg)),
+                        Some(target.owner),
+                    );
                     continue;
                 }
+                Kind::PeerCall { reference, member } => {
+                    if *member >= plan.members().len() {
+                        return Err(EvalError::InvalidBody);
+                    }
+                    let declaration = &plan.members()[*member].declaration;
+                    if declaration.binding != reference.binding {
+                        return Err(EvalError::InvalidBody);
+                    }
+                    let tail = plan::call_at(&plan.calls()[frame.calls.clone()], pc)
+                        .ok_or(EvalError::InvalidBody)?
+                        .tail;
+                    let body = plan.body(*member).ok_or(EvalError::InvalidBody)?;
+                    let arg = self.integer(frame.base)?;
+                    if !tail && self.callers.len() == CALLS {
+                        return Err(EvalError::CallLimit(site.clone()));
+                    }
+                    let owner = frame.owner.ok_or(EvalError::InvalidBody)?;
+                    let base = if tail {
+                        if self.values.len() != frame.base {
+                            return Err(EvalError::InvalidBody);
+                        }
+                        frame.base
+                    } else {
+                        let base = self.values.len();
+                        self.callers.push(frame);
+                        base
+                    };
+                    let parameter = body.parameter;
+                    frame = Frame::new(plan, body, base, Some((parameter, arg)), Some(owner));
+                    continue;
+                }
+                _ => return Err(EvalError::InvalidBody),
             };
             if self.values.len() == OPERANDS {
                 return Err(EvalError::OperandLimit(site.clone()));
