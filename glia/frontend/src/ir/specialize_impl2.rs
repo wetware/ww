@@ -440,7 +440,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         span: &Span,
     ) -> Result<usize> {
         match callable {
-            Callable::Published(_) => Err(Failure::InconsistentAnalysis),
+            Callable::Published(_) | Callable::Selected(_) => Err(Failure::InconsistentAnalysis),
             Callable::Named(binding) => {
                 self.intern_named_body_in(binding, params, result, context, span)
             }
@@ -594,7 +594,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             // Validate representation at the application site before scheduling
             // the operand, including unsupported function-valued arguments.
             let argument = program.node(stages[0].argument).judgment.ty;
-            if matches!(callable, Callable::Published(_)) {
+            if matches!(callable, Callable::Published(_) | Callable::Selected(_)) {
                 let kind = ValueKind::Scalar(Scalar::I32);
                 self.verify_kind(argument, kind, &draft.subst, span)?;
                 self.verify_kind(node.judgment.ty, kind, &draft.subst, span)?;
@@ -602,7 +602,13 @@ impl<'p, 'w> Planner<'p, 'w> {
                 self.kind_of_ty(argument, &draft.subst, span)?;
             }
             self.schedule(tasks, Task::Apply(node, callable, CallArgs::Stack, tail))?;
-            return self.schedule(tasks, Task::Eval(stages[0].argument, false));
+            self.schedule(tasks, Task::Eval(stages[0].argument, false))?;
+            // A selected function is a runtime operand. Evaluate it exactly
+            // once before the argument and defer any tail transfer until Apply.
+            if let Callable::Selected(id) = callable {
+                self.schedule(tasks, Task::Eval(id, false))?;
+            }
+            return Ok(());
         }
         let start = self.call_args.len() as u32;
         let mut values = Vec::new();
@@ -638,9 +644,9 @@ impl<'p, 'w> Planner<'p, 'w> {
     ) -> Result<()> {
         let program = self.program;
         let span = node.span.clone();
-        // The ordinary argument scheduler has already evaluated the argument.
-        // A retained body is addressed by binding, never by a new body index.
-        if let Callable::Published(id) = callable {
+        // Both cases share the checked stage. Only a selected callee has
+        // a function handle suspended underneath the argument.
+        if let Callable::Published(id) | Callable::Selected(id) = callable {
             return self.push_action(draft, Action::Session {
                 reference: program.node(id),
                 call: Some((node, tail)),
