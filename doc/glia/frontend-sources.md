@@ -121,8 +121,9 @@ source module exists.
 
 Shell evaluation and completion can use `glia_frontend::lookup`.
 `FhsLibrary::module_exports(name, work)` resolves the module and its dependencies
-with `resolve_module`. It calls `analyze_with_modules` with the command compiler's
-preludes and `MODULE_LIMITS`. It returns every checked `Visibility::Public` export
+with `resolve_module`. It calls `analyze_with_modules_with_contracts` with
+the command compiler's operation contracts, ordinary declarations and
+`MODULE_LIMITS`. It returns every checked `Visibility::Public` export
 in source order as `VisibleExport { name, kind, arity }` in
 `CheckedModuleExports { module, exports }`. Lookup neither runs initializers nor
 changes session state. Callers must filter by prefix before applying response
@@ -142,12 +143,14 @@ availability. It deliberately stops compilation after the observation.
 The test compares each directory CID with the running Host's effective root.
 
 ```sh
-make kernel status p3-welcome glia-source-policy glia-stage-fixtures glia-stdlib-probe
+make kernel status p3-welcome discovery-cell glia-source-policy glia-stage-fixtures glia-stdlib-probe glia-shell
 WW_TEST_REQUIRE_KUBO=1 \
+WW_GLIA_SHELL_SHA256=$(shasum -a 256 target/glia/shell.wasm | cut -d' ' -f1) \
 WW_GLIA_SOURCE_POLICY_SHA256=$(shasum -a 256 target/glia/source-policy.wasm | cut -d' ' -f1) \
 cargo test --locked --config 'profile.test.package."blake3".opt-level=3' \
   --config 'profile.test.package."sha2:0.10".opt-level=3' \
-  -p ww --test cli_image_update -- glia_stdlib_directory:: --ignored --nocapture
+  -p ww --test cli_image_update -- --ignored --nocapture --test-threads=1 \
+  glia_stdlib_directory:: completion_qualified_modules
 ```
 
 ## Module checking and interfaces
@@ -193,7 +196,8 @@ source for rendering. Shell recall history is a separate editor policy.
 
 Command IR lowering does not yet lower calls to linked source-module exports,
 and scalar shell evaluation does not yet admit qualified imported calls. Both
-report their existing unsupported/inconsistent diagnostics. The FHS directory
-delivery, ordinary directory enumeration, source loader, transitive resolver,
-source table, validated module interfaces and shared read-only module lookup
-are ready for those separate lowering, evaluation and completion owners.
+report their existing unsupported/inconsistent diagnostics. Shell completion uses the shared read-only lookup independently.
+It matches a prefix across the complete list before applying candidate or
+byte limits. A truncated singleton requires explicit acceptance. Completing
+a qualified member replaces only the member token and leaves the rest of
+the draft editable.

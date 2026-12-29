@@ -41,7 +41,8 @@ mod completion_e2e;
 mod shim_forwarding;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Package {
+pub(super) enum Package {
+    StdlibProbe,
     Owner,
     Source,
     MissingDriver,
@@ -55,17 +56,27 @@ fn omitted_tool(package: Package) -> Option<&'static str> {
         Package::MissingDriver => Some(DRIVER),
         Package::MissingFrontend => Some(FRONTEND),
         Package::MissingAssembler => Some(ASSEMBLER),
-        Package::Owner | Package::Source | Package::Shell => None,
+        Package::Owner | Package::Source | Package::Shell | Package::StdlibProbe => None,
     }
 }
 
 async fn install(home: &Path, kubo: &Kubo, package: Package) -> Result<Descriptor> {
+    install_with(home, kubo, package, &[]).await
+}
+
+pub(super) async fn install_with(
+    home: &Path,
+    kubo: &Kubo,
+    package: Package,
+    extra: &[(&str, &Path)],
+) -> Result<Descriptor> {
     let policy = match package {
         Package::Owner => "target/owner-policy.wasm",
         Package::Source
         | Package::MissingDriver
         | Package::MissingFrontend
         | Package::MissingAssembler
+        | Package::StdlibProbe
         | Package::Shell => {
             let path = "target/glia/source-policy.wasm";
             let hash = hex::encode(Sha256::digest(fs::read(path)?));
@@ -91,7 +102,7 @@ async fn install(home: &Path, kubo: &Kubo, package: Package) -> Result<Descripto
     let host = Path::new(env!("CARGO_BIN_EXE_ww"));
     let native = tree.join(platform_path(platform())?);
     fs::create_dir_all(native.parent().unwrap())?;
-    fs::copy(host, native)?;
+    fs::copy(host, &native)?;
     let source = Provenance {
         repository: SOURCE_REPOSITORY.into(),
         revision: env!("WW_BUILD_GIT_SHA").into(),
@@ -121,6 +132,13 @@ async fn install(home: &Path, kubo: &Kubo, package: Package) -> Result<Descripto
     }
     if package == Package::Shell {
         files.push(json!({"path": SHELL, "source": "target/glia/shell.wasm"}));
+    }
+    for (path, source) in extra {
+        files.retain(|entry| entry["path"].as_str() != Some(*path));
+        files.push(json!({
+            "path": path,
+            "source": source.to_str().context("fixture source path")?,
+        }));
     }
     files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
     let sources = dir.path().join("sources.json");
@@ -154,11 +172,26 @@ async fn install(home: &Path, kubo: &Kubo, package: Package) -> Result<Descripto
     package::write_car(&signed, &car)?;
     kubo.bytes(&["dag", "import", car.to_str().context("CAR path")?]);
     fs::write(home.join("release-keys"), &trust)?;
-    let mut command = Command::new(host);
+    // Keep both installation paths under test. The directory probe uses
+    // the signed local payload, while the CLI cases fetch the release CAR.
+    let mut command = if package == Package::StdlibProbe {
+        let mut cmd = Command::new(native);
+        cmd.args(["install", "--payload"])
+            .arg(tree.join("fhs"))
+            .arg("--manifest")
+            .arg(tree.join("CHECKSUMS.txt"))
+            .arg("--signature")
+            .arg(tree.join("CHECKSUMS.txt.sig"))
+            .arg("--bootstrap-release");
+        cmd
+    } else {
+        let mut cmd = Command::new(host);
+        cmd.args(["install", "--release"]);
+        cmd
+    };
     command
         .env_clear()
         .current_dir(home)
-        .args(["install", "--release"])
         .arg(signed.root().to_string())
         .arg("--ipfs-url")
         .arg(&kubo.url);
@@ -187,7 +220,7 @@ async fn install(home: &Path, kubo: &Kubo, package: Package) -> Result<Descripto
     Ok(descriptor)
 }
 
-fn cli(home: &Path) -> Command {
+pub(super) fn cli(home: &Path) -> Command {
     let mut cmd = Command::new(home.join(".ww/bin/ww"));
     cmd.env_clear()
         .env("HOME", home)
@@ -204,6 +237,72 @@ async fn boot_admin(
     descriptor: &Descriptor,
     package: Package,
 ) -> Result<(Child, String, std::net::SocketAddr)> {
+    boot_admin_with(home, kubo, descriptor, package, &[], None).await
+}
+
+enum ExpectedChange<'a> {
+    Replaced(&'a str, &'a [u8]),
+    Removed(&'a str),
+}
+
+async fn boot_admin_with(
+    home: &Path,
+    kubo: &Kubo,
+    descriptor: &Descriptor,
+    package: Package,
+    mounts: &[String],
+    change: Option<ExpectedChange<'_>>,
+) -> Result<(Child, String, std::net::SocketAddr)> {
+    let (host, port, addr, root) = boot_host(home, kubo, descriptor, package, mounts).await?;
+    let client = ipfs::HttpClient::new(kubo.url.clone());
+    let mut verified_change = change.is_none();
+    for artifact in descriptor.deployment.artifacts() {
+        let path = artifact
+            .path
+            .strip_prefix("fhs/")
+            .context("signed FHS path")?;
+        let read = cell::image::read_verified_path(&client, root, path).await;
+        match &change {
+            Some(ExpectedChange::Removed(name)) if path == *name => {
+                let error = read.expect_err("whiteout left the signed artifact visible");
+                ensure!(
+                    matches!(
+                        error.downcast_ref::<cell::image::CompositionError>(),
+                        Some(cell::image::CompositionError::MissingPath(_))
+                    ),
+                    "unexpected error reading {path}: {error}"
+                );
+                verified_change = true;
+            }
+            Some(ExpectedChange::Replaced(name, expected)) if path == *name => {
+                ensure!(read? == *expected, "unexpected replacement at {path}");
+                verified_change = true;
+            }
+            _ => {
+                let bytes = read?;
+                artifact.verify(&bytes)?;
+                eprintln!(
+                    "{path} bytes={} sha256={}",
+                    bytes.len(),
+                    hex::encode(artifact.sha256)
+                );
+            }
+        }
+    }
+    ensure!(
+        verified_change,
+        "expected change outside the signed inventory"
+    );
+    Ok((host, port, addr))
+}
+
+pub(super) async fn boot_host(
+    home: &Path,
+    kubo: &Kubo,
+    descriptor: &Descriptor,
+    package: Package,
+    mounts: &[String],
+) -> Result<(Child, String, std::net::SocketAddr, cid::Cid)> {
     // Only the explicit positive test needs the default CLI port. Never
     // connect to a pre-existing Host if the disposable Host cannot bind.
     let listen = if package == Package::Source {
@@ -216,6 +315,7 @@ async fn boot_admin(
         .env("IPFS_API", &kubo.url)
         .args(["boot", "--listen", listen, "--with-http-admin"])
         .arg(addr.to_string())
+        .args(mounts)
         .spawn()?;
     let http = reqwest::Client::builder().no_proxy().build()?;
     let port = timeout(LIMIT, async {
@@ -260,20 +360,6 @@ async fn boot_admin(
         .context("effective root")?
         .parse()?;
     eprintln!("effective root={root}");
-    let client = ipfs::HttpClient::new(kubo.url.clone());
-    for artifact in descriptor.deployment.artifacts() {
-        let path = artifact
-            .path
-            .strip_prefix("fhs/")
-            .context("signed FHS path")?;
-        let bytes = cell::image::read_verified_path(&client, root, path).await?;
-        artifact.verify(&bytes)?;
-        eprintln!(
-            "{path} bytes={} sha256={}",
-            bytes.len(),
-            hex::encode(artifact.sha256)
-        );
-    }
     let check = timeout(
         LIMIT,
         cli(home).args(["auth", "check", "--port", &port]).output(),
@@ -284,7 +370,7 @@ async fn boot_admin(
         "login failed: {}",
         String::from_utf8_lossy(&check.stderr)
     );
-    Ok((host, port, addr))
+    Ok((host, port, addr, root))
 }
 
 fn compile(home: &Path, port: &str) -> Command {
