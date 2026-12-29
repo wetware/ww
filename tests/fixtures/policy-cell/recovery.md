@@ -109,13 +109,44 @@ identical jitter seeds across clients can synchronize subsequent bursts.
 The fixed seeds here reproduce the workload. These tests do not establish
 a production retry policy or a capacity limit for other transports.
 
+## Recovery after the admission corrections
+
+At `42448869`, the same five schedules each returned 47 grants and one
+denial for removed key 3. No login timed out, disconnected or returned
+`Overloaded`. Each queue drained without overflow or expiration. The
+late-reply test also passed. The original 45 lost streams below predate
+[bounded pending streams](https://github.com/wetware/ww/pull/1217) and
+[Terminal reservations](https://github.com/wetware/ww/pull/1254).
+
+One run per schedule used 48 clients after a three-client staged control.
+The debug build used Rust 1.99.1 on macOS 27.2.1, Mac17,7, 18 logical
+CPUs and 128 GiB RAM with a local Wasmtime cache. CPU sums user and system
+time. Latency starts at replacement readiness and includes scheduled delays.
+
+| Schedule | Peak attempts in 1 s | Old grants checked (ms) | Ready (ms) | p50 (ms) | p95 (ms) | CPU (s) | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Staged | 48 | 13.5 | 199 | 71.2 | 80.2 | 1.44 | 77.7 |
+| Synchronized | 48 | 12.9 | 163 | 62.6 | 70.9 | 1.11 | 76.8 |
+| On demand | 11 | 10.2 | 155 | 2305.6 | 4406.0 | 1.25 | 75.2 |
+| Bounded | 48 | 11.5 | 163 | 41.3 | 77.2 | 1.13 | 79.3 |
+| Jittered | 38 | 11.4 | 162 | 783.7 | 1398.9 | 1.37 | 75.4 |
+
+These clients reused connections. In a separate TCP loopback run at the
+same revision, 32 of 48 fresh dials hit the independent pending connection
+limit of 16. See [inbound admission](admission.md) for the distinction
+between connection and stream admission. The
+[stock PID0 test](../../pid0_e2e/auth.rs) launches four concurrent native
+CLI processes after a signed IPNS update. Two credentials for Alice and
+Bob's credential must succeed, and Alice's removed key must receive a denial.
+See [operator guidance](../../../doc/capabilities.md#sharing-a-host-and-rotating-credentials)
+for recovery across Hosts.
+
 ## Qualification findings at `28307d43`
 
 Synchronized opens lost 45 of 48 streams before Terminal admission.
 The Host logged 45 full-channel drops. Opening streams serially and then
 submitting all logins together returned 47 grants and one policy denial.
-[Client recovery qualification](https://github.com/wetware/ww/issues/1113)
-remains open. For the subsequent Host change and reproduction commands,
+For the subsequent Host change and reproduction commands,
 see [inbound admission](README.md#inbound-admission).
 
 ### Memory transport

@@ -1026,12 +1026,33 @@ async fn exercise_live_replacement(
         "Bob fresh write: {error:?}"
     );
 
-    let bob_after = expect_ww(
-        bob_home.path(),
-        &["auth", "check", "--host", "office"],
-        None,
-    )
-    .await?;
+    // Recover through independent native processes and fresh TCP connections.
+    // Key 4's old login was pending. Both Alice credentials must now work.
+    ww::keys::save(
+        &SigningKey::from_bytes(&[4; 32]),
+        &alice2_home.path().join(".ww/credentials/second"),
+    )?;
+    write_host_profile(
+        alice2_home.path(),
+        "second",
+        &format!("peer_id={pin}\naddress=/ip4/127.0.0.1/tcp/{port}\ncredential=~/.ww/credentials/second\n"),
+    )?;
+    let check = &["auth", "check", "--host", "office"];
+    let (bob_after, alice2_auth, second_stat, _) = tokio::try_join!(
+        expect_ww(bob_home.path(), check, None),
+        expect_ww(alice2_home.path(), check, None),
+        expect_ww(alice2_home.path(), &["stat", "--host", "second"], None),
+        cli(
+            home,
+            port,
+            &["auth", "check"],
+            Some("authentication denied")
+        ),
+    )?;
+    ensure!(
+        second_stat.contains("Connected peers") && second_stat.contains(&pin.to_string()),
+        "unexpected second credential Stat output: {second_stat:?}"
+    );
     ensure!(
         bob_after.contains(&pin.to_string()),
         "unexpected Bob fresh authentication output: {bob_after:?}"
@@ -1050,12 +1071,6 @@ async fn exercise_live_replacement(
             && stderr.contains("session lacks execution authority"),
         "Bob fresh run: {status} stdout={stdout:?} stderr={stderr:?}"
     );
-    let alice2_auth = expect_ww(
-        alice2_home.path(),
-        &["auth", "check", "--host", "office"],
-        None,
-    )
-    .await?;
     ensure!(
         alice2_auth.contains(&pin.to_string()),
         "unexpected Alice2 fresh authentication output: {alice2_auth:?}"
@@ -1075,13 +1090,6 @@ async fn exercise_live_replacement(
         "Alice2 profile run failed after replacement: {status} stdout={stdout:?} stderr={stderr:?}"
     );
 
-    cli(
-        home,
-        port,
-        &["auth", "check"],
-        Some("authentication denied"),
-    )
-    .await?;
     cli(home, port, &["stat"], Some("authentication denied")).await?;
     let (status, stdout, stderr) = run_cli(home, port, &[&local]).await?;
     ensure!(
