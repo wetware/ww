@@ -27,6 +27,7 @@ fn ordinary_matrix_and_m1() {
                 Some(Prelude {
                     source: c.prelude,
                     revision: 9,
+                    contracts: &[],
                 }),
                 &items[..n],
                 &mut work,

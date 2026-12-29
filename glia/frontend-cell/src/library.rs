@@ -1,7 +1,7 @@
 //! Ordinary FHS standard-library source loading for one command compilation.
-use crate::prelude::{ordinary_declarations, OPERATIONS, ORDINARY_SOURCE};
+use crate::prelude::{operation_declarations, ordinary_declarations, OPERATIONS, ORDINARY_SOURCE};
 use glia_frontend::analysis::{
-    analyze_sources_with_graph, Retention, SourceAnalysis, SourceSelection,
+    analyze_sources_with_graph_with_contracts, Retention, SourceAnalysis, SourceSelection,
 };
 use glia_frontend::command;
 use glia_frontend::source::{resolve_modules, FhsLibrary, ResolveError, SourceLimits, SourceTable};
@@ -28,6 +28,7 @@ pub(super) fn compile(
         .push_auxiliary(ORDINARY_SOURCE)
         .map_err(super::diagnostic::source)?;
     let declarations = ordinary_declarations(ordinary);
+    let contracts = operation_declarations(prelude);
     let resolved = resolve_modules(&mut sources, &[command], |name, limit| {
         library.load_within(name, limit)
     });
@@ -42,7 +43,7 @@ pub(super) fn compile(
         }
     };
     let context = super::diagnostic::Context::new(&sources, command, revision);
-    let analysis = analyze_sources_with_graph(
+    let analysis = analyze_sources_with_graph_with_contracts(
         &sources,
         &graph,
         SourceAnalysis {
@@ -53,6 +54,7 @@ pub(super) fn compile(
             retention: Retention::Conservative,
             selection: SourceSelection::Ordinary(&declarations),
         },
+        &contracts,
         work,
     )
     .map_err(|error| context.check(error))?;

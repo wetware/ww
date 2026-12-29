@@ -2,9 +2,9 @@
 //! validated interface linking. No global cross-module inference graph exists:
 //! each module analysis owns its graph and imports only copied interface schemes.
 use super::{
-    analyze_sources_with_modules, check, validate_source_observation, validate_source_selection,
-    Analysis, AnalysisMeta, BindingKind, Failure, Problem, Retention, SourceAnalysis,
-    SourceSelection,
+    analyze_sources_with_modules_with_contracts, check, validate_source_observation,
+    validate_source_selection, Analysis, AnalysisMeta, BindingKind, Failure, OperationDeclaration,
+    Problem, Retention, SourceAnalysis, SourceSelection,
 };
 use crate::source::{span_in_bounds, ModuleGraph, ModuleIdentity, SourceTable};
 use crate::types::{self, BindingId, Error, Graph, Initializer, Judgment, Origin, Planning};
@@ -513,7 +513,7 @@ pub fn analyze_module<'s>(
     config: ModuleAnalysisConfig<'_>,
     work: &mut u32,
 ) -> Result<Analysis<'s>, Failure> {
-    analyze_module_with_purity(sources, module, imports, config, true, work)
+    analyze_module_with_purity(sources, module, imports, config, true, &[], work)
 }
 
 #[allow(clippy::too_many_arguments, clippy::result_large_err)]
@@ -523,6 +523,7 @@ fn analyze_module_with_purity<'s>(
     imports: &[ModuleInterface<'_>],
     config: ModuleAnalysisConfig<'_>,
     enforce_purity: bool,
+    contracts: &'s [OperationDeclaration],
     work: &mut u32,
 ) -> Result<Analysis<'s>, Failure> {
     let source = sources.get(module.slot()).ok_or(Failure::InvalidHandle)?;
@@ -537,6 +538,7 @@ fn analyze_module_with_purity<'s>(
             Some(super::Prelude {
                 source: prelude_source,
                 revision: prelude_slot,
+                contracts,
             })
         }
         None => None,
@@ -570,6 +572,7 @@ fn analyze_module_with_purity<'s>(
             &mut span,
             check::Declarations {
                 operations: declarations,
+                contracts: prelude.as_ref().map_or(&[][..], |p| p.contracts),
                 selection: config.selection.selection(),
             },
             config.retention,
@@ -635,6 +638,7 @@ fn analyze_graph_modules<'s>(
     sources: &'s SourceTable,
     graph: &ModuleGraph,
     config: ModuleAnalysisConfig<'_>,
+    contracts: &'s [OperationDeclaration],
     work: &mut u32,
 ) -> Result<Vec<Analysis<'s>>, Failure> {
     if !graph.belongs_to(sources) {
@@ -690,6 +694,7 @@ fn analyze_graph_modules<'s>(
                 selection,
             },
             true,
+            contracts,
             work,
         )?;
         analyses.push(analysis);
@@ -706,13 +711,26 @@ pub fn analyze_with_modules<'s>(
     selection: ModuleSelection<'_>,
     work: &mut u32,
 ) -> Result<ModuleSet<'s>, Failure> {
+    analyze_with_modules_with_contracts(sources, graph, selection, &[], work)
+}
+
+/// Check every module in a resolved transitive graph in dependency-first
+/// order with caller-selected operation contracts for the configured prelude.
+#[allow(clippy::result_large_err)]
+pub fn analyze_with_modules_with_contracts<'s>(
+    sources: &'s SourceTable,
+    graph: &ModuleGraph,
+    selection: ModuleSelection<'_>,
+    contracts: &'s [OperationDeclaration],
+    work: &mut u32,
+) -> Result<ModuleSet<'s>, Failure> {
     if !graph.belongs_to(sources) {
         return Err(Failure::InvalidHandle);
     }
     let entry_module = graph
         .module(selection.entry)
         .ok_or(Failure::InvalidHandle)?;
-    let analyses = analyze_graph_modules(sources, graph, selection.config, work)?;
+    let analyses = analyze_graph_modules(sources, graph, selection.config, contracts, work)?;
     let entry = analyses
         .iter()
         .position(|analysis| {
@@ -734,6 +752,20 @@ pub fn analyze_sources_with_graph<'s>(
     config: SourceAnalysis<'_>,
     work: &mut u32,
 ) -> Result<Analysis<'s>, Failure> {
+    analyze_sources_with_graph_with_contracts(sources, graph, config, &[], work)
+}
+
+/// Check source modules referenced transitively by a command root, then check
+/// the command with those direct module interfaces linked and explicit
+/// operation contracts anchored at the prelude source slot.
+#[allow(clippy::result_large_err)]
+pub fn analyze_sources_with_graph_with_contracts<'s>(
+    sources: &'s SourceTable,
+    graph: &ModuleGraph,
+    config: SourceAnalysis<'_>,
+    contracts: &'s [OperationDeclaration],
+    work: &mut u32,
+) -> Result<Analysis<'s>, Failure> {
     if !graph.belongs_to(sources) {
         return Err(Failure::InvalidHandle);
     }
@@ -750,6 +782,7 @@ pub fn analyze_sources_with_graph<'s>(
             prelude: config.prelude,
             selection: config.selection,
         },
+        contracts,
         work,
     )?;
     let mut interfaces = Vec::new();
@@ -769,5 +802,5 @@ pub fn analyze_sources_with_graph<'s>(
         let interface = ModuleInterface::new(&exports, work)?;
         interfaces.push(interface);
     }
-    analyze_sources_with_modules(sources, config, &interfaces, work)
+    analyze_sources_with_modules_with_contracts(sources, config, &interfaces, contracts, work)
 }

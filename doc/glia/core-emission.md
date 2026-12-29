@@ -9,42 +9,51 @@ The checked IR and specialization plan borrow command data and stay private.
 
 ## What executes
 
-The emitter walks the [plan](../../glia/frontend/src/ir/specialize.rs)
+The emitter walks the shared [typed plan](../../glia/frontend/src/ir/specialize.rs)
+and type table from the [value model](../../glia/frontend/src/ir/value.rs)
 without revisiting syntax or inferring types. It emits one private function
-per reachable specialization in first-discovery order. A call uses its
+per reachable specialization in queued discovery order. A call uses its
 planned numeric target. Two calls to the same identity function execute
-twice, even if both arguments are 10.
+twice, even if both arguments are 10; a named function or callback target
+specialized at the same concrete representations shares its body across call
+sites.
 
 The sole export, `glia_main_v2`, evaluates the ordered initializer prefix
 on each invocation. It includes unused bindings, discards and definitions
 after `main`. Successful initialization calls the selected entry once.
 Success returns zero. Pure scalar commands that do not observe strings remain
-import-free with no memory. No command has a start section.
+import-free with no memory. No command has a start section. One emitter
+handles scalar, byte, string and managed representations through typed
+actions; there is no whole-program backend selection.
 
 An i32 argument occupies local zero. Each named i32 binding has its own
-local. A discard consumes an i32 with `drop`. Unit has a logical value
-and no machine payload. Erasing unit preserves the call that produced it.
-Static aliases and function declarations require no runtime storage.
+local. A discard consumes an i32 with `drop`. Unit has a logical value and no
+machine payload. Erasing unit preserves the call that produced it. Static
+aliases and function declarations require no runtime storage. Ground managed
+values use nullable WasmGC references; strings remain two i32 range operands
+and byte/optional byte values remain unboxed i32s with the private `None`
+sentinel 256.
 
 ## Byte output
 
-The [write emitter](../../glia/frontend/src/ir/command/write.rs) uses one
-i32 for a byte or an optional byte. An unsigned comparison against 256
-accepts exactly 0 through 255. All other i32 inputs select the private
-`None` value 256. The emitter consumes the unit fallback before the closed
-literal and option. A present byte enters one conditional block and binds
-the original formal. Nested blocks restore the outer scope. Both paths
-yield unit. Conversion and folding alone need no imports.
+The typed [emitter](../../glia/frontend/src/ir/command_emit.rs) uses one i32
+for a byte or an optional byte. An unsigned comparison against 256 accepts
+exactly 0 through 255. All other i32 inputs select the private `None` value
+256. Each `Option::fold` callback is a shared private body, so a present
+option enters one call region and a `None` option passes its fallback. Both
+paths yield the result representation. Conversion and folding alone need no
+imports.
 
 A planned byte write adds function import zero, `glia.command.v2.write`, and
-one page of imported `glia.data.v2.memory`. Internal calls account for
-the extra function. Each operation stores its byte at offset 16 and
-calls `write(16, 1)` once. The [adapter](core-abi.md#memory-and-suspension)
-owns bytes 0 through 15. It completes the transfer and checks the future
-before the application can reuse byte 16. A failure immediately returns
-tag 1 from the initializer wrapper or writing entry. The wrapper forwards
-the entry status. Even failure on the last completion can leave all bytes
-visible. No subsequent operation runs after failure.
+one page of imported `glia.data.v2.memory`. Internal calls account for the
+extra function. Each operation stores its byte at offset 16 and calls
+`write(16, 1)` once. The [adapter](core-abi.md#memory-and-suspension) owns
+bytes 0 through 15. It completes the transfer and checks the future before the
+application can reuse byte 16. A failure sets the shared failure flag and
+returns tag 1 from the initializer wrapper or the writing activation; callers
+check the flag and return their representation's default. Even failure on the
+last completion can leave all bytes visible. No subsequent operation runs
+after failure.
 
 ## String literal output
 
@@ -58,51 +67,46 @@ and effect occurrence. The planner evaluates groups, local bindings
 and references in order. String values can flow through direct aliases
 in the same activation and callback scope.
 
-The [logical planner](../../glia/frontend/src/ir/specialize.rs) also
-specializes closed, pure unary functions over unit, i32, bool and string.
-The key uses the original declaration and both concrete types. An alias
-of `id` shares its string body with `id`. Each call retains its own
-instance, argument evaluation and result. The first signature needs
-no fork. Each additional signature for that declaration adds one
-scratch fork. Lookup charges each visited fork, tests at most 16 bits
-and checks the complete key before reuse. Body and operation limits
-apply independently of the lookup bound.
+The shared planner specializes named, local and callback function bodies by
+origin, concrete parameter/result representations and lexical parent. An
+alias of `id` shares its string body with `id`; each call retains its own
+instance, argument evaluation and result. Different ground signatures for
+the same declaration receive separate bodies; hidden capture parameters
+propagate transitively to callers. Body, pending, call, operation and storage
+limits apply to planning and are retried deterministically.
 
-Closed unary functions over unit, i32 and string are executable in
-commands. The emitter passes a string argument or result through a
-private function as two i32 operands: the offset and byte length of an
-immutable UTF-8 literal in the same command. A string argument occupies
-two Wasm parameters and a string result returns two i32 values. Local
-string bindings store both values in two Wasm locals. Calls keep their
-planned body and original occurrence identity. The emitter charges both
-machine operands, saved operands, local slots, emitted instructions and
-literal bytes. Captures, string fields in pairs, interpolation and
-effectful named helpers remain outside the command subset.
+Strings stay unboxed in commands. A string argument or result passes through
+a private function as two i32 operands: the offset and byte length of an
+immutable UTF-8 range in the command data segment. A string argument occupies
+two Wasm parameters and a string result returns two i32 values. Local string
+bindings store both values in two locals. Calls keep their planned body and
+original occurrence identity. The emitter charges both machine operands,
+saved operands, local slots, emitted text and literal bytes. Function
+captures, string fields in managed products and effectful named helpers are
+supported by the same plan; interpolation remains deferred.
 
 In [the binding example](../../glia/frontend/tests/fixtures/emission/string-bindings.glia),
 initializing `path` writes the prefix once. Each use writes the same seven
 bytes. An unused initializer still runs. Failure skips later operations.
 
-When a command writes strings, the
-[emitter](../../glia/frontend/src/ir/command/strings.rs) lays out each
-planned literal occurrence once in function emission order. It reserves
-bytes below 4128 for adapter state, byte output and the input cursor. It
-rounds the checked end offset up to 64 KiB pages. A reference reuses its
-binding's range without appending another copy. Two distinct literals
-retain distinct occurrences even when their bytes match.
+When a command emits a string literal, the
+[emitter](../../glia/frontend/src/ir/command.rs) lays out its bytes once in
+action emission order and reserves bytes below 4128 for adapter state, byte
+output and the input cursor. It rounds the checked end offset up to 64 KiB
+pages. A reference reuses its binding's range without appending another copy.
+Two distinct literal occurrences retain their checked source identity even
+when their bytes match.
 
-The emitter verifies the original producer at each static binding and
-write. It follows groups and the result of a local binding after its
-initializer has run. The scratch table checks the complete binding
-identity and scope. Programs without string-valued calls keep static
-ranges and use no Wasm operands or locals for strings. When a string call
-is planned, every string consumes one logical operand and two machine
-operands. Literals push their range constants, parameters and bindings
-use two locals, and a discarded string binding drops both operands. A
-write consumes the evaluated pair directly. No address enters the
-checked IR or plan. The emitter charges plan scans, result paths,
-payloads, both operands and WAT growth. A command without string writes,
-reads or comparisons needs no string data segment or memory.
+The emitter consumes typed actions without re-inferring types; plan actions
+carry checked nodes, layouts and target body indices, so each static binding
+and write is validated at planning time. Programs without observable string
+data (no read/write operation and no string equality) emit neither memory nor
+a data segment; pure string constants may flow through calls and discards as
+range operands. Strings always consume one logical operand and two machine
+operands. The emitter charges plan work, literal bytes, data growth and WAT
+output growth. It rechecks action node identity/operators, control-marker
+order and baselines, bindings/temporary kinds, target signatures and pattern
+child ordering before emitting.
 
 At runtime the initializer wrapper runs first. Each reached string write
 passes one pointer and byte length to ABI v2, even for an empty range.
@@ -121,11 +125,12 @@ by decoded UTF-8 bytes, and expression-valued `if`. Checked IR retains each
 compare operator span and exact join occurrence. A conditional retains both
 exact joins: condition and true arm at the prefix span, then the false arm at
 the whole span. Both joins preserve static effects from both arms, including
-effects in an arm that never runs. The [IR and plan checks](../../glia/frontend/src/ir/specialize/tests/branching.rs)
+effects in an arm that never runs. The [IR and plan checks](../../glia/frontend/src/ir/tests.rs)
 cover both planners and ordered occurrences.
 
-The planner keys closed unary functions over unit, i32, bool and string.
-Comparisons evaluate left, then right, once. i32 comparisons emit signed
+The shared planner specializes functions by origin, concrete parameter/result
+representations and lexical parent across scalar, byte, string and ground
+managed types. Comparisons evaluate left, then right, once. i32 comparisons emit signed
 Wasm comparisons. String `==` and `!=` call one private `$bytes_equal`
 helper, added only when string equality is reachable. The helper compares
 the exact decoded UTF-8 bytes, including empty and multibyte values. It
@@ -138,17 +143,15 @@ A conditional evaluates its condition once before one structured Wasm
 planned and emitted, so unselected calls, writes, typed failures and
 literals keep their identities and resource charges. Unit results use no
 block result, one machine scalar uses `(result i32)`, and text uses
-`(result i32 i32)`. Bool values use i32 zero and one. Branch-local bindings
-are recorded and removed at the branch boundary, so outer bindings remain
-visible without leaking branch bindings. Suspended comparisons, suspended
-arithmetic, fold regions and block nesting are checked at each `else` and
-`end`.
+`(result i32 i32)`. Bool values use i32 zero and one. Distinct binding identities keep
+branch-local bindings from leaking into outer scopes. Suspended comparisons,
+suspended arithmetic and block nesting are checked at each `else` and `end`.
 
-The emitter validates marker nodes and kinds, comparison operands, branch
-baselines and stack depths. Its charged scan accounts for comparison
-operands, conditional regions, branch-binding rollback capacity, emitted
-instructions and private helper instructions. Unselected branches retain
-their static import and data requirements. The
+The emitter validates shared marker node identity, kind, phase, stack
+baselines and stack types, plus comparison operands. Its charged scan accounts
+for live operand stack entries, control frames, locals, binding/temporary
+entries, emitted instructions and private helper instructions. Unselected
+branches retain their static import and data requirements. The
 [ordinary Cell checks](../../tests/glia/emission/branching.rs) observe exact
 write ranges, actual function invocations, arguments, results, condition
 once-only evaluation, and unselected effects that never run.
@@ -172,13 +175,14 @@ evaluates the right operand. Both branches are statically planned and
 emitted, but only the selected branch executes. Typed failure in the left
 operand returns before the branch; failure in the selected right operand
 propagates without executing later actions or replaying prior effects.
-Nested short-circuit regions, outer conditionals and local bindings are
-tracked with exact markers and branch-binding rollback.
+Nested short-circuit regions and outer conditionals use checked frames; local
+bindings remain checked entries in the function scope.
 
-The emitter validates operator identity, constant phase, branch baselines
-and stack types. Its charged scan reserves short-circuit regions, branch
-binding rollback capacity and emitted instructions; unselected branches
-retain their static import and data requirements. A pure Boolean
+The emitter validates shared node identity, operator-consistent constant
+phase, branch baselines and stack types. Its charged scan reserves live
+operand stack entries, control frames, binding/temporary entries and emitted
+instructions; unselected branches retain their static import and data
+requirements. A pure Boolean
 short-circuit command remains import-free and memory-free. The
 [ordinary Cell probes](../../tests/glia/emission/short_circuit.rs) verify
 skipped and selected right operands, nested left associativity, pipe
@@ -191,28 +195,32 @@ makes no installed, collection-lowering, representation or authority claim.
 
 ## Forward application
 
-The [logical planner](../../glia/frontend/src/ir/specialize.rs) lowers each
+The [shared planner](../../glia/frontend/src/ir/specialize.rs) lowers each
 pipe stage in input-first order. It suspends the evaluated input on the
 machine stack, evaluates stage construction once, then invokes the stage
-transformation on the saved input before evaluating the next stage. Closed
-unary named functions and aliases use planned private calls with the original
-declaration and call occurrence. Closed callback literals bind their original
-formal from the suspended input and inline their body under a synthetic
-lexical scope. Callback body effects run only on invocation. A stage
-construction expression may contain local `let` initializers and effects;
-its result must resolve statically to a supported closed function or callback.
+transformation on the saved input before evaluating the next stage. Named
+functions, aliases and callback literals use shared private specialized
+bodies with hidden capture parameters when needed; a literal callback body
+with captures remains `Unsupported` at its stage span. Callback body effects
+run only on invocation. A stage construction expression may contain local
+`let` initializers and effects; its result must resolve statically to a
+supported closed function or callback.
 
 Each stage keeps its exact checked `PipeStage` identity, operator and
-cumulative spans, application occurrence and inner and outer joins. Both
-planners produce identical actions. The emitter validates suspended pipe
-frames, callback formal slots, scope restoration and branch baselines. Typed
-failures from input evaluation, stage construction or a callback body return
-early and skip all later stages. Unsupported dynamic targets, partial
-applications and captures return `Unsupported` at the stage span.
+cumulative spans, application occurrence and inner and outer joins; the planner
+validates these and both planners produce identical actions. The emitter
+validates suspended input kind, target body signature, result kind and operand
+stack state; callback formals and locals are part of each function's checked
+parameters and locals. Typed failures from input evaluation, stage
+construction or a callback body return early and skip all later stages.
+Unsupported dynamic targets, partial applications and capturing literal
+callbacks return `Unsupported` at the stage span; named stages share the
+general function capture lowering.
 
-The charged scan accounts for suspended pipe frames, callback regions and
-branch-binding rollback capacity. Emission limits include pipe callback
-formals and locals. [Ordinary Cell probes](../../tests/glia/emission/pipe.rs)
+The charged scan accounts for live operand stack entries, control frames,
+argument/temporary storage, binding/temporary entries and emitted instructions.
+Emission limits include pipe callback formals and locals.
+[Ordinary Cell probes](../../tests/glia/emission/pipe.rs)
 observe input, stage-construction and callback write ranges, actual direct
 stage calls, arguments and results, left associativity, failure prefixes and
 unselected effects that never run.
@@ -222,9 +230,11 @@ unselected effects that never run.
 The [reader](../../glia/frontend/src/ir/command/read.rs) adds one
 `glia.command.v2.read` import and one private helper to a command with
 a reachable read. Input and output use the same memory. A read-only
-command needs no stdout import. The wrapper resets the two cursor globals
-before root initialization. Initializers and the entry share one 4 KiB
-refill area at `[32,4128)`. The adapter owns offsets 0 through 15.
+command needs no stdout import. When a command has a reachable read, the
+wrapper emits one cursor reset before root initialization, so a reused
+instance starts from fresh input. Initializers and the entry share the
+invocation's cursor and one 4 KiB refill area at `[32,4128)`. The adapter owns
+offsets 0 through 15.
 Writes use offset 16 and leave prefetched input intact.
 
 The caller consumes the confirmed prefix before requesting another
@@ -239,33 +249,37 @@ reads must drain this same cursor before a direct transfer.
 
 ## Bounds and failures
 
-The three lowering phases debit one work counter. The emitter charges the
-definition scan, binding table initialization, each function, both passes
-over actions, formatted output bytes and possible buffer copies. The first
-pass declares locals. The second installs bindings at their stores. An
-owner index distinguishes activations in a single scratch table.
+The three lowering phases debit one work counter. The builder charges
+expression, definition, alias-resolution, join and pattern traversal, with
+indexed ordinary-alias membership and permitted callee-expression membership. The planner charges actions, graph
+observations, indexed edge/action scans, indexed context-binding lookups, type
+traversal worklists, queued capture/failure work and buffer growth; pending
+counts queued bodies plus scheduled tasks at both body and task enqueue sites,
+and worklist or task storage is charged before allocation. The emitter charges the definition scan,
+binding/temporary table initialization, each function, action validation and
+emission, formatted output bytes and possible buffer copies. The first pass
+declares locals; the second installs bindings at their stores. An owner index
+distinguishes activations in a single scratch table.
 
-For arithmetic, comparison, conditional, short-circuit, forward-application
-and byte plans a charged scan counts instructions and peak logical and machine
-operands, including conversion temporaries and text pairs. Scratch includes
-suspended operands, suspended comparison frames, conditional and
-short-circuit regions, suspended pipe frames, callback regions,
-branch-binding rollback capacity and a stack of fold records. Each
-comparison frame checks its node and operand kind. Each conditional region
-checks its node, result kind, phase and baselines. Each short-circuit region
-checks its node, operator phase, constant branch and baselines. Each pipe
-frame checks its stage and input kind, and each callback region checks its
-stage, result kind, scope restoration and baselines. Each fold record
-checks the fold identity, stage order and operand depth at the conditional
-join. The emitter reserves one temporary local per function that converts,
-reads or writes and one local per callback formal.
+Emitter scratch accounts for peak live machine locals, binding and temporary
+entries, operand stack entries, control frames and pattern work at 16 bytes
+per entry; pops, truncations, frame completion and pattern-task completion
+release claims. This includes unit-only control flow and transient pattern
+storage. Final text, data and temporary output buffers are excluded from
+scratch and governed by the separate output/stage ceiling. The scratch
+allowance also excludes retained analysis, checked IR and plan. The builder
+bounds wrapped text separately and the assembler independently bounds
+encoded component bytes.
 
-Emission limits count functions including the wrapper and imports, slots per
-function including arguments, planned actions, scratch bytes and text bytes.
-Text is capped at 8 MiB. Growth can temporarily require both the old and
-new buffers. The scratch allowance excludes those buffers, the retained
-analysis, checked IR and plan. The builder bounds wrapped text separately.
-The assembler independently bounds encoded component bytes.
+Arithmetic and comparison actions check their node operator and operand kinds.
+Conditional frames check shared node identity, result kind, else phase and
+stack baseline. Short-circuit frames check node identity, operator-consistent
+constant branch, else phase and baseline. Match frames check node identity,
+sequential arm markers, subject kind, arm result and final result; pattern
+steps check the planned value/layout and child ordering before field access.
+Pipe suspend and call actions check the suspended input kind and target
+signature/result. Bindings and temporaries check kinds before loading or
+storing.
 
 `Failure` identifies the phase. Source checking precedes this API.
 Unsupported checked forms retain their lowering error. Exhausted work,
@@ -365,8 +379,13 @@ the generated command.
 
 ## Verification
 
-`cargo test --locked -p glia-frontend --lib ir::command` checks limits,
-failure injection, retries and scaling. `make test-glia-stage` runs the
+`cargo test --locked --offline -p glia-frontend --lib ir::tests` and
+`cargo test --locked --offline -p ww --test glia_stage compiler::` check
+independent resource limits, malformed plans/control markers, alias cycles,
+failure injection, exact retries, read-cursor reuse, deterministic WAT,
+sharing and execution across scalar, byte, string and managed paths. The
+small-stack checks are native debug observations through lowering and
+emission; they do not establish a release Wasm threshold. `make test-glia-stage` runs the
 [fixture matrix](../../tests/glia/emission/mod.rs) through the existing
 builder, assembler and Cells. The [oracle](../../tests/glia/emission/oracle.rs)
 checks actual arguments, results and event order in a separate test copy.

@@ -16,6 +16,7 @@ fn check(source: &str, planner: Planning) -> Result<Analysis<'_>, Failure> {
         Prelude {
             source: "operation emit : i32 -> unit !{output}",
             revision: 29,
+            contracts: &[],
         },
         &mut (1 << 21),
         planner,
@@ -86,10 +87,7 @@ fn crawler_binders_and_independent_instantiations() {
             check(&bad, planner),
             Err(Failure::Mismatch { .. })
         ));
-        assert!(matches!(
-            ir::Program::build(&a, &mut 10000),
-            Err(ir::Failure::Unsupported(_))
-        ));
+        assert!(ir::Program::build(&a, &mut 10000).is_ok());
     }
 }
 
