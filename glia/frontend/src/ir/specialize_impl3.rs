@@ -105,11 +105,11 @@ impl<'p, 'w> Planner<'p, 'w> {
         draft: &mut Draft<'p>,
         tasks: &mut Vec<Task<'p>>,
         node: &'p Node<'p>,
-        subject: Id,
-        arms_start: u32,
-        arms_len: u32,
         in_tail: bool,
     ) -> Result<()> {
+        let Op::Match { subject, arms_start, arms_len } = node.op else {
+            return Err(Failure::InconsistentAnalysis);
+        };
         let program = self.program;
         let span = node.span.clone();
         let subject_kind =
@@ -178,12 +178,13 @@ impl<'p, 'w> Planner<'p, 'w> {
         &mut self,
         draft: &mut Draft<'p>,
         tasks: &mut Vec<Task<'p>>,
-        pattern: u32,
-        value: Id,
-        body: Id,
-        span: &Span,
+        node: &'p Node<'p>,
         in_tail: bool,
     ) -> Result<()> {
+        let Op::Destructure { pattern, value, body } = node.op else {
+            return Err(Failure::InconsistentAnalysis);
+        };
+        let span = &node.span;
         let program = self.program;
         let value_kind =
             self.kind_of_ty(program.node(value).judgment.ty, &draft.subst, span)?;

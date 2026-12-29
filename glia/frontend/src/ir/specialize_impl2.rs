@@ -183,16 +183,8 @@ impl<'p, 'w> Planner<'p, 'w> {
                 }
                 Ok(())
             }
-            Op::Match {
-                subject,
-                arms_start,
-                arms_len,
-            } => self.plan_match(draft, tasks, node, subject, arms_start, arms_len, in_tail),
-            Op::Destructure {
-                pattern,
-                value,
-                body,
-            } => self.plan_destructure(draft, tasks, pattern, value, body, &span, in_tail),
+            Op::Match { .. } => self.plan_match(draft, tasks, node, in_tail),
+            Op::Destructure { .. } => self.plan_destructure(draft, tasks, node, in_tail),
             Op::Collection { index } => self.plan_collection(draft, tasks, node, index),
             Op::Compare {
                 left,
