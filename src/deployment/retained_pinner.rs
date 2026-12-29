@@ -57,6 +57,14 @@ impl Pinner for RetainedPinner {
         self.read_verified(*cid, subpath, None).await
     }
 
+    async fn list_directory(
+        &self,
+        cid: &Cid,
+        subpath: &str,
+    ) -> Result<Option<Vec<cache::DirectoryEntry>>> {
+        cell::image::read_verified_directory(&self.client, *cid, subpath).await
+    }
+
     async fn fetch_to_path_scoped(
         &self,
         cid: &Cid,

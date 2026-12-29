@@ -487,3 +487,77 @@ fn allocation_and_work_cutoffs_do_not_publish_or_damage_earlier_handles() {
         e.finish(retry, Outcome::Consumed).unwrap();
     }
 }
+
+#[test]
+fn completion_uses_module_library_exports_without_evaluating_initializers() {
+    let directory =
+        std::env::temp_dir().join(format!("ww-glia-shell-completion-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join("Alpha.glia"),
+        "let answer = 21\nlet double x = x * 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("Output.glia"),
+        "let greeting = perform IO::write_string \"not evaluated\"\n",
+    )
+    .unwrap();
+    let library = FhsLibrary::new(directory.to_str().unwrap()).unwrap();
+
+    let mut e = editor();
+    let mut s: Scalars<Token> = Scalars::new(&e);
+    s.library = Some(library);
+    let prior = bind(&mut e, &mut s, "let previous = 42");
+    let before = (s.store.revisions.len(), s.store.bytes, s.store.records);
+    e.edit(0..0, "let x = Al + 1").unwrap();
+    let module = s.completion(&e, 10);
+    assert_eq!(module.range, 8..10);
+    assert_eq!(
+        module.candidates,
+        vec![Candidate {
+            name: "Alpha".into(),
+            function: false,
+            arity: 0,
+        }]
+    );
+    assert!(!module.truncated);
+
+    e.edit(0..e.draft().len(), "let x = Alpha::dou + 1")
+        .unwrap();
+    let export = s.completion(&e, 18);
+    assert_eq!(export.range, 15..18);
+    assert_eq!(
+        export.candidates,
+        vec![Candidate {
+            name: "double".into(),
+            function: true,
+            arity: 1,
+        }]
+    );
+    assert!(!export.truncated);
+
+    e.edit(0..e.draft().len(), "Output::gr").unwrap();
+    let impure = s.completion(&e, e.draft().len());
+    assert_eq!(impure.range, 8..10);
+    assert_eq!(
+        impure.candidates,
+        vec![Candidate {
+            name: "greeting".into(),
+            function: false,
+            arity: 0,
+        }]
+    );
+    assert!(!impure.truncated);
+    assert_eq!(
+        s.completion(&e, e.draft().len()).candidates,
+        impure.candidates
+    );
+    assert_eq!(
+        (s.store.revisions.len(), s.store.bytes, s.store.records),
+        before
+    );
+    assert_eq!(s.store.lookup(prior).unwrap().1, &Token(1));
+    let _ = std::fs::remove_dir_all(&directory);
+}

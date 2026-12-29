@@ -372,6 +372,12 @@ GLIA_FIXTURE = $(P3_BUILD) --manifest tests/glia/stage/Cargo.toml \
 	--artifact glia_stage_fixture --target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS) $(P3_TRANSPORT)
 
 GLIA_LIBRARY_IMPORTS = $(GLIA_P3_IMPORTS) --allow-import wasi:filesystem/types@0.3.0 --allow-import wasi:filesystem/preopens@0.3.0
+.PHONY: glia-stdlib-probe
+glia-stdlib-probe:
+	$(P3_BUILD) --manifest tests/fixtures/stdlib-probe/Cargo.toml --artifact stdlib_probe \
+		--target-dir $(P3_TARGET_DIR) $(GLIA_LIBRARY_IMPORTS) \
+		--name stdlib-probe --output target/glia/stdlib-probe.wasm
+
 GLIA_FRONTEND = $(P3_BUILD) --manifest glia/frontend-cell/Cargo.toml --artifact glia_frontend_cell \
 	--target-dir $(P3_TARGET_DIR) $(GLIA_LIBRARY_IMPORTS)
 
