@@ -10,6 +10,7 @@ impl<'p, 'w> Planner<'p, 'w> {
     fn new(program: &'p Program<'p>, work: &'w mut u32, limits: Limits) -> Self {
         Self {
             program,
+            root: program,
             budget: Budget::new(work, limits),
             types: TypeTable::new(),
             patterns: Vec::new(),
@@ -35,20 +36,22 @@ impl<'p, 'w> Planner<'p, 'w> {
         }
     }
 
-    fn definition(&self, binding: BindingId) -> Option<&'p Definition> {
+    fn definition(&self, binding: Symbol) -> Option<&'p Definition> {
         let index = *self.definition_map.get(&binding)?;
-        self.program.definitions.get(index)
+        self.root.unit(binding.owner).definitions.get(index)
     }
 
     fn index_definitions(&mut self) -> Result<()> {
         let count = self.program.definitions.len();
+        self.charge(count)?;
         self.budget
-            .storage(count.saturating_mul(size_of::<(BindingId, usize)>() + 32))?;
+            .storage(count.saturating_mul(size_of::<(Symbol, usize)>() + 32))?;
         self.definition_map
             .try_reserve(count)
             .map_err(|_| Failure::Allocation)?;
         for (index, definition) in self.program.definitions.iter().enumerate() {
-            self.definition_map.insert(definition.binding, index);
+            self.definition_map
+                .insert(self.program.symbol(definition.binding), index);
         }
         Ok(())
     }
@@ -344,11 +347,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         Ok(())
     }
 
-    fn own_binding_position(
-        &self,
-        context: u32,
-        binding: BindingId,
-    ) -> Option<(usize, ValueKind)> {
+    fn own_binding_position(&self, context: u32, binding: Symbol) -> Option<(usize, ValueKind)> {
         let context = self.contexts.get(context as usize)?;
         if let Some(index) = &context.binding_index {
             let position = *index.get(&binding)?;
@@ -364,16 +363,12 @@ impl<'p, 'w> Planner<'p, 'w> {
         }
     }
 
-    fn own_binding(&self, context: u32, binding: BindingId) -> Option<ValueKind> {
+    fn own_binding(&self, context: u32, binding: Symbol) -> Option<ValueKind> {
         self.own_binding_position(context, binding)
             .map(|(_, kind)| kind)
     }
 
-    fn lookup_binding(
-        &mut self,
-        mut context: u32,
-        binding: BindingId,
-    ) -> Result<Option<ValueKind>> {
+    fn lookup_binding(&mut self, mut context: u32, binding: Symbol) -> Result<Option<ValueKind>> {
         loop {
             self.charge(1)?;
             let parent = self.contexts[context as usize].parent;
@@ -387,18 +382,18 @@ impl<'p, 'w> Planner<'p, 'w> {
         }
     }
 
-    fn bind_context(&mut self, context: u32, binding: BindingId, kind: ValueKind) -> Result<()> {
+    fn bind_context(&mut self, context: u32, binding: Symbol, kind: ValueKind) -> Result<()> {
         if self.own_binding(context, binding).is_some() {
             return Ok(());
         }
         let len = self.contexts[context as usize].bindings.len();
-        let entry = size_of::<(BindingId, usize)>() + 16;
+        let entry = size_of::<(Symbol, usize)>() + 16;
         if len == 1 {
             self.storage(entry * 2)?;
         } else if len > 1 {
             self.storage(entry)?;
         }
-        self.storage(size_of::<(BindingId, ValueKind)>() + 16)?;
+        self.storage(size_of::<(Symbol, ValueKind)>() + 16)?;
         self.budget
             .push(&mut self.contexts[context as usize].bindings, (binding, kind))?;
         if len == 1 {
@@ -421,7 +416,7 @@ impl<'p, 'w> Planner<'p, 'w> {
     fn add_capture(
         &mut self,
         draft: &mut Draft<'p>,
-        binding: BindingId,
+        binding: Symbol,
         kind: ValueKind,
         span: &Span,
     ) -> Result<()> {
@@ -457,7 +452,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         let edge = Edge {
             caller: draft.body,
             target,
-            span: span.clone(),
+            origin: self.origin(span),
             available,
             applied: 0,
             next_same_target: head,
@@ -486,7 +481,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             let caller = self.edges[edge_index].caller;
             let target = self.edges[edge_index].target;
             let available = self.edges[edge_index].available;
-            let span = self.edges[edge_index].span.clone();
+            let origin = self.edges[edge_index].origin.clone();
             loop {
                 let applied = self.edges[edge_index].applied;
                 let Some(&capture) = self.bodies[target].captures.get(applied) else {
@@ -499,7 +494,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                         let context = self.bodies[body].context;
                         if let Some(existing) = self.own_binding(context, capture.binding) {
                             if existing != capture.kind {
-                                return Err(self.unsupported(&span));
+                                return Err(Failure::Unsupported(origin));
                             }
                         } else {
                             self.bind_context(context, capture.binding, capture.kind)?;
@@ -521,10 +516,10 @@ impl<'p, 'w> Planner<'p, 'w> {
                         let Some((position, kind)) =
                             self.own_binding_position(wrapper_ctx, capture.binding)
                         else {
-                            return Err(self.unsupported(&span));
+                            return Err(Failure::Unsupported(origin));
                         };
                         if position >= available || kind != capture.kind {
-                            return Err(self.unsupported(&span));
+                            return Err(Failure::Unsupported(origin));
                         }
                     }
                 }
@@ -601,30 +596,31 @@ impl<'p, 'w> Planner<'p, 'w> {
         Ok(any || init_fallible)
     }
 
-    fn lookup_poly(&self, mut context: u32, binding: BindingId) -> Option<PolyDef> {
+    fn lookup_poly(
+        &mut self,
+        mut context: u32,
+        binding: Symbol,
+    ) -> Result<Option<(PolyDef, Option<u32>)>> {
         loop {
             let ctx = &self.contexts[context as usize];
-            if let Some(poly) = ctx
-                .polies
-                .iter()
-                .find(|poly| poly.binding == binding)
-                .cloned()
-            {
-                return Some(poly);
+            self.budget.charge(ctx.polies.len())?;
+            if let Some(poly) = ctx.polies.iter().find(|p| p.binding == binding) {
+                return Ok(Some((poly.clone(), Some(context))));
             }
-            context = match ctx.parent {
-                Some(parent) => parent,
-                None => break,
-            };
+            let Some(parent) = ctx.parent else { break };
+            context = parent;
         }
-        self.root_polies
+        self.budget.charge(self.root_polies.len())?;
+        Ok(self
+            .root_polies
             .iter()
-            .find(|poly| poly.binding == binding)
-            .cloned()
+            .find(|p| p.binding == binding)
+            .map(|p| (p.clone(), None)))
     }
 
-    fn canonical_binding(&mut self, binding: BindingId) -> Result<BindingId> {
-        let max_steps = self.program.definitions.len();
+    fn canonical_binding(&mut self, binding: BindingId) -> Result<Symbol> {
+        let binding = self.program.symbol(binding);
+        let max_steps = self.definition_map.len();
         super::resolve_alias(
             binding,
             max_steps,
@@ -632,7 +628,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                 let kind = self.definition(current).map(|definition| definition.kind);
                 self.charge(1)?;
                 Ok(match kind {
-                    Some(DefinitionKind::Alias(target)) => Some(target),
+                    Some(DefinitionKind::Alias(target)) => {
+                        Some(self.root.unit(current.owner).symbol(target))
+                    }
                     _ => None,
                 })
             },
@@ -642,7 +640,7 @@ impl<'p, 'w> Planner<'p, 'w> {
 
     fn lookup_function_parent(
         &mut self,
-        binding: BindingId,
+        binding: Symbol,
         context: u32,
         span: &Span,
     ) -> Result<Option<u32>> {
@@ -657,8 +655,9 @@ impl<'p, 'w> Planner<'p, 'w> {
             current = ctx.parent;
         }
         if let Some(index) = self.definition_map.get(&binding).copied() {
-            if index < self.program.roots().len()
-                && matches!(self.program.definitions[index].kind, DefinitionKind::Function(_))
+            let unit = self.root.unit(binding.owner);
+            if index < unit.roots().len()
+                && matches!(unit.definitions[index].kind, DefinitionKind::Function(_))
             {
                 return Ok(None);
             }
@@ -697,12 +696,26 @@ impl<'p, 'w> Planner<'p, 'w> {
     }
 
     fn build(mut self) -> Result<Plan<'p>> {
-        self.index_definitions()?;
-        let program = self.program;
+        let program = self.root;
         let mut wrapper = self.root_draft()?;
         let wrapper_ctx = wrapper.context;
         let mut wrapper_tasks = std::mem::take(&mut self.tasks);
         self.active_tasks = 0;
+        for unit in program.modules.iter().chain(std::iter::once(program)) {
+            self.program = unit;
+            self.index_definitions()?;
+            self.initializers(&mut wrapper, &mut wrapper_tasks)?;
+        }
+        self.tasks = wrapper_tasks;
+        self.finish(wrapper, wrapper_ctx)
+    }
+
+    fn initializers(
+        &mut self,
+        wrapper: &mut Draft<'p>,
+        wrapper_tasks: &mut Vec<Task<'p>>,
+    ) -> Result<()> {
+        let program = self.program;
         let root_count = program.roots().len();
         for index in 0..root_count {
             let def = &program.roots()[index];
@@ -716,7 +729,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                         }
                         if !def.discard {
                             let poly = PolyDef {
-                                binding: def.binding,
+                                binding: program.symbol(def.binding),
                                 body: def.body,
                                 declared_ty: body.judgment.ty,
                             };
@@ -726,13 +739,17 @@ impl<'p, 'w> Planner<'p, 'w> {
                         continue;
                     }
                     let kind = self.kind_of_ty(body.judgment.ty, &wrapper.subst, &def.span)?;
-                    self.schedule(&mut wrapper_tasks, Task::BindDef(def, kind))?;
-                    self.schedule(&mut wrapper_tasks, Task::Eval(def.body, false))?;
-                    self.drain(&mut wrapper, &mut wrapper_tasks)?;
+                    self.schedule(wrapper_tasks, Task::BindDef(def, kind))?;
+                    self.schedule(wrapper_tasks, Task::Eval(def.body, false))?;
+                    self.drain(wrapper, wrapper_tasks)?;
                 }
             }
         }
-        self.tasks = wrapper_tasks;
+        Ok(())
+    }
+
+    fn finish(mut self, wrapper: Draft<'p>, wrapper_ctx: u32) -> Result<Plan<'p>> {
+        let program = self.root;
         let empty_span = program.source.len()..program.source.len();
         let binding = program.entry.ok_or(Failure::InconsistentAnalysis)?;
         let entry_def = program
@@ -746,7 +763,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             return Err(self.unsupported(&empty_span));
         }
         let entry = self.intern_named_body_in(
-            binding,
+            program.symbol(binding),
             &[Argument::Value(ValueKind::UNIT)],
             ValueKind::UNIT,
             wrapper_ctx,
@@ -761,13 +778,14 @@ impl<'p, 'w> Planner<'p, 'w> {
             self.plan_body_job(job)?;
             cursor += 1;
         }
+        self.program = program;
         self.resolve_captures(wrapper_ctx)?;
         let closed_count = self.closed_checks.len();
         for index in 0..closed_count {
             self.charge(1)?;
             let check = &self.closed_checks[index];
             if !self.bodies[check.target].captures.is_empty() {
-                return Err(self.unsupported(&check.span));
+                return Err(Failure::Unsupported(check.origin.clone()));
             }
         }
         let entry_capture_count = self.bodies[entry].captures.len();
@@ -795,13 +813,13 @@ impl<'p, 'w> Planner<'p, 'w> {
 
     fn intern_named_body_in(
         &mut self,
-        binding: BindingId,
+        binding: Symbol,
         actual_params: &[Argument],
         actual_result: ValueKind,
         context: u32,
         span: &Span,
     ) -> Result<usize> {
-        let program = self.program;
+        let program = self.root.unit(binding.owner);
         let Some(def) = self.definition(binding) else {
             let target = self
                 .callback_parameter(context, binding)?
@@ -832,7 +850,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             .map_err(|_| Failure::Allocation)?;
         for (fact, actual) in facts.iter().zip(actual_params.iter().copied()) {
             params.push(ParamSpec {
-                binding: fact.binding,
+                binding: fact.binding.map(|id| program.symbol(id)),
                 declared: fact.ty,
                 actual,
             });
@@ -870,13 +888,16 @@ impl<'p, 'w> Planner<'p, 'w> {
             .map_err(|_| Failure::Allocation)?;
         for (fact, actual) in facts.iter().zip(actual_params.iter().copied()) {
             params.push(ParamSpec {
-                binding: fact.binding,
+                binding: fact.binding.map(|id| program.symbol(id)),
                 declared: fact.ty,
                 actual,
             });
         }
         let body = callback.body;
-        let origin = BodyOrigin::Literal(origin_node.0 as u32);
+        let origin = BodyOrigin::Literal(Symbol {
+            owner: program.owner,
+            index: origin_node.0 as u32,
+        });
         self.intern_body(
             origin,
             params,
@@ -975,6 +996,15 @@ impl<'p, 'w> Planner<'p, 'w> {
                 .saturating_add(params.len().saturating_mul(size_of::<ParamSpec>()))
                 .saturating_add(32),
         )?;
+        let owner = match origin {
+            BodyOrigin::Declaration(s) | BodyOrigin::Literal(s) | BodyOrigin::Value(s) => s.owner,
+        };
+        // A consumer call span cannot be rendered against the producer source.
+        let span = if owner == self.program.owner {
+            span.clone()
+        } else {
+            self.root.unit(owner).node(body).span.clone()
+        };
         self.budget.push(
             &mut self.jobs,
             Some(Job {
@@ -982,15 +1012,17 @@ impl<'p, 'w> Planner<'p, 'w> {
                 params,
                 declared_result,
                 actual_result,
-                body,
+                owner,
+                body: u32::try_from(body.0).map_err(|_| Failure::StorageLimit)?,
                 lexical_parent,
-                span: span.clone(),
+                span,
             }),
         )?;
         Ok(index)
     }
 
     fn plan_body_job(&mut self, job: Job) -> Result<()> {
+        self.program = self.root.unit(job.owner);
         let index = job.index;
         let mut subst: Vec<(Ty, ValueKind)> = Vec::new();
         if let Some(parent) = job.lexical_parent {
@@ -1042,7 +1074,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 match param.actual {
                     Argument::Value(kind) => self.bind_context(context, binding, kind)?,
                     Argument::Callback(target) => {
-                        self.storage(size_of::<((u32, BindingId), usize)>() + 32)?;
+                        self.storage(size_of::<((u32, Symbol), usize)>() + 32)?;
                         self.callbacks
                             .try_reserve(1)
                             .map_err(|_| Failure::Allocation)?;
@@ -1060,10 +1092,10 @@ impl<'p, 'w> Planner<'p, 'w> {
         };
         let mut tasks = std::mem::take(&mut self.tasks);
         self.active_tasks = 0;
-        self.schedule(&mut tasks, Task::Eval(job.body, true))?;
+        self.schedule(&mut tasks, Task::Eval(Id(job.body as usize), true))?;
         self.drain(&mut draft, &mut tasks)?;
         self.tasks = tasks;
-        let body_node = self.program.node(job.body);
+        let body_node = self.program.node(Id(job.body as usize));
         let body_span = body_node.span.clone();
         let body_ty = body_node.judgment.ty;
         let result_kind = self.kind_of_ty(body_ty, &draft.subst, &body_span)?;
@@ -1087,9 +1119,10 @@ impl<'p, 'w> Planner<'p, 'w> {
                     self.finish_apply(draft, node, callable, args, tail)?
                 }
                 Task::BindDef(def, kind) => {
-                    self.push_action(draft, Action::Bind(def, kind))?;
-                    if !def.discard {
-                        self.bind_context(draft.context, def.binding, kind)?;
+                    let binding = (!def.discard).then(|| self.program.symbol(def.binding));
+                    self.push_action(draft, Action::Bind(binding, kind))?;
+                    if let Some(binding) = binding {
+                        self.bind_context(draft.context, binding, kind)?;
                     }
                 }
                 Task::Step(steps) => self.plan_step(draft, tasks, steps)?,

@@ -38,12 +38,12 @@ pub(crate) use value::{Machine, Scalar, TypeId, TypeKey, ValueKind};
 /// Resolve an alias chain to its terminal binding, charging one unit per step.
 /// The bound is the program's declaration count, so malformed cycles fail
 /// deterministically without imposing an arbitrary language-depth limit.
-pub(crate) fn resolve_alias<E>(
-    start: BindingId,
+pub(crate) fn resolve_alias<E, B: Copy>(
+    start: B,
     max_steps: usize,
-    mut next: impl FnMut(BindingId) -> Result<Option<BindingId>, E>,
+    mut next: impl FnMut(B) -> Result<Option<B>, E>,
     inconsistent: impl FnOnce() -> E,
-) -> Result<BindingId, E> {
+) -> Result<B, E> {
     let mut current = start;
     for _ in 0..=max_steps {
         match next(current)? {
@@ -130,7 +130,25 @@ pub(crate) struct Definition {
     pub body: Id,
 }
 
+/// The checker validates full binding IDs before lowering. In an immutable
+/// graph each live index denotes exactly one binding. Owner zero is the
+/// command. Positive owners address the retained dependency order.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Symbol {
+    owner: u32,
+    index: u32,
+}
+
+struct Import {
+    owner: u32,
+    binding: BindingId,
+}
+
 pub(crate) struct Program<'a> {
+    owner: u32,
+    modules: Vec<Program<'a>>,
+    imports: std::collections::HashMap<BindingId, Import>,
+    positions: std::collections::HashMap<usize, usize>,
     pub source: &'a str,
     pub revision: u32,
     pub graph: &'a Graph,
@@ -154,6 +172,27 @@ pub(crate) struct Program<'a> {
 }
 
 impl<'a> Program<'a> {
+    fn symbol(&self, binding: BindingId) -> Symbol {
+        match self.imports.get(&binding) {
+            Some(target) => Symbol {
+                owner: target.owner,
+                index: target.binding.index,
+            },
+            None => Symbol {
+                owner: self.owner,
+                index: binding.index,
+            },
+        }
+    }
+
+    fn unit(&self, owner: u32) -> &Self {
+        if owner == 0 {
+            self
+        } else {
+            &self.modules[owner as usize - 1]
+        }
+    }
+
     /// Initialize these in order, then invoke entry once.
     pub fn roots(&self) -> &[Definition] {
         &self.definitions[..self.top_level]
@@ -180,8 +219,16 @@ impl<'a> Program<'a> {
             .map(|index| index as u32)
     }
 
+    fn position(&self, id: Id) -> usize {
+        if self.positions.is_empty() {
+            id.0
+        } else {
+            self.positions[&id.0]
+        }
+    }
+
     pub fn node(&self, id: Id) -> &Node<'a> {
-        &self.nodes[id.0]
+        &self.nodes[self.position(id)]
     }
 
     pub fn stage(&self, index: u32) -> &Stage<'a> {
@@ -232,16 +279,16 @@ impl<'a> Program<'a> {
         &self.nodes
     }
 
-    pub fn ordinary_kind(&self, binding: BindingId) -> Option<OrdinaryKind> {
+    pub fn ordinary_kind(&self, binding: Symbol) -> Option<OrdinaryKind> {
         self.ordinary_bindings
             .iter()
-            .find_map(|&(id, kind)| (id == binding).then_some(kind))
+            .find_map(|&(id, kind)| (self.symbol(id) == binding).then_some(kind))
     }
 
-    pub fn pinned_kind(&self, binding: BindingId) -> Option<PinnedKind> {
+    pub fn pinned_kind(&self, binding: Symbol) -> Option<PinnedKind> {
         self.pinned_bindings
             .iter()
-            .find_map(|&(id, kind)| (id == binding).then_some(kind))
+            .find_map(|&(id, kind)| (self.symbol(id) == binding).then_some(kind))
     }
 }
 

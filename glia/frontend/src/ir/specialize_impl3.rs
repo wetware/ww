@@ -1,6 +1,6 @@
 #[derive(Clone, Copy)]
 enum Callable {
-    Named(BindingId),
+    Named(Symbol),
     Published(Id),
     Literal { node: Id, callback: u32 },
 }
@@ -13,8 +13,8 @@ impl<'p, 'w> Planner<'p, 'w> {
         instance: &'p crate::types::Instance,
         _id: Id,
     ) -> Result<()> {
-        let program = self.program;
         let binding = self.canonical_binding(instance.binding)?;
+        let program = self.root.unit(binding.owner);
         let span = node.span.clone();
         if let Some(kind) = self.lookup_binding(draft.context, binding)? {
             if self.own_binding(draft.context, binding).is_none() {
@@ -22,26 +22,8 @@ impl<'p, 'w> Planner<'p, 'w> {
             }
             return self.push_action(draft, Action::Reference { binding, kind });
         }
-        if let Some(poly) = self.lookup_poly(draft.context, binding) {
+        if let Some((poly, parent)) = self.lookup_poly(draft.context, binding)? {
             let actual = self.kind_of_ty(node.judgment.ty, &draft.subst, &span)?;
-            let parent = if self.root_polies.iter().any(|root| root.binding == binding) {
-                None
-            } else {
-                let mut context = Some(draft.context);
-                let mut found = None;
-                while let Some(ctx) = context {
-                    if self.contexts[ctx as usize]
-                        .polies
-                        .iter()
-                        .any(|poly| poly.binding == binding)
-                    {
-                        found = Some(ctx);
-                        break;
-                    }
-                    context = self.contexts[ctx as usize].parent;
-                }
-                found
-            };
             let target = self.intern_poly_body(poly, actual, parent, &span)?;
             self.ensure_target_captures(draft, target, &span)?;
             self.budget.call()?;
@@ -257,7 +239,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                         super::PatternKindIr::Bind { named } => {
                             if named {
                                 if let Some(binding) = ir.binding {
-                                    self.bind_context(context, binding, value)?;
+                                    self.bind_context(context, program.symbol(binding), value)?;
                                 }
                             }
                             Some(PatternPlanKind::Bind { named })
@@ -307,7 +289,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                         let plan = PatternPlan {
                             kind,
                             value,
-                            binding: ir.binding,
+                            binding: ir.binding.map(|id| program.symbol(id)),
                         };
                         let id = self.push_pattern(plan)?;
                         self.budget.push(&mut results, id)?;
@@ -397,7 +379,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                     let plan = PatternPlan {
                         kind,
                         value,
-                        binding: ir.binding,
+                        binding: ir.binding.map(|id| program.symbol(id)),
                     };
                     let id = self.push_pattern(plan)?;
                     self.budget.push(&mut results, id)?;
@@ -685,7 +667,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                             }
                             if !def.discard {
                                 let poly = PolyDef {
-                                    binding: def.binding,
+                                    binding: program.symbol(def.binding),
                                     body: def.body,
                                     declared_ty: body.judgment.ty,
                                 };
@@ -756,14 +738,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                     Some(draft.context),
                     &stage.span,
                 )?;
-                self.storage(size_of::<ClosedCheck>() + 16)?;
-                self.budget.push(
-                    &mut self.closed_checks,
-                    ClosedCheck {
-                        target,
-                        span: stage.span.clone(),
-                    },
-                )?;
+                self.require_closed(target, &stage.span)?;
                 target
             }
             _ => return Err(self.unsupported(&stage.span)),

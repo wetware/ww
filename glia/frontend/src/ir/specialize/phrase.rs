@@ -309,6 +309,10 @@ fn build<'a, V>(
         )?;
     }
     let program = Program {
+        owner: 0,
+        modules: Vec::new(),
+        imports: std::collections::HashMap::new(),
+        positions: std::collections::HashMap::new(),
         source: "",
         revision,
         graph: checked.graph,
