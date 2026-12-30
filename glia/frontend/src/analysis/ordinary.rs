@@ -180,7 +180,7 @@ pub(super) struct Registered {
 }
 
 impl Registered {
-    fn view(&self) -> Ordinary<'_> {
+    pub(super) fn view(&self) -> Ordinary<'_> {
         Ordinary {
             id: self.id,
             kind: self.declaration.kind,
@@ -228,6 +228,7 @@ impl Tables {
         module: &str,
         member: &str,
         linked: Option<&[LinkedModule]>,
+        ordinary: &[Registered],
     ) -> Result<BindingId, Problem> {
         // A resolved source module owns its namespace. Its missing members do
         // not fall back to a compiler primitive with a familiar spelling.
@@ -264,7 +265,7 @@ impl Tables {
             if namespace != module {
                 continue;
             }
-            for registered in &self.ordinary {
+            for registered in ordinary {
                 tx.charge(1)?;
                 let (owner, candidate) = registered.declaration.kind.name();
                 if owner == namespace && candidate.len() == member.len() {

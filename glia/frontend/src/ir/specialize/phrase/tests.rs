@@ -740,4 +740,5 @@ fn stored_selection_and_its_alias_load_the_published_value_before_applying() {
 
 mod algebraic;
 
+mod bits;
 mod numeric;

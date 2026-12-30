@@ -643,3 +643,36 @@ fn producer_and_submission_use_the_same_numeric_instructions() {
         Ok(NumericResult::Integer(crate::numeric::Integer::I32(-5)))
     );
 }
+
+#[test]
+fn resolved_module_owns_registered_bit_name() {
+    let mut session = super::bits::registered();
+    let p = prepare(
+        &mut session,
+        16,
+        "I32::popcount 7",
+        &[("I32", "pub let popcount n = n + 1")],
+        Planning::Guarded,
+        admit,
+    );
+    assert!(matches!(
+        p.operations().last().unwrap().kind,
+        Kind::ImportCall { .. }
+    ));
+}
+
+#[test]
+fn missing_module_with_registered_member_uses_the_checked_primitive() {
+    for planning in [Planning::Full, Planning::Guarded] {
+        let mut session = super::bits::registered();
+        let p = prepare(&mut session, 16, "I32::popcount 7", &[], planning, admit);
+        assert!(p.producers().is_empty());
+        assert!(matches!(
+            p.operations().last().unwrap().kind,
+            Kind::I32Bit {
+                op: crate::numeric::BitOp::Popcount,
+                ..
+            }
+        ));
+    }
+}
