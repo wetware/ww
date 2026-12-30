@@ -1357,7 +1357,7 @@ fn failure_propagation_reaches_every_transitive_caller() {
     assert!(plan.bodies.iter().all(|body| body.fallible));
     assert!(emit_unlimited(&plan, EMIT)
         .unwrap()
-        .contains("global.get $failed"));
+        .contains("global.get $exit"));
 }
 
 #[test]
