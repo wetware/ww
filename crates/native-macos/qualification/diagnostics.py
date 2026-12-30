@@ -31,6 +31,7 @@ def observe(console, instance, status, wall):
         and re.fullmatch("[0-9a-f]{64}", instance),
         "wrong identity",
     )
+    check(r.get("cleanup_verified") is True, "missing or unverified cleanup")
     t = r["trace"]
     e = t["exit"]
     check(t["wall_ms"] == wall and 0 <= e["at_us"] <= r["before_delete_us"], "timing")
@@ -63,6 +64,7 @@ def observe(console, instance, status, wall):
     return dict(
         instance=instance,
         pid=r["pid"],
+        cleanup_verified=True,
         raw=raw,
         code=code,
         signal=sig,
