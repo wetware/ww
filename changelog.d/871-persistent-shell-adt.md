@@ -10,3 +10,6 @@
   before helper allocation and refunded after final release; index pattern
   binders and cancel large matches between pattern steps; render checked
   function signatures in shell display.
+- Distinguish retained-budget storage exhaustion from invalid bodies with
+  module-origin diagnostics, rollback and retry tests, and per-member checked
+  signatures for recursive group displays and aliases.

@@ -630,6 +630,22 @@ fn ready<T>(f: impl std::future::Future<Output = T>) -> T {
     }
 }
 
+struct RetainedLimitGuard(usize);
+
+impl RetainedLimitGuard {
+    fn set(limit: usize) -> Self {
+        let previous = crate::session::scalar::heap::set_retained_limit(limit)
+            .expect("test limit must cover live values");
+        Self(previous)
+    }
+}
+
+impl Drop for RetainedLimitGuard {
+    fn drop(&mut self) {
+        let _ = crate::session::scalar::heap::set_retained_limit(self.0);
+    }
+}
+
 fn module_directory() -> std::path::PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1487,5 +1503,105 @@ fn algebraic_equality_cancellation_releases_scratch_and_preserves_bindings() {
     assert_eq!(report.result, Err(EvalError::Cancelled));
     assert_eq!(crate::session::scalar::heap::Root::live_count(), baseline);
     assert_eq!(d.run("a16 == b16", 10_000).result, Ok(Scalar::Bool(true)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn algebraic_storage_exhaustion_rolls_back_and_retries() {
+    let directory = module_directory();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(
+        d.run("type tree { Empty Leaf i32 Branch (tree, tree) }", 10_000)
+            .result,
+        Ok(Scalar::Unit)
+    );
+    let baseline = crate::session::scalar::heap::retained_bytes();
+    let live = crate::session::scalar::heap::Root::live_count();
+    let limit = RetainedLimitGuard::set(baseline + 180);
+    let failed = d.run("let exhausted = (1, 2, 3, 4)", 10_000);
+    assert_eq!(failed.outcome, Outcome::Consumed, "{failed:?}");
+    assert!(
+        matches!(failed.result, Err(EvalError::Storage(_))),
+        "{failed:?}"
+    );
+    assert_eq!(crate::session::scalar::heap::retained_bytes(), baseline);
+    assert_eq!(crate::session::scalar::heap::Root::live_count(), live);
+    let unresolved = d.run("exhausted", 10_000);
+    assert_eq!(unresolved.outcome, Outcome::Rejected, "{unresolved:?}");
+    drop(limit);
+    assert_eq!(crate::session::scalar::heap::retained_bytes(), baseline);
+
+    let retried = d.run("let exhausted = (1, 2, 3, 4)", 10_000);
+    assert_eq!(retried.outcome, Outcome::Consumed, "{retried:?}");
+    assert!(
+        matches!(retried.result, Ok(Scalar::Composite { .. })),
+        "{retried:?}"
+    );
+    assert!(crate::session::scalar::heap::retained_bytes() > baseline);
+    assert_eq!(
+        d.run(
+            "match exhausted { case (a, b, c, d) -> a + b + c + d }",
+            10_000
+        )
+        .result,
+        Ok(Scalar::I32(10))
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn module_storage_exhaustion_reports_module_origin_and_recovers() {
+    let directory = module_directory();
+    std::fs::write(
+        directory.join("Mod.glia"),
+        "pub type tree { Empty Leaf i32 Branch (tree, tree) }\npub let make n = Branch (Leaf n, Empty)\n",
+    )
+    .unwrap();
+    let mut d = RealDriver::new(&directory);
+    let baseline = crate::session::scalar::heap::retained_bytes();
+    let live = crate::session::scalar::heap::Root::live_count();
+    let limit = RetainedLimitGuard::set(baseline + 180);
+    let failed = d.run("Mod::make 3", 10_000);
+    assert_eq!(failed.outcome, Outcome::Consumed, "{failed:?}");
+    assert!(
+        matches!(
+            failed.result,
+            Err(EvalError::Module {
+                kind: ModuleErrorKind::Storage,
+                ..
+            })
+        ),
+        "{failed:?}"
+    );
+    assert_eq!(crate::session::scalar::heap::retained_bytes(), baseline);
+    assert_eq!(crate::session::scalar::heap::Root::live_count(), live);
+    drop(limit);
+    let retried = d.run("Mod::make 3", 10_000);
+    assert_eq!(retried.outcome, Outcome::Consumed, "{retried:?}");
+    assert!(
+        matches!(retried.result, Ok(Scalar::Composite { .. })),
+        "{retried:?}"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn recursive_group_displays_checked_signature_per_member_and_alias() {
+    let directory = module_directory();
+    let mut d = RealDriver::new(&directory);
+    let group = d.run("let rec first n = n + 1 and second n = n == 0", 10_000);
+    assert_eq!(group.outcome, Outcome::Consumed, "{group:?}");
+    assert_eq!(group.result, Ok(Scalar::Function), "{group:?}");
+    let second = Scalar::FunctionWithType {
+        ty: "i32 -> bool".into(),
+    };
+    assert_eq!(d.run("second", 10_000).result, Ok(second.clone()));
+    assert_eq!(
+        d.run("let alias = second", 10_000).result,
+        Ok(second.clone())
+    );
+    assert_eq!(d.run("alias", 10_000).result, Ok(second));
+    assert_eq!(d.run("first 4", 10_000).result, Ok(Scalar::I32(5)));
+    assert_eq!(d.run("alias 0", 10_000).result, Ok(Scalar::Bool(true)));
     let _ = std::fs::remove_dir_all(&directory);
 }

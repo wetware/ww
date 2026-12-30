@@ -919,7 +919,7 @@ fn composite_retained_budget_blocks_before_allocation_and_refunds() -> wasmtime:
     assert_eq!(heap.retained_bytes()?, 160);
     // The second scalar node would exceed the live graph budget before any
     // allocation or field mutation; the builder remains recoverable.
-    assert_eq!(heap.record_set_i32(root, 1, 43)?, 0);
+    assert_eq!(heap.record_set_i32(root, 1, 43)?, 2);
     assert_eq!(heap.retained_bytes()?, 160);
     assert_eq!(heap.record_seal(root)?, 0);
     assert_eq!(heap.set_retained_limit(160)?, 1);
@@ -954,6 +954,9 @@ fn composite_retained_budget_blocks_before_allocation_and_refunds() -> wasmtime:
     assert_eq!(heap.retained_bytes()?, 0);
     assert_eq!(heap.live_roots()?, 0);
     let again = heap.reserve()?;
+    assert_eq!(heap.retained_bytes()?, 64);
+    assert_eq!(heap.set_retained_limit(64)?, 1);
+    assert_eq!(heap.record_new(again, 1, 2, 3, 1)?, 2);
     assert_eq!(heap.retained_bytes()?, 64);
     assert_eq!(heap.release(again)?, 1);
     assert_eq!(heap.retained_bytes()?, 0);

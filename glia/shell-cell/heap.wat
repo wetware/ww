@@ -271,6 +271,7 @@
     (if (i32.eqz (call $empty (local.get $v))) (then (return (i32.const 0))))
     (if (i32.lt_s (local.get $arity) (i32.const 0)) (then (return (i32.const 0))))
     (if (i32.gt_u (local.get $arity) (i32.const 8192)) (then (return (i32.const 0))))
+    ;; 2 distinguishes retained-budget rejection from invalid protocol use.
     (if (i64.gt_u
           (i64.add
             (call $retained_bytes)
@@ -278,7 +279,7 @@
               (i64.const 16)
               (i64.mul (i64.extend_i32_u (local.get $arity)) (i64.const 8))))
           (global.get $retained_limit))
-      (then (return (i32.const 0))))
+      (then (return (i32.const 2))))
     (local.set $cells (array.new_default $fields (local.get $arity)))
     (struct.set $value $kind (local.get $v) (i32.const 4))
     (struct.set $value $scalar (local.get $v) (i64.const 0))
@@ -313,7 +314,7 @@
     (if (i64.gt_u
           (i64.add (call $retained_bytes) (i64.const 64))
           (global.get $retained_limit))
-      (then (return (i32.const 0))))
+      (then (return (i32.const 2))))
     (local.set $child
       (struct.new $value
         (i32.const 1)

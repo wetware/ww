@@ -1,6 +1,6 @@
 //! Direct consumption of compiler-admitted operations. No syntax, spelling or
 //! checker lookup occurs here. Calls borrow exact user plans or module bodies.
-use super::heap::{Root, RootKind};
+use super::heap::{Root, RootKind, WriteError};
 use super::modules::{ModuleBody, ModuleEntry};
 use super::plan::{self, Admitted, Resolved};
 use super::{EvalError, Failure, Handle, ModuleErrorKind, Running, Scalar};
@@ -600,13 +600,37 @@ impl Frame {
     }
 }
 
-fn set_field(root: &mut Root, index: usize, value: Value) -> bool {
+fn write_error(
+    running: &Running<'_, Stored>,
+    body: BodyId,
+    site: &Origin,
+    error: WriteError,
+) -> EvalError {
+    match error {
+        WriteError::Invalid => EvalError::InvalidBody,
+        WriteError::Storage => running.error(ModuleErrorKind::Storage, body, site),
+    }
+}
+
+fn set_field(root: &mut Root, index: usize, value: Value) -> Result<(), WriteError> {
     match value {
-        Value::Unit => root.set_unit(index),
+        Value::Unit => {
+            if root.set_unit(index) {
+                Ok(())
+            } else {
+                Err(WriteError::Invalid)
+            }
+        }
         Value::I32(value, _) => root.set_i32(index, value),
         Value::Bool(value) => root.set_i32(index, i32::from(value)),
-        Value::Composite(child) => root.set_alias(index, &child),
-        Value::Function(_) => false,
+        Value::Composite(child) => {
+            if root.set_alias(index, &child) {
+                Ok(())
+            } else {
+                Err(WriteError::Invalid)
+            }
+        }
+        Value::Function(_) => Err(WriteError::Invalid),
     }
 }
 
@@ -626,12 +650,12 @@ impl Running<'_, Stored> {
             Value::I32(value, _) => Scalar::I32(*value),
             Value::Bool(value) => Scalar::Bool(*value),
             Value::Function(handle) => match self.function_display(*handle) {
-                Some(display) if display == "i32 -> i32" => Scalar::Function,
+                Some("i32 -> i32") => Scalar::Function,
                 Some(display) => {
                     let mut ty = String::new();
                     ty.try_reserve_exact(display.len())
                         .map_err(|_| EvalError::InvalidBody)?;
-                    ty.push_str(&display);
+                    ty.push_str(display);
                     Scalar::FunctionWithType { ty }
                 }
                 None => Scalar::Function,
@@ -641,19 +665,20 @@ impl Running<'_, Stored> {
         })
     }
 
-    fn function_display(&self, handle: Option<Handle>) -> Option<String> {
+    fn function_display(&self, handle: Option<Handle>) -> Option<&str> {
         let Some(handle) = handle else {
-            return self.plan.function_display.clone();
+            return self.plan.signatures.get(0);
         };
         match handle {
-            Handle::User { index, .. } => {
-                if self.revision() == Some(index) {
-                    self.plan.function_display.clone()
+            Handle::User { index, member, .. } => {
+                let plan = if self.revision() == Some(index) {
+                    &self.plan
                 } else {
-                    self.store().plan(index)?.function_display.clone()
-                }
+                    self.store().plan(index)?
+                };
+                plan.signatures.get(member)
             }
-            Handle::Module { index } => self.module_entry(index).ok()?.function_display.clone(),
+            Handle::Module { index } => self.module_entry(index).ok()?.function_display.as_deref(),
         }
     }
 }
@@ -1181,18 +1206,15 @@ impl Stack {
                     let descriptor = view.result_descriptor(pc).ok_or(EvalError::InvalidBody)?;
                     let mut root = Root::reserve()
                         .ok_or_else(|| running.error(ModuleErrorKind::Storage, frame.body, site))?;
-                    if !root.record([descriptor as i64, -1, 0], arity) {
-                        return Err(EvalError::InvalidBody);
-                    }
+                    root.record([descriptor as i64, -1, 0], arity)
+                        .map_err(|error| write_error(running, frame.body, site, error))?;
                     for index in (0..arity).rev() {
                         let field = self.pop(frame.base)?;
-                        if !set_field(&mut root, index, field) {
-                            return Err(EvalError::InvalidBody);
-                        }
+                        set_field(&mut root, index, field)
+                            .map_err(|error| write_error(running, frame.body, site, error))?;
                     }
-                    if !root.seal() {
-                        return Err(EvalError::InvalidBody);
-                    }
+                    root.seal()
+                        .map_err(|error| write_error(running, frame.body, site, error))?;
                     Value::Composite(Arc::new(root))
                 }
                 Kind::Construct { id, payload } => {
@@ -1210,17 +1232,14 @@ impl Stack {
                     let arity = if *payload { 1 } else { 0 };
                     let mut root = Root::reserve()
                         .ok_or_else(|| running.error(ModuleErrorKind::Storage, frame.body, site))?;
-                    if !root.record([descriptor as i64, i64::from(id.ordinal()), tag2], arity) {
-                        return Err(EvalError::InvalidBody);
-                    }
+                    root.record([descriptor as i64, i64::from(id.ordinal()), tag2], arity)
+                        .map_err(|error| write_error(running, frame.body, site, error))?;
                     if let Some(value) = payload_value {
-                        if !set_field(&mut root, 0, value) {
-                            return Err(EvalError::InvalidBody);
-                        }
+                        set_field(&mut root, 0, value)
+                            .map_err(|error| write_error(running, frame.body, site, error))?;
                     }
-                    if !root.seal() {
-                        return Err(EvalError::InvalidBody);
-                    }
+                    root.seal()
+                        .map_err(|error| write_error(running, frame.body, site, error))?;
                     Value::Composite(Arc::new(root))
                 }
                 Kind::Try { .. } => {

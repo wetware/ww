@@ -38,10 +38,43 @@ pub(super) struct BodyRange {
     pub parameter: BindingId,
 }
 
+pub(super) struct Signatures {
+    single: Option<String>,
+    members: Vec<Option<String>>,
+}
+
+impl Signatures {
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.single
+            .as_ref()
+            .map_or(0, |display| display.capacity())
+            .saturating_add(
+                self.members
+                    .capacity()
+                    .saturating_mul(size_of::<Option<String>>()),
+            )
+            .saturating_add(
+                self.members
+                    .iter()
+                    .flatten()
+                    .map(|display| display.capacity())
+                    .sum::<usize>(),
+            )
+    }
+
+    pub(super) fn get(&self, member: usize) -> Option<&str> {
+        if self.members.is_empty() {
+            (member == 0).then_some(self.single.as_deref()).flatten()
+        } else {
+            self.members.get(member).and_then(Option::as_deref)
+        }
+    }
+}
+
 pub(super) struct Admitted {
     pub plan: Plan,
     pub descriptors: Translation,
-    pub function_display: Option<String>,
+    pub signatures: Signatures,
     pub refs: Vec<Resolved>,
     pub records: usize,
     pub retained: usize,
@@ -116,11 +149,40 @@ pub(super) fn admit<V>(
     let operation_count = plan.operations().len();
     let mut next_types = store.types.begin(work)?;
     next_types.remember(&catalog, work)?;
-    let function_display =
-        types::describe_function(view.graph, view.judgment.ty, &next_types, &catalog, work)?;
-    let function_bytes = function_display
-        .as_ref()
-        .map_or(0, |display| display.capacity());
+    let signatures = if plan.members().is_empty() {
+        Signatures {
+            single: types::describe_function(
+                view.graph,
+                view.judgment.ty,
+                &next_types,
+                &catalog,
+                work,
+            )?,
+            members: Vec::new(),
+        }
+    } else {
+        let members = plan.members();
+        charge(work, members.len())?;
+        let mut displays = Vec::new();
+        displays
+            .try_reserve_exact(members.len())
+            .map_err(|_| Error::Allocation)?;
+        for member in members {
+            let (judgment, _, _) = view.graph.initializer(member.declaration.binding)?;
+            displays.push(types::describe_function(
+                view.graph,
+                judgment.ty,
+                &next_types,
+                &catalog,
+                work,
+            )?);
+        }
+        Signatures {
+            single: None,
+            members: displays,
+        }
+    };
+    let function_bytes = signatures.retained_bytes();
     let existing = store
         .retained
         .saturating_add(store.descriptors.retained_bytes())
@@ -299,7 +361,7 @@ pub(super) fn admit<V>(
         admitted: Admitted {
             plan,
             descriptors: submission,
-            function_display,
+            signatures,
             refs,
             records,
             retained,

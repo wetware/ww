@@ -26,6 +26,13 @@ impl RootKind {
     }
 }
 
+/// Result of a protocol write that can also be refused by retained budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WriteError {
+    Invalid,
+    Storage,
+}
+
 #[cfg(target_arch = "wasm32")]
 mod storage {
     use super::RootKind;
@@ -81,18 +88,34 @@ mod storage {
             RootKind::from_i32(unsafe { root_kind(self.0) })
         }
 
-        pub(crate) fn record(&mut self, tags: [i64; 3], arity: usize) -> bool {
+        pub(crate) fn record(
+            &mut self,
+            tags: [i64; 3],
+            arity: usize,
+        ) -> Result<(), super::WriteError> {
             let Ok(arity) = i32::try_from(arity) else {
-                return false;
+                return Err(super::WriteError::Invalid);
             };
-            unsafe { record_new(self.0, tags[0], tags[1], tags[2], arity) == 1 }
+            match unsafe { record_new(self.0, tags[0], tags[1], tags[2], arity) } {
+                1 => Ok(()),
+                2 => Err(super::WriteError::Storage),
+                _ => Err(super::WriteError::Invalid),
+            }
         }
 
-        pub(crate) fn set_i32(&mut self, index: usize, value: i32) -> bool {
+        pub(crate) fn set_i32(
+            &mut self,
+            index: usize,
+            value: i32,
+        ) -> Result<(), super::WriteError> {
             let Ok(index) = i32::try_from(index) else {
-                return false;
+                return Err(super::WriteError::Invalid);
             };
-            unsafe { record_set_i32(self.0, index, value) == 1 }
+            match unsafe { record_set_i32(self.0, index, value) } {
+                1 => Ok(()),
+                2 => Err(super::WriteError::Storage),
+                _ => Err(super::WriteError::Invalid),
+            }
         }
 
         pub(crate) fn set_unit(&mut self, index: usize) -> bool {
@@ -109,8 +132,12 @@ mod storage {
             unsafe { record_set_alias(self.0, index, source.0) == 1 }
         }
 
-        pub(crate) fn seal(&mut self) -> bool {
-            unsafe { record_seal(self.0) == 1 }
+        pub(crate) fn seal(&mut self) -> Result<(), super::WriteError> {
+            if unsafe { record_seal(self.0) == 1 } {
+                Ok(())
+            } else {
+                Err(super::WriteError::Invalid)
+            }
         }
 
         pub(crate) fn field_count(&self) -> Option<usize> {
@@ -171,20 +198,45 @@ mod storage {
 // composite construction allocates a shared record.
 #[cfg(not(target_arch = "wasm32"))]
 mod storage {
-    use super::RootKind;
+    use super::{RootKind, WriteError};
+    use std::cell::Cell;
     use std::sync::Arc;
 
-    #[cfg(test)]
-    use std::cell::Cell;
+    const NODE_BYTES: usize = 64;
+    const ARRAY_BYTES: usize = 16;
+    const FIELD_BYTES: usize = 8;
+
+    thread_local! {
+        static RETAINED: Cell<usize> = const { Cell::new(0) };
+        static LIMIT: Cell<usize> = const { Cell::new(8 << 20) };
+    }
 
     #[cfg(test)]
     thread_local! {
         static LIVE: Cell<usize> = const { Cell::new(0) };
     }
 
+    fn try_charge(bytes: usize) -> bool {
+        RETAINED.with(|retained| {
+            let current = retained.get();
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > LIMIT.with(Cell::get) {
+                return false;
+            }
+            retained.set(next);
+            true
+        })
+    }
+
+    fn refund(bytes: usize) {
+        RETAINED.with(|retained| retained.set(retained.get().saturating_sub(bytes)));
+    }
+
     #[derive(Clone)]
     enum NativeField {
-        Scalar(i32),
+        Scalar { value: i32, charged: bool },
         Unit,
         Record(Arc<NativeRecord>),
     }
@@ -192,6 +244,22 @@ mod storage {
     struct NativeRecord {
         tags: [i64; 3],
         fields: Vec<NativeField>,
+    }
+
+    impl Drop for NativeRecord {
+        fn drop(&mut self) {
+            let scalars = self
+                .fields
+                .iter()
+                .filter(|field| matches!(field, NativeField::Scalar { charged: true, .. }))
+                .count();
+            refund(
+                NODE_BYTES
+                    .saturating_add(ARRAY_BYTES)
+                    .saturating_add(FIELD_BYTES.saturating_mul(self.fields.len()))
+                    .saturating_add(NODE_BYTES.saturating_mul(scalars)),
+            );
+        }
     }
 
     enum Kind {
@@ -211,6 +279,9 @@ mod storage {
 
     impl Root {
         pub(crate) fn reserve() -> Option<Self> {
+            if !try_charge(NODE_BYTES) {
+                return None;
+            }
             #[cfg(test)]
             LIVE.with(|live| live.set(live.get() + 1));
             Some(Self { kind: Kind::Empty })
@@ -233,7 +304,7 @@ mod storage {
 
         pub(crate) fn read(&self) -> Option<i32> {
             match self.kind {
-                Kind::Scalar(n) => Some(n),
+                Kind::Scalar(value) => Some(value),
                 _ => None,
             }
         }
@@ -242,27 +313,54 @@ mod storage {
             Some(match self.kind {
                 Kind::Empty => RootKind::Empty,
                 Kind::Scalar(_) => RootKind::Scalar,
-                Kind::Record(_) => RootKind::Record,
                 Kind::Unit => RootKind::Unit,
+                Kind::Record(_) => RootKind::Record,
                 Kind::Building { .. } => RootKind::Building,
             })
         }
 
-        pub(crate) fn record(&mut self, tags: [i64; 3], arity: usize) -> bool {
+        pub(crate) fn record(&mut self, tags: [i64; 3], arity: usize) -> Result<(), WriteError> {
             if arity > 8192 || !matches!(self.kind, Kind::Empty) {
-                return false;
+                return Err(WriteError::Invalid);
+            }
+            let fields_bytes = FIELD_BYTES
+                .checked_mul(arity)
+                .and_then(|bytes| bytes.checked_add(ARRAY_BYTES))
+                .ok_or(WriteError::Invalid)?;
+            if !try_charge(fields_bytes) {
+                return Err(WriteError::Storage);
             }
             let mut fields = Vec::new();
             if fields.try_reserve_exact(arity).is_err() {
-                return false;
+                refund(fields_bytes);
+                return Err(WriteError::Storage);
             }
             fields.resize_with(arity, || None);
             self.kind = Kind::Building { tags, fields };
-            true
+            Ok(())
         }
 
-        pub(crate) fn set_i32(&mut self, index: usize, value: i32) -> bool {
-            self.set_field(index, NativeField::Scalar(value))
+        pub(crate) fn set_i32(&mut self, index: usize, value: i32) -> Result<(), WriteError> {
+            let valid = match &self.kind {
+                Kind::Building { fields, .. } => fields.get(index).is_some_and(Option::is_none),
+                _ => false,
+            };
+            if !valid {
+                return Err(WriteError::Invalid);
+            }
+            if !try_charge(NODE_BYTES) {
+                return Err(WriteError::Storage);
+            }
+            let field = NativeField::Scalar {
+                value,
+                charged: true,
+            };
+            if self.set_field(index, field) {
+                Ok(())
+            } else {
+                refund(NODE_BYTES);
+                Err(WriteError::Invalid)
+            }
         }
 
         pub(crate) fn set_unit(&mut self, index: usize) -> bool {
@@ -285,7 +383,10 @@ mod storage {
 
         pub(crate) fn set_alias(&mut self, index: usize, source: &Self) -> bool {
             let value = match &source.kind {
-                Kind::Scalar(value) => NativeField::Scalar(*value),
+                Kind::Scalar(value) => NativeField::Scalar {
+                    value: *value,
+                    charged: false,
+                },
                 Kind::Unit => NativeField::Unit,
                 Kind::Record(record) => NativeField::Record(Arc::clone(record)),
                 _ => return false,
@@ -293,26 +394,30 @@ mod storage {
             self.set_field(index, value)
         }
 
-        pub(crate) fn seal(&mut self) -> bool {
-            let Kind::Building { tags, fields } = &mut self.kind else {
-                return false;
+        pub(crate) fn seal(&mut self) -> Result<(), WriteError> {
+            let Kind::Building { tags, fields } = &self.kind else {
+                return Err(WriteError::Invalid);
             };
-            let tags = *tags;
             if fields.iter().any(Option::is_none) {
-                return false;
+                return Err(WriteError::Invalid);
             }
+            let tags = *tags;
             let mut values = Vec::new();
             if values.try_reserve_exact(fields.len()).is_err() {
-                return false;
+                return Err(WriteError::Storage);
             }
-            for value in fields.iter().flatten() {
-                values.push(value.clone());
+            let old = std::mem::replace(&mut self.kind, Kind::Empty);
+            let Kind::Building { fields, .. } = old else {
+                return Err(WriteError::Invalid);
+            };
+            for field in fields {
+                values.push(field.expect("checked complete"));
             }
             self.kind = Kind::Record(Arc::new(NativeRecord {
                 tags,
                 fields: values,
             }));
-            true
+            Ok(())
         }
 
         pub(crate) fn field_count(&self) -> Option<usize> {
@@ -331,7 +436,7 @@ mod storage {
 
         pub(crate) fn field_kind(&self, index: usize) -> Option<RootKind> {
             Some(match self.field(index)? {
-                NativeField::Scalar(_) => RootKind::Scalar,
+                NativeField::Scalar { .. } => RootKind::Scalar,
                 NativeField::Unit => RootKind::Unit,
                 NativeField::Record(_) => RootKind::Record,
             })
@@ -339,7 +444,7 @@ mod storage {
 
         pub(crate) fn field_i32(&self, index: usize) -> Option<i32> {
             match self.field(index)? {
-                NativeField::Scalar(value) => Some(*value),
+                NativeField::Scalar { value, .. } => Some(*value),
                 _ => None,
             }
         }
@@ -351,11 +456,19 @@ mod storage {
             let Some(field) = self.field(index) else {
                 return false;
             };
-            dest.kind = match field {
-                NativeField::Scalar(value) => Kind::Scalar(*value),
-                NativeField::Unit => Kind::Unit,
-                NativeField::Record(record) => Kind::Record(Arc::clone(record)),
-            };
+            match field {
+                NativeField::Scalar { value, .. } => {
+                    dest.kind = Kind::Scalar(*value);
+                }
+                NativeField::Unit => {
+                    refund(NODE_BYTES);
+                    dest.kind = Kind::Unit;
+                }
+                NativeField::Record(record) => {
+                    refund(NODE_BYTES);
+                    dest.kind = Kind::Record(Arc::clone(record));
+                }
+            }
             true
         }
 
@@ -379,12 +492,18 @@ mod storage {
             if !matches!(self.kind, Kind::Empty) {
                 return false;
             }
-            self.kind = match &source.kind {
-                Kind::Scalar(value) => Kind::Scalar(*value),
-                Kind::Unit => Kind::Unit,
-                Kind::Record(record) => Kind::Record(Arc::clone(record)),
+            match &source.kind {
+                Kind::Scalar(value) => self.kind = Kind::Scalar(*value),
+                Kind::Unit => {
+                    refund(NODE_BYTES);
+                    self.kind = Kind::Unit;
+                }
+                Kind::Record(record) => {
+                    refund(NODE_BYTES);
+                    self.kind = Kind::Record(Arc::clone(record));
+                }
                 _ => return false,
-            };
+            }
             true
         }
 
@@ -396,10 +515,51 @@ mod storage {
 
     impl Drop for Root {
         fn drop(&mut self) {
+            match &self.kind {
+                Kind::Empty | Kind::Scalar(_) => refund(NODE_BYTES),
+                Kind::Unit | Kind::Record(_) => {}
+                Kind::Building { fields, .. } => {
+                    let scalars = fields
+                        .iter()
+                        .flatten()
+                        .filter(|field| matches!(field, NativeField::Scalar { charged: true, .. }))
+                        .count();
+                    refund(
+                        NODE_BYTES
+                            .saturating_add(ARRAY_BYTES)
+                            .saturating_add(FIELD_BYTES.saturating_mul(fields.len()))
+                            .saturating_add(NODE_BYTES.saturating_mul(scalars)),
+                    );
+                }
+            }
             #[cfg(test)]
             LIVE.with(|live| live.set(live.get() - 1));
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn retained_bytes() -> usize {
+        RETAINED.with(Cell::get)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_retained_limit(limit: usize) -> Result<usize, usize> {
+        let current = RETAINED.with(Cell::get);
+        if limit < current {
+            return Err(current);
+        }
+        Ok(LIMIT.with(|value| value.replace(limit)))
+    }
+}
+
+#[cfg(test)]
+pub(super) fn retained_bytes() -> usize {
+    storage::retained_bytes()
+}
+
+#[cfg(test)]
+pub(super) fn set_retained_limit(limit: usize) -> Result<usize, usize> {
+    storage::set_retained_limit(limit)
 }
 
 pub(super) use storage::Root;
