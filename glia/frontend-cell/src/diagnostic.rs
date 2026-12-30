@@ -1,8 +1,22 @@
 use glia_frontend::source::{ParseOrigin, SourceTable};
+use glia_frontend::types::Constructor;
 use glia_frontend::{analysis::Failure, command, Diagnostic, SOURCE_BYTES};
 use glia_stdio::InputError;
 use std::fmt::{self, Arguments};
 use std::io::Write;
+
+// Keep the command diagnostic spelling independent of the integer leaf layout.
+struct TypeName(Constructor);
+
+impl fmt::Display for TypeName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Constructor::Byte => formatter.write_str("Byte"),
+            Constructor::Integer(kind) => write!(formatter, "{kind:?}"),
+            other => write!(formatter, "{other:?}"),
+        }
+    }
+}
 
 // Keep even compiler failures bounded. Never dump a source string, graph or
 // solver proof. A failed diagnostic transfer cannot turn rejection into success.
@@ -120,8 +134,10 @@ impl<'a> Context<'a> {
             } => self.origin(
                 site.source,
                 format_args!(
-                    "check Mismatch {:?} expected {expected:?}, found {actual:?}",
-                    site.span
+                    "check Mismatch {:?} expected {}, found {}",
+                    site.span,
+                    TypeName(expected),
+                    TypeName(actual)
                 ),
             ),
             Resource(e) => self.fallback(format_args!("check resource {e:?}")),
