@@ -276,3 +276,122 @@ fn descriptors_survive_new_local_indices_and_exact_retries() {
         prepared.retained_bytes()
     );
 }
+
+#[test]
+fn recursive_tree_argument_and_selected_composite_result() {
+    let mut session = Session::default();
+    types(&mut session);
+    let sum = admit(
+        &mut session,
+        2,
+        "let rec sum t = match t {
+            case Empty -> 0 case Leaf n -> n case Branch (a,b) -> sum a + sum b
+        }",
+    );
+    let [member] = sum.members() else { panic!() };
+    assert_eq!(sum.calls().len(), 2);
+    for call in sum.calls() {
+        assert!(!call.tail);
+        assert!(matches!(
+            sum.operations()[call.operation].kind,
+            Kind::PeerCall { member: 0, .. }
+        ));
+    }
+    let Kind::Load(formal) = sum.operations()[0].kind else {
+        panic!()
+    };
+    assert_eq!(Some(formal.binding), member.declaration.parameter);
+    let wrap = admit(&mut session, 3, "let wrap t = (sum t, t, true)");
+    assert!(wrap.calls().iter().any(|call| !call.tail));
+    let selected = admit(&mut session, 4, "let choose = if true then wrap else wrap");
+    assert!(selected.calls().is_empty());
+    let p = admit(&mut session, 5, "choose (Branch (Leaf 2, Empty))");
+    assert_eq!(p.operations().last().unwrap().kind, Kind::Apply);
+    assert!(matches!(
+        p.types().shape(p.results().last().unwrap().unwrap()),
+        Some(TypeKey::Tuple(_))
+    ));
+}
+
+#[test]
+fn ground_boolean_tuple_and_unit_functions_keep_scalar_admission_separate() {
+    let mut s = Session::default();
+    let text = "let flip b = if b then false else true";
+    let p = parse_phrase(text).unwrap();
+    assert!(matches!(
+        s.prepare(&p, 1, &mut 100000, |v, w| plan(v, w, Limits::default())),
+        Err(crate::analysis::session::Rejected::Admission(
+            Failure::Unsupported(_)
+        ))
+    ));
+    admit(&mut s, 2, text);
+    admit(
+        &mut s,
+        3,
+        "let take pair = let (b,n) = pair in if flip b then n + 1 else n",
+    );
+    admit(
+        &mut s,
+        4,
+        "let discard pair = if take pair == 1 then () else ()",
+    );
+    let p = admit(&mut s, 5, "discard (false,0)");
+    assert_eq!(
+        p.types().shape(p.results().last().unwrap().unwrap()),
+        Some(TypeKey::Unit)
+    );
+}
+
+#[test]
+fn algebraic_functions_reject_unresolved_and_higher_order_fields_at_declaration() {
+    for source in [
+        "let bad x = (1,x)",
+        "let bad x = let (a,b) = x in a + 1",
+        "let bad f = f 1",
+    ] {
+        let mut s = Session::<()>::default();
+        let p = parse_phrase(source).unwrap();
+        assert!(
+            matches!(
+                s.prepare(&p,1,&mut 100000,|v,w| plan_algebraic(v,w,Limits::default())),
+                Err(crate::analysis::session::Rejected::Admission(Rejection::Submission(Failure::Unsupported(site)))) if site.span==(4..7)
+            ),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn algebraic_tail_call_keeps_the_ground_result_and_pending_limit() {
+    let mut s = Session::default();
+    types(&mut s);
+    let source = "let rec first t = match t { case Branch (a,_) -> first a case _ -> t }";
+    let p = parse_phrase(source).unwrap();
+    let mut work = 100000;
+    let prepared = s
+        .prepare(&p, 2, &mut work, |v, w| {
+            let limits = Limits {
+                pending: 1,
+                ..Limits::default()
+            };
+            assert_eq!(
+                plan_algebraic(v, w, limits).unwrap_err(),
+                Rejection::Submission(Failure::PendingLimit)
+            );
+            plan_algebraic(v, w, Limits::default())
+        })
+        .unwrap();
+    let (plan, eval) = prepared.begin_evaluation();
+    eval.publish(()).unwrap();
+    let [call] = plan.calls() else { panic!() };
+    assert!(call.tail);
+    assert!(matches!(
+        plan.types().shape(plan.results()[call.operation].unwrap()),
+        Some(TypeKey::Nominal(_))
+    ));
+    let apply = admit(&mut s, 3, "first (Branch (Empty, Leaf 2))");
+    assert!(matches!(
+        apply.operations().last().unwrap().kind,
+        Kind::Call(_)
+    ));
+}

@@ -461,6 +461,15 @@ evaluation failure because a value may have escaped. Never replay effects.
 Publish a new name and value together only on successful evaluation.
 Graph membership alone does not make a binding visible.
 
+**Algebraic functions.** In `phrase::plan_algebraic`, a named unary
+parameter and result can have different ground types. The admitted types
+are unit, Boolean, i32, tuples and nominal applications of admitted types.
+The planner checks nested arguments without unfolding recursive families.
+Unresolved type variables and function-valued arguments or results remain
+unsupported. The scalar phrase profile still requires i32 arguments and
+results. For retained producer bodies, include `TypeTable::retained_bytes`
+alongside the other owned block vectors.
+
 **Algebraic comparison.** For an admitted `Kind::Equal`, resolve the operand
 type in the owning block. Translate nominal identities and ordered arguments
 to session descriptors before using `phrase::equality::Equality`. Supply

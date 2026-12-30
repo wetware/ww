@@ -57,7 +57,7 @@ pub enum Kind {
     },
     Load(Reference),
     Call(Reference),
-    /// Pop the i32 argument, then the selected unary function handle.
+    /// Pop the argument, then the selected unary function handle.
     /// The corresponding Call determines whether to transfer the tail frame.
     Apply,
     Arithmetic(ArithmeticOperator),
@@ -260,6 +260,9 @@ pub fn plan_with_imports<V>(
 
 /// Opt in to owned algebraic operations. Scalar consumers keep their current
 /// admission boundary until they implement every additional operation.
+/// Unary functions accept and return ground unit, Boolean, i32, tuple and
+/// nominal types. Unresolved parameters and higher-order signatures are
+/// unsupported, including inside ordered type arguments.
 pub fn plan_algebraic<V>(
     checked: &Checked<'_, V>,
     work: &mut u32,

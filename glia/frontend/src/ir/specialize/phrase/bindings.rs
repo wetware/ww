@@ -148,9 +148,37 @@ pub(in crate::ir::specialize) fn function(
     else {
         return Err(unsupported());
     };
-    for ty in [argument, result] {
-        if graph.resolve(ty, budget.work)?.1 != Shape::I32 {
-            return Err(unsupported());
+    if !budget.algebraic {
+        for ty in [argument, result] {
+            if graph.resolve(ty, budget.work)?.1 != Shape::I32 {
+                return Err(unsupported());
+            }
+        }
+        return Ok(());
+    }
+
+    // Check the whole signature, including unused parameters and phantom
+    // arguments. Follow type arguments without unfolding recursive families.
+    let mut pending = Vec::new();
+    budget.enqueue(&mut pending, result)?;
+    budget.enqueue(&mut pending, argument)?;
+    while let Some(ty) = pending.pop() {
+        match graph.resolve(ty, budget.work)?.1 {
+            Shape::I32 | Shape::Unit | Shape::Bool => {}
+            Shape::Pair(left, right) => {
+                budget.enqueue(&mut pending, right)?;
+                budget.enqueue(&mut pending, left)?;
+            }
+            Shape::Tuple(args)
+            | Shape::Nominal {
+                arguments: args, ..
+            } => {
+                let children = graph.arguments(args).ok_or(Failure::InconsistentAnalysis)?;
+                for &child in children.iter().rev() {
+                    budget.enqueue(&mut pending, child)?;
+                }
+            }
+            _ => return Err(unsupported()),
         }
     }
     Ok(())

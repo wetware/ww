@@ -661,9 +661,19 @@ impl<'p, 'w> Planner<'p, 'w> {
             // the operand, including unsupported function-valued arguments.
             let argument = program.node(stages[0].argument).judgment.ty;
             if matches!(callable, Callable::Published(_) | Callable::Selected(_)) {
-                let kind = ValueKind::Scalar(Scalar::I32);
-                self.verify_kind(argument, kind, &draft.subst, span)?;
-                self.verify_kind(node.judgment.ty, kind, &draft.subst, span)?;
+                if self.budget.algebraic {
+                    let site = self.origin(span);
+                    phrase::check_function(
+                        program.graph,
+                        stages[0].call.callee.ty,
+                        &site,
+                        &mut self.budget,
+                    )?;
+                } else {
+                    let kind = ValueKind::Scalar(Scalar::I32);
+                    self.verify_kind(argument, kind, &draft.subst, span)?;
+                    self.verify_kind(node.judgment.ty, kind, &draft.subst, span)?;
+                }
             } else {
                 self.kind_of_ty(argument, &draft.subst, span)?;
             }
