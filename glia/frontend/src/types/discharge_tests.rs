@@ -532,8 +532,6 @@ fn label_equality_ignores_only_nominal_display_names() -> Result<(), Error> {
     Ok(())
 }
 
-// Model the library's indexed callback type directly. The first call can
-// perform an operation before it returns the function for the second call.
 #[test]
 fn selective_failure_discharge_preserves_overflow_and_user_aborts() -> Result<(), Error> {
     use crate::numeric::NumericFailure::{DivisionByZero, Overflow};
@@ -618,6 +616,8 @@ fn numeric_keys_survive_deduplication_without_parsing_diagnostic_text() -> Resul
     tx.commit()
 }
 
+// Model the library's indexed callback type directly. The first call can
+// perform an operation before it returns the function for the second call.
 #[test]
 fn imported_handler_protects_both_invocation_stages_only() -> Result<(), Error> {
     let owner = found_generation();
