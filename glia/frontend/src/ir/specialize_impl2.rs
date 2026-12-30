@@ -398,6 +398,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                             }
                             if !def.discard {
                                 let poly = PolyDef {
+                                    site: draft.value_site(self.contexts[draft.context as usize].polies.len()),
                                     binding: program.symbol(def.binding),
                                     body: def.body,
                                     declared_ty: body.judgment.ty,

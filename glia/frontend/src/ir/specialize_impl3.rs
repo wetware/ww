@@ -25,7 +25,23 @@ impl<'p, 'w> Planner<'p, 'w> {
         }
         if let Some((poly, parent)) = self.lookup_poly(draft.context, binding)? {
             let actual = self.kind_of_ty(node.judgment.ty, &draft.subst, &span)?;
+            let site = poly.site;
             let target = self.intern_poly_body(poly, actual, parent, &span)?;
+            if matches!(actual.key(&self.types), TypeKey::Nominal(_) | TypeKey::Tuple(_)) {
+                let slot = Self::specialized_slot(target)?;
+                if self.own_binding(site.context, slot).is_none() {
+                    let available = self.contexts[site.context as usize].bindings.len();
+                    self.bind_context(site.context, slot, actual)?;
+                    self.capture_edge(site.caller, available, target, &span)?;
+                    self.budget.call()?;
+                    self.action_count = self.action_count.checked_add(2)
+                        .filter(|&n| n <= self.budget.limits.operations)
+                        .ok_or(Failure::OperationLimit)?;
+                    self.budget.push(&mut self.specializations, (site, target))?;
+                }
+                self.add_capture(draft, slot, actual, &span)?;
+                return self.push_action(draft, Action::Reference { binding: slot, kind: actual });
+            }
             self.ensure_target_captures(draft, target, &span)?;
             self.budget.call()?;
             return self.push_action(
@@ -725,6 +741,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                             }
                             if !def.discard {
                                 let poly = PolyDef {
+                                    site: draft.value_site(self.contexts[draft.context as usize].polies.len()),
                                     binding: program.symbol(def.binding),
                                     body: def.body,
                                     declared_ty: body.judgment.ty,

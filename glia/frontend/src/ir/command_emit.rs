@@ -1,5 +1,11 @@
 #[derive(Clone, Copy)]
 enum PatternWork {
+    Project {
+        storage: Storage,
+        field: usize,
+        child: super::specialize::PatternId,
+        fail: Option<usize>,
+    },
     Match {
         pattern: super::specialize::PatternId,
         storage: Storage,
@@ -1230,6 +1236,9 @@ impl<'p, 'w> Emitter<'p, 'w> {
         while let Some(work) = tasks.pop() {
             ctx.release(1);
             match work {
+                PatternWork::Project { storage, field, child, fail } => {
+                    self.project(ctx, &mut tasks, storage, Some(field), child, fail)?;
+                }
                 PatternWork::Match {
                     pattern,
                     storage,
@@ -1262,7 +1271,13 @@ impl<'p, 'w> Emitter<'p, 'w> {
                                     != self.plan.types.kind_of_id(ty) {
                                     return Err(self.invalid(ctx));
                                 }
-                                self.project(ctx, &mut tasks, storage, Some(i), child, fail)?;
+                                self.charge(1)?;
+                                if !matches!(self.plan.patterns[child.0 as usize].kind,
+                                    PatternPlanKind::Bind { named: false }) {
+                                    self.push_pattern_work(ctx, &mut tasks, PatternWork::Project {
+                                        storage, field: i, child, fail,
+                                    })?;
+                                }
                             }
                         }
                         PatternPlanKind::Constructor(id, payload) => {

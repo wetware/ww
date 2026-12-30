@@ -286,9 +286,31 @@ impl<'p> Plan<'p> {
 
 #[derive(Clone, Debug)]
 struct PolyDef {
+    site: ValueSite,
     binding: Symbol,
     body: Id,
     declared_ty: Ty,
+}
+
+// Ground specializations are discovered at use sites. Insert their
+// initializers at the original definition, even when discovered in a callee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ValueSite {
+    caller: Option<usize>,
+    at: usize,
+    order: usize,
+    context: u32,
+}
+
+impl Draft<'_> {
+    fn value_site(&self, order: usize) -> ValueSite {
+        ValueSite {
+            caller: self.body,
+            at: self.actions.len(),
+            order,
+            context: self.context,
+        }
+    }
 }
 
 struct Context {
@@ -395,6 +417,7 @@ struct Planner<'p, 'w> {
     contexts: Vec<Context>,
     call_args: Vec<TempId>,
     root_polies: Vec<PolyDef>,
+    specializations: Vec<(ValueSite, usize)>,
     jobs: Vec<Option<Job>>,
     next_job: usize,
     edges: Vec<Edge>,

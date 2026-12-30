@@ -376,7 +376,10 @@ impl<'p, 'w> Emitter<'p, 'w> {
     ) -> EmitResult<Storage> {
         let width = self.width(kind);
         let needed = ctx.next_local.checked_add(width).ok_or(LocalLimit)?;
-        if needed > self.limits.locals {
+        // wasmparser's MAX_WASM_FUNCTION_PARAMS counts machine slots,
+        // including hidden captures and both halves of a string.
+        const MAX_WASM_FUNCTION_PARAMS: usize = 1_000;
+        if needed > self.limits.locals.min(MAX_WASM_FUNCTION_PARAMS) {
             return Err(LocalLimit);
         }
         ctx.claim(width)?;

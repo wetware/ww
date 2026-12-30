@@ -281,3 +281,36 @@ fn unused_algebraic_helpers_do_not_mask_unsupported_forms() {
     };
     assert_eq!(&source[site.span], "{}");
 }
+
+#[test]
+fn shared_polymorphic_forks_do_not_duplicate_calls() {
+    let source = "type tree<'a> { Empty Leaf 'a Fork (tree<'a>, tree<'a>) }
+        let t0 = Empty
+        let t1 = Fork (t0,t0)
+        let t2 = Fork (t1,t1)
+        let main () = let _ = Fork (Leaf 1, t2) in ()";
+    let a = analyze(source, Profile::Plain, Planning::Guarded);
+    let ir = Program::build(&a, &mut 100000).unwrap();
+    let plan = Plan::build(&ir, &mut 100000, PLAN).unwrap();
+    let calls = plan
+        .init
+        .iter()
+        .chain(plan.bodies.iter().flat_map(|b| &b.actions))
+        .filter(|op| matches!(op, Action::Call { .. }))
+        .count();
+    assert!(calls <= 3, "{calls} calls");
+}
+
+#[test]
+fn string_captures_count_both_wasm_parameters() {
+    let a = analyze("let main () = ()", Profile::Plain, Planning::Guarded);
+    let ir = Program::build(&a, &mut 100000).unwrap();
+    let mut plan = Plan::build(&ir, &mut 100000, PLAN).unwrap();
+    for index in 0..501 {
+        plan.bodies[plan.entry].captures.push(specialize::Capture {
+            binding: Symbol { owner: 0, index },
+            kind: ValueKind::TEXT,
+        });
+    }
+    assert_eq!(emit_unlimited(&plan, EMIT), Err(EmitFailure::LocalLimit));
+}

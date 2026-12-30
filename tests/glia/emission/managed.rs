@@ -1350,3 +1350,37 @@ fn algebraic_commands_project_wide_fields_and_skip_inactive_payloads() {
     assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
     assert_eq!(store.data().output, b"ok");
 }
+
+#[test]
+fn algebraic_commands_share_each_ground_fork() {
+    let engine = wasm_engine().unwrap();
+    for local in [false, true] {
+        let measure = |depth: usize| {
+            let mut source =
+                String::from("type tree<'a> { Empty Leaf 'a Fork (tree<'a>, tree<'a>) } ");
+            if local {
+                source.push_str("let main () = ");
+            }
+            let sep = if local { " in " } else { " " };
+            source.push_str("let t0 = Empty");
+            source.push_str(sep);
+            for n in 1..=depth {
+                let prev = n - 1;
+                source.push_str(&format!("let t{n} = Fork (t{prev}, t{prev}){sep}"));
+            }
+            if !local {
+                source.push_str("let main () = ");
+            }
+            source.push_str(&format!("let _ = Fork (Leaf 1, t{depth}) in ()"));
+            let text = ordinary_wat(&source);
+            let (mut store, instance) =
+                instantiate_core(&engine, &text, CoreState::default()).unwrap();
+            let initial = store.get_fuel().unwrap();
+            assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+            let fuel = initial - store.get_fuel().unwrap();
+            eprintln!("depth={depth} local={local} fuel={fuel}");
+            fuel
+        };
+        assert!(measure(24) < 3 * measure(12));
+    }
+}

@@ -24,6 +24,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             contexts: Vec::new(),
             call_args: Vec::new(),
             root_polies: Vec::new(),
+            specializations: Vec::new(),
             jobs: Vec::new(),
             next_job: 0,
             edges: Vec::new(),
@@ -558,6 +559,10 @@ impl<'p, 'w> Planner<'p, 'w> {
         } else {
             0
         };
+        self.capture_edge(draft.body, available, target, span)
+    }
+
+    fn capture_edge(&mut self, caller: Option<usize>, available: usize, target: usize, span: &Span) -> Result<()> {
         let head = self
             .bodies
             .get(target)
@@ -565,7 +570,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             .capture_head;
         let index = self.edges.len();
         let edge = Edge {
-            caller: draft.body,
+            caller,
             target,
             origin: self.origin(span),
             available,
@@ -633,7 +638,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                         else {
                             return Err(Failure::Unsupported(origin));
                         };
-                        if position >= available || kind != capture.kind {
+                        // Specialization slots follow source order at materialization,
+                        // even though their IDs are assigned in discovery order.
+                        if (position >= available && capture.binding.owner != u32::MAX) || kind != capture.kind {
                             return Err(Failure::Unsupported(origin));
                         }
                     }
@@ -844,6 +851,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                         }
                         if !def.discard {
                             let poly = PolyDef {
+                                site: wrapper.value_site(self.root_polies.len()),
                                 binding: program.symbol(def.binding),
                                 body: def.body,
                                 declared_ty: body.judgment.ty,
@@ -863,7 +871,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         Ok(())
     }
 
-    fn finish(mut self, wrapper: Draft<'p>, wrapper_ctx: u32) -> Result<Plan<'p>> {
+    fn finish(mut self, mut wrapper: Draft<'p>, wrapper_ctx: u32) -> Result<Plan<'p>> {
         let program = self.root;
         let empty_span = program.source.len()..program.source.len();
         let binding = program.entry.ok_or(Failure::InconsistentAnalysis)?;
@@ -894,6 +902,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             cursor += 1;
         }
         self.program = program;
+        self.materialize_values(&mut wrapper)?;
         self.resolve_captures(wrapper_ctx)?;
         let closed_count = self.closed_checks.len();
         for index in 0..closed_count {
@@ -1023,6 +1032,32 @@ impl<'p, 'w> Planner<'p, 'w> {
             lexical_parent,
             span,
         )
+    }
+
+    // Module owners are indices in the checked module closure. Reserve
+    // the non-module owner for synthetic bindings keyed by specialized body.
+    fn specialized_slot(target: usize) -> Result<Symbol> {
+        Ok(Symbol { owner: u32::MAX, index: u32::try_from(target).map_err(|_| Failure::BodyLimit)? })
+    }
+
+    fn materialize_values(&mut self, wrapper: &mut Draft<'p>) -> Result<()> {
+        let mut sites = std::mem::take(&mut self.specializations);
+        if sites.is_empty() { return Ok(()); }
+        self.charge(sites.len().saturating_mul(usize::BITS as usize - sites.len().leading_zeros() as usize))?;
+        sites.sort_unstable();
+        for (site, target) in sites.into_iter().rev() {
+            let slot = Self::specialized_slot(target)?;
+            let kind = self.bodies[target].result;
+            let actions = match site.caller {
+                Some(index) => &mut self.bodies[index].actions,
+                None => &mut wrapper.actions,
+            };
+            self.budget.charge(actions.len() - site.at)?;
+            self.budget.push(actions, Action::Call { target, args: CallArgs::Empty, tail: false })?;
+            self.budget.push(actions, Action::Bind(Some(slot), kind))?;
+            actions[site.at..].rotate_right(2);
+        }
+        Ok(())
     }
 
     fn intern_poly_body(
