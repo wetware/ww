@@ -2,10 +2,12 @@
 //! planner decides operations, order, destinations and call metadata; this
 //! module only retains identity evidence for persistent storage.
 
-use super::{charge, modules, Failure, Handle, Store, MAX_RECORDS};
+use super::{charge, modules, types, Failure, Handle, Store, MAX_RECORDS};
 use glia_frontend::analysis::session::Checked;
+use glia_frontend::phrase::descriptors::{self, Translation};
 use glia_frontend::phrase::{self, Call, Declaration, Kind, Limits, Member, Plan, Reference};
-use glia_frontend::types::{BindingId, Error};
+use glia_frontend::types::{BindingId, Error, Origin};
+use glia_frontend::Comparison;
 use std::ops::Range;
 
 // Keep the existing shell record limit in force across every retained plan
@@ -36,8 +38,43 @@ pub(super) struct BodyRange {
     pub parameter: BindingId,
 }
 
+pub(super) struct Signatures {
+    single: Option<String>,
+    members: Vec<Option<String>>,
+}
+
+impl Signatures {
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.single
+            .as_ref()
+            .map_or(0, |display| display.capacity())
+            .saturating_add(
+                self.members
+                    .capacity()
+                    .saturating_mul(size_of::<Option<String>>()),
+            )
+            .saturating_add(
+                self.members
+                    .iter()
+                    .flatten()
+                    .map(|display| display.capacity())
+                    .sum::<usize>(),
+            )
+    }
+
+    pub(super) fn get(&self, member: usize) -> Option<&str> {
+        if self.members.is_empty() {
+            (member == 0).then_some(self.single.as_deref()).flatten()
+        } else {
+            self.members.get(member).and_then(Option::as_deref)
+        }
+    }
+}
+
 pub(super) struct Admitted {
     pub plan: Plan,
+    pub descriptors: Translation,
+    pub signatures: Signatures,
     pub refs: Vec<Resolved>,
     pub records: usize,
     pub retained: usize,
@@ -46,6 +83,26 @@ pub(super) struct Admitted {
 pub(super) struct PlanAdmission {
     pub admitted: Admitted,
     pub modules: modules::ModuleAdmission,
+    pub next_descriptors: descriptors::Registry,
+    pub next_types: types::TypeRegistry,
+}
+
+fn map_rejection<V>(view: &Checked<'_, V>, error: phrase::Rejection) -> Failure {
+    match error {
+        phrase::Rejection::Submission(error) => map_failure(error),
+        phrase::Rejection::UnsupportedProducer { .. } => {
+            let span = match view.parsed.root() {
+                glia_frontend::Phrase::Expression(expression) => expression.span(),
+                glia_frontend::Phrase::Definition(definition) => definition.span,
+                glia_frontend::Phrase::Group(group) => group.span(),
+                glia_frontend::Phrase::Types(types) => types[0].span.clone(),
+            };
+            Failure::Unsupported(Origin {
+                source: view.revision,
+                span,
+            })
+        }
+    }
 }
 
 fn map_failure(error: phrase::Failure) -> Failure {
@@ -86,16 +143,114 @@ pub(super) fn admit<V>(
     store: &mut Store<V>,
     work: &mut u32,
 ) -> Result<PlanAdmission, Failure> {
-    let plan = phrase::plan(view, work, LIMITS).map_err(map_failure)?;
-    let (producer_handles, module_admission) =
-        modules::admit(view, &mut store.modules, &plan, work)?;
+    let catalog = types::Catalog::new(view, work)?;
+    let plan =
+        phrase::plan_algebraic(view, work, LIMITS).map_err(|error| map_rejection(view, error))?;
     let operation_count = plan.operations().len();
+    let mut next_types = store.types.begin(work)?;
+    next_types.remember(&catalog, work)?;
+    let signatures = if plan.members().is_empty() {
+        Signatures {
+            single: types::describe_function(
+                view.graph,
+                view.judgment.ty,
+                &next_types,
+                &catalog,
+                work,
+            )?,
+            members: Vec::new(),
+        }
+    } else {
+        let members = plan.members();
+        charge(work, members.len())?;
+        let mut displays = Vec::new();
+        displays
+            .try_reserve_exact(members.len())
+            .map_err(|_| Error::Allocation)?;
+        for member in members {
+            let (judgment, _, _) = view.graph.initializer(member.declaration.binding)?;
+            displays.push(types::describe_function(
+                view.graph,
+                judgment.ty,
+                &next_types,
+                &catalog,
+                work,
+            )?);
+        }
+        Signatures {
+            single: None,
+            members: displays,
+        }
+    };
+    let function_bytes = signatures.retained_bytes();
+    let existing = store
+        .retained
+        .saturating_add(store.descriptors.retained_bytes())
+        .saturating_add(store.types.retained_bytes());
+    let plan_base = plan
+        .retained_bytes()
+        .saturating_add(function_bytes)
+        .saturating_add(operation_count.saturating_mul(size_of::<Resolved>()));
+    let required = existing.saturating_add(plan_base);
+    if required > super::MAX_RETAINED_BYTES {
+        return Err(Failure::Limit);
+    }
+    let descriptor_limits = Limits {
+        bytes: super::MAX_RETAINED_BYTES - required,
+        ..LIMITS
+    };
+    let prepared = store
+        .descriptors
+        .prepare(&plan, work, descriptor_limits)
+        .map_err(map_failure)?;
+    let descriptors::Prepared {
+        next,
+        submission,
+        producers,
+        ..
+    } = prepared;
+    let (producer_handles, module_admission) = modules::admit(
+        view,
+        &mut store.modules,
+        &mut next_types,
+        &catalog,
+        producers,
+        &plan,
+        work,
+    )?;
+    next_types.register_block(
+        plan.types(),
+        &submission,
+        plan.results(),
+        plan.patterns(),
+        plan.operations(),
+        &catalog,
+        work,
+    )?;
+    let peak = existing
+        .saturating_add(plan.retained_bytes())
+        .saturating_add(function_bytes)
+        .saturating_add(operation_count.saturating_mul(size_of::<Resolved>()))
+        .saturating_add(submission.retained_bytes())
+        .saturating_add(module_admission.retained)
+        .saturating_add(next.retained_bytes())
+        .saturating_add(next_types.retained_bytes());
+    if peak > super::MAX_RETAINED_BYTES {
+        return Err(Failure::Limit);
+    }
     charge(work, operation_count)?;
     let mut refs = Vec::new();
     refs.try_reserve_exact(operation_count)
         .map_err(|_| Error::Allocation)?;
     let members = plan.members();
     let nonrecursive_parameter = plan.definition().and_then(|d| d.parameter);
+    let result_descriptor = |pc: usize| {
+        plan.results()
+            .get(pc)
+            .copied()
+            .flatten()
+            .and_then(|id| submission.descriptor(id))
+    };
     let mut member_index = 0usize;
     for (pc, operation) in plan.operations().iter().enumerate() {
         let parameter = if members.is_empty() {
@@ -152,8 +307,41 @@ pub(super) fn admit<V>(
                 }
                 Resolved::Prior(handle)
             }
+            Kind::Local(_) => Resolved::None,
+            Kind::Try {
+                start,
+                end,
+                otherwise,
+            } => {
+                if *start > *end || *end > plan.patterns().len() {
+                    return Err(Error::InvalidHandle.into());
+                }
+                if otherwise.is_some_and(|target| target > operation_count) {
+                    return Err(Error::InvalidHandle.into());
+                }
+                Resolved::None
+            }
+            Kind::Tuple(_) | Kind::Construct { .. } => {
+                if result_descriptor(pc).is_none() {
+                    return Err(Error::InvalidHandle.into());
+                }
+                Resolved::None
+            }
+            Kind::Equal {
+                operand,
+                comparison,
+            } => {
+                if !matches!(*comparison, Comparison::Equal | Comparison::NotEqual) {
+                    return Err(Failure::Unsupported(operation.origin.clone()));
+                }
+                if submission.descriptor(*operand).is_none() {
+                    return Err(Error::InvalidHandle.into());
+                }
+                Resolved::None
+            }
             Kind::Unit
             | Kind::I32(_)
+            | Kind::Bool(_)
             | Kind::Apply
             | Kind::Arithmetic(_)
             | Kind::Compare(_)
@@ -163,23 +351,26 @@ pub(super) fn admit<V>(
         };
         refs.push(resolved);
     }
-    // Keep the pre-existing record budget measured in executable operations.
-    // Compiler-owned side tables are bounded by their own admission limits.
     let records = plan.operations().len();
     let retained = plan
         .retained_bytes()
-        .saturating_add(refs.capacity().saturating_mul(size_of::<Resolved>()));
+        .saturating_add(function_bytes)
+        .saturating_add(refs.capacity().saturating_mul(size_of::<Resolved>()))
+        .saturating_add(submission.retained_bytes());
     Ok(PlanAdmission {
         admitted: Admitted {
             plan,
+            descriptors: submission,
+            signatures,
             refs,
             records,
             retained,
         },
         modules: module_admission,
+        next_descriptors: next,
+        next_types,
     })
 }
-
 impl Admitted {
     pub(super) fn members(&self) -> &[Member] {
         self.plan.members()

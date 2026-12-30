@@ -45,6 +45,7 @@
   (global $retained_nodes (mut i64) (i64.const 0))
   (global $retained_fields (mut i64) (i64.const 0))
   (global $retained_arrays (mut i64) (i64.const 0))
+  (global $retained_limit (mut i64) (i64.const 8388608))
   (global $unit (ref $value)
     (struct.new $value
       (i32.const 3)
@@ -71,6 +72,13 @@
     (local.set $s (call $get (local.get $h)))
     (if (ref.is_null (local.get $s)) (then (return (ref.null $value))))
     (struct.get $slot $data (local.get $s)))
+
+  (func $retained_bytes (result i64)
+    (i64.add
+      (i64.add
+        (i64.mul (global.get $retained_nodes) (i64.const 64))
+        (i64.mul (global.get $retained_fields) (i64.const 8)))
+      (i64.mul (global.get $retained_arrays) (i64.const 16))))
 
   (func $kind (param $v (ref null $value)) (result i32)
     (if (ref.is_null (local.get $v)) (then (return (i32.const -1))))
@@ -168,8 +176,13 @@
 
   (func (export "reserve") (result i64)
     (local $i i32) (local $s (ref null $slot)) (local $v (ref null $value))
-    ;; Refuse exhaustion instead of wrapping a generation.
+    ;; Refuse exhaustion instead of wrapping a generation or passing the
+    ;; live value-graph budget before allocating a slot or node.
     (if (i64.eq (global.get $serial) (i64.const 0xffffffff))
+      (then (return (i64.const 0))))
+    (if (i64.gt_u
+          (i64.add (call $retained_bytes) (i64.const 64))
+          (global.get $retained_limit))
       (then (return (i64.const 0))))
     (if (i32.eq (global.get $free) (i32.const -1))
       (then
@@ -257,7 +270,16 @@
     (local.set $v (call $data (local.get $dest)))
     (if (i32.eqz (call $empty (local.get $v))) (then (return (i32.const 0))))
     (if (i32.lt_s (local.get $arity) (i32.const 0)) (then (return (i32.const 0))))
-    (if (i32.gt_u (local.get $arity) (i32.const 256)) (then (return (i32.const 0))))
+    (if (i32.gt_u (local.get $arity) (i32.const 8192)) (then (return (i32.const 0))))
+    ;; 2 distinguishes retained-budget rejection from invalid protocol use.
+    (if (i64.gt_u
+          (i64.add
+            (call $retained_bytes)
+            (i64.add
+              (i64.const 16)
+              (i64.mul (i64.extend_i32_u (local.get $arity)) (i64.const 8))))
+          (global.get $retained_limit))
+      (then (return (i32.const 2))))
     (local.set $cells (array.new_default $fields (local.get $arity)))
     (struct.set $value $kind (local.get $v) (i32.const 4))
     (struct.set $value $scalar (local.get $v) (i64.const 0))
@@ -289,6 +311,10 @@
       (then (return (i32.const 0))))
     (if (i32.eqz (ref.is_null (array.get $fields (local.get $cells) (local.get $index))))
       (then (return (i32.const 0))))
+    (if (i64.gt_u
+          (i64.add (call $retained_bytes) (i64.const 64))
+          (global.get $retained_limit))
+      (then (return (i32.const 2))))
     (local.set $child
       (struct.new $value
         (i32.const 1)
@@ -461,4 +487,13 @@
     (global.get $retained_fields))
 
   (func (export "retained_arrays") (result i64)
-    (global.get $retained_arrays)))
+    (global.get $retained_arrays))
+
+  (func (export "retained_bytes") (result i64)
+    (call $retained_bytes))
+
+  (func (export "set_retained_limit") (param $limit i64) (result i32)
+    (if (i64.lt_u (local.get $limit) (call $retained_bytes))
+      (then (return (i32.const 0))))
+    (global.set $retained_limit (local.get $limit))
+    (i32.const 1)))

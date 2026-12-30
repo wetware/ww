@@ -1072,5 +1072,18 @@ async fn exercise_profile(running: &Running, allow_execution: bool) -> Result<()
     session.phrase("let saved = answer::value", ANSWER)?;
     session.phrase("answer::value", ANSWER)?;
     session.phrase("saved", ANSWER)?;
+    session.phrase(
+        "type tree { Empty Leaf i32 Branch (tree, tree) }",
+        "- : unit = ()",
+    )?;
+    session.phrase(
+        "let tree = Branch (Leaf 21, Empty)",
+        "- : tree = Branch (Leaf 21, Empty)",
+    )?;
+    session.phrase(
+        "match tree { case Branch (Leaf n, _) -> n case _ -> 0 }",
+        "- : i32 = 21",
+    )?;
+    session.phrase("tree == Branch (Leaf 21, Empty)", "- : bool = true")?;
     session.close()
 }

@@ -243,6 +243,18 @@ impl TestHeap {
             .call(&mut self.store, ())
     }
 
+    fn retained_bytes(&mut self) -> wasmtime::Result<i64> {
+        self.heap
+            .get_typed_func::<(), i64>(&mut self.store, "retained_bytes")?
+            .call(&mut self.store, ())
+    }
+
+    fn set_retained_limit(&mut self, limit: i64) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<i64, i32>(&mut self.store, "set_retained_limit")?
+            .call(&mut self.store, limit)
+    }
+
     fn gc(&mut self) -> wasmtime::Result<()> {
         self.store.gc(None)?;
         Ok(())
@@ -373,7 +385,7 @@ fn composite_roots_preserve_shared_payloads_and_transaction_boundaries() -> wasm
     // failure leaves a reserved root empty and reusable.
     let reused = heap.reserve()?;
     assert_ne!(reused, failed);
-    assert_eq!(heap.record_new(reused, 1, 2, 3, 257)?, 0);
+    assert_eq!(heap.record_new(reused, 1, 2, 3, 8193)?, 0);
     assert_eq!(heap.root_kind(reused)?, 0);
     assert_eq!(heap.put(reused, 5)?, 1);
     assert_eq!(heap.read(reused)?, 5);
@@ -474,9 +486,9 @@ fn composite_rejections_guard_empty_fields_and_reserved_destinations() -> wasmti
     assert_eq!(heap.release(zero_dest)?, 1);
     assert_eq!(heap.release(zero)?, 1);
 
-    // The arity boundary rejects 257 and leaves the reserved root reusable.
+    // The arity boundary rejects 8193 and leaves the reserved root reusable.
     let over = heap.reserve()?;
-    assert_eq!(heap.record_new(over, 0, 0, 0, 257)?, 0);
+    assert_eq!(heap.record_new(over, 0, 0, 0, 8193)?, 0);
     assert_eq!(heap.root_kind(over)?, 0);
     assert_eq!(heap.put(over, 12)?, 1);
     assert_eq!(heap.read(over)?, 12);
@@ -758,10 +770,10 @@ fn composite_dag_measures_shared_records_edges_roots_and_rollback() -> wasmtime:
     assert_eq!(heap.record_seal(new_leaf)?, 1);
     assert_eq!(heap.release(old_scalar)?, 1);
     let mut new_current = new_leaf;
-    let mut peak_roots = heap.live_roots()?;
+    let mut rebuild_peak_roots = heap.live_roots()?;
     for level in 1..=20usize {
         let next = heap.reserve()?;
-        peak_roots = peak_roots.max(heap.live_roots()?);
+        rebuild_peak_roots = rebuild_peak_roots.max(heap.live_roots()?);
         assert_eq!(heap.record_new(next, 2, 0, 0, 2)?, 1);
         assert_eq!(heap.record_set_alias(next, 0, new_current)?, 1);
         assert_eq!(heap.record_set_alias(next, 1, old_path[level - 1])?, 1);
@@ -769,7 +781,7 @@ fn composite_dag_measures_shared_records_edges_roots_and_rollback() -> wasmtime:
         assert_eq!(heap.release(new_current)?, 1);
         new_current = next;
     }
-    assert_eq!(peak_roots, 25);
+    assert_eq!(rebuild_peak_roots, 25);
     assert_eq!(heap.live_roots()?, 24);
     assert_eq!(heap.retained_arrays()?, 42);
     assert_eq!(heap.retained_fields()?, 84);
@@ -815,8 +827,11 @@ fn composite_dag_measures_shared_records_edges_roots_and_rollback() -> wasmtime:
 
     // Generation tags stay on their defining values and old aliases retain
     // the shared predecessor identity after the new version is built.
+    assert_eq!(heap.tag_word_valid(history, 0)?, 1);
     assert_eq!(heap.tag_word(history, 0)?, 1);
+    assert_eq!(heap.tag_word_valid(new_current, 0)?, 1);
     assert_eq!(heap.tag_word(new_current, 0)?, 2);
+    assert_eq!(heap.tag_word_valid(predecessor, 0)?, 1);
     assert_eq!(heap.tag_word(predecessor, 0)?, 1);
     let sibling = heap.reserve()?;
     assert_eq!(heap.field_alias(sibling, new_current, 1)?, 1);
@@ -828,10 +843,10 @@ fn composite_dag_measures_shared_records_edges_roots_and_rollback() -> wasmtime:
     let baseline_fields = heap.retained_fields()?;
     let baseline_arrays = heap.retained_arrays()?;
 
-    // Budget failure: the 257-field builder is rejected before any field
+    // Budget failure: the 8193-field builder is rejected before any field
     // array exists and leaves the reserved root reusable and prior graph whole.
     let failed = heap.reserve()?;
-    assert_eq!(heap.record_new(failed, 2, 0, 0, 257)?, 0);
+    assert_eq!(heap.record_new(failed, 2, 0, 0, 8193)?, 0);
     assert_eq!(heap.root_kind(failed)?, 0);
     assert_eq!(heap.release(failed)?, 1);
     assert_eq!(heap.live_roots()?, baseline_live);
@@ -887,6 +902,64 @@ fn composite_dag_measures_shared_records_edges_roots_and_rollback() -> wasmtime:
     assert_eq!(heap.retained_arrays()?, 0);
     heap.gc()?;
     assert_eq!(heap.retained_nodes()?, 0);
+    Ok(())
+}
+
+#[test]
+fn composite_retained_budget_blocks_before_allocation_and_refunds() -> wasmtime::Result<()> {
+    let mut heap = TestHeap::new()?;
+    assert_eq!(heap.set_retained_limit(200)?, 1);
+
+    let root = heap.reserve()?;
+    assert_eq!(heap.retained_bytes()?, 64);
+    assert_eq!(heap.set_retained_limit(0)?, 0);
+    assert_eq!(heap.record_new(root, 1, 2, 3, 2)?, 1);
+    assert_eq!(heap.retained_bytes()?, 96);
+    assert_eq!(heap.record_set_i32(root, 0, 42)?, 1);
+    assert_eq!(heap.retained_bytes()?, 160);
+    // The second scalar node would exceed the live graph budget before any
+    // allocation or field mutation; the builder remains recoverable.
+    assert_eq!(heap.record_set_i32(root, 1, 43)?, 2);
+    assert_eq!(heap.retained_bytes()?, 160);
+    assert_eq!(heap.record_seal(root)?, 0);
+    assert_eq!(heap.set_retained_limit(160)?, 1);
+    assert_eq!(heap.set_retained_limit(159)?, 0);
+    assert_eq!(heap.record_set_unit(root, 1)?, 1);
+    assert_eq!(heap.record_seal(root)?, 1);
+    assert_eq!(heap.field_i32(root, 0)?, 42);
+    assert_eq!(heap.field_kind(root, 1)?, 3);
+    assert_eq!(heap.release(root)?, 1);
+    assert_eq!(heap.retained_bytes()?, 0);
+
+    // Exhaustion does not consume a slot, and release refunds capacity.
+    assert_eq!(heap.set_retained_limit(0)?, 1);
+    assert_eq!(heap.reserve()?, 0);
+    assert_eq!(heap.live_roots()?, 0);
+    assert_eq!(heap.set_retained_limit(400)?, 1);
+    let child = heap.reserve()?;
+    assert_eq!(heap.record_new(child, 1, 0, 0, 2)?, 1);
+    assert_eq!(heap.record_set_i32(child, 0, 7)?, 1);
+    assert_eq!(heap.record_set_i32(child, 1, 8)?, 1);
+    assert_eq!(heap.record_seal(child)?, 1);
+    assert_eq!(heap.retained_bytes()?, 224);
+    let parent = heap.reserve()?;
+    assert_eq!(heap.record_new(parent, 2, 0, 0, 2)?, 1);
+    assert_eq!(heap.record_set_alias(parent, 0, child)?, 1);
+    assert_eq!(heap.record_set_alias(parent, 1, child)?, 1);
+    assert_eq!(heap.record_seal(parent)?, 1);
+    assert_eq!(heap.retained_bytes()?, 320);
+    assert_eq!(heap.release(child)?, 1);
+    assert_eq!(heap.retained_bytes()?, 320);
+    assert_eq!(heap.release(parent)?, 1);
+    assert_eq!(heap.retained_bytes()?, 0);
+    assert_eq!(heap.live_roots()?, 0);
+    let again = heap.reserve()?;
+    assert_eq!(heap.retained_bytes()?, 64);
+    assert_eq!(heap.set_retained_limit(64)?, 1);
+    assert_eq!(heap.record_new(again, 1, 2, 3, 1)?, 2);
+    assert_eq!(heap.retained_bytes()?, 64);
+    assert_eq!(heap.release(again)?, 1);
+    assert_eq!(heap.retained_bytes()?, 0);
     Ok(())
 }
 

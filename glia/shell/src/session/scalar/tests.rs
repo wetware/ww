@@ -371,7 +371,7 @@ fn operator_order_and_unsupported_checked_forms_are_explicit() {
     assert_eq!(order, [0..1, 4..5, 8..9, 4..9, 0..9, 12..13, 0..13]);
     drop(active);
     e.finish(input, Outcome::Consumed).unwrap();
-    for text in ["let id x = x", "let pair = (1, 2)", "let y = 1 in y"] {
+    for text in ["let id x = x", "let y = 1 in y"] {
         let input = submit(&mut e, text);
         assert!(
             matches!(s.prepare(&e, &input, &mut work), Err(Rejected::Admission(Failure::Unsupported(Origin { source, .. }))) if source == input.ticket().revision())
@@ -562,6 +562,16 @@ impl RealDriver {
     }
 
     fn run_until(&mut self, text: &str, fuel: u32, stop: Option<usize>) -> (Report, usize) {
+        let (report, polls, _) = self.run_until_observed(text, fuel, stop);
+        (report, polls)
+    }
+
+    fn run_until_observed(
+        &mut self,
+        text: &str,
+        fuel: u32,
+        stop: Option<usize>,
+    ) -> (Report, usize, usize) {
         use crate::transport::{Action, Event};
         let len = self.endpoint.editor().unwrap().draft().len();
         self.client
@@ -583,16 +593,20 @@ impl RealDriver {
             state,
         } = self;
         let mut polls = 0usize;
-        let mut service = async |cell: &mut crate::transport::Endpoint| {
-            polls += 1;
-            if stop == Some(polls) {
-                let control = client.interrupt(std::time::Instant::now());
-                assert!(matches!(control, crate::transport::Control::Deadline(_)));
-                let frame = client.next_write().unwrap().unwrap();
-                assert!(cell.receive(&mut frame.as_slice()).unwrap().is_none());
-            }
+        let mut observed = 0usize;
+        let report = {
+            let mut service = async |cell: &mut crate::transport::Endpoint| {
+                polls += 1;
+                if stop == Some(polls) {
+                    observed = crate::session::scalar::heap::Root::live_count();
+                    let control = client.interrupt(std::time::Instant::now());
+                    assert!(matches!(control, crate::transport::Control::Deadline(_)));
+                    let frame = client.next_write().unwrap().unwrap();
+                    assert!(cell.receive(&mut frame.as_slice()).unwrap().is_none());
+                }
+            };
+            ready(state.run(endpoint, &input, &mut work, fuel, &mut service)).unwrap()
         };
-        let report = ready(state.run(endpoint, &input, &mut work, fuel, &mut service)).unwrap();
         let _ = ticket;
         endpoint.complete(input, report.outcome, None).unwrap();
         loop {
@@ -604,16 +618,31 @@ impl RealDriver {
                 break;
             }
         }
-        (report, polls)
+        (report, polls, observed)
     }
 }
-
 fn ready<T>(f: impl std::future::Future<Output = T>) -> T {
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
     match pin!(f).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(value) => value,
         Poll::Pending => panic!("nonblocking test hook stalled"),
+    }
+}
+
+struct RetainedLimitGuard(usize);
+
+impl RetainedLimitGuard {
+    fn set(limit: usize) -> Self {
+        let previous = crate::session::scalar::heap::set_retained_limit(limit)
+            .expect("test limit must cover live values");
+        Self(previous)
+    }
+}
+
+impl Drop for RetainedLimitGuard {
+    fn drop(&mut self) {
+        let _ = crate::session::scalar::heap::set_retained_limit(self.0);
     }
 }
 
@@ -1098,5 +1127,481 @@ fn completion_uses_module_library_exports_without_evaluating_initializers() {
         before
     );
     assert_eq!(s.store.lookup(prior).unwrap().1, Some(&Token(1)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn algebraic_adt_values_tuples_patterns_and_bool_execute() {
+    let directory = module_directory();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(
+        d.run("type tree { Empty Leaf i32 Branch (tree, tree) }", 10_000)
+            .result,
+        Ok(Scalar::Unit)
+    );
+    let report = d.run("let t = Branch (Leaf 42, Empty)", 10_000);
+    assert_eq!(report.outcome, Outcome::Consumed, "{report:?}");
+    assert_eq!(
+        report.result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 42, Empty)".into(),
+        })
+    );
+    assert_eq!(
+        d.run(
+            "match t { case Branch (Leaf x, _) -> x case _ -> 0 }",
+            10_000
+        )
+        .result,
+        Ok(Scalar::I32(42))
+    );
+    assert_eq!(
+        d.run("let saved = t", 10_000).result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 42, Empty)".into(),
+        })
+    );
+    assert_eq!(
+        d.run(
+            "match t { case Leaf x -> x case Branch (Leaf x, _) -> x case _ -> 0 }",
+            10_000
+        )
+        .result,
+        Ok(Scalar::I32(42))
+    );
+    let sum = d.run(
+        "let rec sum t = match t { case Empty -> 0 case Leaf n -> n case Branch (l, r) -> sum l + sum r }",
+        10_000,
+    );
+    assert_eq!(
+        sum.result,
+        Ok(Scalar::FunctionWithType {
+            ty: "tree -> i32".into()
+        })
+    );
+    let display = super::display::render(&sum, 7, "", |_| None).unwrap();
+    assert_eq!(display.text, "- : tree -> i32 = <fun>");
+    assert_eq!(d.run("sum saved", 10_000).result, Ok(Scalar::I32(42)));
+    assert_eq!(
+        d.run("let eq = t == saved", 10_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    assert_eq!(
+        d.run("t == Branch (Leaf 43, Empty)", 10_000).result,
+        Ok(Scalar::Bool(false))
+    );
+    assert_eq!(
+        d.run("t == Branch (Leaf 42, Empty)", 10_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    assert_eq!(
+        d.run("let pair = (1, (2, 3))", 10_000).result,
+        Ok(Scalar::Composite {
+            ty: "(i32, (i32, i32))".into(),
+            text: "(1, (2, 3))".into(),
+        })
+    );
+    assert_eq!(
+        d.run("match pair { case (a, (b, c)) -> a + b + c }", 10_000)
+            .result,
+        Ok(Scalar::I32(6))
+    );
+    assert_eq!(
+        d.run("pair == (1, (2, 3))", 10_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    assert_eq!(
+        d.run("pair == (1, (2, 4))", 10_000).result,
+        Ok(Scalar::Bool(false))
+    );
+    assert_eq!(
+        d.run("let b = 1 == 1", 10_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    assert_eq!(
+        d.run("if b then 3 else 4", 10_000).result,
+        Ok(Scalar::I32(3))
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn imported_module_adt_values_isolate_generations_and_keep_old_aliases() {
+    let directory = module_directory();
+    let original = "pub type tree { Empty Leaf i32 Branch (tree, tree) }\npub let value = Branch (Leaf 7, Empty)\npub let unwrap t = match t { case Branch (Leaf x, _) -> x case _ -> 0 }\n";
+    let replaced = "pub type tree { Empty Leaf i32 Branch (tree, tree) }\npub let value = Branch (Leaf 9, Empty)\npub let unwrap t = match t { case Branch (Leaf x, _) -> x case _ -> 0 }\n";
+    std::fs::write(directory.join("Mod.glia"), original).unwrap();
+    let mut d = RealDriver::new(&directory);
+    let old = d.run("let old = Mod::value", 10_000);
+    assert_eq!(old.outcome, Outcome::Consumed, "{old:?}");
+    assert_eq!(
+        old.result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 7, Empty)".into(),
+        })
+    );
+    assert_eq!(
+        d.run("Mod::unwrap", 10_000).result,
+        Ok(Scalar::FunctionWithType {
+            ty: "tree -> i32".into()
+        })
+    );
+    assert_eq!(
+        d.run("let old_unwrapped = Mod::unwrap old", 10_000).result,
+        Ok(Scalar::I32(7))
+    );
+    std::fs::write(directory.join("Mod.glia"), replaced).unwrap();
+    let next = d.run("let next = Mod::value", 10_000);
+    assert_eq!(next.outcome, Outcome::Consumed, "{next:?}");
+    assert_eq!(
+        d.run("Mod::unwrap Mod::value", 10_000).result,
+        Ok(Scalar::I32(9))
+    );
+    assert_eq!(
+        next.result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 9, Empty)".into(),
+        })
+    );
+    let mixed = d.run("old == next", 10_000);
+    assert_eq!(mixed.outcome, Outcome::Rejected);
+    assert!(matches!(
+        mixed.result,
+        Err(EvalError::Check(
+            glia_frontend::analysis::Failure::Mismatch { .. }
+        ))
+    ));
+    assert_eq!(d.run("old == old", 10_000).result, Ok(Scalar::Bool(true)));
+    assert_eq!(d.run("next == next", 10_000).result, Ok(Scalar::Bool(true)));
+    assert_eq!(
+        d.run("let old_value = old", 10_000).result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 7, Empty)".into(),
+        })
+    );
+    std::fs::write(directory.join("Mod.glia"), original).unwrap();
+    assert_eq!(
+        d.run("Mod::value", 10_000).result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 7, Empty)".into(),
+        })
+    );
+    assert_eq!(
+        d.run("next", 10_000).result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 9, Empty)".into(),
+        })
+    );
+    let restored_mixed = d.run("next == Mod::value", 10_000);
+    assert_eq!(restored_mixed.outcome, Outcome::Rejected);
+    assert!(matches!(
+        restored_mixed.result,
+        Err(EvalError::Check(
+            glia_frontend::analysis::Failure::Mismatch { .. }
+        ))
+    ));
+    assert_eq!(
+        d.run("old == Mod::value", 10_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    assert_eq!(d.run("Mod::unwrap old", 10_000).result, Ok(Scalar::I32(7)));
+    assert_eq!(d.run("old_unwrapped", 10_000).result, Ok(Scalar::I32(7)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn algebraic_equality_memoizes_shared_dag_and_reports_limits() {
+    let directory = module_directory();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(
+        d.run("type tree { Empty Leaf i32 Branch (tree, tree) }", 10_000)
+            .result,
+        Ok(Scalar::Unit)
+    );
+    for name in ["a", "b"] {
+        let leaf = d.run(&format!("let {name}0 = Leaf 1"), 100_000);
+        assert_eq!(leaf.outcome, Outcome::Consumed, "{leaf:?}");
+        for level in 1..=16 {
+            let report = d.run(
+                &format!(
+                    "let {name}{level} = Branch ({name}{}, {name}{})",
+                    level - 1,
+                    level - 1
+                ),
+                100_000,
+            );
+            assert_eq!(report.outcome, Outcome::Consumed, "{report:?}");
+        }
+    }
+    assert_eq!(d.run("a16 == b16", 10_000).result, Ok(Scalar::Bool(true)));
+    assert_eq!(
+        d.run("a16 == Branch (a15, a15)", 10_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    assert_eq!(
+        d.run("a16 == Leaf 1", 10_000).result,
+        Ok(Scalar::Bool(false))
+    );
+
+    let tuple = format!("({})", vec!["Leaf 1"; 260].join(","));
+    let a = d.run(&format!("let wide_a = {tuple}"), 1_000_000);
+    assert_eq!(a.outcome, Outcome::Consumed, "{a:?}");
+    let b = d.run(&format!("let wide_b = {tuple}"), 1_000_000);
+    assert_eq!(b.outcome, Outcome::Consumed, "{b:?}");
+    let scratch = d.run("wide_a == wide_b", 1_000_000);
+    assert_eq!(scratch.outcome, Outcome::Consumed);
+    assert!(
+        matches!(scratch.result, Err(EvalError::Equality(_))),
+        "{scratch:?}"
+    );
+    assert_eq!(
+        d.run("wide_a == wide_a", 100_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    let fuel = d.run("wide_a == wide_b", 5);
+    assert_eq!(fuel.outcome, Outcome::Consumed);
+    assert!(matches!(fuel.result, Err(EvalError::Fuel(_))), "{fuel:?}");
+    assert_eq!(d.run("a16 == b16", 10_000).result, Ok(Scalar::Bool(true)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn imported_opaque_adt_hides_its_representation() {
+    let directory = module_directory();
+    std::fs::write(
+        directory.join("Secret.glia"),
+        "pub type opaque secret { Secret i32 }\npub let value = Secret 42\n",
+    )
+    .unwrap();
+    let mut d = RealDriver::new(&directory);
+    let report = d.run("let hidden = Secret::value", 10_000);
+    assert_eq!(report.outcome, Outcome::Consumed, "{report:?}");
+    assert_eq!(
+        report.result,
+        Ok(Scalar::Composite {
+            ty: "secret".into(),
+            text: "<opaque secret>".into(),
+        })
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn algebraic_failed_construction_preserves_prior_composites() {
+    let directory = module_directory();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(
+        d.run("type tree { Empty Leaf i32 Branch (tree, tree) }", 10_000)
+            .result,
+        Ok(Scalar::Unit)
+    );
+    assert_eq!(
+        d.run("let t = Branch (Leaf 7, Empty)", 10_000).result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 7, Empty)".into(),
+        })
+    );
+    let failed = d.run("let bad = Branch (Leaf 1, Empty)", 1);
+    assert_eq!(failed.outcome, Outcome::Consumed);
+    assert!(
+        matches!(failed.result, Err(EvalError::Fuel(_))),
+        "{failed:?}"
+    );
+    assert_eq!(
+        d.run(
+            "match t { case Branch (Leaf x, _) -> x case _ -> 0 }",
+            10_000
+        )
+        .result,
+        Ok(Scalar::I32(7))
+    );
+    assert_eq!(
+        d.run("t == Branch (Leaf 7, Empty)", 10_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn algebraic_cancellation_before_publication_releases_provisional_composite() {
+    let directory = module_directory();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(
+        d.run("type tree { Empty Leaf i32 Branch (tree, tree) }", 10_000)
+            .result,
+        Ok(Scalar::Unit)
+    );
+    assert_eq!(
+        d.run("let t = Branch (Leaf 7, Empty)", 10_000).result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 7, Empty)".into(),
+        })
+    );
+    let baseline = crate::session::scalar::heap::Root::live_count();
+    let items = vec!["Leaf 1"; 40].join(",");
+    let tuple = format!("let big = ({items})");
+    let (report, _, observed) = d.run_until_observed(&tuple, 100_000, Some(2));
+    assert_eq!(report.outcome, Outcome::Consumed, "{report:?}");
+    assert_eq!(report.result, Err(EvalError::Cancelled));
+    assert!(
+        observed > baseline,
+        "expected staged composite roots before cancellation: {observed} <= {baseline}"
+    );
+    assert_eq!(crate::session::scalar::heap::Root::live_count(), baseline);
+    let unresolved = d.run("big", 10_000);
+    assert_eq!(unresolved.outcome, Outcome::Rejected, "{unresolved:?}");
+    assert_eq!(
+        d.run(
+            "match t { case Branch (Leaf x, _) -> x case _ -> 0 }",
+            10_000
+        )
+        .result,
+        Ok(Scalar::I32(7))
+    );
+    assert_eq!(
+        d.run("t != Branch (Leaf 8, Empty)", 10_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn algebraic_equality_cancellation_releases_scratch_and_preserves_bindings() {
+    let directory = module_directory();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(
+        d.run("type tree { Empty Leaf i32 Branch (tree, tree) }", 10_000)
+            .result,
+        Ok(Scalar::Unit)
+    );
+    for name in ["a", "b"] {
+        d.run(&format!("let {name}0 = Leaf 1"), 100_000);
+        for level in 1..=16 {
+            let report = d.run(
+                &format!(
+                    "let {name}{level} = Branch ({name}{}, {name}{})",
+                    level - 1,
+                    level - 1
+                ),
+                100_000,
+            );
+            assert_eq!(report.outcome, Outcome::Consumed, "{report:?}");
+        }
+    }
+    let baseline = crate::session::scalar::heap::Root::live_count();
+    let (report, _) = d.run_until("a16 == b16", 100_000, Some(2));
+    assert_eq!(report.outcome, Outcome::Consumed, "{report:?}");
+    assert_eq!(report.result, Err(EvalError::Cancelled));
+    assert_eq!(crate::session::scalar::heap::Root::live_count(), baseline);
+    assert_eq!(d.run("a16 == b16", 10_000).result, Ok(Scalar::Bool(true)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn algebraic_storage_exhaustion_rolls_back_and_retries() {
+    let directory = module_directory();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(
+        d.run("type tree { Empty Leaf i32 Branch (tree, tree) }", 10_000)
+            .result,
+        Ok(Scalar::Unit)
+    );
+    let baseline = crate::session::scalar::heap::retained_bytes();
+    let live = crate::session::scalar::heap::Root::live_count();
+    let limit = RetainedLimitGuard::set(baseline + 180);
+    let failed = d.run("let exhausted = (1, 2, 3, 4)", 10_000);
+    assert_eq!(failed.outcome, Outcome::Consumed, "{failed:?}");
+    assert!(
+        matches!(failed.result, Err(EvalError::Storage(_))),
+        "{failed:?}"
+    );
+    assert_eq!(crate::session::scalar::heap::retained_bytes(), baseline);
+    assert_eq!(crate::session::scalar::heap::Root::live_count(), live);
+    let unresolved = d.run("exhausted", 10_000);
+    assert_eq!(unresolved.outcome, Outcome::Rejected, "{unresolved:?}");
+    drop(limit);
+    assert_eq!(crate::session::scalar::heap::retained_bytes(), baseline);
+
+    let retried = d.run("let exhausted = (1, 2, 3, 4)", 10_000);
+    assert_eq!(retried.outcome, Outcome::Consumed, "{retried:?}");
+    assert!(
+        matches!(retried.result, Ok(Scalar::Composite { .. })),
+        "{retried:?}"
+    );
+    assert!(crate::session::scalar::heap::retained_bytes() > baseline);
+    assert_eq!(
+        d.run(
+            "match exhausted { case (a, b, c, d) -> a + b + c + d }",
+            10_000
+        )
+        .result,
+        Ok(Scalar::I32(10))
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn module_storage_exhaustion_reports_module_origin_and_recovers() {
+    let directory = module_directory();
+    std::fs::write(
+        directory.join("Mod.glia"),
+        "pub type tree { Empty Leaf i32 Branch (tree, tree) }\npub let make n = Leaf n\n",
+    )
+    .unwrap();
+    let mut d = RealDriver::new(&directory);
+    let baseline = crate::session::scalar::heap::retained_bytes();
+    let live = crate::session::scalar::heap::Root::live_count();
+    let limit = RetainedLimitGuard::set(baseline + 128);
+    let failed = d.run("Mod::make 3", 10_000);
+    assert_eq!(failed.outcome, Outcome::Consumed, "{failed:?}");
+    assert!(
+        matches!(
+            failed.result,
+            Err(EvalError::Module {
+                kind: ModuleErrorKind::Storage,
+                ..
+            })
+        ),
+        "{failed:?}"
+    );
+    assert_eq!(crate::session::scalar::heap::retained_bytes(), baseline);
+    assert_eq!(crate::session::scalar::heap::Root::live_count(), live);
+    drop(limit);
+    let retried = d.run("Mod::make 3", 10_000);
+    assert_eq!(retried.outcome, Outcome::Consumed, "{retried:?}");
+    assert!(
+        matches!(retried.result, Ok(Scalar::Composite { .. })),
+        "{retried:?}"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn recursive_group_displays_checked_signature_per_member_and_alias() {
+    let directory = module_directory();
+    let mut d = RealDriver::new(&directory);
+    let group = d.run("let rec first n = n + 1 and second n = n == 0", 10_000);
+    assert_eq!(group.outcome, Outcome::Consumed, "{group:?}");
+    assert_eq!(group.result, Ok(Scalar::Function), "{group:?}");
+    let second = Scalar::FunctionWithType {
+        ty: "i32 -> bool".into(),
+    };
+    assert_eq!(d.run("second", 10_000).result, Ok(second.clone()));
+    assert_eq!(
+        d.run("let alias = second", 10_000).result,
+        Ok(second.clone())
+    );
+    assert_eq!(d.run("alias", 10_000).result, Ok(second));
+    assert_eq!(d.run("first 4", 10_000).result, Ok(Scalar::I32(5)));
+    assert_eq!(d.run("alias 0", 10_000).result, Ok(Scalar::Bool(true)));
     let _ = std::fs::remove_dir_all(&directory);
 }

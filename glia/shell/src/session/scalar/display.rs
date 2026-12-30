@@ -1,13 +1,15 @@
 //! Cell-side display bounded by the reported frame. Compiler observations
 //! use the shared presentation crate; shell-owned values and failures keep the
 //! compact scalar display without fabricating compiler observations.
+use super::heap::{Root, RootKind};
+use super::types::{TypeDisplay, TypeRegistry};
 use super::{EvalError, Failure, ModuleErrorKind, Report, Scalar};
 use crate::transport::{Display, Fault, DISPLAY_BYTES, FRAME_BYTES};
 use glia_diagnostic::{Limits, Source};
 use glia_frontend::{
     analysis,
     diagnostic::{Detail, Observation},
-    types::{Conflict, Constructor, Error, Origin, Pin, ReplayEvidence, Step},
+    types::{Conflict, Constructor, Error, Origin, Pin, ReplayEvidence, Step, TypeVisibility},
 };
 use std::fmt::{self, Write};
 
@@ -167,6 +169,195 @@ pub(super) fn render<'a>(
     }
 }
 
+pub(super) fn composite_scalar(registry: &TypeRegistry, root: &Root) -> Option<Scalar> {
+    let descriptor = root.tag(0).and_then(|value| u64::try_from(value).ok())?;
+    let mut ty = Line(String::new());
+    ty.0.try_reserve_exact(DISPLAY_BYTES).ok()?;
+    let mut text = Line(String::new());
+    text.0.try_reserve_exact(DISPLAY_BYTES).ok()?;
+    let _ = write_type(registry, descriptor, &mut ty, 0);
+    let _ = write_root_value(registry, root, descriptor, &mut text, 0);
+    Some(Scalar::Composite {
+        ty: ty.0,
+        text: text.0,
+    })
+}
+
+fn write_type(
+    registry: &TypeRegistry,
+    descriptor: u64,
+    out: &mut Line,
+    depth: usize,
+) -> fmt::Result {
+    if depth > 16 {
+        return out.write_str("...");
+    }
+    let Some(key) = registry.entry(descriptor) else {
+        return out.write_str("?");
+    };
+    match key {
+        TypeDisplay::Unit => out.write_str("unit"),
+        TypeDisplay::I32 => out.write_str("i32"),
+        TypeDisplay::Bool => out.write_str("bool"),
+        TypeDisplay::Byte => out.write_str("byte"),
+        TypeDisplay::OptionByte => out.write_str("option<byte>"),
+        TypeDisplay::String => out.write_str("string"),
+        TypeDisplay::Option(inner) => {
+            out.write_str("option<")?;
+            write_type(registry, *inner, out, depth + 1)?;
+            out.write_char('>')
+        }
+        TypeDisplay::List(inner) => {
+            out.write_str("list<")?;
+            write_type(registry, *inner, out, depth + 1)?;
+            out.write_char('>')
+        }
+        TypeDisplay::Tuple(items) => {
+            out.write_char('(')?;
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.write_str(", ")?;
+                }
+                write_type(registry, *item, out, depth + 1)?;
+            }
+            out.write_char(')')
+        }
+        TypeDisplay::Nominal(id, arguments) => {
+            let name = registry
+                .declaration(*id)
+                .map_or("declared type", |declaration| declaration.name.as_str());
+            out.write_str(name)?;
+            if !arguments.is_empty() {
+                out.write_char('<')?;
+                for (index, argument) in arguments.iter().enumerate() {
+                    if index > 0 {
+                        out.write_str(", ")?;
+                    }
+                    write_type(registry, *argument, out, depth + 1)?;
+                }
+                out.write_char('>')?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn write_field(
+    registry: &TypeRegistry,
+    parent: &Root,
+    index: usize,
+    descriptor: u64,
+    out: &mut Line,
+    depth: usize,
+) -> fmt::Result {
+    if depth > 32 {
+        return out.write_str("...");
+    }
+    let Some(kind) = parent.field_kind(index) else {
+        return out.write_str("<value>");
+    };
+    match kind {
+        RootKind::Unit => out.write_str("()"),
+        RootKind::Scalar => {
+            let Some(bits) = parent.field_i32(index) else {
+                return out.write_str("<value>");
+            };
+            match registry.entry(descriptor) {
+                Some(TypeDisplay::Bool) => match bits {
+                    0 => out.write_str("false"),
+                    1 => out.write_str("true"),
+                    _ => out.write_str("<value>"),
+                },
+                Some(TypeDisplay::I32 | TypeDisplay::Byte) => write!(out, "{bits}"),
+                _ => write!(out, "{bits}"),
+            }
+        }
+        RootKind::Record => {
+            let Some(mut child) = Root::reserve() else {
+                return out.write_str("<value>");
+            };
+            if !parent.project(index, &mut child) {
+                return out.write_str("<value>");
+            }
+            write_root_value(registry, &child, descriptor, out, depth + 1)
+        }
+        _ => out.write_str("<value>"),
+    }
+}
+
+fn write_root_value(
+    registry: &TypeRegistry,
+    root: &Root,
+    descriptor: u64,
+    out: &mut Line,
+    depth: usize,
+) -> fmt::Result {
+    if depth > 32 {
+        return out.write_str("...");
+    }
+    let Some(key) = registry.entry(descriptor) else {
+        return out.write_str("<value>");
+    };
+    match key {
+        TypeDisplay::Tuple(items) => {
+            let Some(count) = root.field_count() else {
+                return out.write_str("<value>");
+            };
+            if count != items.len() {
+                return out.write_str("<value>");
+            }
+            out.write_char('(')?;
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.write_str(", ")?;
+                }
+                write_field(registry, root, index, *item, out, depth + 1)?;
+            }
+            out.write_char(')')
+        }
+        TypeDisplay::Nominal(id, _) => {
+            let info = registry.declaration(*id);
+            if info.is_some_and(|info| info.visibility == TypeVisibility::Opaque) {
+                let name = info.map_or("declared type", |info| info.name.as_str());
+                return write!(out, "<opaque {name}>");
+            }
+            let Some(ordinal) = root.tag(1).and_then(|value| u32::try_from(value).ok()) else {
+                return out.write_str("<value>");
+            };
+            let name = info
+                .and_then(|info| info.constructor(ordinal))
+                .unwrap_or("?");
+            out.write_str(name)?;
+            match root.field_count() {
+                Some(0) => Ok(()),
+                Some(1) => {
+                    out.write_char(' ')?;
+                    match root.tag(2).unwrap_or(0) {
+                        -1 => out.write_str("()"),
+                        -2 => {
+                            let Some(bits) = root.field_i32(0) else {
+                                return out.write_str("<value>");
+                            };
+                            write!(out, "{bits}")
+                        }
+                        -3 => match root.field_i32(0) {
+                            Some(0) => out.write_str("false"),
+                            Some(1) => out.write_str("true"),
+                            _ => out.write_str("<value>"),
+                        },
+                        payload if payload > 0 => {
+                            write_field(registry, root, 0, payload as u64, out, depth + 1)
+                        }
+                        _ => out.write_str("<value>"),
+                    }
+                }
+                _ => out.write_str(" <value>"),
+            }
+        }
+        _ => out.write_str("<value>"),
+    }
+}
+
 struct Line(String);
 
 impl Write for Line {
@@ -202,8 +393,11 @@ fn render_scalar(report: &Report) -> Result<Display, Fault> {
 fn message(out: &mut Line, result: &Result<Scalar, EvalError>) -> fmt::Result {
     let error = match result {
         Ok(Scalar::I32(n)) => return write!(out, "- : i32 = {n}"),
+        Ok(Scalar::Bool(value)) => return write!(out, "- : bool = {value}"),
         Ok(Scalar::Unit) => return out.write_str("- : unit = ()"),
         Ok(Scalar::Function) => return out.write_str("- : i32 -> i32 = <fun>"),
+        Ok(Scalar::FunctionWithType { ty }) => return write!(out, "- : {ty} = <fun>"),
+        Ok(Scalar::Composite { ty, text }) => return write!(out, "- : {ty} = {text}"),
         Err(e) => e,
     };
     let (site, reason) = match error {
@@ -219,11 +413,15 @@ fn message(out: &mut Line, result: &Result<Scalar, EvalError>) -> fmt::Result {
         EvalError::Fuel(o) => (o, "evaluation fuel exhausted"),
         EvalError::CallLimit(o) => (o, "call depth limit reached"),
         EvalError::OperandLimit(o) => (o, "operand stack limit reached"),
+        EvalError::Storage(o) => (o, "shell storage limit reached"),
+        EvalError::Equality(o) => (o, "equality comparison limit reached"),
         EvalError::Module { kind, module, span } => {
             let reason = match kind {
                 ModuleErrorKind::Fuel => "evaluation fuel exhausted",
                 ModuleErrorKind::CallLimit => "call depth limit reached",
                 ModuleErrorKind::OperandLimit => "operand stack limit reached",
+                ModuleErrorKind::Storage => "shell storage limit reached",
+                ModuleErrorKind::Equality => "equality comparison limit reached",
             };
             return write!(
                 out,
@@ -344,6 +542,30 @@ mod tests {
             },
             outcome: Outcome::Rejected,
             result,
+        }
+    }
+
+    #[test]
+    fn storage_and_equality_limits_render_distinctly() {
+        let origin = Origin {
+            source: 2,
+            span: 3..7,
+        };
+        for (error, reason) in [
+            (
+                EvalError::Storage(origin.clone()),
+                "shell storage limit reached",
+            ),
+            (
+                EvalError::Equality(origin.clone()),
+                "equality comparison limit reached",
+            ),
+        ] {
+            let report = report(Err(error));
+            assert_eq!(
+                render(&report, 2, "source", |_| None).unwrap().text,
+                format!("revision 2, bytes 3..7: {reason}")
+            );
         }
     }
 

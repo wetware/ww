@@ -5,11 +5,14 @@
 use super::evaluate::Stored;
 use super::heap;
 use super::plan::Resolved;
+use super::types::{Catalog, TypeRegistry};
 use super::{charge, Failure, Handle};
 use glia_frontend::analysis::session::Checked;
-use glia_frontend::phrase::{Call, Kind, Operation, Producer};
+use glia_frontend::phrase::descriptors::Translation;
+use glia_frontend::phrase::{Call, Kind, Operation, Pattern, Producer, TypeId, TypeTable};
 use glia_frontend::source::{ModuleGeneration, ModuleIdentity};
 use glia_frontend::types::{BindingId, Error, Graph, Origin, Shape, Ty};
+use glia_frontend::Comparison;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) struct ModuleKey {
@@ -22,9 +25,14 @@ struct ProducerInfo {
     key: ModuleKey,
     shape: Shape,
     identity: ModuleIdentity,
+    function_display: Option<String>,
 }
 
 pub(super) struct ModuleBody {
+    pub types: TypeTable,
+    pub results: Vec<Option<TypeId>>,
+    pub patterns: Vec<Pattern>,
+    pub descriptors: Translation,
     pub operations: Vec<Operation>,
     pub calls: Vec<Call>,
     pub refs: Vec<Resolved>,
@@ -32,9 +40,24 @@ pub(super) struct ModuleBody {
 
 impl ModuleBody {
     pub(super) fn retained(&self) -> usize {
-        self.operations
-            .capacity()
-            .saturating_mul(size_of::<Operation>())
+        self.types
+            .retained_bytes()
+            .saturating_add(
+                self.results
+                    .capacity()
+                    .saturating_mul(size_of::<Option<TypeId>>()),
+            )
+            .saturating_add(
+                self.patterns
+                    .capacity()
+                    .saturating_mul(size_of::<Pattern>()),
+            )
+            .saturating_add(self.descriptors.retained_bytes())
+            .saturating_add(
+                self.operations
+                    .capacity()
+                    .saturating_mul(size_of::<Operation>()),
+            )
             .saturating_add(self.calls.capacity().saturating_mul(size_of::<Call>()))
             .saturating_add(self.refs.capacity().saturating_mul(size_of::<Resolved>()))
     }
@@ -49,11 +72,19 @@ pub(super) struct ModuleEntry {
     pub initialized: bool,
     pub value: Option<Stored>,
     pub body: Option<ModuleBody>,
+    pub function_display: Option<String>,
 }
 
 impl ModuleEntry {
     pub(super) fn body_bytes(&self) -> usize {
-        self.body.as_ref().map_or(0, ModuleBody::retained)
+        self.body
+            .as_ref()
+            .map_or(0, ModuleBody::retained)
+            .saturating_add(
+                self.function_display
+                    .as_ref()
+                    .map_or(0, |display| display.capacity()),
+            )
     }
 }
 
@@ -103,17 +134,18 @@ fn supported_shape(
 ) -> Result<Shape, Failure> {
     let (_, shape) = graph.resolve(ty, work)?;
     match shape {
-        Shape::I32 | Shape::Unit => Ok(shape),
+        Shape::Unit
+        | Shape::I32
+        | Shape::Bool
+        | Shape::Pair(..)
+        | Shape::Tuple(_)
+        | Shape::Nominal { .. } => Ok(shape),
         Shape::Arrow {
             argument, result, ..
         } => {
-            if graph.resolve(argument, work)?.1 == Shape::I32
-                && graph.resolve(result, work)?.1 == Shape::I32
-            {
-                Ok(shape)
-            } else {
-                Err(Failure::Unsupported(origin.clone()))
-            }
+            supported_shape(graph, argument, work, origin)?;
+            supported_shape(graph, result, work, origin)?;
+            Ok(shape)
         }
         _ => Err(Failure::Unsupported(origin.clone())),
     }
@@ -122,6 +154,8 @@ fn supported_shape(
 fn producer_info<V>(
     view: &Checked<'_, V>,
     producer: &Producer,
+    names: &TypeRegistry,
+    catalog: &Catalog,
     work: &mut u32,
 ) -> Result<ProducerInfo, Failure> {
     let mut analysis = None;
@@ -153,6 +187,8 @@ fn producer_info<V>(
         work,
         &producer.declaration.origin,
     )?;
+    let function_display =
+        super::types::describe_function(dependency.graph(), judgment.ty, names, catalog, work)?;
     Ok(ProducerInfo {
         key: ModuleKey {
             generation: producer.generation,
@@ -163,23 +199,61 @@ fn producer_info<V>(
             .module_identity()
             .ok_or(Error::InvalidHandle)?
             .clone(),
+        function_display,
     })
+}
+
+fn copy_pattern(pattern: &Pattern) -> Pattern {
+    Pattern {
+        projection: pattern.projection,
+        test: pattern.test,
+        ty: pattern.ty,
+        origin: pattern.origin.clone(),
+    }
 }
 
 fn copy_block(
     producer: &Producer,
     handles: &[Handle],
+    registry: &mut TypeRegistry,
+    catalog: &Catalog,
+    translation: Translation,
     work: &mut u32,
 ) -> Result<ModuleBody, Failure> {
-    let operations = &producer.body.operations;
-    let calls = &producer.body.calls;
+    let block = &producer.body;
+    let operations = &block.operations;
+    let calls = &block.calls;
     charge(
         work,
         operations
             .len()
             .saturating_add(calls.len())
+            .saturating_add(block.results.len())
+            .saturating_add(block.patterns.len())
             .saturating_add(1),
     )?;
+    registry.register_block(
+        &block.types,
+        &translation,
+        &block.results,
+        &block.patterns,
+        operations,
+        catalog,
+        work,
+    )?;
+    let copied_types = block.types.clone();
+    let mut copied_results = Vec::new();
+    copied_results
+        .try_reserve_exact(block.results.len())
+        .map_err(|_| Error::Allocation)?;
+    copied_results.extend_from_slice(&block.results);
+    let mut copied_patterns = Vec::new();
+    copied_patterns
+        .try_reserve_exact(block.patterns.len())
+        .map_err(|_| Error::Allocation)?;
+    for pattern in &block.patterns {
+        copied_patterns.push(copy_pattern(pattern));
+    }
     let mut copied_operations = Vec::new();
     copied_operations
         .try_reserve_exact(operations.len())
@@ -192,7 +266,15 @@ fn copy_block(
     refs.try_reserve_exact(operations.len())
         .map_err(|_| Error::Allocation)?;
     let parameter = producer.declaration.parameter;
-    for operation in operations {
+    let result_descriptor = |pc: usize| {
+        block
+            .results
+            .get(pc)
+            .copied()
+            .flatten()
+            .and_then(|id| translation.descriptor(id))
+    };
+    for (pc, operation) in operations.iter().enumerate() {
         let resolved = match &operation.kind {
             Kind::ImportLoad { producer, .. } | Kind::ImportCall { producer, .. } => {
                 let handle = *handles.get(*producer).ok_or(Error::InvalidHandle)?;
@@ -208,8 +290,41 @@ fn copy_block(
                     return Err(Error::InvalidHandle.into());
                 }
             }
+            Kind::Local(_) => Resolved::None,
+            Kind::Try {
+                start,
+                end,
+                otherwise,
+            } => {
+                if *start > *end || *end > block.patterns.len() {
+                    return Err(Error::InvalidHandle.into());
+                }
+                if otherwise.is_some_and(|target| target > operations.len()) {
+                    return Err(Error::InvalidHandle.into());
+                }
+                Resolved::None
+            }
+            Kind::Tuple(_) | Kind::Construct { .. } => {
+                if result_descriptor(pc).is_none() {
+                    return Err(Error::InvalidHandle.into());
+                }
+                Resolved::None
+            }
+            Kind::Equal {
+                operand,
+                comparison,
+            } => {
+                if !matches!(*comparison, Comparison::Equal | Comparison::NotEqual) {
+                    return Err(Failure::Unsupported(operation.origin.clone()));
+                }
+                if translation.descriptor(*operand).is_none() {
+                    return Err(Error::InvalidHandle.into());
+                }
+                Resolved::None
+            }
             Kind::Unit
             | Kind::I32(_)
+            | Kind::Bool(_)
             | Kind::Apply
             | Kind::Arithmetic(_)
             | Kind::Compare(_)
@@ -238,6 +353,10 @@ fn copy_block(
         });
     }
     Ok(ModuleBody {
+        types: copied_types,
+        results: copied_results,
+        patterns: copied_patterns,
+        descriptors: translation,
         operations: copied_operations,
         calls: copied_calls,
         refs,
@@ -247,9 +366,13 @@ fn copy_block(
 pub(super) fn admit(
     view: &Checked<'_, Handle>,
     modules: &mut ModuleCache,
+    registry: &mut TypeRegistry,
+    catalog: &Catalog,
+    translations: Vec<Translation>,
     plan: &glia_frontend::phrase::Plan,
     work: &mut u32,
 ) -> Result<(Vec<Handle>, ModuleAdmission), Failure> {
+    let mut translations = translations.into_iter().map(Some).collect::<Vec<_>>();
     let producers = plan.producers();
     if producers.is_empty() {
         return Ok((
@@ -269,7 +392,7 @@ pub(super) fn admit(
         .map_err(|_| Error::Allocation)?;
     for producer in producers {
         charge(work, 1)?;
-        infos.push(producer_info(view, producer, work)?);
+        infos.push(producer_info(view, producer, registry, catalog, work)?);
     }
 
     let base = modules.entries.len();
@@ -323,16 +446,25 @@ pub(super) fn admit(
         let parameter = producer.declaration.parameter;
         let initialized = parameter.is_some();
         let needs_root = parameter.is_none() && !producer.discard && *shape == Shape::I32;
-        let body = copy_block(producer, &handles, work)?;
+        let translation = translations
+            .get_mut(*producer_index)
+            .and_then(Option::take)
+            .ok_or(Error::InvalidHandle)?;
+        let body = copy_block(producer, &handles, registry, catalog, translation, work)?;
+        let identity = infos[*producer_index].identity.clone();
+        let function_display = infos
+            .get_mut(*producer_index)
+            .and_then(|info| info.function_display.take());
         pending.push(ModuleEntry {
             key: *key,
-            identity: infos[*producer_index].identity.clone(),
+            identity,
             parameter,
             discard: producer.discard,
             needs_root,
             initialized,
             value: None,
             body: Some(body),
+            function_display,
         });
     }
 

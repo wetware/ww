@@ -12,6 +12,7 @@ mod heap;
 mod modules;
 mod plan;
 mod shell;
+mod types;
 pub use shell::{EvalError, ModuleErrorKind, Report, Scalar, Shell};
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,7 @@ use crate::transport::{Candidate, CompletionReply};
 use glia_frontend::analysis::session::CompletionLimits;
 use glia_frontend::analysis::session::{self, Rejected};
 use glia_frontend::lookup::library_sources;
+use glia_frontend::phrase::descriptors;
 use glia_frontend::source::{
     resolve_phrase, FhsLibrary, ParseOrigin, ResolveError, SourceError, SourceTable,
 };
@@ -131,6 +133,8 @@ struct Store<V> {
     records: usize,
     retained: usize,
     modules: modules::ModuleCache,
+    types: types::TypeRegistry,
+    descriptors: descriptors::Registry,
 }
 
 impl<V> Store<V> {
@@ -236,6 +240,8 @@ impl<V> Scalars<V> {
                 records: 0,
                 retained: 0,
                 modules: modules::ModuleCache::default(),
+                types: types::TypeRegistry::new(),
+                descriptors: descriptors::Registry::default(),
             },
             library: FhsLibrary::from_env().ok().flatten(),
             module_sources: None,
@@ -344,6 +350,21 @@ fn admit<V>(
     input: &Submission,
     work: &mut u32,
 ) -> Result<Admission, Failure> {
+    if matches!(view.parsed.root(), glia_frontend::Phrase::Types(_)) {
+        let catalog = types::Catalog::new(view, work)?;
+        let mut next_types = store.types.begin(work)?;
+        next_types.remember(&catalog, work)?;
+        if store
+            .retained
+            .saturating_add(store.descriptors.retained_bytes())
+            .saturating_add(store.types.retained_bytes())
+            .saturating_add(next_types.retained_bytes())
+            > MAX_RETAINED_BYTES
+        {
+            return Err(Failure::Limit);
+        }
+        return Ok(Admission::Types { next_types });
+    }
     let text = input.source();
     if store.revisions.len() >= MAX_STARTS || text.len() > SOURCE_BYTES - store.bytes {
         return Err(Failure::Limit);
@@ -356,7 +377,12 @@ fn admit<V>(
         .map_err(|_| Error::Allocation)?;
     source.push_str(text);
     let mut handles = Vec::new();
-    let plan::PlanAdmission { admitted, modules } = plan::admit(view, store, work)?;
+    let plan::PlanAdmission {
+        admitted,
+        modules,
+        next_descriptors,
+        next_types,
+    } = plan::admit(view, store, work)?;
     let retained = view.target.is_some();
     if retained && admitted.first_target() != view.target {
         return Err(Error::InvalidHandle.into());
@@ -364,11 +390,6 @@ fn admit<V>(
     let user_records = if retained { admitted.records } else { 0 };
     let added_records = user_records.saturating_add(modules.records);
     if added_records > MAX_RECORDS.saturating_sub(store.records) {
-        return Err(Failure::Limit);
-    }
-    let user_retained = if retained { admitted.retained } else { 0 };
-    let added_retained = user_retained.saturating_add(modules.retained);
-    if added_retained > MAX_RETAINED_BYTES.saturating_sub(store.retained) {
         return Err(Failure::Limit);
     }
     let mut displaced = Vec::new();
@@ -409,23 +430,36 @@ fn admit<V>(
             });
         }
     }
-    Ok(Admission {
+    Ok(Admission::Value {
         source,
         plan: admitted,
         modules,
         displaced,
         root,
         handles,
+        next_descriptors,
+        next_types,
     })
 }
 
-struct Admission {
-    source: String,
-    plan: Admitted,
-    modules: modules::ModuleAdmission,
-    displaced: Vec<Handle>,
-    root: Option<heap::Root>,
-    handles: Vec<Handle>,
+#[allow(
+    clippy::large_enum_variant,
+    reason = "avoid allocating the admission guard during fallible preparation"
+)]
+enum Admission {
+    Value {
+        source: String,
+        plan: Admitted,
+        modules: modules::ModuleAdmission,
+        displaced: Vec<Handle>,
+        root: Option<heap::Root>,
+        handles: Vec<Handle>,
+        next_descriptors: descriptors::Registry,
+        next_types: types::TypeRegistry,
+    },
+    Types {
+        next_types: types::TypeRegistry,
+    },
 }
 
 /// Admission output stays sealed inside the frontend transaction. The caller
@@ -438,6 +472,24 @@ pub(crate) struct Prepared<'a, V> {
 }
 
 impl<'a, V> Prepared<'a, V> {
+    pub(crate) fn publish_types(self, editor: &Session) -> Option<bool> {
+        let ticket = self.input.ticket();
+        if editor.state() != State::Pending(ticket) {
+            return None;
+        }
+        let (admission, evaluation) = self.checked.begin_evaluation();
+        match admission {
+            Admission::Types { next_types } => {
+                let published = evaluation.publish_types();
+                if published {
+                    self.store.types = next_types;
+                }
+                Some(published)
+            }
+            Admission::Value { .. } => None,
+        }
+    }
+
     pub(crate) fn begin_evaluation(self, editor: &Session) -> Option<Running<'a, V>> {
         let ticket = self.input.ticket();
         if editor.state() != State::Pending(ticket) {
@@ -445,18 +497,23 @@ impl<'a, V> Prepared<'a, V> {
         }
         // Infallible from here. Commit shared refinements and diagnostic
         // source together. Dropping Running cannot undo either of them.
-        let (
-            Admission {
-                source,
-                plan,
-                modules,
-                displaced,
-                root,
-                handles,
-            },
-            evaluation,
-        ) = self.checked.begin_evaluation();
+        let (admission, evaluation) = self.checked.begin_evaluation();
+        let Admission::Value {
+            source,
+            plan,
+            modules,
+            displaced,
+            root,
+            handles,
+            next_descriptors,
+            next_types,
+        } = admission
+        else {
+            return None;
+        };
         let store = self.store;
+        store.descriptors = next_descriptors;
+        store.types = next_types;
         let modules::ModuleAdmission {
             pending,
             initializers,
