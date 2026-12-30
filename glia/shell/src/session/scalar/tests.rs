@@ -1605,3 +1605,115 @@ fn recursive_group_displays_checked_signature_per_member_and_alias() {
     assert_eq!(d.run("alias 0", 10_000).result, Ok(Scalar::Bool(true)));
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[test]
+fn typed_scalar_storage_preserves_bits_and_validates_after_aliasing() {
+    use glia_frontend::numeric::{Float, IntegerKind, NumericKind, NumericValue};
+
+    let baseline = super::heap::Root::live_count();
+    let retained = super::heap::retained_bytes();
+    let mut root = super::heap::Root::reserve().unwrap();
+    assert!(root.set_numeric(NumericKind::F64, u64::MAX, true).is_ok());
+    let slot = root.numeric().unwrap();
+    assert_eq!(slot.kind, NumericKind::F64);
+    assert_eq!(slot.bits, u64::MAX);
+    assert!(slot.valid);
+    assert!(matches!(
+        slot.decode(NumericKind::F64),
+        Some(NumericValue::Float(Float::F64(bits))) if bits == u64::MAX
+    ));
+    assert!(slot.decode(NumericKind::F32).is_none());
+
+    drop(root);
+
+    let mut high_root = super::heap::Root::reserve().unwrap();
+    assert!(high_root
+        .set_numeric(NumericKind::F32, 1 << 40, true)
+        .is_ok());
+    let high = high_root.numeric().unwrap();
+    assert_eq!(high.bits, 1 << 40);
+    assert!(high.decode(NumericKind::F32).is_none());
+    drop(high_root);
+
+    let mut legacy = super::heap::Root::reserve().unwrap();
+    assert!(legacy
+        .set_numeric(NumericKind::Integer(IntegerKind::I32), 0xffff_ffff, true)
+        .is_ok());
+    assert_eq!(legacy.read(), Some(-1));
+    assert_eq!(legacy.numeric().unwrap().bits, 0xffff_ffff);
+    drop(legacy);
+
+    let mut malformed = super::heap::Root::reserve().unwrap();
+    assert!(malformed
+        .set_numeric(NumericKind::Integer(IntegerKind::I32), 0x1_0000_0005, true)
+        .is_ok());
+    assert_eq!(malformed.read(), None);
+    assert_eq!(malformed.numeric().unwrap().bits, 0x1_0000_0005);
+    drop(malformed);
+    assert_eq!(super::heap::Root::live_count(), baseline);
+    assert_eq!(super::heap::retained_bytes(), retained);
+
+    let mut parent = super::heap::Root::reserve().unwrap();
+    assert!(parent.record([1, 2, 3], 2).is_ok());
+    assert!(parent
+        .set_numeric_field(0, NumericKind::Integer(IntegerKind::U64), u64::MAX, true)
+        .is_ok());
+    assert!(parent
+        .set_numeric_field(1, NumericKind::F32, 0x8000_0000, false)
+        .is_ok());
+    assert!(parent.seal().is_ok());
+    let field = parent.field_numeric(0).unwrap();
+    assert_eq!(field.kind, NumericKind::Integer(IntegerKind::U64));
+    assert_eq!(field.bits, u64::MAX);
+    assert!(field.valid);
+    assert!(field
+        .decode(NumericKind::Integer(IntegerKind::U64))
+        .is_some());
+    assert!(parent.field_i32(0).is_none());
+    let invalid = parent.field_numeric(1).unwrap();
+    assert_eq!(invalid.kind, NumericKind::F32);
+    assert_eq!(invalid.bits, 0x8000_0000);
+    assert!(!invalid.valid);
+    assert!(invalid.decode(NumericKind::F32).is_none());
+
+    let mut malformed_parent = super::heap::Root::reserve().unwrap();
+    assert!(malformed_parent.record([1, 2, 3], 1).is_ok());
+    assert!(malformed_parent
+        .set_numeric_field(
+            0,
+            NumericKind::Integer(IntegerKind::I32),
+            0x1_0000_0005,
+            true
+        )
+        .is_ok());
+    assert!(malformed_parent.seal().is_ok());
+    assert!(malformed_parent.field_i32(0).is_none());
+    assert_eq!(
+        malformed_parent.field_numeric(0).unwrap().bits,
+        0x1_0000_0005
+    );
+    drop(malformed_parent);
+
+    let before_alias = super::heap::retained_bytes();
+    let mut scalar_source = super::heap::Root::reserve().unwrap();
+    assert!(scalar_source
+        .set_numeric(NumericKind::F64, 1 << 63, true)
+        .is_ok());
+    let mut alias_parent = super::heap::Root::reserve().unwrap();
+    assert!(alias_parent.record([9, 9, 9], 1).is_ok());
+    assert!(alias_parent.set_alias(0, &scalar_source).is_ok());
+    assert!(alias_parent.seal().is_ok());
+    assert_eq!(alias_parent.field_numeric(0).unwrap().bits, 1 << 63);
+    drop(scalar_source);
+    assert_eq!(super::heap::retained_bytes(), before_alias + 152);
+    drop(alias_parent);
+    assert_eq!(super::heap::retained_bytes(), before_alias);
+
+    let mut child = super::heap::Root::reserve().unwrap();
+    assert!(parent.project(0, &mut child));
+    assert_eq!(child.numeric().unwrap(), field);
+    drop(child);
+    drop(parent);
+    assert_eq!(super::heap::Root::live_count(), baseline);
+    assert_eq!(super::heap::retained_bytes(), retained);
+}

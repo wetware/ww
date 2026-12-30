@@ -3,6 +3,8 @@
 //! Composite roots are immutable after sealing; builders live only in the
 //! reserved root and are abandoned with it.
 
+use glia_frontend::numeric::{IntegerKind, NumericKind, NumericValue};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RootKind {
     Empty,
@@ -33,6 +35,64 @@ pub(super) enum WriteError {
     Storage,
 }
 
+/// Storage-only scalar metadata. Raw bits are preserved without normalization,
+/// independent of validity and logical numeric kind.
+#[allow(
+    dead_code,
+    reason = "typed scalar storage prerequisite pending plan admission; exercised by helper and native tests"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NumericSlot {
+    pub kind: NumericKind,
+    pub bits: u64,
+    pub valid: bool,
+}
+
+#[allow(
+    dead_code,
+    reason = "typed scalar storage prerequisite pending plan admission; exercised by helper and native tests"
+)]
+impl NumericSlot {
+    /// Decode storage through the shared compiler contract: exact expected
+    /// kind, independent validity and logical-width high-bit rejection.
+    pub(super) fn decode(self, expected: NumericKind) -> Option<NumericValue> {
+        NumericValue::from_storage(expected, self.valid.then_some(self.kind), self.bits)
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "typed scalar storage prerequisite pending plan admission; exercised by helper and native tests"
+)]
+fn numeric_kind_code(kind: NumericKind) -> i32 {
+    match kind {
+        NumericKind::Integer(IntegerKind::U8) => 1,
+        NumericKind::Integer(IntegerKind::I32) => 2,
+        NumericKind::Integer(IntegerKind::U32) => 3,
+        NumericKind::Integer(IntegerKind::I64) => 4,
+        NumericKind::Integer(IntegerKind::U64) => 5,
+        NumericKind::F32 => 6,
+        NumericKind::F64 => 7,
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "typed scalar storage prerequisite pending plan admission; exercised by helper and native tests"
+)]
+fn numeric_kind_from_code(code: i32) -> Option<NumericKind> {
+    Some(match code {
+        1 => NumericKind::Integer(IntegerKind::U8),
+        2 => NumericKind::Integer(IntegerKind::I32),
+        3 => NumericKind::Integer(IntegerKind::U32),
+        4 => NumericKind::Integer(IntegerKind::I64),
+        5 => NumericKind::Integer(IntegerKind::U64),
+        6 => NumericKind::F32,
+        7 => NumericKind::F64,
+        _ => return None,
+    })
+}
+
 #[cfg(target_arch = "wasm32")]
 mod storage {
     use super::RootKind;
@@ -41,18 +101,26 @@ mod storage {
     unsafe extern "C" {
         fn reserve() -> u64;
         fn put(dest: u64, bits: i32) -> i32;
+        fn put_numeric(dest: u64, kind: i32, bits: i64, valid: i32) -> i32;
         fn alias(dest: u64, src: u64) -> i32;
         fn read(src: u64) -> i64;
+        fn read_numeric_kind(src: u64) -> i32;
+        fn read_numeric_bits(src: u64) -> i64;
+        fn read_numeric_valid(src: u64) -> i32;
         fn release(root: u64) -> i32;
         fn root_kind(root: u64) -> i32;
         fn record_new(dest: u64, tag0: i64, tag1: i64, tag2: i64, arity: i32) -> i32;
         fn record_set_i32(dest: u64, index: i32, value: i32) -> i32;
+        fn record_set_numeric(dest: u64, index: i32, kind: i32, bits: i64, valid: i32) -> i32;
         fn record_set_unit(dest: u64, index: i32) -> i32;
         fn record_set_alias(dest: u64, index: i32, src: u64) -> i32;
         fn record_seal(dest: u64) -> i32;
         fn field_count(root: u64) -> i32;
         fn field_kind(root: u64, index: i32) -> i32;
         fn field_i32(root: u64, index: i32) -> i64;
+        fn field_numeric_kind(root: u64, index: i32) -> i32;
+        fn field_numeric_bits(root: u64, index: i32) -> i64;
+        fn field_numeric_valid(root: u64, index: i32) -> i32;
         fn field_alias(dest: u64, root: u64, index: i32) -> i32;
         fn tag_word_valid(root: u64, word: i32) -> i32;
         fn tag_word(root: u64, word: i32) -> i64;
@@ -82,6 +150,69 @@ mod storage {
             u32::try_from(unsafe { read(self.0) })
                 .ok()
                 .map(|n| n as i32)
+        }
+
+        #[allow(
+            dead_code,
+            reason = "typed scalar storage prerequisite pending plan admission; exercised by helper and native tests"
+        )]
+        pub(crate) fn numeric(&self) -> Option<super::NumericSlot> {
+            let kind = super::numeric_kind_from_code(unsafe { read_numeric_kind(self.0) })?;
+            let bits = unsafe { read_numeric_bits(self.0) } as u64;
+            let valid = unsafe { read_numeric_valid(self.0) } == 1;
+            Some(super::NumericSlot { kind, bits, valid })
+        }
+
+        #[allow(
+            dead_code,
+            reason = "typed scalar storage prerequisite pending plan admission; exercised by helper and native tests"
+        )]
+        pub(crate) fn set_numeric(
+            &mut self,
+            kind: glia_frontend::numeric::NumericKind,
+            bits: u64,
+            valid: bool,
+        ) -> Result<(), super::WriteError> {
+            match unsafe {
+                put_numeric(
+                    self.0,
+                    super::numeric_kind_code(kind),
+                    bits as i64,
+                    i32::from(valid),
+                )
+            } {
+                1 => Ok(()),
+                _ => Err(super::WriteError::Invalid),
+            }
+        }
+
+        #[allow(
+            dead_code,
+            reason = "typed scalar storage prerequisite pending plan admission; exercised by helper and native tests"
+        )]
+        pub(crate) fn set_numeric_field(
+            &mut self,
+            index: usize,
+            kind: glia_frontend::numeric::NumericKind,
+            bits: u64,
+            valid: bool,
+        ) -> Result<(), super::WriteError> {
+            let Ok(index) = i32::try_from(index) else {
+                return Err(super::WriteError::Invalid);
+            };
+            match unsafe {
+                record_set_numeric(
+                    self.0,
+                    index,
+                    super::numeric_kind_code(kind),
+                    bits as i64,
+                    i32::from(valid),
+                )
+            } {
+                1 => Ok(()),
+                2 => Err(super::WriteError::Storage),
+                _ => Err(super::WriteError::Invalid),
+            }
         }
 
         pub(crate) fn kind(&self) -> Option<RootKind> {
@@ -125,11 +256,19 @@ mod storage {
             unsafe { record_set_unit(self.0, index) == 1 }
         }
 
-        pub(crate) fn set_alias(&mut self, index: usize, source: &Self) -> bool {
+        pub(crate) fn set_alias(
+            &mut self,
+            index: usize,
+            source: &Self,
+        ) -> Result<(), super::WriteError> {
             let Ok(index) = i32::try_from(index) else {
-                return false;
+                return Err(super::WriteError::Invalid);
             };
-            unsafe { record_set_alias(self.0, index, source.0) == 1 }
+            if unsafe { record_set_alias(self.0, index, source.0) == 1 } {
+                Ok(())
+            } else {
+                Err(super::WriteError::Invalid)
+            }
         }
 
         pub(crate) fn seal(&mut self) -> Result<(), super::WriteError> {
@@ -154,6 +293,18 @@ mod storage {
             u32::try_from(unsafe { field_i32(self.0, index) })
                 .ok()
                 .map(|n| n as i32)
+        }
+
+        #[allow(
+            dead_code,
+            reason = "typed scalar storage prerequisite pending plan admission; exercised by helper and native tests"
+        )]
+        pub(crate) fn field_numeric(&self, index: usize) -> Option<super::NumericSlot> {
+            let index = i32::try_from(index).ok()?;
+            let kind = super::numeric_kind_from_code(unsafe { field_numeric_kind(self.0, index) })?;
+            let bits = unsafe { field_numeric_bits(self.0, index) } as u64;
+            let valid = unsafe { field_numeric_valid(self.0, index) } == 1;
+            Some(super::NumericSlot { kind, bits, valid })
         }
 
         pub(crate) fn project(&self, index: usize, dest: &mut Self) -> bool {
@@ -206,7 +357,8 @@ mod storage {
 // helper in `tests/glia/shell_heap.rs`.
 #[cfg(not(target_arch = "wasm32"))]
 mod storage {
-    use super::{RootKind, WriteError};
+    use super::{NumericSlot, RootKind, WriteError};
+    use glia_frontend::numeric::{IntegerKind, NumericKind};
     use std::cell::Cell;
     use std::sync::Arc;
 
@@ -244,7 +396,12 @@ mod storage {
 
     #[derive(Clone)]
     enum NativeField {
-        Scalar { value: i32, charged: bool },
+        Scalar {
+            bits: u64,
+            kind: NumericKind,
+            valid: bool,
+            charged: bool,
+        },
         Unit,
         Record(Arc<NativeRecord>),
     }
@@ -272,13 +429,25 @@ mod storage {
 
     enum Kind {
         Empty,
-        Scalar(i32),
+        Scalar {
+            bits: u64,
+            kind: NumericKind,
+            valid: bool,
+        },
         Unit,
         Record(Arc<NativeRecord>),
         Building {
             tags: [i64; 3],
             fields: Vec<Option<NativeField>>,
         },
+    }
+
+    fn legacy_scalar(n: i32) -> Kind {
+        Kind::Scalar {
+            bits: u64::from(n as u32),
+            kind: NumericKind::Integer(IntegerKind::I32),
+            valid: true,
+        }
     }
 
     pub(crate) struct Root {
@@ -306,21 +475,57 @@ mod storage {
             if !matches!(self.kind, Kind::Empty) {
                 return false;
             }
-            self.kind = Kind::Scalar(n);
+            self.kind = legacy_scalar(n);
             true
         }
 
         pub(crate) fn read(&self) -> Option<i32> {
-            match self.kind {
-                Kind::Scalar(value) => Some(value),
+            match &self.kind {
+                Kind::Scalar { bits, kind, valid }
+                    if *kind == NumericKind::Integer(IntegerKind::I32) && *valid =>
+                {
+                    u32::try_from(*bits).ok().map(|bits| bits as i32)
+                }
                 _ => None,
             }
+        }
+
+        #[allow(
+            dead_code,
+            reason = "typed scalar storage prerequisite pending plan admission; exercised by helper and native tests"
+        )]
+        pub(crate) fn numeric(&self) -> Option<NumericSlot> {
+            match &self.kind {
+                Kind::Scalar { bits, kind, valid } => Some(NumericSlot {
+                    kind: *kind,
+                    bits: *bits,
+                    valid: *valid,
+                }),
+                _ => None,
+            }
+        }
+
+        #[allow(
+            dead_code,
+            reason = "typed scalar storage prerequisite pending plan admission; exercised by helper and native tests"
+        )]
+        pub(crate) fn set_numeric(
+            &mut self,
+            kind: NumericKind,
+            bits: u64,
+            valid: bool,
+        ) -> Result<(), WriteError> {
+            if !matches!(self.kind, Kind::Empty) {
+                return Err(WriteError::Invalid);
+            }
+            self.kind = Kind::Scalar { bits, kind, valid };
+            Ok(())
         }
 
         pub(crate) fn kind(&self) -> Option<RootKind> {
             Some(match self.kind {
                 Kind::Empty => RootKind::Empty,
-                Kind::Scalar(_) => RootKind::Scalar,
+                Kind::Scalar { .. } => RootKind::Scalar,
                 Kind::Unit => RootKind::Unit,
                 Kind::Record(_) => RootKind::Record,
                 Kind::Building { .. } => RootKind::Building,
@@ -360,7 +565,44 @@ mod storage {
                 return Err(WriteError::Storage);
             }
             let field = NativeField::Scalar {
-                value,
+                bits: u64::from(value as u32),
+                kind: NumericKind::Integer(IntegerKind::I32),
+                valid: true,
+                charged: true,
+            };
+            if self.set_field(index, field) {
+                Ok(())
+            } else {
+                refund(NODE_BYTES);
+                Err(WriteError::Invalid)
+            }
+        }
+
+        #[allow(
+            dead_code,
+            reason = "typed scalar storage prerequisite pending plan admission; exercised by helper and native tests"
+        )]
+        pub(crate) fn set_numeric_field(
+            &mut self,
+            index: usize,
+            kind: NumericKind,
+            bits: u64,
+            valid: bool,
+        ) -> Result<(), WriteError> {
+            let valid_slot = match &self.kind {
+                Kind::Building { fields, .. } => fields.get(index).is_some_and(Option::is_none),
+                _ => false,
+            };
+            if !valid_slot {
+                return Err(WriteError::Invalid);
+            }
+            if !try_charge(NODE_BYTES) {
+                return Err(WriteError::Storage);
+            }
+            let field = NativeField::Scalar {
+                bits,
+                kind,
+                valid,
                 charged: true,
             };
             if self.set_field(index, field) {
@@ -389,17 +631,32 @@ mod storage {
             true
         }
 
-        pub(crate) fn set_alias(&mut self, index: usize, source: &Self) -> bool {
-            let value = match &source.kind {
-                Kind::Scalar(value) => NativeField::Scalar {
-                    value: *value,
-                    charged: false,
-                },
-                Kind::Unit => NativeField::Unit,
-                Kind::Record(record) => NativeField::Record(Arc::clone(record)),
-                _ => return false,
+        pub(crate) fn set_alias(&mut self, index: usize, source: &Self) -> Result<(), WriteError> {
+            let (value, charged) = match &source.kind {
+                Kind::Scalar { bits, kind, valid } => (
+                    NativeField::Scalar {
+                        bits: *bits,
+                        kind: *kind,
+                        valid: *valid,
+                        charged: true,
+                    },
+                    true,
+                ),
+                Kind::Unit => (NativeField::Unit, false),
+                Kind::Record(record) => (NativeField::Record(Arc::clone(record)), false),
+                _ => return Err(WriteError::Invalid),
             };
-            self.set_field(index, value)
+            if charged && !try_charge(NODE_BYTES) {
+                return Err(WriteError::Storage);
+            }
+            if self.set_field(index, value) {
+                Ok(())
+            } else {
+                if charged {
+                    refund(NODE_BYTES);
+                }
+                Err(WriteError::Invalid)
+            }
         }
 
         pub(crate) fn seal(&mut self) -> Result<(), WriteError> {
@@ -452,7 +709,28 @@ mod storage {
 
         pub(crate) fn field_i32(&self, index: usize) -> Option<i32> {
             match self.field(index)? {
-                NativeField::Scalar { value, .. } => Some(*value),
+                NativeField::Scalar {
+                    bits, kind, valid, ..
+                } if *kind == NumericKind::Integer(IntegerKind::I32) && *valid => {
+                    u32::try_from(*bits).ok().map(|bits| bits as i32)
+                }
+                _ => None,
+            }
+        }
+
+        #[allow(
+            dead_code,
+            reason = "typed scalar storage prerequisite pending plan admission; exercised by helper and native tests"
+        )]
+        pub(crate) fn field_numeric(&self, index: usize) -> Option<NumericSlot> {
+            match self.field(index)? {
+                NativeField::Scalar {
+                    bits, kind, valid, ..
+                } => Some(NumericSlot {
+                    kind: *kind,
+                    bits: *bits,
+                    valid: *valid,
+                }),
                 _ => None,
             }
         }
@@ -465,8 +743,14 @@ mod storage {
                 return false;
             };
             match field {
-                NativeField::Scalar { value, .. } => {
-                    dest.kind = Kind::Scalar(*value);
+                NativeField::Scalar {
+                    bits, kind, valid, ..
+                } => {
+                    dest.kind = Kind::Scalar {
+                        bits: *bits,
+                        kind: *kind,
+                        valid: *valid,
+                    };
                 }
                 NativeField::Unit => {
                     refund(NODE_BYTES);
@@ -490,7 +774,20 @@ mod storage {
         pub(crate) fn same(&self, other: &Self) -> Option<bool> {
             match (&self.kind, &other.kind) {
                 (Kind::Record(left), Kind::Record(right)) => Some(Arc::ptr_eq(left, right)),
-                (Kind::Scalar(left), Kind::Scalar(right)) => Some(left == right),
+                (
+                    Kind::Scalar {
+                        bits: left_bits,
+                        kind: left_kind,
+                        valid: left_valid,
+                    },
+                    Kind::Scalar {
+                        bits: right_bits,
+                        kind: right_kind,
+                        valid: right_valid,
+                    },
+                ) => Some(
+                    left_bits == right_bits && left_kind == right_kind && left_valid == right_valid,
+                ),
                 (Kind::Unit, Kind::Unit) => Some(true),
                 _ => None,
             }
@@ -501,7 +798,13 @@ mod storage {
                 return false;
             }
             match &source.kind {
-                Kind::Scalar(value) => self.kind = Kind::Scalar(*value),
+                Kind::Scalar { bits, kind, valid } => {
+                    self.kind = Kind::Scalar {
+                        bits: *bits,
+                        kind: *kind,
+                        valid: *valid,
+                    };
+                }
                 Kind::Unit => {
                     refund(NODE_BYTES);
                     self.kind = Kind::Unit;
@@ -524,7 +827,7 @@ mod storage {
     impl Drop for Root {
         fn drop(&mut self) {
             match &self.kind {
-                Kind::Empty | Kind::Scalar(_) => refund(NODE_BYTES),
+                Kind::Empty | Kind::Scalar { .. } => refund(NODE_BYTES),
                 Kind::Unit | Kind::Record(_) => {}
                 Kind::Building { fields, .. } => {
                     let scalars = fields
