@@ -639,6 +639,46 @@ impl<'p, 'w> Planner<'p, 'w> {
         ))
     }
 
+    // A provider can ignore a policy callback. Its checked parameter then
+    // remains polymorphic, with no arrow to unify. Do not retain an unused
+    // body or import the capabilities required by its latent effects.
+    fn ignores_callback(
+        &mut self,
+        receiver: Callable,
+        def: &Definition,
+        index: usize,
+        span: &Span,
+    ) -> Result<bool> {
+        let (Callable::Named(symbol), DefinitionKind::Function(range)) = (receiver, def.kind) else {
+            return Ok(false);
+        };
+        let unit = self.root.unit(symbol.owner);
+        let Some(param) = unit.params(range).get(index) else {
+            return Err(self.unsupported(span));
+        };
+        let (_, shape) = unit.graph.resolve(param.ty, self.budget.work)
+            .map_err(|error| self.graph_failure(error, span))?;
+        if !matches!(shape, Shape::Variable) {
+            return Ok(false);
+        }
+        let Some(binding) = param.binding else {
+            return Ok(true);
+        };
+        // Include nested definitions and captures. The producer's arena
+        // places all children before the body, even in a dense import.
+        let start = unit.node(def.body).span.start;
+        for node in unit.nodes()[..=unit.position(def.body)].iter().rev() {
+            self.charge(1)?;
+            if node.span.start < start {
+                break;
+            }
+            if matches!(node.op, Op::Reference(instance) if instance.binding == binding) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn unify_callback(
         &mut self,
         mut ty: Ty,
@@ -783,7 +823,13 @@ impl<'p, 'w> Planner<'p, 'w> {
             let arg_ty = program.node(stage.argument).judgment.ty;
             let receiver = self.callback_receiver(callable, stage.argument, &span)?;
             let argument = if let Some(def) = receiver {
-                self.callback_argument(draft, stage.argument, arg_ty, &span, !def.recursive)?
+                if !def.recursive && self.ignores_callback(callable, def, actual_params.len(), &span)? {
+                    // Require a static name even when the target is never invoked.
+                    self.resolve_callable(stage.argument, draft.context, &span)?;
+                    Argument::UnusedCallback
+                } else {
+                    self.callback_argument(draft, stage.argument, arg_ty, &span, !def.recursive)?
+                }
             } else {
                 Argument::Value(self.kind_of_ty(arg_ty, &draft.subst, &span)?)
             };

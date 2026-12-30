@@ -38,6 +38,7 @@ pub(crate) enum BodyOrigin {
 enum Argument {
     Value(ValueKind),
     Callback(u32),
+    UnusedCallback,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
