@@ -9,6 +9,7 @@ pub use crate::ir::value::{SequenceId, TypeId, TypeKey, TypeTable};
 use crate::ir::{build::checked_join, Stage};
 use crate::types::{BindingId, Graph, InstanceId, JoinOperand, Judgment, Origin, Ty};
 mod algebraic;
+pub mod equality;
 pub use algebraic::{Pattern, Test};
 mod bindings;
 mod imports;

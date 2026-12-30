@@ -458,6 +458,16 @@ evaluation failure because a value may have escaped. Never replay effects.
 Publish a new name and value together only on successful evaluation.
 Graph membership alone does not make a binding visible.
 
+**Algebraic comparison.** For an admitted `Kind::Equal`, resolve the operand
+type in the owning block. Translate nominal identities and ordered arguments
+to session descriptors before using `phrase::equality::Equality`. Supply
+sealed roots and charge the shared work allowance on each `step`. The caller
+bounds the pair table with `scratch_bytes` and reserves room for two roots
+per stored pair plus two current roots. Check cancellation between batches.
+Dropping the comparison releases its roots. Only `ControlFlow::Break` carries
+a Boolean. Report work, scratch, allocation and storage errors at the
+operation origin. These rules also apply to `!=`.
+
 **Observation and publication.** The callback receives `&Checked<V>` and
 the remaining work counter. `binding` and `fact` describe this submission.
 `published` checks the full ID of an earlier binding and returns its name,
