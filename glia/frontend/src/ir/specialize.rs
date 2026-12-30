@@ -118,6 +118,7 @@ pub(crate) enum CallArgs {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Action<'p> {
     Value(&'p Node<'p>, ValueKind),
+    I32Bit(crate::numeric::BitOp),
     Session {
         reference: &'p Node<'p>,
         call: Option<(&'p Node<'p>, bool)>,

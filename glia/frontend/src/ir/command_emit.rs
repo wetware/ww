@@ -49,6 +49,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
         match action {
             Action::Tuple(_, kind) => self.tuple(ctx, *kind),
             Action::Constructor(_, kind, id, payload) => self.construct(ctx, *kind, **id, *payload),
+            Action::I32Bit(op) => self.emit_i32_bit(ctx, *op),
             Action::Session { .. } => Err(self.invalid(ctx)),
             Action::Value(node, kind) => self.emit_value(ctx, node, *kind),
             Action::Reference { binding, kind } => {
@@ -577,6 +578,41 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 Ok(())
             }
         }
+    }
+
+    fn emit_i32_bit(&mut self, ctx: &mut FunctionCtx, op: crate::numeric::BitOp) -> EmitResult<()> {
+        use crate::numeric::BitOp;
+        let word = ValueKind::Scalar(crate::ir::Scalar::I32);
+        self.pop_expect(ctx, word)?;
+        if op != BitOp::Popcount {
+            self.pop_expect(ctx, word)?;
+        }
+        if matches!(op, BitOp::Shl | BitOp::Shr) {
+            // The checked call evaluates count then data. Reverse the two
+            // values only after both arguments complete. Wasm masks the count.
+            let [data, count] = match ctx.shift_temps {
+                Some(temps) => temps,
+                None => {
+                    let temps = [self.alloc_storage(ctx, word)?, self.alloc_storage(ctx, word)?];
+                    ctx.shift_temps = Some(temps);
+                    temps
+                }
+            };
+            self.store_storage(ctx, data)?;
+            self.store_storage(ctx, count)?;
+            self.load_storage(ctx, data)?;
+            self.load_storage(ctx, count)?;
+        }
+        let instruction = match op {
+            BitOp::And => "i32.and",
+            BitOp::Or => "i32.or",
+            BitOp::Xor => "i32.xor",
+            BitOp::Shl => "i32.shl",
+            BitOp::Shr => "i32.shr_u",
+            BitOp::Popcount => "i32.popcnt",
+        };
+        self.instr(ctx, format_args!("{instruction}"))?;
+        ctx.push_stack(word)
     }
 
     fn emit_compare(
