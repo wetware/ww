@@ -88,7 +88,7 @@ pub fn parse_file(source: &str) -> Result<File, Diagnostic> {
     parse_file_mode(source, false)
 }
 
-/// Parse a file for the checker, retaining out-of-i32 decimals.
+/// Parse a file for the checker, retaining integer magnitudes outside i32.
 pub(crate) fn parse_file_for_check(source: &str) -> Result<File, Diagnostic> {
     parse_file_mode(source, true)
 }
@@ -139,7 +139,7 @@ pub fn parse_phrase_with_status(source: &str) -> Result<ParsedPhrase, ParseFailu
     parse_phrase_with_status_mode(source, false)
 }
 
-/// Parse a phrase for the checker, retaining out-of-i32 decimals.
+/// Parse a phrase for the checker, retaining integer magnitudes outside i32.
 pub fn parse_phrase_for_check_with_status(source: &str) -> Result<ParsedPhrase, ParseFailure> {
     parse_phrase_with_status_mode(source, true)
 }
@@ -292,6 +292,12 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
         let kind = if match_brace {
             Token::Symbol("{case")
         } else if token.decimal() {
+            if let Err((span, expected)) = validate_integer(token.value) {
+                return Some(Err(Failure::Syntax(
+                    token.span.start + span.start..token.span.start + span.end,
+                    expected,
+                )));
+            }
             Token::Integer
         } else if !prelude && token.value.starts_with('"') {
             Token::Text
@@ -401,9 +407,138 @@ fn name(first: Identifier, member: Option<Identifier>) -> Name {
     }
 }
 
-// A decimal can absorb the innermost minus only if application does not
+#[derive(Clone, Copy)]
+enum IntegerBase {
+    Decimal,
+    Hexadecimal,
+    Binary,
+    Octal,
+}
+
+impl IntegerBase {
+    fn split(text: &str) -> (Self, usize) {
+        if text.starts_with("0x") {
+            (Self::Hexadecimal, 2)
+        } else if text.starts_with("0b") {
+            (Self::Binary, 2)
+        } else if text.starts_with("0o") {
+            (Self::Octal, 2)
+        } else {
+            (Self::Decimal, 0)
+        }
+    }
+
+    fn radix(self) -> u64 {
+        match self {
+            Self::Decimal => 10,
+            Self::Hexadecimal => 16,
+            Self::Binary => 2,
+            Self::Octal => 8,
+        }
+    }
+
+    fn digit(self, byte: u8) -> bool {
+        digit_value(byte).is_some_and(|digit| digit < self.radix())
+    }
+
+    fn digit_expected(self) -> &'static str {
+        match self {
+            Self::Decimal => "a decimal digit",
+            Self::Hexadecimal => "a hexadecimal digit",
+            Self::Binary => "a binary digit",
+            Self::Octal => "an octal digit",
+        }
+    }
+
+    fn after_prefix(self) -> &'static str {
+        match self {
+            Self::Decimal => "a decimal digit",
+            Self::Hexadecimal => "a hexadecimal digit after `0x`",
+            Self::Binary => "a binary digit after `0b`",
+            Self::Octal => "an octal digit after `0o`",
+        }
+    }
+}
+
+fn digit_value(byte: u8) -> Option<u64> {
+    match byte {
+        b'0'..=b'9' => Some(u64::from(byte - b'0')),
+        b'a'..=b'f' => Some(u64::from(byte - b'a' + 10)),
+        b'A'..=b'F' => Some(u64::from(byte - b'A' + 10)),
+        _ => None,
+    }
+}
+
+// The token spans the whole numeric-looking word, so malformed digits,
+// prefixes and separators reach this check instead of becoming applications.
+fn validate_integer(text: &str) -> Result<(), (Span, &'static str)> {
+    let (base, start) = IntegerBase::split(text);
+    let bytes = text.as_bytes();
+    if start > 0 && bytes.len() == start {
+        return Err((0..start, base.after_prefix()));
+    }
+    let mut index = start;
+    let mut previous_digit = false;
+    let mut saw_digit = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'_' {
+            let mut end = index + 1;
+            while bytes.get(end) == Some(&b'_') {
+                end += 1;
+            }
+            if !previous_digit {
+                let expected = if start > 0 && !saw_digit {
+                    base.after_prefix()
+                } else {
+                    "`_` between digits"
+                };
+                return Err((index..end, expected));
+            }
+            if end - index > 1 || end == bytes.len() {
+                return Err((index..end, "`_` between digits"));
+            }
+            if !base.digit(bytes[end]) {
+                return Err((end..end + 1, base.digit_expected()));
+            }
+            index = end;
+            previous_digit = false;
+        } else if base.digit(byte) {
+            previous_digit = true;
+            saw_digit = true;
+            index += 1;
+        } else {
+            return Err((index..index + 1, base.digit_expected()));
+        }
+    }
+    if !saw_digit {
+        return Err((0..start.max(1), base.after_prefix()));
+    }
+    Ok(())
+}
+
+// Accumulate the exact magnitude without allocation. Overflow returns None;
+// the contextual checker and standalone path decide how to report it.
+fn integer_magnitude(text: &str) -> Option<u64> {
+    let (base, start) = IntegerBase::split(text);
+    let radix = base.radix();
+    let mut value = 0u64;
+    for &byte in &text.as_bytes()[start..] {
+        if byte == b'_' {
+            continue;
+        }
+        let digit = digit_value(byte)?;
+        if digit >= radix {
+            return None;
+        }
+        value = value.checked_mul(radix)?.checked_add(digit)?;
+    }
+    Some(value)
+}
+
+// A literal can absorb the innermost minus only if application does not
 // bind first. Read the lookahead again without advancing the token stream.
-fn decimal<'a>(
+fn integer_literal<'a>(
     source: &str,
     arena: &mut Arena,
     at: usize,
@@ -416,9 +551,9 @@ fn decimal<'a>(
         None
     };
     let span = sign.as_ref().map_or(digits.span.start, |s| s.start)..digits.span.end;
+    let negative = sign.is_some();
+    let magnitude = integer_magnitude(digits.value);
     let node = if arena.contextual {
-        let negative = sign.is_some();
-        let magnitude = digits.value.parse::<u64>().ok();
         use crate::numeric::{Integer, IntegerKind};
         match magnitude.and_then(|m| Integer::from_magnitude(IntegerKind::I32, negative, m)) {
             Some(Integer::I32(value)) if !negative || value != 0 => Node::Integer(value),
@@ -428,11 +563,9 @@ fn decimal<'a>(
             },
         }
     } else {
-        let value = digits
-            .value
-            .parse::<i64>()
-            .ok()
-            .map(|n| if sign.is_some() { -n } else { n })
+        let value = magnitude
+            .and_then(|m| i64::try_from(m).ok())
+            .map(|n| if negative { -n } else { n })
             .and_then(|n| i32::try_from(n).ok())
             .ok_or_else(|| Failure::Literal(span.clone()))?;
         Node::Integer(value)

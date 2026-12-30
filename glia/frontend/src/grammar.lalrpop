@@ -330,14 +330,14 @@ Unary: ExprId = <head:Start> <args:List<Atom>> =>?
 Minus: Span = <l:@L> "-" <r:@R> => l..r;
 Start: (Vec<Span>, ExprId) = {
     <List<Minus>> <Head>,
-    <x:DecimalHead> "integer" => x,
+    <x:IntegerHead> "integer" => x,
 };
 
-// Check range with the decimal still in lookahead, before reading a bad suffix.
-DecimalHead: (Vec<Span>, ExprId) =
-    <signs:List<Minus>> <at:@L> =>? parser::decimal(source, arena, at, signs);
-DecimalArgument: ExprId =
-    <at:@L> =>? parser::decimal(source, arena, at, Vec::new()).map(|(_, id)| id);
+// Read magnitude with the integer still in lookahead, before reading a bad suffix.
+IntegerHead: (Vec<Span>, ExprId) =
+    <signs:List<Minus>> <at:@L> =>? parser::integer_literal(source, arena, at, signs);
+IntegerArgument: ExprId =
+    <at:@L> =>? parser::integer_literal(source, arena, at, Vec::new()).map(|(_, id)| id);
 
 Head: ExprId = {
     Primary,
@@ -346,7 +346,7 @@ Head: ExprId = {
 };
 Atom: ExprId = {
     Primary,
-    <x:DecimalArgument> "integer" => x,
+    <x:IntegerArgument> "integer" => x,
 };
 Comma<T>: Vec<T> = {
     <at:@L> <item:T> =>? parser::append(Vec::new(), item, at),

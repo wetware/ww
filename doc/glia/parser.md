@@ -12,10 +12,11 @@ standard library. Keep the existing lexer and parse-local arena.
 - [File and phrase](../../glia/frontend/src/grammar.lalrpop) share a start
   symbol and a synthetic mode token. The [prelude](../../glia/frontend/src/prelude.lalrpop)
   has separate tables so the large operation syntax stays off the expression stack.
-- The grammar checks decimal range while the decimal is still in lookahead.
-  Reading the same token again preserves the first error in `2147483648 @`.
-  Only a bare decimal can absorb the innermost minus. In `-2147483648 x`,
-  application binds first, so the positive literal is out of range.
+- The lexer consumes the entire digit-led word. The parser validates the
+  radix and separator placement before accumulating the magnitude. A bare
+  integer can absorb the innermost minus. In `-2147483648 x`, application
+  binds first. Standalone syntax checks enforce the `i32` range in lookahead.
+  The command checker and shell use contextual range checking instead.
 - [The parser](../../glia/frontend/src/parser.rs) maps expected terminals to
   Glia expectations. Recovery is off. File and phrase views borrow their
   owner. Traverse children iteratively. Dropping partial and complete trees

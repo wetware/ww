@@ -1,6 +1,6 @@
 //! Deferred integer constraints, scoped defaulting and literal validation.
 use super::*;
-use crate::numeric::{Integer, IntegerKind};
+use crate::numeric::Integer;
 
 struct Literal {
     negative: bool,
@@ -94,7 +94,7 @@ impl<'f> Checker<'_, 'f, '_> {
                     }
                 }
                 Requirement::Negation => {
-                    if matches!(kind, IntegerKind::U8 | IntegerKind::U32 | IntegerKind::U64) {
+                    if !kind.is_signed() {
                         return Err(Problem::UnsignedNegation(kind));
                     }
                 }

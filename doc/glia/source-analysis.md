@@ -1128,6 +1128,19 @@ coverage with the selected projections.
 
 ## Contextual integer checking
 
+The [source syntax](frontend-contract.md) permits decimal, binary, octal and
+hexadecimal literals. Separate a number from a following word with whitespace.
+For example, write `let x = 1 in x`. The lexer now consumes `1in` as one
+invalid numeric token. This gives a precise error for suffixes such as `1u32`.
+
+The [integer evaluator](../../glia/frontend/src/numeric/decimal.rs) parses
+text as strict ASCII decimal only. A leading `+` is valid for every kind.
+Only signed kinds accept `-`. Leading zeros are decimal. A misplaced sign,
+separator, radix prefix, space or trailing character reports `InvalidInteger`.
+A valid decimal outside the selected range reports `Overflow`. Formatting
+writes canonical decimal digits to a caller-provided sink. These evaluator
+operations do not register source functions in the command or shell.
+
 The command checker and shell submission parser preserve literal signs and
 magnitudes through `u64::MAX`. Larger magnitudes carry an out-of-range marker.
 The standalone syntax APIs retain the original `i32` range check.
