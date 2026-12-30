@@ -189,6 +189,12 @@ impl TestHeap {
             .call(&mut self.store, (handle, word))
     }
 
+    fn tag_word_valid(&mut self, handle: i64, word: i32) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<(i64, i32), i32>(&mut self.store, "tag_word_valid")?
+            .call(&mut self.store, (handle, word))
+    }
+
     fn same(&mut self, left: i64, right: i64) -> wasmtime::Result<i32> {
         self.heap
             .get_typed_func::<(i64, i64), i32>(&mut self.store, "same")?
@@ -213,6 +219,30 @@ impl TestHeap {
             .call(&mut self.store, ())
     }
 
+    fn allocated_arrays(&mut self) -> wasmtime::Result<i64> {
+        self.heap
+            .get_typed_func::<(), i64>(&mut self.store, "allocated_arrays")?
+            .call(&mut self.store, ())
+    }
+
+    fn retained_nodes(&mut self) -> wasmtime::Result<i64> {
+        self.heap
+            .get_typed_func::<(), i64>(&mut self.store, "retained_nodes")?
+            .call(&mut self.store, ())
+    }
+
+    fn retained_fields(&mut self) -> wasmtime::Result<i64> {
+        self.heap
+            .get_typed_func::<(), i64>(&mut self.store, "retained_fields")?
+            .call(&mut self.store, ())
+    }
+
+    fn retained_arrays(&mut self) -> wasmtime::Result<i64> {
+        self.heap
+            .get_typed_func::<(), i64>(&mut self.store, "retained_arrays")?
+            .call(&mut self.store, ())
+    }
+
     fn gc(&mut self) -> wasmtime::Result<()> {
         self.store.gc(None)?;
         Ok(())
@@ -230,6 +260,8 @@ fn composite_roots_preserve_shared_payloads_and_transaction_boundaries() -> wasm
         assert_eq!(heap.field_kind(invalid, 0)?, -1);
         assert_eq!(heap.field_i32(invalid, 0)?, -1);
         assert_eq!(heap.field_alias(0, invalid, 0)?, 0);
+        assert_eq!(heap.tag_word_valid(invalid, 0)?, 0);
+        assert_eq!(heap.tag_word(invalid, 0)?, 0);
         assert_eq!(heap.same(invalid, invalid)?, -1);
         assert_eq!(heap.read(invalid)?, -1);
     }
@@ -254,7 +286,6 @@ fn composite_roots_preserve_shared_payloads_and_transaction_boundaries() -> wasm
     assert_eq!(heap.record_set_alias(leaf, 2, scalar)?, 0);
     assert_eq!(heap.record_set_i32(leaf, 3, 1)?, 0);
     assert_eq!(heap.record_set_i32(leaf, -1, 1)?, 0);
-    assert_eq!(heap.record_set_alias(leaf, 1, leaf)?, 0);
     assert_eq!(heap.record_seal(leaf)?, 1);
     assert_eq!(heap.record_seal(leaf)?, 0);
     assert_eq!(heap.record_new(leaf, 0, 0, 0, 0)?, 0);
@@ -269,10 +300,17 @@ fn composite_roots_preserve_shared_payloads_and_transaction_boundaries() -> wasm
     assert_eq!(heap.field_i32(leaf, 1)?, -1);
     assert_eq!(heap.field_i32(leaf, 2)?, i64::from(u32::MAX));
     assert_eq!(heap.field_kind(leaf, 3)?, -1);
+    assert_eq!(heap.read(leaf)?, -1);
+    for word in [0, 1, 2] {
+        assert_eq!(heap.tag_word_valid(leaf, word)?, 1);
+    }
+    for word in [-1, 3] {
+        assert_eq!(heap.tag_word_valid(leaf, word)?, 0);
+        assert_eq!(heap.tag_word(leaf, word)?, 0);
+    }
     assert_eq!(heap.tag_word(leaf, 0)?, 0x11);
     assert_eq!(heap.tag_word(leaf, 1)?, -2);
     assert_eq!(heap.tag_word(leaf, 2)?, 0x33);
-    assert_eq!(heap.tag_word(leaf, 3)?, 0);
 
     assert_eq!(heap.alias(leaf_alias, leaf)?, 1);
     assert_eq!(heap.alias(leaf_alias, leaf)?, 0);
@@ -293,10 +331,12 @@ fn composite_roots_preserve_shared_payloads_and_transaction_boundaries() -> wasm
 
     let nodes_before_alias = heap.allocated_nodes()?;
     let fields_before_alias = heap.allocated_fields()?;
+    let arrays_before_alias = heap.allocated_arrays()?;
     assert_eq!(heap.field_alias(parent_child, parent_alias, 0)?, 1);
     assert_eq!(heap.same(parent_child, leaf_alias)?, 1);
     assert_eq!(heap.allocated_nodes()?, nodes_before_alias);
     assert_eq!(heap.allocated_fields()?, fields_before_alias);
+    assert_eq!(heap.allocated_arrays()?, arrays_before_alias);
 
     // Releasing the defining roots must not invalidate a shared graph.
     assert_eq!(heap.release(leaf)?, 1);
@@ -311,14 +351,18 @@ fn composite_roots_preserve_shared_payloads_and_transaction_boundaries() -> wasm
     assert_eq!(heap.same(leaf_alias, parent_child)?, 1);
     assert_eq!(heap.root_kind(parent_alias)?, 2);
 
-    // An unsealed record is never visible through alias/projection and can be
-    // abandoned with its reserved root.
+    // An unsealed record is never visible through alias/projection. Empty
+    // destinations remain reusable after those rejections, and abandoning
+    // the reserved root releases its unpublished builder and charge.
     assert_eq!(heap.record_new(failed, 4, 5, 6, 2)?, 1);
     assert_eq!(heap.record_set_i32(failed, 0, 9)?, 1);
     assert_eq!(heap.field_count(failed)?, -1);
     assert_eq!(heap.field_kind(failed, 0)?, -1);
+    assert_eq!(heap.tag_word_valid(failed, 0)?, 0);
     assert_eq!(heap.field_alias(probe, failed, 0)?, 0);
-    assert_eq!(heap.alias(leaf_alias, failed)?, 0);
+    assert_eq!(heap.alias(probe, failed)?, 0);
+    assert_eq!(heap.put(probe, 11)?, 1);
+    assert_eq!(heap.read(probe)?, 11);
     assert_eq!(heap.same(failed, failed)?, -1);
     assert_eq!(heap.record_seal(failed)?, 0);
     assert_eq!(heap.release(failed)?, 1);
@@ -348,10 +392,185 @@ fn composite_roots_preserve_shared_payloads_and_transaction_boundaries() -> wasm
         assert_eq!(heap.release(root)?, 1);
     }
     assert_eq!(heap.live_roots()?, 0);
+    assert_eq!(heap.retained_nodes()?, 0);
+    assert_eq!(heap.retained_fields()?, 0);
+    assert_eq!(heap.retained_arrays()?, 0);
     heap.gc()?;
     assert_eq!(heap.live_roots()?, 0);
+    assert_eq!(heap.retained_nodes()?, 0);
     assert_eq!(heap.allocated_nodes()?, 13);
     assert_eq!(heap.allocated_fields()?, 7);
+    assert_eq!(heap.allocated_arrays()?, 3);
+    Ok(())
+}
+
+#[test]
+fn composite_rejections_guard_empty_fields_and_reserved_destinations() -> wasmtime::Result<()> {
+    let mut heap = TestHeap::new()?;
+
+    // A self-reference is refused because the source is an unsealed builder,
+    // leaving the empty field available for a real value.
+    let selfref = heap.reserve()?;
+    assert_eq!(heap.record_new(selfref, 1, 2, 3, 1)?, 1);
+    assert_eq!(heap.record_set_alias(selfref, 0, selfref)?, 0);
+    assert_eq!(heap.record_set_i32(selfref, 0, 7)?, 1);
+    assert_eq!(heap.record_seal(selfref)?, 1);
+    assert_eq!(heap.field_i32(selfref, 0)?, 7);
+    assert_eq!(heap.release(selfref)?, 1);
+
+    // Alias and projection reject an unsealed source into empty reserved
+    // destinations, and both destinations remain usable.
+    let builder = heap.reserve()?;
+    assert_eq!(heap.record_new(builder, 4, 5, 6, 1)?, 1);
+    let alias_dest = heap.reserve()?;
+    let field_dest = heap.reserve()?;
+    assert_eq!(heap.alias(alias_dest, builder)?, 0);
+    assert_eq!(heap.field_alias(field_dest, builder, 0)?, 0);
+    assert_eq!(heap.put(alias_dest, 8)?, 1);
+    assert_eq!(heap.read(alias_dest)?, 8);
+    assert_eq!(heap.put(field_dest, 9)?, 1);
+    assert_eq!(heap.read(field_dest)?, 9);
+    assert_eq!(heap.release(alias_dest)?, 1);
+    assert_eq!(heap.release(field_dest)?, 1);
+    assert_eq!(heap.release(builder)?, 1);
+
+    // Out-of-range projections leave the empty destination reusable.
+    let sealed = heap.reserve()?;
+    assert_eq!(heap.record_new(sealed, 7, 8, 9, 1)?, 1);
+    assert_eq!(heap.record_set_i32(sealed, 0, 3)?, 1);
+    assert_eq!(heap.record_seal(sealed)?, 1);
+    let out_dest = heap.reserve()?;
+    assert_eq!(heap.field_alias(out_dest, sealed, 1)?, 0);
+    assert_eq!(heap.field_alias(out_dest, sealed, -1)?, 0);
+    assert_eq!(heap.put(out_dest, 10)?, 1);
+    assert_eq!(heap.read(out_dest)?, 10);
+    assert_eq!(heap.release(out_dest)?, 1);
+    assert_eq!(heap.release(sealed)?, 1);
+
+    // A failed seal leaves the builder intact and recoverable.
+    let recover = heap.reserve()?;
+    assert_eq!(heap.record_new(recover, 1, 1, 1, 2)?, 1);
+    assert_eq!(heap.record_set_i32(recover, 0, 1)?, 1);
+    assert_eq!(heap.record_seal(recover)?, 0);
+    assert_eq!(heap.field_count(recover)?, -1);
+    assert_eq!(heap.record_set_i32(recover, 1, 2)?, 1);
+    assert_eq!(heap.record_seal(recover)?, 1);
+    assert_eq!(heap.field_count(recover)?, 2);
+    assert_eq!(heap.field_i32(recover, 0)?, 1);
+    assert_eq!(heap.field_i32(recover, 1)?, 2);
+    assert_eq!(heap.release(recover)?, 1);
+
+    // Zero-arity records seal and project nothing; their tag word is valid.
+    let zero = heap.reserve()?;
+    assert_eq!(heap.record_new(zero, 0, 0, 0, 0)?, 1);
+    assert_eq!(heap.record_seal(zero)?, 1);
+    assert_eq!(heap.field_count(zero)?, 0);
+    assert_eq!(heap.field_kind(zero, 0)?, -1);
+    assert_eq!(heap.tag_word_valid(zero, 0)?, 1);
+    assert_eq!(heap.tag_word(zero, 0)?, 0);
+    let zero_dest = heap.reserve()?;
+    assert_eq!(heap.field_alias(zero_dest, zero, 0)?, 0);
+    assert_eq!(heap.put(zero_dest, 11)?, 1);
+    assert_eq!(heap.release(zero_dest)?, 1);
+    assert_eq!(heap.release(zero)?, 1);
+
+    // The arity boundary rejects 257 and leaves the reserved root reusable.
+    let over = heap.reserve()?;
+    assert_eq!(heap.record_new(over, 0, 0, 0, 257)?, 0);
+    assert_eq!(heap.root_kind(over)?, 0);
+    assert_eq!(heap.put(over, 12)?, 1);
+    assert_eq!(heap.read(over)?, 12);
+    assert_eq!(heap.release(over)?, 1);
+
+    assert_eq!(heap.live_roots()?, 0);
+    assert_eq!(heap.retained_nodes()?, 0);
+    assert_eq!(heap.retained_fields()?, 0);
+    assert_eq!(heap.retained_arrays()?, 0);
+    heap.gc()?;
+    assert_eq!(heap.retained_nodes()?, 0);
+    Ok(())
+}
+
+#[test]
+fn composite_diamond_and_deep_chain_charge_shared_graphs_once() -> wasmtime::Result<()> {
+    let mut heap = TestHeap::new()?;
+
+    let leaf = heap.reserve()?;
+    assert_eq!(heap.record_new(leaf, 1, 2, 3, 2)?, 1);
+    assert_eq!(heap.record_set_i32(leaf, 0, 10)?, 1);
+    assert_eq!(heap.record_set_i32(leaf, 1, 11)?, 1);
+    assert_eq!(heap.record_seal(leaf)?, 1);
+    assert_eq!(heap.retained_nodes()?, 3);
+    assert_eq!(heap.retained_fields()?, 2);
+    assert_eq!(heap.retained_arrays()?, 1);
+
+    let parent = heap.reserve()?;
+    assert_eq!(heap.record_new(parent, 4, 5, 6, 2)?, 1);
+    assert_eq!(heap.record_set_alias(parent, 0, leaf)?, 1);
+    assert_eq!(heap.record_set_alias(parent, 1, leaf)?, 1);
+    assert_eq!(heap.record_seal(parent)?, 1);
+    assert_eq!(heap.retained_nodes()?, 4);
+    assert_eq!(heap.retained_fields()?, 4);
+    assert_eq!(heap.retained_arrays()?, 2);
+
+    let left = heap.reserve()?;
+    let right = heap.reserve()?;
+    assert_eq!(heap.field_alias(left, parent, 0)?, 1);
+    assert_eq!(heap.field_alias(right, parent, 1)?, 1);
+    assert_eq!(heap.same(left, leaf)?, 1);
+    assert_eq!(heap.same(left, right)?, 1);
+    assert_eq!(heap.field_i32(left, 0)?, 10);
+    assert_eq!(heap.field_i32(right, 1)?, 11);
+    assert_eq!(heap.retained_nodes()?, 4);
+    assert_eq!(heap.retained_fields()?, 4);
+    assert_eq!(heap.retained_arrays()?, 2);
+    assert_eq!(heap.live_roots()?, 4);
+
+    assert_eq!(heap.release(leaf)?, 1);
+    assert_eq!(heap.retained_nodes()?, 4);
+    assert_eq!(heap.release(parent)?, 1);
+    assert_eq!(heap.retained_nodes()?, 3);
+    assert_eq!(heap.retained_fields()?, 2);
+    assert_eq!(heap.retained_arrays()?, 1);
+    assert_eq!(heap.live_roots()?, 2);
+
+    assert_eq!(heap.release(left)?, 1);
+    assert_eq!(heap.retained_nodes()?, 3);
+    assert_eq!(heap.release(right)?, 1);
+    assert_eq!(heap.live_roots()?, 0);
+    assert_eq!(heap.retained_nodes()?, 0);
+    assert_eq!(heap.retained_fields()?, 0);
+    assert_eq!(heap.retained_arrays()?, 0);
+    heap.gc()?;
+    assert_eq!(heap.retained_nodes()?, 0);
+
+    // Deep retained chains release iteratively without host recursion.
+    let mut current = 0;
+    for depth in 1..=1024i32 {
+        let next = heap.reserve()?;
+        assert_eq!(heap.record_new(next, i64::from(depth), 0, 1, 1)?, 1);
+        if current == 0 {
+            assert_eq!(heap.record_set_i32(next, 0, 1)?, 1);
+        } else {
+            assert_eq!(heap.record_set_alias(next, 0, current)?, 1);
+        }
+        assert_eq!(heap.record_seal(next)?, 1);
+        if current != 0 {
+            assert_eq!(heap.release(current)?, 1);
+        }
+        current = next;
+    }
+    assert_eq!(heap.live_roots()?, 1);
+    assert_eq!(heap.retained_nodes()?, 1025);
+    assert_eq!(heap.retained_fields()?, 1024);
+    assert_eq!(heap.retained_arrays()?, 1024);
+    assert_eq!(heap.release(current)?, 1);
+    assert_eq!(heap.live_roots()?, 0);
+    assert_eq!(heap.retained_nodes()?, 0);
+    assert_eq!(heap.retained_fields()?, 0);
+    assert_eq!(heap.retained_arrays()?, 0);
+    heap.gc()?;
+    assert_eq!(heap.retained_nodes()?, 0);
     Ok(())
 }
 
@@ -426,13 +645,54 @@ fn composite_churn_retains_versions_and_accounts_for_wide_fields() -> wasmtime::
     }
     assert_eq!(heap.field_kind(wide, 256)?, -1);
     assert_eq!(heap.field_i32(wide, -1)?, -1);
-    assert_eq!(heap.field_alias(snapshot, wide, 256)?, 0);
+    let out_dest = heap.reserve()?;
+    assert_eq!(heap.field_alias(out_dest, wide, 256)?, 0);
+    assert_eq!(heap.put(out_dest, 17)?, 1);
+    assert_eq!(heap.read(out_dest)?, 17);
+    assert_eq!(heap.release(out_dest)?, 1);
     assert_eq!(heap.release(wide)?, 1);
     assert_eq!(heap.live_roots()?, 0);
+    assert_eq!(heap.retained_nodes()?, 0);
+    assert_eq!(heap.retained_fields()?, 0);
+    assert_eq!(heap.retained_arrays()?, 0);
     heap.gc()?;
     assert_eq!(heap.live_roots()?, 0);
+    assert_eq!(heap.retained_nodes()?, 0);
     assert!(heap.allocated_nodes()? >= 32 + 256);
     assert!(heap.allocated_fields()? >= 32 + 256);
+    assert!(heap.allocated_arrays()? >= 33);
+    Ok(())
+}
+
+#[test]
+fn composite_released_capacity_is_restored_after_scalar_and_field_churn() -> wasmtime::Result<()> {
+    let mut heap = TestHeap::new()?;
+
+    for value in 0..4097i32 {
+        let handle = heap.reserve()?;
+        assert_ne!(handle, 0);
+        assert_eq!(heap.put(handle, value)?, 1);
+        assert_eq!(heap.read(handle)?, i64::from(value as u32));
+        assert_eq!(heap.release(handle)?, 1);
+    }
+    assert_eq!(heap.live_roots()?, 0);
+    assert_eq!(heap.retained_nodes()?, 0);
+    assert_eq!(heap.retained_fields()?, 0);
+    assert_eq!(heap.retained_arrays()?, 0);
+
+    for _ in 0..65 {
+        let handle = heap.reserve()?;
+        assert_eq!(heap.record_new(handle, 0, 0, 0, 256)?, 1);
+        assert_eq!(heap.release(handle)?, 1);
+    }
+    assert_eq!(heap.live_roots()?, 0);
+    assert_eq!(heap.retained_nodes()?, 0);
+    assert_eq!(heap.retained_fields()?, 0);
+    assert_eq!(heap.retained_arrays()?, 0);
+    heap.gc()?;
+    assert_eq!(heap.retained_nodes()?, 0);
+    assert!(heap.allocated_nodes()? >= 4097);
+    assert!(heap.allocated_fields()? >= 65 * 256);
     Ok(())
 }
 
