@@ -59,6 +59,24 @@ impl<'a, V> Input<'a, V> {
         self.module.map(|m| &self.checked.dependencies()[m])
     }
 
+    pub fn ordinary(&self, id: BindingId) -> Option<crate::analysis::Ordinary<'_>> {
+        if self.module.is_none() {
+            self.checked.ordinary(id)
+        } else {
+            None
+        }
+    }
+
+    pub fn stages(
+        &self,
+        e: Expr<'a>,
+    ) -> Option<impl ExactSizeIterator<Item = (Expr<'a>, &'a Application)>> {
+        if self.module.is_some() {
+            return None;
+        }
+        self.checked.stages(e)
+    }
+
     pub fn parameters(&self, id: BindingId) -> Option<&'a [ParameterFact]> {
         match self.analysis() {
             Some(a) => a.parameters(id),

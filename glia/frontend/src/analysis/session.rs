@@ -4,6 +4,7 @@
 mod imports;
 mod names;
 
+use super::ordinary::Registered;
 use super::{
     check, modules, Analysis, Application, ArithmeticSteps, Binding, BindingKind, CollectionCall,
     Detail, ExportKind, Fact, Failure, MapItems, ModuleAnalysisConfig, OperationDeclaration,
@@ -59,6 +60,7 @@ struct Entry {
 }
 
 pub(super) struct History<'a> {
+    pub(super) ordinary: &'a [Registered],
     pub(super) types: &'a [Vec<types::TypeDeclaration>],
     pub(super) imported: &'a [super::Families],
     entries: &'a [Entry],
@@ -80,6 +82,7 @@ struct Pending {
 // Same publication order. The checker only needs the lexical entries.
 // Both slots are reserved before admission and filled under one exclusive borrow.
 struct Directory<V> {
+    ordinary: Vec<Registered>,
     sources: imports::Sources,
     some_shadowed: bool,
     imported: Vec<super::Families>,
@@ -104,6 +107,7 @@ impl<V> Default for Session<V> {
         Self {
             graph: Graph::default(),
             directory: Directory {
+                ordinary: Vec::new(),
                 sources: imports::Sources::default(),
                 some_shadowed: false,
                 imported: Vec::new(),
@@ -540,6 +544,12 @@ impl<'s, V> Checked<'s, V> {
         self.fact(expr).map(|fact| fact.effect)
     }
 
+    /// A declaration installed at session creation, never a source alias.
+    pub(crate) fn ordinary(&self, id: BindingId) -> Option<super::Ordinary<'_>> {
+        let item = self.directory.ordinary.get(id.index as usize)?;
+        (item.id == id).then(|| item.view())
+    }
+
     /// Current submission only. Resolve older definitions through published().
     pub fn binding(&self, id: BindingId) -> Option<&Binding> {
         self.tables.binding(id)
@@ -667,6 +677,7 @@ pub struct Published<'a, V> {
 impl<V> Directory<V> {
     fn history(&self) -> History<'_> {
         History {
+            ordinary: &self.ordinary,
             types: &self.types,
             imported: &self.imported,
             entries: &self.entries,
@@ -819,6 +830,39 @@ impl<V> Evaluation<'_, V> {
 }
 
 impl<V> Session<V> {
+    /// Opt in to a fixed subset of pure I32 bit primitives for this session.
+    /// The caller selects declaration sites in its own compiler source table.
+    /// Source modules still own their complete namespace when resolved.
+    pub fn with_i32_bits(
+        sources: &SourceTable,
+        declarations: &[super::OrdinaryDeclaration],
+        work: &mut u32,
+    ) -> Result<Self, Error> {
+        if declarations.is_empty() || declarations.len() > 6 {
+            return Err(Error::InvalidHandle);
+        }
+        types::charge(work, declarations.len())?;
+        for entry in declarations {
+            if !matches!(entry.kind, super::OrdinaryKind::I32Bit(_))
+                || sources
+                    .get(entry.origin.source)
+                    .is_none_or(|src| src.module.is_some())
+            {
+                return Err(Error::InvalidHandle);
+            }
+        }
+        super::validate_source_selection(sources, super::SourceSelection::Ordinary(declarations))
+            .map_err(|_| Error::InvalidHandle)?;
+        let mut session = Self::default();
+        let mut tx = session.graph.begin(work)?;
+        let empty = tx.concrete([], declarations[0].origin.clone())?;
+        session.directory.ordinary = super::Selection::Ordinary(declarations)
+            .install(&mut tx, empty)?
+            .ordinary;
+        tx.commit()?;
+        Ok(session)
+    }
+
     /// Supply the parsed owner and a fresh increasing revision, even on retry.
     /// Admission must reserve its own resources and return owned output or error.
     /// The remaining work allowance is shared across checking and admission.
@@ -1065,6 +1109,7 @@ impl<V> Session<V> {
                             .filter(|b| b.top_level && b.recursive)
                             .ok_or(Error::InvalidHandle)?;
                         let history = History {
+                            ordinary: &self.directory.ordinary,
                             types: &self.directory.types,
                             imported: &self.directory.imported,
                             entries: &self.directory.entries,

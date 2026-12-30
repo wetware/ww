@@ -1425,7 +1425,7 @@ fn import_shared_row(
         RowExpr::Unknown => tx.unknown()?,
         RowExpr::Fixed(labels, origin) => {
             let origin = shared.origin(origin);
-            tx.concrete(labels.map(|label| (label.name(), label.argument())), origin)?
+            tx.import_fixed(labels, origin)?
         }
         RowExpr::Difference(input, handled, site) => {
             let input = import_shared_row(tx, source, shared, input, depth + 1)?;
@@ -1605,7 +1605,7 @@ fn import_local_row(
         RowExpr::Unknown => tx.unknown()?,
         RowExpr::Fixed(labels, origin) => {
             let origin = shared.origin(origin);
-            tx.concrete(labels.map(|label| (label.name(), label.argument())), origin)?
+            tx.import_fixed(labels, origin)?
         }
         RowExpr::Difference(input, handled, site) => {
             let input = import_local_row(tx, source, shared, local, local_rows, input, depth + 1)?;

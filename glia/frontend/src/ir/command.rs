@@ -5,7 +5,7 @@ pub use super::specialize::Failure as SpecializationFailure;
 pub use super::specialize::Limits as SpecializationLimits;
 use super::specialize::{
     Action, BranchResult, ByteAction, CallArgs, IfAction, PatternPlanKind, Plan,
-    ShortCircuitAction, TempId,
+    ShortCircuitAction, TempId, TypedFailure,
 };
 pub use super::Failure as IrFailure;
 use super::Symbol;
@@ -500,11 +500,25 @@ impl<'p, 'w> Emitter<'p, 'w> {
         Ok(())
     }
 
+    // The host returns a status, not a language failure ID. Keep the
+    // selected alternative across calls. Only the wrapper erases it.
+    fn fail_if(&mut self, ctx: &mut FunctionCtx, action: ByteAction) -> EmitResult<()> {
+        let tag = match action.failure().ok_or_else(|| self.invalid(ctx))? {
+            TypedFailure::ReadError => 1,
+            TypedFailure::WriteError => 2,
+        };
+        self.instr(ctx, format_args!("if"))?;
+        self.instr(ctx, format_args!("i32.const {tag}"))?;
+        self.instr(ctx, format_args!("global.set $exit"))?;
+        self.instr(ctx, format_args!("end"))?;
+        self.failure_check(ctx)
+    }
+
     fn failure_check(&mut self, ctx: &mut FunctionCtx) -> EmitResult<()> {
         if !self.plan.needs_failure {
             return Ok(());
         }
-        self.instr(ctx, format_args!("global.get $failed"))?;
+        self.instr(ctx, format_args!("global.get $exit"))?;
         self.instr(ctx, format_args!("if"))?;
         if ctx.wrapper {
             self.instr(ctx, format_args!("i32.const 1"))?;
@@ -649,7 +663,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 return Err(self.invalid(ctx));
             }
             // The callee already returns the same default value on failure.
-            // Leave $failed set for the nearest non-tail caller or wrapper.
+            // Leave $exit set for the nearest non-tail caller or wrapper.
             self.instr(ctx, format_args!("return_call {index}"))?;
             return Ok(result);
         }
@@ -848,7 +862,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
             self.append_str(&mut out, "  )\n")?;
         }
         if self.plan.needs_failure {
-            self.append_str(&mut out, "  (global $failed (mut i32) (i32.const 0))\n")?;
+            self.append_str(&mut out, "  (global $exit (mut i32) (i32.const 0))\n")?;
         }
         if self.uses_read {
             self.append_str(&mut out, read::READER)?;
@@ -888,7 +902,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
         }
         if self.plan.needs_failure {
             self.instr(&mut ctx, format_args!("i32.const 0"))?;
-            self.instr(&mut ctx, format_args!("global.set $failed"))?;
+            self.instr(&mut ctx, format_args!("global.set $exit"))?;
         }
         for (index, action) in self.plan.init.iter().enumerate() {
             ctx.current_action = index;

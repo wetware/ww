@@ -1096,8 +1096,17 @@ impl<'f> Checker<'_, 'f, '_> {
                 let id = match &name.module {
                     Some(module) => {
                         let linked = self.context.linked();
-                        self.tables
-                            .qualified(self.tx, &module.value, &name.member.value, linked)?
+                        let ordinary = match &self.context {
+                            Context::Phrase { previous, .. } => previous.ordinary,
+                            _ => &self.tables.ordinary,
+                        };
+                        self.tables.qualified(
+                            self.tx,
+                            &module.value,
+                            &name.member.value,
+                            linked,
+                            ordinary,
+                        )?
                     }
                     None => self.lookup(scope, &name.member.value)?,
                 };

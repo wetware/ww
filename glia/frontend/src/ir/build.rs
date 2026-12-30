@@ -1428,10 +1428,9 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
         let mut flags = 0usize;
         let mut count = 0usize;
         for label in labels {
-            let Some(index) = expected
-                .iter()
-                .position(|&(name, argument)| label.name() == name && label.argument() == argument)
-            else {
+            let Some(index) = expected.iter().position(|&(name, argument)| {
+                label.abort_id().is_none() && label.name() == name && label.argument() == argument
+            }) else {
                 return Err(Failure::Unsupported(Origin {
                     source: revision,
                     span: span.clone(),
