@@ -7,6 +7,7 @@ mod effects;
 #[cfg(test)]
 mod preparation_tests;
 mod schemes;
+use crate::numeric::IntegerKind;
 pub use declarations::{
     ConstructorDeclaration, ConstructorId, DeclarationId, EqualitySummary, TypeDeclaration,
     TypeParameter, TypeTemplate, TypeTemplateKind, TypeVisibility,
@@ -52,9 +53,8 @@ pub struct Judgment {
 pub enum Shape {
     Variable,
     Unit,
-    I32,
+    Integer(IntegerKind),
     Bool,
-    Byte,
     String,
     Option(Ty),
     /// Immutable resident map with string keys and one value type.
@@ -86,9 +86,8 @@ pub struct ArgumentSetId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Constructor {
     Unit,
-    I32,
+    Integer(IntegerKind),
     Bool,
-    Byte,
     String,
     Option,
     Map,
@@ -99,7 +98,23 @@ pub enum Constructor {
     Function,
 }
 
+impl Constructor {
+    /// Signed 32-bit integer constructor.
+    pub const I32: Self = Self::Integer(IntegerKind::I32);
+
+    /// Compatibility spelling for the unsigned eight-bit integer.
+    #[allow(non_upper_case_globals)]
+    pub const Byte: Self = Self::Integer(IntegerKind::U8);
+}
+
 impl Shape {
+    /// Signed 32-bit integer shape.
+    pub const I32: Self = Self::Integer(IntegerKind::I32);
+
+    /// Compatibility spelling for the unsigned eight-bit integer.
+    #[allow(non_upper_case_globals)]
+    pub const Byte: Self = Self::Integer(IntegerKind::U8);
+
     fn with_arguments(self, arguments: ArgumentSetId) -> Result<Self, Error> {
         match self {
             Self::Tuple(_) => Ok(Self::Tuple(arguments)),
@@ -115,9 +130,8 @@ impl Shape {
         match self {
             Self::Variable => unreachable!("variable handled before decomposition"),
             Self::Unit => Constructor::Unit,
-            Self::I32 => Constructor::I32,
+            Self::Integer(kind) => Constructor::Integer(kind),
             Self::Bool => Constructor::Bool,
-            Self::Byte => Constructor::Byte,
             Self::String => Constructor::String,
             Self::Option(_) => Constructor::Option,
             Self::Map(_) => Constructor::Map,
@@ -167,6 +181,7 @@ struct Node {
     birth: u32,
     // Structural equality obligations attach to a type variable class.
     requires_equality: bool,
+    integer_only: bool,
     // Traversal scratch only. Even values mark active nodes, odd finished.
     visit: u64,
 }
@@ -377,6 +392,7 @@ struct Undo {
     rank: u8,
     shape: Shape,
     requires_equality: bool,
+    integer_only: bool,
 }
 
 pub struct Transaction<'a> {
@@ -434,6 +450,7 @@ impl Drop for Transaction<'_> {
             root.rank = undo.rank;
             root.shape = undo.shape;
             root.requires_equality = undo.requires_equality;
+            root.integer_only = undo.integer_only;
         }
         self.graph.nodes.truncate(self.start);
         self.graph.arguments.truncate(self.start_arguments);
@@ -534,6 +551,62 @@ impl<'a> Transaction<'a> {
         self.graph.nodes.len()
     }
 
+    /// Pending integer constraints never escape the checking boundary.
+    /// Mark the fresh node before any merge can attach it to an older root.
+    pub(crate) fn integer_variable(&mut self) -> Result<Ty, Error> {
+        let id = self.alloc(Shape::Variable)?;
+        self.graph.nodes[id.index as usize].integer_only = true;
+        Ok(id)
+    }
+
+    // Before freezing, an unconstrained integer class becomes i32 in place.
+    // Avoid a synthetic unification and an extra graph node per literal.
+    pub(crate) fn finish_integer(&mut self, ty: Ty) -> Result<IntegerKind, Error> {
+        self.attempt(|tx| {
+            let (root, node) = tx.find(ty)?;
+            if let Shape::Integer(kind) = node.shape {
+                return Ok(kind);
+            }
+            if !node.integer_only || node.shape != Shape::Variable {
+                return Err(Error::InvalidHandle);
+            }
+            if (root.index as usize) < tx.start {
+                push(
+                    &mut tx.trail,
+                    Undo {
+                        root,
+                        child: root,
+                        shape: node.shape,
+                        rank: node.rank,
+                        requires_equality: node.requires_equality,
+                        integer_only: node.integer_only,
+                    },
+                )?;
+            }
+            let node = &mut tx.graph.nodes[root.index as usize];
+            node.shape = Shape::I32;
+            node.integer_only = false;
+            // All integer leaves support structural equality.
+            node.requires_equality = false;
+            Ok(IntegerKind::I32)
+        })
+    }
+
+    /// Report a pending integer as its default for a non-callable diagnostic.
+    pub(crate) fn resolve_callee(&mut self, ty: Ty) -> Result<(Ty, Shape), Error> {
+        self.attempt(|tx| {
+            let (root, node) = tx.find(ty)?;
+            Ok((
+                root,
+                if node.integer_only {
+                    Shape::I32
+                } else {
+                    node.shape
+                },
+            ))
+        })
+    }
+
     pub fn alloc(&mut self, shape: Shape) -> Result<Ty, Error> {
         self.attempt(|tx| {
             tx.step()?;
@@ -578,6 +651,7 @@ impl<'a> Transaction<'a> {
                     shape,
                     birth: tx.birth,
                     requires_equality: false,
+                    integer_only: false,
                     visit: 0,
                 },
             )?;
@@ -688,12 +762,13 @@ impl<'a> Transaction<'a> {
                                     shape: node.shape,
                                     rank: node.rank,
                                     requires_equality: false,
+                                    integer_only: node.integer_only,
                                 },
                             )?;
                             tx.graph.nodes[root.index as usize].requires_equality = true;
                         }
                     }
-                    Shape::Unit | Shape::I32 | Shape::Bool | Shape::String | Shape::Byte => (),
+                    Shape::Unit | Shape::Integer(_) | Shape::Bool | Shape::String => {}
                     Shape::Arrow { .. } => {
                         tx.pending_equality.push(root);
                         return Ok(false);
@@ -775,14 +850,23 @@ impl<'a> Transaction<'a> {
             if a == b {
                 continue;
             }
+            // Reject a noninteger at the original unification site. A later
+            // unresolved name must not hide an invalid arithmetic operand.
+            if left.integer_only && !matches!(right.shape, Variable | Integer(_)) {
+                return Err(Error::Mismatch {
+                    expected: Constructor::I32,
+                    actual: right.shape.constructor(),
+                });
+            }
+            if right.integer_only && !matches!(left.shape, Variable | Integer(_)) {
+                return Err(Error::Mismatch {
+                    expected: left.shape.constructor(),
+                    actual: Constructor::I32,
+                });
+            }
             match (left.shape, right.shape) {
-                (Variable, _)
-                | (_, Variable)
-                | (Unit, Unit)
-                | (I32, I32)
-                | (Bool, Bool)
-                | (Byte, Byte)
-                | (String, String) => {}
+                (Variable, _) | (_, Variable) | (Unit, Unit) | (Bool, Bool) | (String, String) => {}
+                (Integer(left_kind), Integer(right_kind)) if left_kind == right_kind => {}
                 (Option(x), Option(y)) | (Map(x), Map(y)) | (List(x), List(y)) => {
                     push(&mut self.equations, (x, y))?
                 }
@@ -847,6 +931,7 @@ impl<'a> Transaction<'a> {
                     rank: winner.rank,
                     shape: winner.shape,
                     requires_equality: winner.requires_equality,
+                    integer_only: winner.integer_only,
                 },
             )?;
             self.graph.nodes[child.index as usize].parent = root;
@@ -855,6 +940,8 @@ impl<'a> Transaction<'a> {
             if node.shape == Variable {
                 node.shape = loser.shape;
             }
+            node.integer_only =
+                node.shape == Variable && (winner.integer_only || loser.integer_only);
             node.requires_equality = winner.requires_equality || loser.requires_equality;
             if node.requires_equality && node.shape != Variable {
                 node.requires_equality = false;

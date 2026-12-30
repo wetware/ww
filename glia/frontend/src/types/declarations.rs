@@ -1,6 +1,7 @@
 //! Shared declaration identities and payload templates. A declaration
 //! identity is stable across graphs, interface copies and diamond imports.
 use super::{push, Error, Origin, Shape, Transaction, Ty};
+use crate::numeric::IntegerKind;
 
 mod resolve;
 #[cfg(test)]
@@ -112,9 +113,8 @@ struct Node {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TypeTemplateKind {
     Unit,
-    I32,
+    Integer(IntegerKind),
     Bool,
-    Byte,
     String,
     Variable(u32),
     Option,
@@ -147,9 +147,8 @@ impl TypeTemplate {
                 }
                 let ty = match kind {
                     K::Unit => tx.alloc(Shape::Unit)?,
-                    K::I32 => tx.alloc(Shape::I32)?,
+                    K::Integer(kind) => tx.alloc(Shape::Integer(kind))?,
                     K::Bool => tx.alloc(Shape::Bool)?,
-                    K::Byte => tx.alloc(Shape::Byte)?,
                     K::String => tx.alloc(Shape::String)?,
                     K::Variable(i) => {
                         let ty = *parameters.get(i as usize).ok_or(Error::InvalidHandle)?;

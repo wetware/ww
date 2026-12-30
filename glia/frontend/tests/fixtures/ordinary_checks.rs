@@ -95,6 +95,17 @@ pub fn rejection(f: &Failure) -> &'static str {
                 "NotCallable",
             )
         }
+        Failure::IntegerRange { site, kind } => {
+            assert_eq!(*kind, glia_frontend::numeric::IntegerKind::I32);
+            assert_eq!(site.span, 35..45);
+            assert_eq!(view.detail, Detail::IntegerRange(*kind));
+            (
+                Stage::Check,
+                Class::SourceError,
+                site.clone(),
+                "IntegerRange",
+            )
+        }
         Failure::Parse {
             revision,
             diagnostic,

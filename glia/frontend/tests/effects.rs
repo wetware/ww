@@ -207,7 +207,7 @@ fn exact_stages_and_joint_rollback_in_both_orders() -> Result<(), Error> {
     let mut work = 2000;
     let mut tx = graph.begin(&mut work)?;
     let x = tx.alloc(Variable)?;
-    let n = tx.alloc(I32)?;
+    let n = tx.alloc(Shape::I32)?;
     let u = tx.alloc(Unit)?;
     let immediate = tx.concrete([IN], 1..2)?;
     let first = tx.unknown()?;
@@ -231,7 +231,7 @@ fn exact_stages_and_joint_rollback_in_both_orders() -> Result<(), Error> {
     let mut tx = graph.begin(&mut work)?;
     tx.unify(expected, value.ty, 4..5)?;
     assert_eq!(tx.constraints().len(), 2);
-    assert_eq!(tx.resolve(x)?.1, I32);
+    assert_eq!(tx.resolve(x)?.1, Shape::I32);
     tx.pure(second, 5..6)?;
     let proof = conflict(tx.commit());
     assert!(proof.absence.iter().any(|s| s.origin.span == (4..5)));

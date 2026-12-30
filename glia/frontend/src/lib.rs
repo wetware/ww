@@ -10,6 +10,7 @@ pub mod diagnostic;
 #[path = "../tests/fixtures/faults.rs"]
 mod faults;
 pub mod lookup;
+pub mod numeric;
 pub mod source;
 pub use ir::{command, specialize::phrase};
 #[cfg_attr(not(test), allow(dead_code))]
@@ -21,8 +22,8 @@ mod syntax;
 pub mod types;
 
 pub use parser::{
-    parse_file, parse_phrase, parse_phrase_with_status, parse_prelude, ParseFailure, SOURCE_BYTES,
-    TOKEN_BUDGET,
+    parse_file, parse_phrase, parse_phrase_for_check_with_status, parse_phrase_with_status,
+    parse_prelude, ParseFailure, SOURCE_BYTES, TOKEN_BUDGET,
 };
 pub use syntax::*;
 

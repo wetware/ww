@@ -85,8 +85,17 @@ impl ParseFailure {
 
 /// Parse zero or more definitions. Entry-point checks belong to the checker.
 pub fn parse_file(source: &str) -> Result<File, Diagnostic> {
+    parse_file_mode(source, false)
+}
+
+/// Parse a file for the checker, retaining integer magnitudes outside i32.
+pub(crate) fn parse_file_for_check(source: &str) -> Result<File, Diagnostic> {
+    parse_file_mode(source, true)
+}
+
+fn parse_file_mode(source: &str, contextual: bool) -> Result<File, Diagnostic> {
     let (arena, Parsed::File { roots, groups }) =
-        parse(source, Token::File, false).map_err(|e| e.diagnostic)?
+        parse(source, Token::File, false, contextual).map_err(|e| e.diagnostic)?
     else {
         unreachable!()
     };
@@ -102,7 +111,7 @@ pub fn parse_file(source: &str) -> Result<File, Diagnostic> {
     {
         drop((arena, roots, groups));
         let (arena, Parsed::File { roots, groups }) =
-            parse(source, Token::File, true).map_err(|e| e.diagnostic)?
+            parse(source, Token::File, true, contextual).map_err(|e| e.diagnostic)?
         else {
             unreachable!()
         };
@@ -127,7 +136,19 @@ pub fn parse_phrase(source: &str) -> Result<ParsedPhrase, Diagnostic> {
 /// Parse the same single root as [`parse_phrase`], distinguishing unexpected
 /// end of input for interactive continuation.
 pub fn parse_phrase_with_status(source: &str) -> Result<ParsedPhrase, ParseFailure> {
-    let (arena, Parsed::Phrase(root)) = parse(source, Token::Phrase, false)? else {
+    parse_phrase_with_status_mode(source, false)
+}
+
+/// Parse a phrase for the checker, retaining integer magnitudes outside i32.
+pub fn parse_phrase_for_check_with_status(source: &str) -> Result<ParsedPhrase, ParseFailure> {
+    parse_phrase_with_status_mode(source, true)
+}
+
+fn parse_phrase_with_status_mode(
+    source: &str,
+    contextual: bool,
+) -> Result<ParsedPhrase, ParseFailure> {
+    let (arena, Parsed::Phrase(root)) = parse(source, Token::Phrase, false, contextual)? else {
         unreachable!()
     };
     let failure = |error| ParseFailure::from_parser(source, true, ParseError::User { error });
@@ -137,7 +158,7 @@ pub fn parse_phrase_with_status(source: &str) -> Result<ParsedPhrase, ParseFailu
             .ordinary
             .try_reserve_exact(1)
             .map_err(|_| failure(Failure::Allocation(0)))?;
-        let (arena, Parsed::Phrase(root)) = parse(source, Token::Phrase, true)? else {
+        let (arena, Parsed::Phrase(root)) = parse(source, Token::Phrase, true, contextual)? else {
             unreachable!()
         };
         phrase
@@ -190,8 +211,10 @@ fn parse(
     source: &str,
     mode: Token<'static>,
     shadowed: bool,
+    contextual: bool,
 ) -> Result<(Arena, Parsed), ParseFailure> {
     let mut arena = Arena::default();
+    arena.contextual = contextual;
     let phrase = matches!(mode, Token::Phrase);
     let tokens = tokens(source, false).map_err(|diagnostic| ParseFailure {
         diagnostic,
@@ -269,6 +292,12 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
         let kind = if match_brace {
             Token::Symbol("{case")
         } else if token.decimal() {
+            if let Err((span, expected)) = validate_integer(token.value) {
+                return Some(Err(Failure::Syntax(
+                    token.span.start + span.start..token.span.start + span.end,
+                    expected,
+                )));
+            }
             Token::Integer
         } else if !prelude && token.value.starts_with('"') {
             Token::Text
@@ -378,9 +407,138 @@ fn name(first: Identifier, member: Option<Identifier>) -> Name {
     }
 }
 
-// A decimal can absorb the innermost minus only if application does not
+#[derive(Clone, Copy)]
+enum IntegerBase {
+    Decimal,
+    Hexadecimal,
+    Binary,
+    Octal,
+}
+
+impl IntegerBase {
+    fn split(text: &str) -> (Self, usize) {
+        if text.starts_with("0x") {
+            (Self::Hexadecimal, 2)
+        } else if text.starts_with("0b") {
+            (Self::Binary, 2)
+        } else if text.starts_with("0o") {
+            (Self::Octal, 2)
+        } else {
+            (Self::Decimal, 0)
+        }
+    }
+
+    fn radix(self) -> u64 {
+        match self {
+            Self::Decimal => 10,
+            Self::Hexadecimal => 16,
+            Self::Binary => 2,
+            Self::Octal => 8,
+        }
+    }
+
+    fn digit(self, byte: u8) -> bool {
+        digit_value(byte).is_some_and(|digit| digit < self.radix())
+    }
+
+    fn digit_expected(self) -> &'static str {
+        match self {
+            Self::Decimal => "a decimal digit",
+            Self::Hexadecimal => "a hexadecimal digit",
+            Self::Binary => "a binary digit",
+            Self::Octal => "an octal digit",
+        }
+    }
+
+    fn after_prefix(self) -> &'static str {
+        match self {
+            Self::Decimal => "a decimal digit",
+            Self::Hexadecimal => "a hexadecimal digit after `0x`",
+            Self::Binary => "a binary digit after `0b`",
+            Self::Octal => "an octal digit after `0o`",
+        }
+    }
+}
+
+fn digit_value(byte: u8) -> Option<u64> {
+    match byte {
+        b'0'..=b'9' => Some(u64::from(byte - b'0')),
+        b'a'..=b'f' => Some(u64::from(byte - b'a' + 10)),
+        b'A'..=b'F' => Some(u64::from(byte - b'A' + 10)),
+        _ => None,
+    }
+}
+
+// The token spans the whole numeric-looking word, so malformed digits,
+// prefixes and separators reach this check instead of becoming applications.
+fn validate_integer(text: &str) -> Result<(), (Span, &'static str)> {
+    let (base, start) = IntegerBase::split(text);
+    let bytes = text.as_bytes();
+    if start > 0 && bytes.len() == start {
+        return Err((0..start, base.after_prefix()));
+    }
+    let mut index = start;
+    let mut previous_digit = false;
+    let mut saw_digit = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'_' {
+            let mut end = index + 1;
+            while bytes.get(end) == Some(&b'_') {
+                end += 1;
+            }
+            if !previous_digit {
+                let expected = if start > 0 && !saw_digit {
+                    base.after_prefix()
+                } else {
+                    "`_` between digits"
+                };
+                return Err((index..end, expected));
+            }
+            if end - index > 1 || end == bytes.len() {
+                return Err((index..end, "`_` between digits"));
+            }
+            if !base.digit(bytes[end]) {
+                return Err((end..end + 1, base.digit_expected()));
+            }
+            index = end;
+            previous_digit = false;
+        } else if base.digit(byte) {
+            previous_digit = true;
+            saw_digit = true;
+            index += 1;
+        } else {
+            return Err((index..index + 1, base.digit_expected()));
+        }
+    }
+    if !saw_digit {
+        return Err((0..start.max(1), base.after_prefix()));
+    }
+    Ok(())
+}
+
+// Accumulate the exact magnitude without allocation. Overflow returns None;
+// the contextual checker and standalone path decide how to report it.
+fn integer_magnitude(text: &str) -> Option<u64> {
+    let (base, start) = IntegerBase::split(text);
+    let radix = base.radix();
+    let mut value = 0u64;
+    for &byte in &text.as_bytes()[start..] {
+        if byte == b'_' {
+            continue;
+        }
+        let digit = digit_value(byte)?;
+        if digit >= radix {
+            return None;
+        }
+        value = value.checked_mul(radix)?.checked_add(digit)?;
+    }
+    Some(value)
+}
+
+// A literal can absorb the innermost minus only if application does not
 // bind first. Read the lookahead again without advancing the token stream.
-fn decimal<'a>(
+fn integer_literal<'a>(
     source: &str,
     arena: &mut Arena,
     at: usize,
@@ -393,14 +551,26 @@ fn decimal<'a>(
         None
     };
     let span = sign.as_ref().map_or(digits.span.start, |s| s.start)..digits.span.end;
-    let value = digits
-        .value
-        .parse::<i64>()
-        .ok()
-        .map(|n| if sign.is_some() { -n } else { n })
-        .and_then(|n| i32::try_from(n).ok())
-        .ok_or_else(|| Failure::Literal(span.clone()))?;
-    Ok((signs, arena.push(span, Node::Integer(value))?))
+    let negative = sign.is_some();
+    let magnitude = integer_magnitude(digits.value);
+    let node = if arena.contextual {
+        use crate::numeric::{Integer, IntegerKind};
+        match magnitude.and_then(|m| Integer::from_magnitude(IntegerKind::I32, negative, m)) {
+            Some(Integer::I32(value)) if !negative || value != 0 => Node::Integer(value),
+            _ => Node::Magnitude {
+                negative,
+                magnitude,
+            },
+        }
+    } else {
+        let value = magnitude
+            .and_then(|m| i64::try_from(m).ok())
+            .map(|n| if negative { -n } else { n })
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| Failure::Literal(span.clone()))?;
+        Node::Integer(value)
+    };
+    Ok((signs, arena.push(span, node)?))
 }
 
 // Reserve the remainder after the opening quote. All accepted escapes
@@ -785,6 +955,38 @@ fn prelude_hint(expected: &[String]) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Expression, Phrase};
+
+    fn parse_contextual(source: &str) -> ParsedPhrase {
+        parse_phrase_for_check_with_status(source).unwrap()
+    }
+
+    fn root_expression(parsed: &ParsedPhrase) -> crate::Expr<'_> {
+        match parsed.root() {
+            Phrase::Expression(expr) => expr,
+            _ => panic!("expected an expression phrase"),
+        }
+    }
+
+    fn assert_integer(source: &str, value: i32) {
+        let parsed = parse_contextual(source);
+        let expr = root_expression(&parsed);
+        assert_eq!(expr.span(), 0..source.len());
+        assert!(matches!(expr.kind(), Expression::Integer(n) if n == value));
+    }
+
+    fn assert_magnitude(source: &str, negative: bool, magnitude: Option<u64>) {
+        let parsed = parse_contextual(source);
+        let expr = root_expression(&parsed);
+        assert_eq!(expr.span(), 0..source.len());
+        assert!(matches!(
+            expr.kind(),
+            Expression::Magnitude {
+                negative: n,
+                magnitude: m,
+            } if n == negative && m == magnitude
+        ));
+    }
 
     #[test]
     fn empty_error_spans_do_not_identify_eof() {
@@ -817,5 +1019,270 @@ mod tests {
             assert_eq!(failure.unexpected_eof, eof);
             assert_eq!(failure.diagnostic, parse_phrase(src).unwrap_err());
         }
+    }
+
+    #[test]
+    fn contextual_decimals_keep_i32_values() {
+        for (source, value) in [
+            ("0", 0),
+            ("2147483647", i32::MAX),
+            ("-1", -1),
+            ("-2147483647", -2147483647),
+            ("-2147483648", i32::MIN),
+            ("00000000000000000000000000000000000000000000000000", 0),
+            ("000000000000000000000000000000000000002147483647", i32::MAX),
+            ("-00000000000000000000000000000000000000000000000001", -1),
+        ] {
+            assert_integer(source, value);
+        }
+    }
+
+    #[test]
+    fn contextual_decimals_retain_exact_sign_and_magnitude() {
+        for (source, negative, magnitude) in [
+            ("2147483648", false, Some(2147483648)),
+            ("-2147483649", true, Some(2147483649)),
+            ("4294967295", false, Some(u32::MAX as u64)),
+            ("-4294967295", true, Some(u32::MAX as u64)),
+            ("18446744073709551615", false, Some(u64::MAX)),
+            ("-18446744073709551615", true, Some(u64::MAX)),
+            ("18446744073709551616", false, None),
+            ("-18446744073709551616", true, None),
+            (
+                "0000000000000000000000000000000000002147483648",
+                false,
+                Some(2147483648),
+            ),
+            (
+                "00000000000000000000000000000000000000000000000000018446744073709551615",
+                false,
+                Some(u64::MAX),
+            ),
+            (
+                "00000000000000000000000000000000000000000000000000018446744073709551616",
+                false,
+                None,
+            ),
+        ] {
+            assert_magnitude(source, negative, magnitude);
+        }
+
+        let huge = "9".repeat(10_000);
+        assert_magnitude(&huge, false, None);
+        let huge_negative = format!("-{}", "9".repeat(10_000));
+        assert_magnitude(&huge_negative, true, None);
+    }
+
+    #[test]
+    fn contextual_direct_negative_zero_and_minus_precedence() {
+        for source in [
+            "-0",
+            "-0000",
+            "-00000000000000000000000000000000000000000000000000",
+        ] {
+            assert_magnitude(source, true, Some(0));
+        }
+
+        let parsed = parse_contextual("-0 x");
+        let expr = root_expression(&parsed);
+        assert_eq!(expr.span(), 0..4);
+        let Expression::Negate(signs, call) = expr.kind() else {
+            panic!("expected negation around application");
+        };
+        assert_eq!(signs.len(), 1);
+        assert_eq!(signs[0], 0..1);
+        assert_eq!(call.span(), 1..4);
+        let Expression::Apply(head, args) = call.kind() else {
+            panic!("expected application");
+        };
+        assert_eq!(args.iter().len(), 1);
+        assert_eq!(head.span(), 1..2);
+        assert!(matches!(head.kind(), Expression::Integer(0)));
+
+        let parsed = parse_contextual("-2147483648 x");
+        let expr = root_expression(&parsed);
+        assert_eq!(expr.span(), 0..13);
+        let Expression::Negate(signs, call) = expr.kind() else {
+            panic!("expected negation around application");
+        };
+        assert_eq!(signs.len(), 1);
+        assert_eq!(call.span(), 1..13);
+        let Expression::Apply(head, args) = call.kind() else {
+            panic!("expected application");
+        };
+        assert_eq!(args.iter().len(), 1);
+        assert_eq!(head.span(), 1..11);
+        assert!(matches!(
+            head.kind(),
+            Expression::Magnitude {
+                negative: false,
+                magnitude: Some(2147483648)
+            }
+        ));
+
+        let parsed = parse_contextual("f - 1");
+        let expr = root_expression(&parsed);
+        let Expression::Infix(first, terms) = expr.kind() else {
+            panic!("expected subtraction");
+        };
+        assert!(matches!(first.kind(), Expression::Name(name) if name.member.value == "f"));
+        let mut terms = terms.iter();
+        let (operator, right) = terms.next().unwrap();
+        assert!(matches!(operator.value, Operator::Subtract));
+        assert!(matches!(right.kind(), Expression::Integer(1)));
+        assert!(terms.next().is_none());
+
+        let parsed = parse_contextual("f (-1)");
+        let expr = root_expression(&parsed);
+        let Expression::Apply(head, args) = expr.kind() else {
+            panic!("expected application");
+        };
+        assert!(matches!(head.kind(), Expression::Name(name) if name.member.value == "f"));
+        assert_eq!(args.iter().len(), 1);
+        let Expression::Group(inner) = args.iter().next().unwrap().kind() else {
+            panic!("expected grouped argument");
+        };
+        assert!(matches!(inner.kind(), Expression::Integer(-1)));
+    }
+
+    #[test]
+    fn standalone_parser_keeps_i32_decimals_and_first_error() {
+        let parsed = parse_phrase("-2147483648").unwrap();
+        let expr = root_expression(&parsed);
+        assert_eq!(expr.span(), 0..11);
+        assert!(matches!(expr.kind(), Expression::Integer(i32::MIN)));
+
+        let parsed = parse_phrase("-0").unwrap();
+        let expr = root_expression(&parsed);
+        assert_eq!(expr.span(), 0..2);
+        assert!(matches!(expr.kind(), Expression::Integer(0)));
+
+        let cases: [(&str, Span); 4] = [
+            ("2147483648", 0..10),
+            ("2147483648 @", 0..10),
+            ("-2147483648 x", 1..11),
+            ("18446744073709551615", 0..20),
+        ];
+        for (source, span) in cases {
+            let failure = parse_phrase_with_status(source).unwrap_err();
+            assert!(!failure.unexpected_eof);
+            assert_eq!(failure.diagnostic.kind, DiagnosticKind::LiteralOutOfRange);
+            assert_eq!(failure.diagnostic.span, span);
+            assert_eq!(
+                failure.diagnostic.expected,
+                "an i32 literal in -2147483648..=2147483647"
+            );
+            assert_eq!(failure.diagnostic, parse_phrase(source).unwrap_err());
+        }
+
+        let error = parse_file("let x = 2147483648").unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::LiteralOutOfRange);
+        assert_eq!(error.span, 8..18);
+        let parsed = parse_file("let x = -0").unwrap();
+        let body = parsed.definitions().next().unwrap().body;
+        assert!(matches!(body.kind(), Expression::Integer(0)));
+    }
+
+    #[test]
+    fn contextual_decimal_mode_survives_some_reparse() {
+        let source = "f Some 2147483648";
+        let phrase = parse_phrase_for_check_with_status(source).unwrap();
+        assert_eq!(phrase.ordinary.len(), 1);
+        let digits = source.rfind("2147483648").unwrap();
+        let digits_end = digits + "2147483648".len();
+
+        let bootstrap = root_expression(&phrase);
+        let Expression::Apply(head, args) = bootstrap.kind() else {
+            panic!("expected bootstrap application");
+        };
+        assert!(matches!(head.kind(), Expression::Name(name) if name.member.value == "f"));
+        assert_eq!(args.iter().len(), 1);
+        let Expression::OptionSome(child) = args.iter().next().unwrap().kind() else {
+            panic!("expected bootstrap Some atom");
+        };
+        assert_eq!(child.span(), digits..digits_end);
+        assert!(matches!(
+            child.kind(),
+            Expression::Magnitude {
+                negative: false,
+                magnitude: Some(2147483648)
+            }
+        ));
+
+        let ordinary = root_expression(&phrase.ordinary[0]);
+        let Expression::Apply(head, args) = ordinary.kind() else {
+            panic!("expected ordinary application");
+        };
+        assert!(matches!(head.kind(), Expression::Name(name) if name.member.value == "f"));
+        assert_eq!(args.iter().len(), 2);
+        let mut args = args.iter();
+        assert!(matches!(
+            args.next().unwrap().kind(),
+            Expression::Name(name) if name.member.value == "Some"
+        ));
+        let magnitude = args.next().unwrap();
+        assert_eq!(magnitude.span(), digits..digits_end);
+        assert!(matches!(
+            magnitude.kind(),
+            Expression::Magnitude {
+                negative: false,
+                magnitude: Some(2147483648)
+            }
+        ));
+        assert!(args.next().is_none());
+
+        let failure = parse_phrase_with_status(source).unwrap_err();
+        assert!(!failure.unexpected_eof);
+        assert_eq!(failure.diagnostic.kind, DiagnosticKind::LiteralOutOfRange);
+        assert_eq!(failure.diagnostic, parse_phrase(source).unwrap_err());
+
+        let file_source = "type box { Some } let x = f Some 2147483648";
+        let file = parse_file_for_check(file_source).unwrap();
+        let digits = file_source.rfind("2147483648").unwrap();
+        let digits_end = digits + "2147483648".len();
+        let body = file.definitions().next().unwrap().body;
+        let Expression::Apply(head, args) = body.kind() else {
+            panic!("expected ordinary file application");
+        };
+        assert!(matches!(head.kind(), Expression::Name(name) if name.member.value == "f"));
+        assert_eq!(args.iter().len(), 2);
+        let mut args = args.iter();
+        assert!(matches!(
+            args.next().unwrap().kind(),
+            Expression::Name(name) if name.member.value == "Some"
+        ));
+        let magnitude = args.next().unwrap();
+        assert_eq!(magnitude.span(), digits..digits_end);
+        assert!(matches!(
+            magnitude.kind(),
+            Expression::Magnitude {
+                negative: false,
+                magnitude: Some(2147483648)
+            }
+        ));
+
+        let error = parse_file(file_source).unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::LiteralOutOfRange);
+    }
+
+    #[test]
+    fn contextual_parse_keeps_lexer_limits() {
+        let too_long = " ".repeat(SOURCE_BYTES + 1);
+        let failure = parse_phrase_for_check_with_status(&too_long).unwrap_err();
+        assert_eq!(failure.diagnostic.kind, DiagnosticKind::SourceLimit);
+        assert!(!failure.unexpected_eof);
+        assert_eq!(
+            failure.diagnostic,
+            parse_phrase_with_status(&too_long).unwrap_err().diagnostic
+        );
+
+        let too_many = "-".repeat(TOKEN_BUDGET + 1);
+        let failure = parse_phrase_for_check_with_status(&too_many).unwrap_err();
+        assert_eq!(failure.diagnostic.kind, DiagnosticKind::TokenLimit);
+        assert!(!failure.unexpected_eof);
+        assert_eq!(
+            failure.diagnostic,
+            parse_phrase_with_status(&too_many).unwrap_err().diagnostic
+        );
     }
 }

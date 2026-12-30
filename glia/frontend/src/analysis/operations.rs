@@ -148,7 +148,7 @@ fn scalar(ty: &Type) -> Option<Shape> {
         "unit" => Shape::Unit,
         "i32" => Shape::I32,
         "bool" => Shape::Bool,
-        "Byte" => Shape::Byte,
+        "Byte" | "u8" => Shape::Byte,
         "string" => Shape::String,
         _ => return None,
     })
@@ -164,7 +164,8 @@ pub(super) fn signature_type(tx: &mut Transaction<'_>, ty: &Type) -> Result<Ty, 
 }
 
 fn signature_matches(ty: &Type, name: &str, option: bool) -> bool {
-    ty.option.is_some() == option && ty.name.value == name
+    ty.option.is_some() == option
+        && (ty.name.value == name || (name == "Byte" && scalar(ty) == Some(Shape::Byte)))
 }
 
 fn effects_match(op: &Operation, expected: &[(&str, Option<&str>)]) -> bool {

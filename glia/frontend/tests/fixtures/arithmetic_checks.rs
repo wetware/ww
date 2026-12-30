@@ -7,16 +7,17 @@ use glia_frontend::{
 
 pub fn rejection(name: &str, src: &str, error: Failure) -> &'static str {
     match error {
+        Failure::IntegerRange { site, kind } => {
+            assert_eq!(kind, glia_frontend::numeric::IntegerKind::I32);
+            let literal = match name {
+                "lower-bound" => "-2147483649",
+                "upper-bound" => "2147483648",
+                _ => panic!("unexpected integer range error in {name}"),
+            };
+            assert_eq!(&src[site.span], literal);
+            "LiteralOutOfRange"
+        }
         Failure::Parse { diagnostic, .. } => match diagnostic.kind {
-            DiagnosticKind::LiteralOutOfRange => {
-                let literal = if name == "lower-bound" {
-                    "-2147483649"
-                } else {
-                    "2147483648"
-                };
-                assert_eq!(&src[diagnostic.span], literal);
-                "LiteralOutOfRange"
-            }
             DiagnosticKind::Syntax => {
                 assert_eq!(&src[diagnostic.span], ")");
                 "Syntax"
@@ -31,9 +32,13 @@ pub fn rejection(name: &str, src: &str, error: Failure) -> &'static str {
             use Constructor::*;
             let bad = &src[site.span];
             match name {
-                "function" => assert_eq!((bad, expected, actual), ("id", I32, Function)),
-                "main-result" => assert_eq!((bad, expected, actual), ("1 + 1", Unit, I32)),
-                _ => assert_eq!((bad, expected, actual), ("()", I32, Unit)),
+                "function" => {
+                    assert_eq!((bad, expected, actual), ("id", Constructor::I32, Function))
+                }
+                "main-result" => {
+                    assert_eq!((bad, expected, actual), ("1 + 1", Unit, Constructor::I32))
+                }
+                _ => assert_eq!((bad, expected, actual), ("()", Constructor::I32, Unit)),
             }
             "Mismatch"
         }

@@ -17,8 +17,8 @@ fn fresh_shared_and_structural() -> Result<(), Error> {
     let mut t = graph.begin(&mut budget)?;
     let x = t.alloc(Variable)?;
     let y = t.alloc(Variable)?;
-    let b = t.alloc(Byte)?;
-    let other = t.alloc(Byte)?;
+    let b = t.alloc(Shape::Byte)?;
+    let other = t.alloc(Shape::Byte)?;
     t.unify(b, other, 0..1)?;
     let input = t.alloc(Option(x))?;
     let output = t.alloc(Pair(x, x))?;
@@ -31,7 +31,7 @@ fn fresh_shared_and_structural() -> Result<(), Error> {
         panic!()
     };
     assert_eq!(element, other_field);
-    assert_eq!(t.resolve(element)?.1, Byte);
+    assert_eq!(t.resolve(element)?.1, Shape::Byte);
     assert_eq!(t.resolve(y)?, (y, Variable));
     assert!(t.constraints().is_empty());
     t.commit()
@@ -42,7 +42,7 @@ fn incompatible_constructors_and_function_results() -> Result<(), Error> {
     let mut graph = Graph::default();
     let mut budget = 100;
     let mut t = graph.begin(&mut budget)?;
-    let n = t.alloc(I32)?;
+    let n = t.alloc(Shape::I32)?;
     let u = t.alloc(Unit)?;
     let p = t.alloc(Pair(n, n))?;
     let o = t.alloc(Option(n))?;
@@ -98,7 +98,7 @@ fn committed_monomorphic_refinements_survive_a_failed_batch() -> Result<(), Erro
     let x = t.alloc(Variable)?;
     let y = t.alloc(Variable)?;
     let z = t.alloc(Variable)?;
-    let n = t.alloc(I32)?;
+    let n = t.alloc(Shape::I32)?;
     let u = t.alloc(Unit)?;
     t.unify(x, y, 0..1)?;
     t.unify(z, n, 0..1)?;
@@ -106,7 +106,7 @@ fn committed_monomorphic_refinements_survive_a_failed_batch() -> Result<(), Erro
 
     let mut budget = 100;
     let mut t = graph.begin(&mut budget)?;
-    let discarded = t.alloc(Byte)?;
+    let discarded = t.alloc(Shape::Byte)?;
     t.unify(y, u, 1..2)?;
     assert_eq!(t.resolve(x)?.1, Unit);
     let error = t.unify(x, z, 2..3).unwrap_err();
@@ -117,7 +117,7 @@ fn committed_monomorphic_refinements_survive_a_failed_batch() -> Result<(), Erro
     let mut t = graph.begin(&mut budget)?;
     let pair = t.alloc(Pair(n, n))?;
     assert_eq!(t.resolve(x)?.1, Variable);
-    assert_eq!(t.resolve(z)?.1, I32);
+    assert_eq!(t.resolve(z)?.1, Shape::I32);
     t.unify(x, pair, 3..4)?;
     assert_eq!(t.resolve(y)?.1, Pair(n, n));
     t.commit()?;
@@ -138,7 +138,7 @@ fn staged_application_and_rollback_at_every_work_boundary() -> Result<(), Error>
     let mut budget = 100;
     let mut t = graph.begin(&mut budget)?;
     let x = t.alloc(Variable)?;
-    let n = t.alloc(I32)?;
+    let n = t.alloc(Shape::I32)?;
     let [r0, r1, r2, r3, r4, r5] = [
         t.unknown()?,
         t.unknown()?,
@@ -213,7 +213,7 @@ fn allocation_limit_restores_existing_variables() -> Result<(), Error> {
     let mut budget = 2;
     let mut t = graph.begin(&mut budget)?;
     let x = t.alloc(Variable)?;
-    let n = t.alloc(I32)?;
+    let n = t.alloc(Shape::I32)?;
     t.commit()?;
     let mut budget = MAX_NODES as u32 + 10;
     let mut t = graph.begin(&mut budget)?;
@@ -226,7 +226,7 @@ fn allocation_limit_restores_existing_variables() -> Result<(), Error> {
     let mut budget = 2;
     let mut t = graph.begin(&mut budget)?;
     assert_eq!(t.resolve(x)?, (x, Variable));
-    t.alloc(Byte)?;
+    t.alloc(Shape::Byte)?;
     t.commit()
 }
 

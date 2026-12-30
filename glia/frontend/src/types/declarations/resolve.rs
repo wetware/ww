@@ -1,6 +1,7 @@
 //! Resolve a whole declaration group before making any constructor available.
 use super::*;
 use crate::analysis::Failure::{self, Resource};
+use crate::numeric::IntegerKind;
 use crate::{Identifier, Name, TypeExpr, TypeExprKind, TypeSyntax};
 use std::collections::HashMap;
 use TypeTemplateKind as K;
@@ -175,9 +176,12 @@ fn builtin(name: &str) -> Option<(K, usize)> {
     Some(match name {
         "unit" => (K::Unit, 0),
         "bool" => (K::Bool, 0),
-        "i32" => (K::I32, 0),
+        "i32" => (K::Integer(IntegerKind::I32), 0),
+        "u32" => (K::Integer(IntegerKind::U32), 0),
+        "i64" => (K::Integer(IntegerKind::I64), 0),
+        "u64" => (K::Integer(IntegerKind::U64), 0),
         "string" => (K::String, 0),
-        "byte" => (K::Byte, 0),
+        "Byte" | "byte" | "u8" => (K::Integer(IntegerKind::U8), 0),
         "list" => (K::List, 1),
         "option" => (K::Option, 1),
         "map" => (K::Map, 1),

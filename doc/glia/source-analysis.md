@@ -9,7 +9,7 @@ Use `analyze_with_planning` and `Planning::Full` for the same source
 and replay policy with full capture discovery.
 
 The checker accepts sequential definitions, local bindings, discards,
-unqualified names, unit, signed i32, string and Boolean literals,
+unqualified names, unit, contextual integer, string and Boolean literals,
 wrapping arithmetic, comparisons, expression-valued conditionals,
 left-associative forward pipelines, short-circuit Boolean conjunction and
 disjunction, grouping, string-key map literals, binary products, function
@@ -35,7 +35,7 @@ keeps the path predicates from [Learn Glia](https://github.com/wetware/ww/blob/5
 It replaces the lists with their lengths, so `links` infers
 `string -> i32`. The [list probe](#immutable-lists) keeps the original lists.
 
-Ordering constrains the left operand to i32 before checking the right.
+Ordering requires the same integer kind for both operands.
 Equality unifies the operands and checks the stored fields of their type.
 A mismatched right operand carries its own span. An arrow or an inaccessible
 opaque representation excludes equality. Tuples, options, lists and maps
@@ -692,11 +692,10 @@ text.
 ## Caller-selected bootstrap declarations (2d.7)
 
 Pass a slice of [ordinary declarations](../../glia/frontend/src/analysis/ordinary.rs)
-to `analyze_with_ordinary`. The caller selects zero to five declarations
-independently of the operation prelude. The existing `analyze_with_projections`
+to `analyze_with_ordinary`. The caller can select the five bootstrap declarations
+and six I32 bit operations independently of the operation prelude. The existing `analyze_with_projections`
 adapter accepts up to two projections. `analyze_with_pinned` separately selects
-up to four pinned collection declarations described above. All other entry
-points select none.
+up to four pinned collection declarations described above.
 Unqualified names use lexical scope. Qualified names require an exact
 selected module and member. Only operation signatures participate in
 `perform` lookup, even for an identical qualified spelling. Neither inventory
@@ -752,11 +751,32 @@ modules, infer authenticity from names or choose a library generation.
 and [pinned resolution](https://github.com/wetware/ww/issues/1121) remain
 separate. A later source library must preserve these observable contracts.
 
+### I32 and U32 bit operations
+
+The checker accepts six caller-selected ordinary declarations per module.
+The image prelude still selects its original entries. The command and phrase
+planners do not yet execute these operations.
+
+| Qualified name | Pure scheme |
+|---|---|
+| `I32::bit_and`, `I32::bit_or`, `I32::bit_xor` | `i32 → i32 → i32` |
+| `I32::shl`, `I32::shr` | `i32 → i32 → i32` |
+| `I32::popcount` | `i32 → i32` |
+| `U32::bit_and`, `U32::bit_or`, `U32::bit_xor` | `u32 → u32 → u32` |
+| `U32::shl`, `U32::shr` | `i32 → u32 → u32` |
+| `U32::popcount` | `u32 → i32` |
+
+Both shifts take the count first and fill vacated bits with zero. Only
+the low five count bits participate, so `I32::shr 31 (-1)` yields 1.
+The [integer evaluator](../../glia/frontend/src/numeric.rs) preserves the
+logical kind even when two kinds use the same storage width.
+
 ### Resource accounting
 
 An empty selection costs no registry allocation. A nonempty selection
 pays one bound check. For n valid slots, the checker prepays 2n units
-for validation and storage plus n(n−1)/2 comparisons, at most ten.
+for validation and storage plus n(n−1)/2 comparisons. The full
+17-entry registry costs 136 comparisons. The five bootstrap entries cost ten.
 Duplicate kinds, repeated sites in one revision, reversed spans and
 oversized inventories return `Failure::InvalidHandle`. Validation precedes
 scheme construction. One fallible reservation stores the entries.
@@ -949,12 +969,12 @@ Pass a [`Prelude`](../../glia/frontend/src/analysis/operations.rs) with
 its own source and revision to `analyze_with_prelude`. Use
 `analyze_with_prelude_and_planning` to select the planner explicitly.
 Use distinct revision numbers to disambiguate diagnostics. The checker
-parses the command and prelude separately with `parse_file` and
+parses the command and prelude separately with `parse_file_for_check` and
 `parse_prelude`. Each input has its own parser limits. Both contribute
 to memory use while live. The caller selects declarations independently
 of runtime implementations, permissions and capabilities.
 
-The checker accepts `unit`, `i32`, `Byte` and one level of `Option` over
+The checker accepts `unit`, `bool`, `string`, `i32`, `Byte` (also `u8`) and one level of `Option` over
 those types. It rejects duplicate operation names at the second declaration
 with `Failure::DuplicateOperation`. An unsupported type reports
 `Failure::Unsupported` in the prelude, even for an unused declaration.
@@ -1106,19 +1126,63 @@ The unary checked IR returns `Unsupported` at the definition for both
 local and top-level annotated forms. The M1 map rejection now has source
 coverage with the selected projections.
 
-## Wrapping signed i32 arithmetic (2d.5)
+## Contextual integer checking
+
+The [source syntax](frontend-contract.md) permits decimal, binary, octal and
+hexadecimal literals. Separate a number from a following word with whitespace.
+For example, write `let x = 1 in x`. The lexer now consumes `1in` as one
+invalid numeric token. This gives a precise error for suffixes such as `1u32`.
+
+The [integer evaluator](../../glia/frontend/src/numeric/decimal.rs) parses
+text as strict ASCII decimal only. A leading `+` is valid for every kind.
+Only signed kinds accept `-`. Leading zeros are decimal. A misplaced sign,
+separator, radix prefix, space or trailing character reports `InvalidInteger`.
+A valid decimal outside the selected range reports `Overflow`. Formatting
+writes canonical decimal digits to a caller-provided sink. These evaluator
+operations do not register source functions in the command or shell.
+
+The command checker and shell submission parser preserve literal signs and
+magnitudes through `u64::MAX`. Larger magnitudes carry an out-of-range marker.
+The standalone syntax APIs retain the original `i32` range check.
+The [checker](../../glia/frontend/src/analysis/check/integer.rs) restricts
+integer variables during unification and validates each literal against the
+resolved kind before publishing the binding. Unconstrained integer variables
+default to `i32`. The checker rejects unsigned negation, including a direct
+negative zero literal. A range error points to the literal before arithmetic.
+
+For example, `Byte::to_i32 255` checks because the argument requires `u8`.
+In `let n = 255 in Byte::to_i32 n` the binding already has type `i32`.
+That application fails. `Byte::of_i32 256` still returns `None` on execution.
+The new literal rules do not change the five bootstrap schemes.
+
+`Byte`, `byte` and `u8` denote the same integer leaf inside type arguments
+and products. A bare uppercase name after a constructor still declares
+another constructor. Write `type t { X (Byte) }` or `type t { X u8 }` for a
+single constructor with a byte field. `type t { X Byte }` has two constructors.
+
+Checking a new width does not enable its execution. The planners reject
+unsupported literals and operations until typed lowering is available.
+
+The optional [overflow diagnostic pass](../../glia/frontend/src/analysis/overflow.rs)
+follows direct immutable bindings by identity. It reports operator spans
+and wrapped results for constant arithmetic. It evaluates no calls. Explicit
+wrapping calls therefore produce no accidental-overflow warning. The pass
+charges its own work budget and does not change the checked program.
+Command and shell display of these observations remains separate.
+
+## Wrapping integer arithmetic (2d.5)
 
 The [existing grammar](../../glia/frontend/src/grammar.lalrpop) binds
 application before unary minus, then multiplication, then addition and
 subtraction. The [parser](../../glia/frontend/src/parser.rs) can absorb
 the innermost minus into an integer token's value. Thus `-2147483648`
 is one signed literal. In `--2147483648` one negation remains. Arithmetic
-wraps modulo 2³². It adds no failure alternative or authority. The checker
+wraps modulo two raised to the operand width. It adds no failure alternative or authority. The checker
 does not compute a numeric value. Division and checked operations are
 outside this subset.
 
 The checker evaluates the operand syntax once in source order. It unifies
-each operand with one i32 type handle for the current precedence level
+each operand with one integer type handle for the current precedence level
 before checking the next operand. This also constrains flexible parameters.
 In `() + missing` the first error is a type mismatch at the unit operand.
 A possible escaping failure still requires static checking of the next
@@ -1147,7 +1211,7 @@ child. Infix operands use ordinary positions and the final binary result
 receives any body constraint. The closed first-order eligibility rule
 does not admit new arithmetic forms.
 
-Each arithmetic result at one level shares its checked i32 handle. The
+Each arithmetic result at one level shares its checked integer handle. The
 checker reserves a contiguous interval of four-byte join indices before
 visiting the first RHS. Nested expressions append their own intervals.
 The iterator reads each result from the corresponding committed join,

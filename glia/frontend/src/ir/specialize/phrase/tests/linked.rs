@@ -537,3 +537,56 @@ fn producer_keeps_ordered_arguments_after_source_release() {
     assert_eq!(types.next(), Some(TypeKey::I32));
     assert_eq!(types.next(), None);
 }
+
+#[test]
+fn descriptors_keep_owner_and_parameter_order_across_blocks() {
+    let mut session = Session::default();
+    let lib = "pub type item<'a,'b> { Item ('a,'b) } pub let value = Item (1,true)";
+    let modules = [("A", lib), ("B", lib)];
+    let mut registry = descriptors::Registry::default();
+    let mut previous = None;
+    for revision in 1..=2 {
+        let p = prepare(
+            &mut session,
+            revision,
+            "(A::value, B::value, A::Item (true,1), A::Item (1,true))",
+            &modules,
+            Planning::Full,
+            |v, w| Ok(plan_algebraic(v, w, Limits::default()).unwrap()),
+        );
+        let staged = registry
+            .prepare(&p, &mut 100000, Limits::default())
+            .unwrap();
+        let ids = p
+            .operations()
+            .iter()
+            .zip(p.results())
+            .filter_map(|(op, local)| {
+                if !matches!(op.kind, Kind::ImportLoad { .. } | Kind::Construct { .. }) {
+                    return None;
+                }
+                let id = staged.submission.descriptor(local.unwrap()).unwrap();
+                if let Kind::ImportLoad { producer, .. } = op.kind {
+                    let body = &p.producers()[producer].body;
+                    assert_eq!(
+                        staged.producers[producer]
+                            .descriptor(body.results.last().unwrap().unwrap()),
+                        Some(id)
+                    );
+                }
+                Some(id)
+            })
+            .collect::<Vec<_>>();
+        let [a, b, reversed, same] = ids[..] else {
+            panic!("{ids:?}")
+        };
+        assert_eq!(a, same);
+        assert_ne!(a, b);
+        assert_ne!(a, reversed);
+        if let Some(old) = previous {
+            assert_eq!(old, ids);
+        }
+        previous = Some(ids);
+        registry = staged.next;
+    }
+}

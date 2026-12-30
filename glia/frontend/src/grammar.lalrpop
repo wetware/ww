@@ -121,7 +121,7 @@ TypeHeader: () =
         Ok(())
     };
 
-Variant: () = <l:@L> <name:Constructor> <payload:TypeTerm?> <r:@R> =>? {
+Variant: () = <l:@L> <name:Constructor> <payload:VariantPayload?> <r:@R> =>? {
     let variants = &mut arena.types.last_mut().unwrap().constructors;
     variants.try_reserve(1).map_err(|_| Failure::Allocation(l))?;
     variants.push(ConstructorSyntax {
@@ -135,7 +135,24 @@ Variant: () = <l:@L> <name:Constructor> <payload:TypeTerm?> <r:@R> =>? {
     Ok(())
 };
 
+// A bare uppercase name after a constructor still introduces a variant.
+// Parentheses, generic arguments and arrow results require a type.
 TypeTerm: () = {
+    VariantPayload,
+    ByteAlias,
+    <l:@L> ByteAlias "->" TypeTerm <r:@R> =>?
+        parser::type_node(&mut arena.terms, l..r, TypeExprKind::Arrow).map_err(Into::into),
+};
+
+ByteAlias: () = <name:Upper> =>? {
+    if name.value != "Byte" {
+        return Err(Failure::Syntax(name.span, "a type name").into());
+    }
+    parser::type_node(&mut arena.terms, name.span.clone(),
+        TypeExprKind::Named(parser::name(name,None),0)).map_err(Into::into)
+};
+
+VariantPayload: () = {
     TypeAtom,
     <l:@L> TypeAtom "->" TypeTerm <r:@R> =>?
         parser::type_node(&mut arena.terms, l..r, TypeExprKind::Arrow).map_err(Into::into),
@@ -313,14 +330,14 @@ Unary: ExprId = <head:Start> <args:List<Atom>> =>?
 Minus: Span = <l:@L> "-" <r:@R> => l..r;
 Start: (Vec<Span>, ExprId) = {
     <List<Minus>> <Head>,
-    <x:DecimalHead> "integer" => x,
+    <x:IntegerHead> "integer" => x,
 };
 
-// Check range with the decimal still in lookahead, before reading a bad suffix.
-DecimalHead: (Vec<Span>, ExprId) =
-    <signs:List<Minus>> <at:@L> =>? parser::decimal(source, arena, at, signs);
-DecimalArgument: ExprId =
-    <at:@L> =>? parser::decimal(source, arena, at, Vec::new()).map(|(_, id)| id);
+// Read magnitude with the integer still in lookahead, before reading a bad suffix.
+IntegerHead: (Vec<Span>, ExprId) =
+    <signs:List<Minus>> <at:@L> =>? parser::integer_literal(source, arena, at, signs);
+IntegerArgument: ExprId =
+    <at:@L> =>? parser::integer_literal(source, arena, at, Vec::new()).map(|(_, id)| id);
 
 Head: ExprId = {
     Primary,
@@ -329,7 +346,7 @@ Head: ExprId = {
 };
 Atom: ExprId = {
     Primary,
-    <x:DecimalArgument> "integer" => x,
+    <x:IntegerArgument> "integer" => x,
 };
 Comma<T>: Vec<T> = {
     <at:@L> <item:T> =>? parser::append(Vec::new(), item, at),

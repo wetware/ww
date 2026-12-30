@@ -9,6 +9,7 @@ struct Member<'f> {
 }
 
 pub(super) struct Group<'f> {
+    numbers: usize,
     mark: Declaration,
     members: Vec<Member<'f>>,
     local: Option<(Expr<'f>, Expr<'f>)>,
@@ -111,6 +112,7 @@ impl<'f> Checker<'_, 'f, '_> {
         push(
             &mut self.tasks,
             Task::BindGroup(Group {
+                numbers: self.numbers.mark(),
                 mark,
                 members,
                 local,
@@ -152,6 +154,7 @@ impl<'f> Checker<'_, 'f, '_> {
                 ),
             )?;
         }
+        self.finish_numbers(group.numbers)?;
         self.tx.recursive_effects(
             &equations,
             group.start.equalities,

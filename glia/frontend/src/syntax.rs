@@ -327,6 +327,13 @@ impl<'a> Expr<'a> {
             ),
             Node::Name(n) => Name(&arena[*n]),
             Node::Integer(i) => Integer(*i),
+            Node::Magnitude {
+                negative,
+                magnitude,
+            } => Magnitude {
+                negative: *negative,
+                magnitude: *magnitude,
+            },
             Node::Bool(value) => Bool(*value),
             Node::Compare(l, op, start, r) => Compare(
                 arena.expr(*l),
@@ -373,6 +380,13 @@ pub enum Expression<'a> {
     Destructure(Pattern<'a>, Expr<'a>, Expr<'a>),
     Name(&'a Name),
     Integer(i32),
+    /// Exact signed integer outside the i32 range, or direct negative zero.
+    /// `magnitude` is None when the digits exceed u64. The span includes the
+    /// sign, radix prefix and all digits and separators.
+    Magnitude {
+        negative: bool,
+        magnitude: Option<u64>,
+    },
     Bool(bool),
     Compare(Expr<'a>, Spanned<Comparison>, Expr<'a>),
     /// Short-circuit Boolean operator. Evaluate left once; evaluate right only

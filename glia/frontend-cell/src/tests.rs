@@ -109,8 +109,16 @@ fn diagnostics_keep_command_and_prelude_revisions_separate() {
     use glia_frontend::analysis::{analyze_with_prelude, Prelude};
     for (src, expected) in [
         (
+            "let n = 7 let main () = perform IO::write_byte n",
+            "check Mismatch 47..48 expected Byte, found I32",
+        ),
+        (
+            "let main () = perform IO::write_byte 256",
+            "check IntegerRange 37..40 for u8",
+        ),
+        (
             "let main () = perform IO::write_byte 7",
-            "check Mismatch 37..38 expected Byte, found I32",
+            "specialization Unsupported 37..38",
         ),
         (
             "let main () = perform IO::write_i32 7",

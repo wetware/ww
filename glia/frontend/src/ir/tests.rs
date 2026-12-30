@@ -1556,8 +1556,8 @@ fn alias_membership_scales_linearly_with_calls() {
         let _ = wat;
         (check, ir, plan_work, emit_work, requested)
     }
-    assert_eq!(measure(2048, 1), (40044, 26124, 4165, 598, 100740));
-    assert_eq!(measure(2048, 64), (42816, 285177, 136213, 23089, 123924));
+    assert_eq!(measure(2048, 1), (40048, 26124, 4165, 598, 100740));
+    assert_eq!(measure(2048, 64), (43072, 285177, 136213, 23089, 123924));
 }
 
 #[test]
@@ -1625,8 +1625,8 @@ fn context_bindings_scale_linearly_with_distinct_roots() {
         .is_ok());
         (check, ir, plan_work, emit_work, requested)
     }
-    assert_eq!(measure(3000), (18028, 20191, 66305, 395885, 1124508));
-    assert_eq!(measure(6000), (36028, 40383, 132593, 794885, 2246940));
+    assert_eq!(measure(3000), (27028, 20191, 66305, 395885, 1124508));
+    assert_eq!(measure(6000), (54028, 40383, 132593, 794885, 2246940));
 }
 
 #[test]

@@ -4,6 +4,7 @@ use crate::{Limits, Report, Source};
 use glia_frontend::{
     command::{EmitFailure, IrFailure, SpecializationFailure},
     diagnostic::{Class, Detail, Effect, Observation, Stage},
+    numeric::IntegerKind,
     types::{Constructor, Derivation, Error, InstanceId, Pin, Reason, ReplayEvidence, Step},
     DiagnosticKind,
 };
@@ -233,6 +234,16 @@ fn prepare_observation(
 
     match &observation.detail {
         Detail::Parse(diagnostic) => prepare_parse(&mut prepared, diagnostic),
+        Detail::IntegerRange(kind) => {
+            prepared.code = "check.integer_range";
+            prepared.expected = Some(kind.name());
+            prepared.message = format!("integer literal outside the {} range", kind.name());
+        }
+        Detail::UnsignedNegation(kind) => {
+            prepared.code = "check.unsigned_negation";
+            prepared.actual = Some(kind.name());
+            prepared.message = format!("cannot negate {}", kind.name());
+        }
         Detail::Entry => {
             prepared.code = "check.entry";
             prepared.message = "invalid entry point".into();
@@ -659,9 +670,27 @@ fn prepare_derivation(derivation: Derivation, instances: &mut Instances) -> Deri
     }
 }
 
+fn integer_range(kind: IntegerKind) -> &'static str {
+    match kind {
+        IntegerKind::U8 => "0..=255",
+        IntegerKind::I32 => "-2147483648..=2147483647",
+        IntegerKind::U32 => "0..=4294967295",
+        IntegerKind::I64 => "-9223372036854775808..=9223372036854775807",
+        IntegerKind::U64 => "0..=18446744073709551615",
+    }
+}
+
 fn apply_brief(prepared: &mut Prepared, detail: &Detail<'_>) {
     let (title, help) = match detail {
         Detail::Parse(diagnostic) => parse_brief(diagnostic),
+        Detail::IntegerRange(kind) => (
+            format!("this literal does not fit in `{}`", kind.name()),
+            Some(format!("Use an integer in {}.", integer_range(*kind))),
+        ),
+        Detail::UnsignedNegation(kind) => (
+            format!("unary minus requires a signed integer, found `{}`",kind.name()),
+            Some("Use a signed operand or explicit wrapping subtraction.".into()),
+        ),
         Detail::Entry => (
             "the command needs a valid `main` entry point".into(),
             Some("Define `let main () = ...` with a `unit` result.".into()),
@@ -937,6 +966,14 @@ fn emission_brief(failure: &EmitFailure) -> (String, Option<String>) {
 fn apply_guidance(prepared: &mut Prepared, detail: &Detail<'_>) {
     let (explanation, action) = match detail {
         Detail::Parse(diagnostic) => parse_guidance(diagnostic),
+        Detail::IntegerRange(kind) => (
+            format!("This literal does not fit in `{}`.", kind.name()),
+            format!("Use an integer in {}.", integer_range(*kind)),
+        ),
+        Detail::UnsignedNegation(kind) => (
+            format!("Unary minus cannot negate an unsigned `{}` value.", kind.name()),
+            "Use a signed operand or explicit wrapping subtraction.".into(),
+        ),
         Detail::Entry => (
             "The command needs a valid entry point.".into(),
             "Define `let main () = ...` with a `unit` result.".into(),
@@ -1071,7 +1108,10 @@ fn parse_guidance(diagnostic: &glia_frontend::Diagnostic) -> (String, String) {
 fn expected_action(expected: Constructor) -> &'static str {
     match expected {
         Constructor::Unit => "Use an expression with type `unit`, such as `()`.",
-        Constructor::I32 => "Use an expression with type `i32`.",
+        Constructor::Integer(IntegerKind::I32) => "Use an expression with type `i32`.",
+        Constructor::Integer(IntegerKind::U32) => "Use an expression with type `u32`.",
+        Constructor::Integer(IntegerKind::I64) => "Use an expression with type `i64`.",
+        Constructor::Integer(IntegerKind::U64) => "Use an expression with type `u64`.",
         Constructor::Bool => "Use an expression with type `bool`, such as `true` or `false`.",
         Constructor::Byte => "Use an expression with type `byte`.",
         Constructor::String => "Use an expression with type `string`.",
@@ -1168,9 +1208,9 @@ fn emission_guidance(failure: &EmitFailure) -> (String, String) {
 fn constructor(constructor: Constructor) -> &'static str {
     match constructor {
         Constructor::Unit => "unit",
-        Constructor::I32 => "i32",
-        Constructor::Bool => "bool",
         Constructor::Byte => "byte",
+        Constructor::Integer(kind) => kind.name(),
+        Constructor::Bool => "bool",
         Constructor::String => "string",
         Constructor::Option => "option",
         Constructor::Map => "map",

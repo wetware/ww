@@ -630,10 +630,11 @@ fn analyze_module_with_purity<'s>(
     };
     validate_source_selection(sources, config.selection)?;
     let links = build_link_specs(sources, imports, enforce_purity, work)?;
-    let parsed = crate::parse_file(source).map_err(|diagnostic| Failure::Parse {
-        revision: slot,
-        diagnostic,
-    })?;
+    let parsed =
+        crate::parser::parse_file_for_check(source).map_err(|diagnostic| Failure::Parse {
+            revision: slot,
+            diagnostic,
+        })?;
     let declarations = prelude
         .as_ref()
         .map(|prelude| {

@@ -31,6 +31,7 @@ impl<'f> Checker<'_, 'f, '_> {
         root: Pattern<'f>,
         value: Fact,
         mut marks: Option<Vec<Declaration>>,
+        numbers: Option<usize>,
     ) -> Result<Scope> {
         let mut pending = Vec::new();
         let mut names: Vec<(&crate::Binder, usize)> = Vec::new();
@@ -168,6 +169,9 @@ impl<'f> Checker<'_, 'f, '_> {
                 other => other,
             })?;
         }
+        if let Some(start) = numbers {
+            self.finish_numbers(start)?;
+        }
         // Finish matching before freezing anything. A later component
         // can refine a variable shared with an earlier one.
         let mut scope = value.scope;
@@ -239,7 +243,7 @@ impl<'f> Checker<'_, 'f, '_> {
             }
         }
         let (pattern, body) = arms.get(index).unwrap();
-        let scope = self.bind_pattern(pattern, subject, None)?;
+        let scope = self.bind_pattern(pattern, subject, None, None)?;
         push(&mut self.tasks, Task::Match(expr, index + 1, Some(effect)))?;
         push(&mut self.tasks, Task::Eval(body, scope, Position::Ordinary))?;
         Ok(None)
