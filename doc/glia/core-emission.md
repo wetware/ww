@@ -39,8 +39,11 @@ sentinel 256.
 The planner reserves a body before planning its calls. A recursive edge
 reuses that body when the declaration, defining context, concrete argument
 and result representations and static callback targets agree. The planner
-can pass a statically resolved callback to a recursive function. Computed
-closures and polymorphic recursion remain outside this profile.
+can pass a statically resolved callback to a recursive function. Ordinary
+named functions, including imported wrappers, can also receive closed
+named callbacks and forward their exact targets through recursive calls.
+A callback's own effects occur when it runs. Computed closures and
+polymorphic recursion remain outside this profile.
 
 A private call in result position emits `return_call` when the result
 representation matches. Result position extends through grouping, the
