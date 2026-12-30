@@ -1297,3 +1297,56 @@ pub(super) async fn test(p: &Pipeline<'_>) {
     async_suspension_and_cancellation().await;
     exhaustion_and_limits().await;
 }
+
+#[test]
+fn algebraic_commands_preserve_field_order_and_first_match() {
+    let engine = wasm_engine().unwrap();
+    let source = r#"type tree<'a> { Empty Leaf 'a Branch (tree<'a>, tree<'a>) }
+        let choose t = match t {
+            case Branch (Leaf (x,_,_,_), Empty) -> x
+            case Branch (_,_) -> 0
+            case _ -> 1
+        }
+        let mark text = perform IO::write_string text
+        let main () =
+          let t = Branch (Leaf (42, mark "a", mark "b", true), Empty) in
+          if choose t == 42 then mark "Y" else mark "N""#;
+    let text = ordinary_wat(source);
+    let (mut store, instance) = instantiate_core(
+        &engine,
+        &text,
+        CoreState {
+            force_gc: true,
+            ..CoreState::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+    assert_eq!(store.data().output, b"abY");
+    store.data_mut().fail_write = true;
+    store.data_mut().write_calls = 0;
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 1);
+    assert_eq!(store.data().write_calls, 1);
+    store.data_mut().fail_write = false;
+    store.data_mut().output.clear();
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+    assert_eq!(store.data().output, b"abY");
+}
+
+#[test]
+fn algebraic_commands_project_wide_fields_and_skip_inactive_payloads() {
+    let engine = wasm_engine().unwrap();
+    let values = "0,".repeat(1023);
+    let binders = "_,".repeat(1023);
+    let source = format!(
+        r#"type flag {{ Off On i32 }}
+        let select v = match v {{ case On n -> n case Off -> 42 }}
+        let main () =
+          let ({binders}last) = ({values},"ok") in
+          if select Off == 42 then perform IO::write_string last else ()"#
+    );
+    let text = ordinary_wat(&source);
+    let (mut store, instance) = instantiate_core(&engine, &text, CoreState::default()).unwrap();
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+    assert_eq!(store.data().output, b"ok");
+}

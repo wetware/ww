@@ -39,7 +39,7 @@ fn retry(a: &Analysis<'_>) {
 }
 
 #[test]
-fn checked_families_stop_at_specialization_and_retry() {
+fn checked_families_specialize_and_retry() {
     for source in [TREE,PLAN_SOURCE,ITEM,
         "type one { Only } let main () = let Only = Only in ()",
         "type inner<'a> { Inner 'a } type outer<'a> { Outer inner<'a> } let main () = let Outer Inner x = Outer (Inner ()) in x",
@@ -50,7 +50,12 @@ fn checked_families_stop_at_specialization_and_retry() {
             let mut work=100000;
             let ir=Program::build(&a,&mut work).unwrap();
             assert!(!ir.algebraic.constructors.is_empty());
-            assert!(matches!(Plan::build(&ir,&mut work,PLAN),Err(specialize::Failure::Unsupported(_))),"{source}");
+            let plan = Plan::build(&ir,&mut work,PLAN);
+            if source == TREE {
+                assert!(matches!(plan, Err(specialize::Failure::Unsupported(_))));
+            } else {
+                emit_unlimited(&plan.unwrap(),EMIT).unwrap();
+            }
             for constructor in &ir.algebraic.constructors {
                 let id=constructor.id.declaration();
                 let family=&ir.algebraic.declarations[id.ordinal() as usize];
@@ -204,12 +209,7 @@ fn public_constructors_and_opaque_payloads_stay_with_their_owners() {
         };
         let a = analyze_sources_with_graph(&table, &graph, config, &mut (1 << 20)).unwrap();
         let ir = Program::build(&a, &mut 10000).unwrap();
-        let diagnostic = command::core_wat(&a, &mut 10000, PLAN, EMIT).unwrap_err();
-        let LowerFailure::Ir(Failure::Unsupported(site)) = diagnostic else {
-            panic!("{diagnostic:?}")
-        };
-        assert_eq!(site.source, command);
-        assert_eq!(table.resolve(&site), Some("Lib::Wrap"));
+        command::core_wat(&a, &mut 100000, PLAN, EMIT).unwrap();
         let [lib] = ir.modules.as_slice() else {
             panic!()
         };
@@ -262,27 +262,22 @@ fn nested_and_wide_tuples_use_separate_ordered_intervals() {
 }
 
 #[test]
-fn command_admission_does_not_depend_on_body_scheduling() {
-    for (source, token) in [
-        ("let unused () = (1,2,3) let main () = ()", "(1,2,3)"),
-        (
-            "let unused () = (1,2,3) let main () = let _ = {} in ()",
-            "(1,2,3)",
-        ),
-        ("let main () = let _ = ((1,2,3), None) in ()", "(1,2,3)"),
-        ("type t { X } let unused () = X let main () = ()", "X"),
-        (
-            "let unused x = match x { case (a,b,c) -> a } let main () = ()",
-            "(a,b,c)",
-        ),
+fn unused_algebraic_helpers_do_not_mask_unsupported_forms() {
+    for source in [
+        "let unused () = (1,2,3) let main () = ()",
+        "type t { X } let unused () = X let main () = ()",
+        "let unused x = match x { case (a,b,c) -> a } let main () = ()",
+        "let main () = let _ = ((1,2,3), None) in ()",
     ] {
         let a = analyze(source, Profile::Plain, Planning::Guarded);
-        let mut work = 100000;
-        let failure = command::core_wat(&a, &mut work, PLAN, EMIT).unwrap_err();
-        let LowerFailure::Ir(Failure::Unsupported(site)) = failure else {
-            panic!("{failure:?}")
-        };
-        assert_eq!(&source[site.span.clone()], token);
-        assert_eq!(site.span.start, source.rfind(token).unwrap());
+        command::core_wat(&a, &mut 100000, PLAN, EMIT).unwrap();
     }
+    let source = "let unused () = (1,2,3) let main () = let _ = {} in ()";
+    let a = analyze(source, Profile::Plain, Planning::Guarded);
+    let LowerFailure::Ir(Failure::Unsupported(site)) =
+        command::core_wat(&a, &mut 100000, PLAN, EMIT).unwrap_err()
+    else {
+        panic!()
+    };
+    assert_eq!(&source[site.span], "{}");
 }

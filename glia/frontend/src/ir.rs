@@ -88,8 +88,6 @@ pub(crate) struct CallbackIr {
 /// borrow its checked graph. A declaration ID carries its source-table identity.
 #[derive(Default)]
 struct Algebraic<'a> {
-    // Keep the command admission boundary until specialization can consume these nodes.
-    first_site: Option<Origin>,
     declarations: &'a [crate::types::TypeDeclaration],
     constructors: Vec<ConstructorUse>,
     fields: Vec<TupleField>,

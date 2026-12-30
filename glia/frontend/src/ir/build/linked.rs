@@ -174,11 +174,7 @@ fn discover(
     Ok(())
 }
 
-pub(super) fn build<'a>(
-    root: &'a Analysis<'_>,
-    work: &mut u32,
-    first_site: &mut Option<Origin>,
-) -> Result<Program<'a>, Failure> {
+pub(super) fn build<'a>(root: &'a Analysis<'_>, work: &mut u32) -> Result<Program<'a>, Failure> {
     let deps = root.dependencies();
     charge(work, deps.len() + 1)?;
     let mut selected = reserve(deps.len() + 1)?;
@@ -198,7 +194,7 @@ pub(super) fn build<'a>(
     let mut lower = |a: &'a Analysis<'_>| {
         let mut unit = selected.pop().ok_or_else(|| invalid(a, 0..0))?;
         discover(root, a, &mut unit, &mut selected, work)?;
-        Builder::new(a, work, first_site).build(Some(unit), &mut selected)
+        Builder::new(a, work).build(Some(unit), &mut selected)
     };
     let mut program = lower(root)?;
     let mut modules = reserve(deps.len())?;

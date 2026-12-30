@@ -161,8 +161,11 @@ and arity. Only the owner can construct, destructure or compare its values.
 The bootstrap constructors `Some` and `None` have ordinary shadowing rules.
 The separate operation prelude retains its existing `Option` signature syntax.
 
-These examples exercise source analysis. The command compiler and scalar
-shell still reject user-defined constructors and wide tuples. Explicit
+The command compiler constructs ground variants and wide tuples and
+lowers nested patterns. Structural comparison in the tree example still
+requires command equality support. The scalar shell keeps its existing
+admission boundary. The opt-in `phrase::plan_algebraic` interface provides
+owned operations for consumers that implement these forms. Explicit
 arrow fields remain unsupported because a fresh effect row on extraction
 would lose the stored function's effects. A generic field can hold a function
 and retains its inferred effects. Parameter patterns remain outside the
@@ -262,7 +265,7 @@ and higher-order functions over pairs remain available.
 Ordinary bindings, including higher-order helpers, use application. Thus
 `perform double 3` parses, then fails checking because `double` names a
 function. These forms cover the M1 corpus without function annotations on every
-definition. Full type annotations, general effect-row syntax, user-defined variants
+definition. Full type annotations, general effect-row syntax
 and handler grammar remain later work.
 
 The five ordinary bootstrap declarations (`Pair::first`, `Pair::second`,

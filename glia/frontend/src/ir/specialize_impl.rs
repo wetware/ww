@@ -812,11 +812,6 @@ impl<'p, 'w> Planner<'p, 'w> {
 
     fn build(mut self) -> Result<Plan<'p>> {
         let program = self.root;
-        // A constructor or tuple in a deferred initializer or an unused
-        // function need not be scheduled. Reject before reachability.
-        if let Some(origin) = &program.algebraic.first_site {
-            return Err(Failure::Unsupported(origin.clone()));
-        }
         let mut wrapper = self.root_draft()?;
         let wrapper_ctx = wrapper.context;
         let mut wrapper_tasks = std::mem::take(&mut self.tasks);
@@ -921,6 +916,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         Ok(Plan {
             types: self.types,
             patterns: self.patterns,
+            pattern_fields: self.pattern_fields,
             temps: self.temps,
             call_args: self.call_args,
             init: wrapper.actions,

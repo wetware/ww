@@ -267,6 +267,7 @@ pub(crate) struct Body<'p> {
 pub(crate) struct Plan<'p> {
     pub types: TypeTable,
     pub patterns: Vec<PatternPlan>,
+    pub pattern_fields: Vec<PatternId>,
     pub temps: Vec<ValueKind>,
     pub call_args: Vec<TempId>,
     pub init: Vec<Action<'p>>,

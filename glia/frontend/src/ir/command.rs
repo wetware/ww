@@ -15,6 +15,7 @@ use crate::Comparison;
 use std::collections::HashMap;
 use std::fmt;
 
+mod adt;
 mod equal;
 mod read;
 
@@ -70,11 +71,6 @@ pub fn core_wat(
     limits: Limits,
 ) -> std::result::Result<String, Failure> {
     let ir = Program::build(analysis, work).map_err(Failure::Ir)?;
-    // Retain the command diagnostic phase until these checked forms have
-    // executable operations. Their slots refer to the defining source.
-    if let Some(origin) = ir.algebraic.first_site {
-        return Err(Failure::Ir(IrFailure::Unsupported(origin)));
-    }
     let plan = Plan::build(&ir, work, specialization).map_err(Failure::Specialization)?;
     emit(&plan, work, limits).map_err(Failure::Emission)
 }
@@ -802,7 +798,35 @@ impl<'p, 'w> Emitter<'p, 'w> {
             for id in self.plan.types.managed_ids() {
                 types.push(id);
             }
+            if types.iter().any(|&id| {
+                matches!(
+                    self.plan.types.key(id),
+                    TypeKey::Tuple(_) | TypeKey::Nominal(..)
+                )
+            }) {
+                self.append_str(&mut out, adt::FIELD)?;
+            }
             for id in types {
+                match self.plan.types.key(id) {
+                    TypeKey::Tuple(_) => {
+                        self.fmt_line(
+                            &mut out,
+                            format_args!("    (type $t{} (array (mut (ref null $field))))", id.0),
+                        )?;
+                        continue;
+                    }
+                    TypeKey::Nominal(..) => {
+                        self.fmt_line(
+                            &mut out,
+                            format_args!(
+                                "    (type $t{} (struct (field (ref null $field)) (field i32)))",
+                                id.0
+                            ),
+                        )?;
+                        continue;
+                    }
+                    _ => {}
+                }
                 let count = self.plan.types.managed_field_count(id);
                 if count == 0 {
                     self.fmt_append(&mut out, format_args!("    (type $t{} (struct))\n", id.0))?;
