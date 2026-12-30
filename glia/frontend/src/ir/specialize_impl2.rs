@@ -847,7 +847,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                 }
                 Ok(())
             }
-            OrdinaryKind::I32Bit(_) | OrdinaryKind::U32Bit(_) => Err(self.unsupported(span)),
+            OrdinaryKind::I32Bit(_) | OrdinaryKind::U32Bit(_) | OrdinaryKind::Integer(..) => {
+                Err(self.unsupported(span))
+            }
             OrdinaryKind::OptionFold => {
                 if stages.len() != 3 {
                     return Err(self.unsupported(span));

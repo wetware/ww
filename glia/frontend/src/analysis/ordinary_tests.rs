@@ -871,3 +871,208 @@ fn full_integer_registry_charges_exact_work() {
         assert_eq!(exact, 0);
     }
 }
+
+#[test]
+fn integer_conversions_are_closed_pure_and_reject_fallible_from() {
+    use crate::numeric::IntegerKind::*;
+    use IntegerFunction::*;
+    let kinds = [U8, I32, U32, I64, U64];
+    for planner in [Planning::Full, Planning::Guarded] {
+        for target in kinds {
+            for source in kinds {
+                let lossless = source != target
+                    && source.min_value().convert(target).is_some()
+                    && source.max_value().convert(target).is_some();
+                for (op, accepted) in [
+                    (From(source), lossless),
+                    (WrappingFrom(source), source != target),
+                ] {
+                    let kind = OrdinaryKind::Integer(target, op);
+                    let (module, name) = kind.name();
+                    let src = format!("let main () !pure = let _ = {module}::{name} 0 in ()");
+                    let entries = [OrdinaryDeclaration {
+                        kind,
+                        origin: Origin {
+                            source: 2,
+                            span: 0..name.len(),
+                        },
+                    }];
+                    let mut work = LIMIT;
+                    let result = analyze_with_ordinary(
+                        &src,
+                        1,
+                        None,
+                        &entries,
+                        &mut work,
+                        planner,
+                        Retention::Conservative,
+                    );
+                    if !accepted {
+                        assert!(
+                            matches!(result, Err(Failure::InvalidHandle)),
+                            "{module}::{name}"
+                        );
+                        continue;
+                    }
+                    let mut a = result.unwrap();
+                    assert_eq!(a.ordinaries().next().unwrap().kind, kind);
+                    let stages: Vec<_> = a
+                        .file()
+                        .expressions()
+                        .find_map(|e| a.stages(e))
+                        .unwrap()
+                        .map(|(_, stage)| (stage.argument.ty, stage.latent, stage.result.ty))
+                        .collect();
+                    assert_eq!(stages.len(), 1, "{module}::{name}");
+                    assert_eq!(
+                        a.graph().resolve(stages[0].0, &mut 512).unwrap().1,
+                        Shape::Integer(source),
+                        "{module}::{name}"
+                    );
+                    assert_eq!(
+                        a.graph().resolve(stages[0].2, &mut 512).unwrap().1,
+                        Shape::Integer(target),
+                        "{module}::{name}"
+                    );
+                    exact(&mut a.graph, stages[0].1, &[]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn conversion_registry_fits_existing_limit_and_charges_exact_work() {
+    use crate::numeric::IntegerKind::*;
+    use IntegerFunction::*;
+    let kinds = [U8, I32, U32, I64, U64];
+    let mut entries = Vec::new();
+    let add = |kind: OrdinaryKind, entries: &mut Vec<OrdinaryDeclaration>| {
+        let (_, member) = kind.name();
+        let start = entries.len() * 32;
+        entries.push(OrdinaryDeclaration {
+            kind,
+            origin: Origin {
+                source: 3,
+                span: start..start + member.len(),
+            },
+        });
+    };
+    for target in kinds {
+        for source in kinds {
+            if source != target
+                && source.min_value().convert(target).is_some()
+                && source.max_value().convert(target).is_some()
+            {
+                add(OrdinaryKind::Integer(target, From(source)), &mut entries);
+            }
+        }
+    }
+    for target in kinds {
+        for source in kinds {
+            if source != target {
+                add(
+                    OrdinaryKind::Integer(target, WrappingFrom(source)),
+                    &mut entries,
+                );
+            }
+        }
+    }
+    assert_eq!(entries.len(), 27);
+    let selected = &entries[..17];
+    let src = "let main () !pure = let _ = I32::from_u8 255 in ()";
+    for planner in [Planning::Full, Planning::Guarded] {
+        let check = |items: &[OrdinaryDeclaration], work: &mut u32| {
+            analyze_with_ordinary(src, 1, None, items, work, planner, Retention::Conservative)
+        };
+        let mut work = LIMIT;
+        let a = check(selected, &mut work).unwrap();
+        assert_eq!(a.ordinaries().len(), 17);
+        let exact = LIMIT - work;
+        assert_eq!(
+            check(selected, &mut (exact - 1)).err(),
+            Some(Failure::Resource(Error::WorkLimit))
+        );
+        let mut remaining = exact;
+        check(selected, &mut remaining).unwrap();
+        assert_eq!(remaining, 0);
+        let mut over = LIMIT;
+        assert_eq!(
+            check(&entries[..18], &mut over).err(),
+            Some(Failure::InvalidHandle)
+        );
+    }
+}
+
+#[test]
+fn validate_selected_ordinary_count_and_work_before_spelling() {
+    let mut table = SourceTable::new(crate::lookup::MODULE_LIMITS);
+    let name = "I32::from_u8";
+    let entry = OrdinaryDeclaration {
+        kind: OrdinaryKind::Integer(
+            crate::numeric::IntegerKind::I32,
+            IntegerFunction::From(crate::numeric::IntegerKind::U8),
+        ),
+        origin: Origin {
+            source: table.push_auxiliary(name).unwrap(),
+            span: 0..name.len(),
+        },
+    };
+    let items = vec![entry; ordinary::MAX_ORDINARY + 1];
+    let validate = |n, work: &mut u32| {
+        validate_source_selection(&table, SourceSelection::Ordinary(&items[..n]), work)
+    };
+    assert_eq!(validate(items.len(), &mut 0), Err(Failure::InvalidHandle));
+    assert_eq!(
+        validate(1, &mut 0),
+        Err(Failure::Resource(Error::WorkLimit))
+    );
+    let mut work = 1;
+    validate(1, &mut work).unwrap();
+    assert_eq!(work, 0);
+}
+
+#[test]
+fn byte_ranges_and_conversions_share_the_selected_registry() {
+    use crate::numeric::IntegerKind::{I32, U64, U8};
+    let entries = [
+        OrdinaryKind::Range(ordinary::RangeOp::StringBytes),
+        OrdinaryKind::Range(ordinary::RangeOp::BytesGet),
+        OrdinaryKind::OptionFold,
+        OrdinaryKind::Integer(I32, IntegerFunction::From(U8)),
+        OrdinaryKind::Integer(U64, IntegerFunction::From(U8)),
+        OrdinaryKind::Integer(U8, IntegerFunction::WrappingFrom(I32)),
+    ];
+    let declarations: Vec<_> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| {
+            let start = i * 32;
+            let (module, member) = kind.name();
+            OrdinaryDeclaration {
+                kind,
+                origin: Origin {
+                    source: 2,
+                    span: start..start + module.len() + 2 + member.len(),
+                },
+            }
+        })
+        .collect();
+    let source = r#"let main () !pure =
+        let byte = Bytes::get (String::bytes "Â") 0 in
+        let n = Option::fold 0 I32::from_u8 byte in
+        let _ = U64::from_u8 (U8::wrapping_from_i32 n) in ()"#;
+    for planner in [Planning::Guarded, Planning::Full] {
+        let a = analyze_with_ordinary(
+            source,
+            1,
+            None,
+            &declarations,
+            &mut { LIMIT },
+            planner,
+            Retention::Conservative,
+        )
+        .unwrap();
+        assert!(a.ordinaries().map(|d| d.kind).eq(entries));
+    }
+}

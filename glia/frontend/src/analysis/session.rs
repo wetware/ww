@@ -850,9 +850,10 @@ impl<V> Session<V> {
             {
                 return Err(Error::InvalidHandle);
             }
+            let (module, member) = entry.kind.name();
+            super::validate_scheme_spelling(sources, &entry.origin, module, member)
+                .map_err(|_| Error::InvalidHandle)?;
         }
-        super::validate_source_selection(sources, super::SourceSelection::Ordinary(declarations))
-            .map_err(|_| Error::InvalidHandle)?;
         let mut session = Self::default();
         let mut tx = session.graph.begin(work)?;
         let empty = tx.concrete([], declarations[0].origin.clone())?;

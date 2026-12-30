@@ -49,6 +49,23 @@ fn registry_is_explicit_bounded_and_validated() {
         .is_err());
 }
 
+fn evaluate(p: &Plan) -> i32 {
+    let mut stack = vec![];
+    for item in p.operations() {
+        let ins = item.kind.numeric().unwrap();
+        let pos = stack.len() - ins.arity();
+        let NumericResult::Integer(result) = ins.eval(&stack[pos..]).unwrap() else {
+            panic!()
+        };
+        stack.truncate(pos);
+        stack.push(result);
+    }
+    let [I32(value)] = stack[..] else {
+        panic!("expected a single i32 result")
+    };
+    value
+}
+
 #[test]
 fn registered_bits_preserve_checked_operands_sites_and_effects() {
     let mut session = registered();
@@ -71,16 +88,6 @@ fn registered_bits_preserve_checked_operands_sites_and_effects() {
     {
         let rev = n as u32 + 10;
         let p = submit(&mut session, rev, text);
-        let mut stack = vec![];
-        for item in p.operations() {
-            let ins = item.kind.numeric().unwrap();
-            let pos = stack.len() - ins.arity();
-            let NumericResult::Integer(result) = ins.eval(&stack[pos..]).unwrap() else {
-                panic!()
-            };
-            stack.truncate(pos);
-            stack.push(result);
-        }
         let item = p.operations().last().unwrap();
         assert_eq!(item.kind.numeric(), Some(NumericOp::I32Bit(op)));
         assert_eq!(item.result, p.judgment());
@@ -92,7 +99,7 @@ fn registered_bits_preserve_checked_operands_sites_and_effects() {
             }
         );
         assert_eq!(item.arithmetic, Some((p.effect(), 0..5 + op.name().len())));
-        assert_eq!(stack, [I32(expected)]);
+        assert_eq!(evaluate(&p), expected);
     }
     let shr = NumericOp::I32Bit(BitOp::Shr);
     for args in [&[U32(31), I32(-1)][..], &[I32(1)], &[I32(1), U32(1)]] {
@@ -133,5 +140,38 @@ fn bare_and_partial_primitives_are_unsupported() {
             res,
             Err(Rejected::Admission(Failure::Unsupported(_)))
         ));
+    }
+}
+
+#[test]
+fn champ_routes_high_bits_and_ranks_sparse_children() {
+    // FNV-1a over the UTF-8 bytes of "+\0Â". The ordinary declarations
+    // receive zero-extended bytes. The basis has its high bit set.
+    let mut source = String::from("(-2128831035)");
+    let mut hash = 0x811c_9dc5_u32;
+    for byte in "+\0Â".bytes() {
+        hash = (hash ^ u32::from(byte)).wrapping_mul(16_777_619);
+        source = format!("((I32::bit_xor {source} {byte}) * 16777619)");
+    }
+    assert_eq!(hash as i32, -99_893_121);
+    let mut session = registered();
+    let mut revision = 10;
+    let mut run = |text: &str| {
+        revision += 1;
+        evaluate(&submit(&mut session, revision, text))
+    };
+    assert_eq!(run(&source), hash as i32);
+
+    // Children 3, 4 and 31. Subtracting one from the last branch wraps.
+    let bitmap = 0x8000_0018_u32;
+    for offset in (0..32).step_by(5) {
+        let digit = (hash >> offset) & 31;
+        let bit = 1_u32 << digit;
+        let branch = format!("(I32::shl (I32::bit_and (I32::shr {offset} {source}) 31) 1)");
+        assert_eq!(run(&branch), bit as i32);
+        let occupied = format!("I32::bit_and (-2147483624) {branch}");
+        let rank = format!("I32::popcount (I32::bit_and (-2147483624) ({branch} - 1))");
+        assert_eq!(run(&occupied), (bitmap & bit) as i32);
+        assert_eq!(run(&rank), (bitmap & (bit - 1)).count_ones() as i32);
     }
 }

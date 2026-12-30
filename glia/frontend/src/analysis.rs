@@ -25,6 +25,7 @@ mod map_tests;
 mod modules;
 mod operations;
 mod ordinary;
+mod ordinary_integer;
 #[cfg(test)]
 mod pattern_tests;
 mod pinned;
@@ -57,6 +58,7 @@ pub use ordinary::{
     Ordinary, OrdinaryDeclaration, OrdinaryKind, Projection, ProjectionDeclaration,
     ProjectionField, RangeOp,
 };
+pub use ordinary_integer::IntegerFunction;
 pub use pinned::{Pinned, PinnedDeclaration, PinnedKind};
 pub use pipe::{PipeOperand, PipeStep, PipeSteps};
 pub use short_circuit::{ShortCircuitStep, ShortCircuitSteps};
@@ -993,11 +995,12 @@ pub fn analyze_with_projections<'s>(
     )
 }
 
-/// Select up to five original bootstrap declarations and six pure bit
-/// declarations each for `I32` and `U32`. No declarations are implicit.
-/// For word type `T`, binary bit operations take two words and return a word.
-/// Shifts take an `i32` count first and then a word. Population count returns
-/// `i32`. Duplicate kinds, duplicate sites and reversed spans return
+/// Select up to 17 bootstrap, range, bit or integer conversion declarations.
+/// No declarations are implicit. Binary bit operations take two words of one
+/// kind. Shifts take an `i32` count first. Population count returns `i32`.
+/// Conversions require distinct integer kinds. Only lossless `from_*` and
+/// explicit `wrapping_from_*` declarations are pure. The module for `u8` is
+/// `U8`. Duplicate kinds, duplicate sites and reversed spans return
 /// `Failure::InvalidHandle`.
 pub fn analyze_with_ordinary<'s>(
     source: &'s str,
@@ -1242,6 +1245,7 @@ fn validate_scheme_spelling(
 fn validate_source_selection(
     sources: &SourceTable,
     selection: SourceSelection<'_>,
+    work: &mut u32,
 ) -> Result<(), Failure> {
     match selection {
         SourceSelection::Empty => Ok(()),
@@ -1254,6 +1258,10 @@ fn validate_source_selection(
             Ok(())
         }
         SourceSelection::Ordinary(items) => {
+            if items.len() > ordinary::MAX_ORDINARY {
+                return Err(Failure::InvalidHandle);
+            }
+            crate::types::charge(work, items.len()).map_err(Failure::Resource)?;
             for declaration in items {
                 let (namespace, member) = declaration.kind.name();
                 validate_scheme_spelling(sources, &declaration.origin, namespace, member)?;
@@ -1392,7 +1400,7 @@ pub fn analyze_sources_with_contracts<'s>(
 ) -> Result<Analysis<'s>, Failure> {
     let command_source = sources.text(config.command).ok_or(Failure::InvalidHandle)?;
     let prelude = source_prelude(sources, config.prelude, contracts)?;
-    validate_source_selection(sources, config.selection)?;
+    validate_source_selection(sources, config.selection, work)?;
     let analysis = run_with_links(
         command_source,
         config.revision,
@@ -1432,7 +1440,7 @@ pub fn analyze_sources_with_modules_with_contracts<'s>(
 ) -> Result<Analysis<'s>, Failure> {
     let command_source = sources.text(config.command).ok_or(Failure::InvalidHandle)?;
     let prelude = source_prelude(sources, config.prelude, contracts)?;
-    validate_source_selection(sources, config.selection)?;
+    validate_source_selection(sources, config.selection, work)?;
     let links = modules::build_link_specs(sources, imports, true, work)?;
     let analysis = run_with_links(
         command_source,
