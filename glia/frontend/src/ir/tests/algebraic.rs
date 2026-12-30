@@ -314,3 +314,13 @@ fn string_captures_count_both_wasm_parameters() {
     }
     assert_eq!(emit_unlimited(&plan, EMIT), Err(EmitFailure::LocalLimit));
 }
+
+#[test]
+fn local_and_top_level_specializations_share_definition_order() {
+    let source = "type tree<'a> { Empty Leaf 'a Fork (tree<'a>, tree<'a>) }
+        let a = Empty
+        let value = let b = Fork (a,a) in Fork (Leaf 1,b)
+        let main () = let _ = value in ()";
+    let a = analyze(source, Profile::Plain, Planning::Guarded);
+    command::core_wat(&a, &mut 100000, PLAN, EMIT).unwrap();
+}

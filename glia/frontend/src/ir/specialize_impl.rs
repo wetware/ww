@@ -25,6 +25,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             call_args: Vec::new(),
             root_polies: Vec::new(),
             specializations: Vec::new(),
+            value_order: 0,
             jobs: Vec::new(),
             next_job: 0,
             edges: Vec::new(),
@@ -850,8 +851,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                             return Err(self.unsupported(&def.span));
                         }
                         if !def.discard {
+                            self.value_order += 1;
                             let poly = PolyDef {
-                                site: wrapper.value_site(self.root_polies.len()),
+                                site: wrapper.value_site(self.value_order),
                                 binding: program.symbol(def.binding),
                                 body: def.body,
                                 declared_ty: body.judgment.ty,

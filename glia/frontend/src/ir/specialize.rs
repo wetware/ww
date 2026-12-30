@@ -418,6 +418,7 @@ struct Planner<'p, 'w> {
     call_args: Vec<TempId>,
     root_polies: Vec<PolyDef>,
     specializations: Vec<(ValueSite, usize)>,
+    value_order: usize,
     jobs: Vec<Option<Job>>,
     next_job: usize,
     edges: Vec<Edge>,

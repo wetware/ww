@@ -27,7 +27,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             let actual = self.kind_of_ty(node.judgment.ty, &draft.subst, &span)?;
             let site = poly.site;
             let target = self.intern_poly_body(poly, actual, parent, &span)?;
-            if matches!(actual.key(&self.types), TypeKey::Nominal(_) | TypeKey::Tuple(_)) {
+            if matches!(actual, ValueKind::Managed(_)) {
                 let slot = Self::specialized_slot(target)?;
                 if self.own_binding(site.context, slot).is_none() {
                     let available = self.contexts[site.context as usize].bindings.len();
@@ -740,8 +740,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                                 return Err(self.unsupported(&def.span));
                             }
                             if !def.discard {
+                                self.value_order += 1;
                                 let poly = PolyDef {
-                                    site: draft.value_site(self.contexts[draft.context as usize].polies.len()),
+                                    site: draft.value_site(self.value_order),
                                     binding: program.symbol(def.binding),
                                     body: def.body,
                                     declared_ty: body.judgment.ty,

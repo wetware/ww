@@ -1384,3 +1384,28 @@ fn algebraic_commands_share_each_ground_fork() {
         assert!(measure(24) < 3 * measure(12));
     }
 }
+
+#[test]
+fn algebraic_commands_share_pairs_of_forks() {
+    let engine = wasm_engine().unwrap();
+    let measure = |depth: usize| {
+        let mut source = String::from(
+            "type tree<'a> { Empty Leaf 'a Fork (tree<'a>, tree<'a>) } let p0 = (Empty, Empty) ",
+        );
+        for n in 1..=depth {
+            let prev = n - 1;
+            source.push_str(&format!("let p{n} = (Fork p{prev}, Fork p{prev}) "));
+        }
+        source.push_str(&format!(
+            "let main () = let _ = Fork (Leaf 1, Fork p{depth}) in ()"
+        ));
+        let text = ordinary_wat(&source);
+        let (mut store, instance) = instantiate_core(&engine, &text, CoreState::default()).unwrap();
+        let initial = store.get_fuel().unwrap();
+        assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+        let fuel = initial - store.get_fuel().unwrap();
+        eprintln!("pair depth={depth} fuel={fuel}");
+        fuel
+    };
+    assert!(measure(24) < 3 * measure(12));
+}
