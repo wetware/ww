@@ -816,7 +816,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             .get(start as usize..(start + len) as usize)
             .ok_or(Failure::InconsistentAnalysis)?;
         match kind {
-            OrdinaryKind::I32Bit(op) if self.budget.phrase_bits => {
+            OrdinaryKind::I32Bit(op) if self.budget.phrase_bits || self.root.entry.is_some() => {
                 let Op::Apply { callee, .. } = node.op else {
                     return Err(Failure::InconsistentAnalysis);
                 };
@@ -827,13 +827,15 @@ impl<'p, 'w> Planner<'p, 'w> {
                 }
                 let word = ValueKind::Scalar(Scalar::I32);
                 self.verify_kind(node.judgment.ty, word, &draft.subst, span)?;
-                self.schedule(
-                    tasks,
-                    Task::Emit(Action::Session {
+                let action = if self.budget.phrase_bits {
+                    Action::Session {
                         reference,
                         call: Some((node, false)),
-                    }),
-                )?;
+                    }
+                } else {
+                    Action::I32Bit(op)
+                };
+                self.schedule(tasks, Task::Emit(action))?;
                 for stage in stages.iter().rev() {
                     self.verify_kind(
                         program.node(stage.argument).judgment.ty,

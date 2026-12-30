@@ -3,22 +3,40 @@
 use super::{branching::ranges, core_wat, prelude, profile, Full, Guarded};
 use glia_frontend::{
     analysis::{
-        analyze_sources_with_graph_with_contracts, Retention, SourceAnalysis, SourceSelection,
+        analyze_sources_with_graph_with_contracts, OrdinaryDeclaration, OrdinaryKind, Retention,
+        SourceAnalysis, SourceSelection,
     },
     lookup::MODULE_LIMITS,
+    numeric::BitOp,
     source::{resolve_modules, Module, SourceTable},
+    types::Origin,
 };
 use wasmtime::{Config, Engine, Instance, Store};
 
 mod champ;
 
 fn compile(source: &str, modules: &[(&str, &str)]) -> String {
+    compile_with_bits(source, modules, &[])
+}
+
+fn compile_with_bits(source: &str, modules: &[(&str, &str)], bits: &[BitOp]) -> String {
     let mut baseline = None;
     for planning in [Full, Guarded] {
         let mut sources = SourceTable::new(MODULE_LIMITS);
         let command = sources.push_command(source).unwrap();
         let prelude = sources.push_auxiliary(prelude::OPERATIONS.source).unwrap();
         let sites = sources.push_auxiliary(prelude::ORDINARY_SOURCE).unwrap();
+        let mut declarations = prelude::ordinary_declarations(sites).to_vec();
+        for &op in bits {
+            let name = format!("I32::{}", op.name());
+            declarations.push(OrdinaryDeclaration {
+                kind: OrdinaryKind::I32Bit(op),
+                origin: Origin {
+                    source: sources.push_auxiliary(&name).unwrap(),
+                    span: 0..name.len(),
+                },
+            });
+        }
         let graph = resolve_modules(&mut sources, &[command], |name, _| {
             modules
                 .iter()
@@ -38,7 +56,7 @@ fn compile(source: &str, modules: &[(&str, &str)]) -> String {
                 revision: 1,
                 planning,
                 retention: Retention::Conservative,
-                selection: SourceSelection::Ordinary(&prelude::ordinary_declarations(sites)),
+                selection: SourceSelection::Ordinary(&declarations),
             },
             &contracts,
             &mut work,
@@ -61,6 +79,33 @@ fn run(text: &str) -> i32 {
         .unwrap()
         .call(&mut store, ())
         .unwrap()
+}
+
+#[test]
+fn registered_i32_bits_preserve_order_and_module_precedence() {
+    use BitOp::*;
+    let bits = [And, Or, Xor, Shl, Shr, Popcount];
+    let command = r#"let main () =
+        if Rank::run () then perform IO::write_string "Y" else perform IO::write_string "N""#;
+    let rank = r#"pub let run () =
+        let bitmap = I32::bit_or (I32::shl (-1) 1) 24 in
+        let digit = I32::bit_and (I32::shr 30 (-99893121)) 31 in
+        let sign = I32::shr (let _ = perform IO::write_string "c" in 63)
+                            (let _ = perform IO::write_string "v" in bitmap) in
+        let rank = I32::popcount (I32::bit_and bitmap 2147483647) in
+        digit == 3 && sign == 1 && rank == 2 && I32::bit_xor bitmap 24 == (-2147483648)"#;
+    let text = compile_with_bits(command, &[("Rank", rank)], &bits);
+    let engine = Engine::new(Config::new().consume_fuel(true)).unwrap();
+    let core = wat::parse_str(text).unwrap();
+    for fail in 0..=3 {
+        ranges(&engine, &core, &[b"c", b"v", b"Y"], fail);
+    }
+    let text = compile_with_bits(
+        r#"let main () = if I32::popcount 1 == 42 then perform IO::write_string "source" else ()"#,
+        &[("I32", "pub let popcount n = n + 41")],
+        &bits,
+    );
+    ranges(&engine, &wat::parse_str(text).unwrap(), &[b"source"], 0);
 }
 
 #[test]
