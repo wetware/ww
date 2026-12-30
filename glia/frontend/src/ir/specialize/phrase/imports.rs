@@ -28,6 +28,9 @@ pub struct Producer {
 /// Branch destinations and operation indices are relative to this block.
 #[derive(Debug)]
 pub struct Block {
+    pub types: TypeTable,
+    pub results: Vec<Option<TypeId>>,
+    pub patterns: Vec<Pattern>,
     pub operations: Vec<Operation>,
     pub calls: Vec<Call>,
     pub controls: Vec<Control>,
@@ -96,6 +99,21 @@ impl<'a, V> Input<'a, V> {
             Some(a) => a.arithmetic(e),
             None => self.checked.arithmetic(e),
         }
+    }
+
+    pub fn pattern(&self, p: crate::Pattern<'_>) -> Option<crate::analysis::PatternFact> {
+        match self.analysis() {
+            Some(a) => a.pattern(p),
+            None => self.checked.pattern(p),
+        }
+    }
+
+    pub fn is_local(&self, id: BindingId) -> bool {
+        match self.analysis() {
+            Some(a) => a.binding(id),
+            None => self.checked.binding(id),
+        }
+        .is_some_and(|b| !b.top_level && b.kind == BindingKind::Value)
     }
 
     pub fn peer(&self, id: BindingId) -> Option<usize> {

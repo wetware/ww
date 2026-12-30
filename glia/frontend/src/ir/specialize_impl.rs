@@ -4,6 +4,7 @@ enum TypeTask {
     Option,
     List,
     Pair,
+    Application(Ty),
 }
 
 impl<'p, 'w> Planner<'p, 'w> {
@@ -14,6 +15,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             budget: Budget::new(work, limits),
             types: TypeTable::new(),
             patterns: Vec::new(),
+            pattern_fields: Vec::new(),
             temps: Vec::new(),
             bodies: Vec::new(),
             body_cache: std::collections::HashMap::new(),
@@ -84,15 +86,38 @@ impl<'p, 'w> Planner<'p, 'w> {
     }
 
     fn intern_key_checked(&mut self, key: TypeKey) -> Result<TypeId> {
-        let before = self.types.len();
-        let id = self
-            .types
-            .intern_key(key)
-            .map_err(|_| Failure::Allocation)?;
-        let added = self.types.len() - before;
-        if added > 0 {
-            self.storage(added.saturating_mul(size_of::<TypeKey>() + 32))?;
+        // A phrase retains the compact keys, never a hash index with
+        // allocator-dependent capacity. Charge each lookup and vector growth.
+        if self.root.entry.is_none() {
+            for (i, &existing) in self.types.keys.iter().enumerate() {
+                self.budget.charge(1)?;
+                if existing == key { return Ok(TypeId(i as u32)); }
+            }
+            let id = TypeId(self.types.len() as u32);
+            self.budget.push(&mut self.types.keys, key)?;
+            return Ok(id);
         }
+        if let Some(id) = self.types.get_key(key) { return Ok(id); }
+        self.storage(size_of::<TypeKey>() + 32)?;
+        self.types.intern_key(key).map_err(|_| Failure::Allocation)
+    }
+
+    fn intern_sequence_checked(
+        &mut self,
+        owner: Option<crate::types::DeclarationId>,
+        sequence: &[TypeId],
+    ) -> Result<super::value::SequenceId> {
+        for (i, (declaration, args)) in self.types.sequences.iter().enumerate() {
+            self.budget.charge(1)?;
+            if *declaration == owner && args.len() == sequence.len() {
+                self.budget.charge(sequence.len())?;
+                if args == sequence { return Ok(super::value::SequenceId(i as u32)); }
+            }
+        }
+        let id = super::value::SequenceId(self.types.sequences.len() as u32);
+        let mut args = Vec::new();
+        for &arg in sequence { self.budget.push(&mut args, arg)?; }
+        self.budget.push(&mut self.types.sequences, (owner, args))?;
         Ok(id)
     }
 
@@ -111,7 +136,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         tasks.clear();
         results.clear();
         let result = (|| -> Result<TypeId> {
-            self.budget.push(&mut tasks, TypeTask::Resolve(ty))?;
+            self.budget.enqueue(&mut tasks, TypeTask::Resolve(ty))?;
             while let Some(task) = tasks.pop() {
                 match task {
                     TypeTask::Resolve(ty) => {
@@ -150,23 +175,27 @@ impl<'p, 'w> Planner<'p, 'w> {
                                 self.budget.push(&mut results, id)?;
                             }
                             Shape::Option(inner) => {
-                                self.budget.push(&mut tasks, TypeTask::Option)?;
-                                self.budget.push(&mut tasks, TypeTask::Resolve(inner))?;
+                                self.budget.enqueue(&mut tasks, TypeTask::Option)?;
+                                self.budget.enqueue(&mut tasks, TypeTask::Resolve(inner))?;
                             }
                             Shape::List(inner) => {
-                                self.budget.push(&mut tasks, TypeTask::List)?;
-                                self.budget.push(&mut tasks, TypeTask::Resolve(inner))?;
+                                self.budget.enqueue(&mut tasks, TypeTask::List)?;
+                                self.budget.enqueue(&mut tasks, TypeTask::Resolve(inner))?;
                             }
                             Shape::Pair(left, right) => {
-                                self.budget.push(&mut tasks, TypeTask::Pair)?;
-                                self.budget.push(&mut tasks, TypeTask::Resolve(right))?;
-                                self.budget.push(&mut tasks, TypeTask::Resolve(left))?;
+                                self.budget.enqueue(&mut tasks, TypeTask::Pair)?;
+                                self.budget.enqueue(&mut tasks, TypeTask::Resolve(right))?;
+                                self.budget.enqueue(&mut tasks, TypeTask::Resolve(left))?;
                             }
-                            Shape::Tuple(_)
-                            | Shape::Nominal { .. }
-                            | Shape::Variable
-                            | Shape::Map(_)
-                            | Shape::Arrow { .. } => {
+                            Shape::Tuple(arguments) | Shape::Nominal { arguments, .. } => {
+                                let args = self.program.graph.arguments(arguments)
+                                    .ok_or(Failure::InconsistentAnalysis)?;
+                                self.budget.enqueue(&mut tasks, TypeTask::Application(root))?;
+                                for &argument in args.iter().rev() {
+                                    self.budget.enqueue(&mut tasks, TypeTask::Resolve(argument))?;
+                                }
+                            }
+                            Shape::Variable | Shape::Map(_) | Shape::Arrow { .. } => {
                                 return Err(self.unsupported(span))
                             }
                         }
@@ -192,6 +221,20 @@ impl<'p, 'w> Planner<'p, 'w> {
                         let id = self.intern_key_checked(TypeKey::Pair(left, right))?;
                         self.budget.push(&mut results, id)?;
                     }
+                    TypeTask::Application(root) => {
+                        let (owner, args) = match self.program.graph.resolve(root, self.budget.work)?.1 {
+                            Shape::Tuple(args) => (None, args),
+                            Shape::Nominal { declaration, arguments } => (Some(declaration), arguments),
+                            _ => return Err(Failure::InconsistentAnalysis),
+                        };
+                        let count = self.program.graph.arguments(args).ok_or(Failure::InconsistentAnalysis)?.len();
+                        let start = results.len().checked_sub(count).ok_or(Failure::InconsistentAnalysis)?;
+                        let sequence = self.intern_sequence_checked(owner, &results[start..])?;
+                        results.truncate(start);
+                        let key = if owner.is_some() { TypeKey::Nominal(sequence) } else { TypeKey::Tuple(sequence) };
+                        let id = self.intern_key_checked(key)?;
+                        self.budget.push(&mut results, id)?;
+                    }
                 }
             }
             let id = results.pop().ok_or(Failure::InconsistentAnalysis)?;
@@ -206,14 +249,15 @@ impl<'p, 'w> Planner<'p, 'w> {
     }
 
     fn kind_of_ty(&mut self, ty: Ty, subst: &[(Ty, ValueKind)], span: &Span) -> Result<ValueKind> {
-        // A scalar session plan owns no command representation table.
+        // A scalar session plan resolves scalars without a type table.
         if self.root.entry.is_none() && subst.is_empty() {
-            return match self.program.graph.resolve(ty, self.budget.work)?.1 {
-                Shape::I32 => Ok(ValueKind::Scalar(Scalar::I32)),
-                Shape::Bool => Ok(ValueKind::Scalar(Scalar::Bool)),
-                Shape::Unit => Ok(ValueKind::UNIT),
-                _ => Err(self.unsupported(span)),
-            };
+            match self.program.graph.resolve(ty, self.budget.work)?.1 {
+                Shape::I32 => return Ok(ValueKind::Scalar(Scalar::I32)),
+                Shape::Bool => return Ok(ValueKind::Scalar(Scalar::Bool)),
+                Shape::Unit => return Ok(ValueKind::UNIT),
+                Shape::Pair(..) | Shape::Tuple(_) | Shape::Nominal { .. } => {}
+                _ => return Err(self.unsupported(span)),
+            }
         }
         let id = self.type_id(ty, subst, span)?;
         Ok(self.kind_of_id(id))
@@ -278,6 +322,36 @@ impl<'p, 'w> Planner<'p, 'w> {
                         self.budget.push(&mut pending, (right, right_kind))?;
                         self.budget.push(&mut pending, (left, left_kind))?;
                     }
+                    Shape::Tuple(arguments) => {
+                        let TypeKey::Tuple(actual_sequence) = actual.key(&self.types) else {
+                            return Err(self.unsupported(span));
+                        };
+                        let program = self.program;
+                        let declared_args = program
+                            .graph
+                            .arguments(arguments)
+                            .ok_or(Failure::InconsistentAnalysis)?;
+                        self.unify_arguments(declared_args, actual_sequence, &mut pending, span)?;
+                    }
+                    Shape::Nominal {
+                        declaration,
+                        arguments,
+                    } => {
+                        let TypeKey::Nominal(actual_sequence) =
+                            actual.key(&self.types)
+                        else {
+                            return Err(self.unsupported(span));
+                        };
+                        if self.types.declaration(actual_sequence) != Some(declaration) {
+                            return Err(self.unsupported(span));
+                        }
+                        let program = self.program;
+                        let declared_args = program
+                            .graph
+                            .arguments(arguments)
+                            .ok_or(Failure::InconsistentAnalysis)?;
+                        self.unify_arguments(declared_args, actual_sequence, &mut pending, span)?;
+                    }
                     _ => return Err(self.unsupported(span)),
                 }
             }
@@ -285,6 +359,24 @@ impl<'p, 'w> Planner<'p, 'w> {
         })();
         self.unify_pending = pending;
         result
+    }
+
+    fn unify_arguments(
+        &mut self,
+        declared: &[Ty],
+        actual: super::value::SequenceId,
+        pending: &mut Vec<(Ty, ValueKind)>,
+        span: &Span,
+    ) -> Result<()> {
+        if declared.len() != self.types.sequence(actual).len() {
+            return Err(self.unsupported(span));
+        }
+        for index in (0..declared.len()).rev() {
+            let actual_id = self.types.sequence(actual)[index];
+            let kind = self.kind_of_id(actual_id);
+            self.budget.push(pending, (declared[index], kind))?;
+        }
+        Ok(())
     }
 
     fn type_has_variable(
@@ -314,6 +406,16 @@ impl<'p, 'w> Planner<'p, 'w> {
                     Shape::Pair(left, right) => {
                         self.budget.push(&mut stack, left)?;
                         self.budget.push(&mut stack, right)?;
+                    }
+                    Shape::Tuple(arguments) | Shape::Nominal { arguments, .. } => {
+                        let program = self.program;
+                        let args = program
+                            .graph
+                            .arguments(arguments)
+                            .ok_or(Failure::InconsistentAnalysis)?;
+                        for &argument in args.iter().rev() {
+                            self.budget.push(&mut stack, argument)?;
+                        }
                     }
                     _ => {}
                 }

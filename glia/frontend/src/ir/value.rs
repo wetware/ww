@@ -5,7 +5,7 @@
 //! deep-type stack recursion and infallible per-node allocations.
 use std::collections::HashMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct TypeId(pub(crate) u32);
+pub struct TypeId(pub(crate) u32);
 
 impl TypeId {
     pub(crate) fn index(self) -> usize {
@@ -13,10 +13,14 @@ impl TypeId {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SequenceId(pub(crate) u32);
+
 /// Ground type shape. Maps, functions and recursive boxed types are absent:
-/// composed types reference already-interned child ids.
+/// composed types reference already-interned child ids. Tuple and nominal
+/// applications reference an interned ordered sequence of argument ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum TypeKey {
+pub enum TypeKey {
     Unit,
     I32,
     Bool,
@@ -26,11 +30,16 @@ pub(crate) enum TypeKey {
     Option(TypeId),
     List(TypeId),
     Pair(TypeId, TypeId),
+    Tuple(SequenceId),
+    Nominal(SequenceId),
 }
 
 impl TypeKey {
     pub(crate) fn is_managed(self) -> bool {
-        matches!(self, Self::Option(_) | Self::List(_) | Self::Pair(..))
+        matches!(
+            self,
+            Self::Option(_) | Self::List(_) | Self::Pair(..) | Self::Tuple(_) | Self::Nominal(..)
+        )
     }
 }
 
@@ -41,9 +50,10 @@ pub(crate) enum Machine {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct TypeTable {
-    keys: Vec<TypeKey>,
+pub struct TypeTable {
+    pub(super) keys: Vec<TypeKey>,
     map: HashMap<TypeKey, TypeId>,
+    pub(super) sequences: Vec<(Option<crate::types::DeclarationId>, Vec<TypeId>)>,
 }
 
 impl TypeTable {
@@ -75,6 +85,35 @@ impl TypeTable {
         Ok(id)
     }
 
+    pub(crate) fn sequence(&self, id: SequenceId) -> &[TypeId] {
+        &self.sequences[id.0 as usize].1
+    }
+
+    /// IDs are local to one owned block. Never compare IDs across blocks.
+    pub fn shape(&self, id: TypeId) -> Option<TypeKey> {
+        self.keys.get(id.index()).copied()
+    }
+
+    /// Tuple components or nominal arguments, in source order.
+    pub fn arguments(&self, id: SequenceId) -> Option<&[TypeId]> {
+        self.sequences.get(id.0 as usize).map(|s| s.1.as_slice())
+    }
+
+    pub fn declaration(&self, id: SequenceId) -> Option<crate::types::DeclarationId> {
+        self.sequences.get(id.0 as usize)?.0
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.keys.capacity() * size_of::<TypeKey>()
+            + self.sequences.capacity()
+                * size_of::<(Option<crate::types::DeclarationId>, Vec<TypeId>)>()
+            + self
+                .sequences
+                .iter()
+                .map(|(_, args)| args.capacity() * size_of::<TypeId>())
+                .sum::<usize>()
+    }
+
     pub(crate) fn kind_of_id(&self, id: TypeId) -> ValueKind {
         match self.key(id) {
             TypeKey::Unit => ValueKind::Scalar(Scalar::Unit),
@@ -83,7 +122,11 @@ impl TypeTable {
             TypeKey::Byte => ValueKind::Byte,
             TypeKey::OptionByte => ValueKind::OptionByte,
             TypeKey::String => ValueKind::Scalar(Scalar::Text),
-            TypeKey::Option(_) | TypeKey::List(_) | TypeKey::Pair(..) => ValueKind::Managed(id),
+            TypeKey::Option(_)
+            | TypeKey::List(_)
+            | TypeKey::Pair(..)
+            | TypeKey::Tuple(_)
+            | TypeKey::Nominal(..) => ValueKind::Managed(id),
         }
     }
 
@@ -103,7 +146,11 @@ impl TypeTable {
                 Machine::I32
             }
             TypeKey::I32 | TypeKey::Bool | TypeKey::Byte | TypeKey::OptionByte => Machine::I32,
-            TypeKey::Option(_) | TypeKey::List(_) | TypeKey::Pair(..) => Machine::Ref(id),
+            TypeKey::Option(_)
+            | TypeKey::List(_)
+            | TypeKey::Pair(..)
+            | TypeKey::Tuple(_)
+            | TypeKey::Nominal(..) => Machine::Ref(id),
         }
     }
 

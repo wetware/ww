@@ -41,7 +41,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
 
     fn emit_action(&mut self, ctx: &mut FunctionCtx, action: &Action<'p>) -> EmitResult<()> {
         match action {
-            Action::Session { .. } => Err(self.invalid(ctx)),
+            Action::Tuple(..) | Action::Constructor(..) | Action::Session { .. } => Err(self.invalid(ctx)),
             Action::Value(node, kind) => self.emit_value(ctx, node, *kind),
             Action::Reference { binding, kind } => {
                 let storage = self.lookup_binding_storage(ctx, *binding)?;
@@ -93,6 +93,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 kind,
             } => self.emit_list_build(ctx, *start, *len, *tail, *acc, *kind),
             Action::PatternBind {
+                node: _,
                 pattern,
                 subject,
                 kind,
@@ -1244,6 +1245,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                         return Err(self.invalid(ctx));
                     }
                     match kind {
+                        PatternPlanKind::Tuple { .. } | PatternPlanKind::Constructor(..) => return Err(self.invalid(ctx)),
                         PatternPlanKind::Bind { named } => {
                             if named {
                                 let Some(binding) = binding else {

@@ -160,6 +160,11 @@ fn stored_value(graph: &Graph, ty: Ty, site: &Origin, budget: &mut Budget<'_>) -
     match graph.resolve(ty, budget.work)?.1 {
         Shape::Arrow { .. } => function(graph, ty, site, budget),
         Shape::I32 | Shape::Unit => Ok(()),
+        Shape::Bool | Shape::Pair(..) | Shape::Tuple(_) | Shape::Nominal { .. }
+            if budget.algebraic =>
+        {
+            Ok(())
+        }
         _ => Err(Failure::Unsupported(site.clone())),
     }
 }

@@ -737,3 +737,5 @@ fn stored_selection_and_its_alias_load_the_published_value_before_applying() {
     assert!(body.calls()[0].tail);
     assert_eq!(body.operations().last().unwrap().kind, Kind::Apply);
 }
+
+mod algebraic;
