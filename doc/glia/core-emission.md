@@ -42,6 +42,10 @@ and result representations and static callback targets agree. The planner
 can pass a statically resolved callback to a recursive function. Ordinary
 named functions, including imported wrappers, can also receive closed
 named callbacks and forward their exact targets through recursive calls.
+A nonrecursive wrapper can ignore a named callback whose parameter remains
+unconstrained. The planner checks for references in the defining body,
+including nested functions. An unused argument alone does not require the
+callback body or its I/O imports.
 A callback's own effects occur when it runs. Computed closures and
 polymorphic recursion remain outside this profile.
 

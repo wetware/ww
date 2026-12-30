@@ -1194,6 +1194,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         }
         for param in &job.params {
             match param.actual {
+                Argument::UnusedCallback => {}
                 Argument::Value(kind) => self.unify(param.declared, kind, &mut subst, &job.span)?,
                 Argument::Callback(target) => {
                     self.unify_callback(param.declared, target as usize, &mut subst, &job.span)?;
@@ -1230,6 +1231,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         for param in &job.params {
             if let Some(binding) = param.binding {
                 match param.actual {
+                    Argument::UnusedCallback => {}
                     Argument::Value(kind) => self.bind_context(context, binding, kind)?,
                     Argument::Callback(target) => {
                         self.storage(size_of::<((u32, Symbol), usize)>() + 32)?;
