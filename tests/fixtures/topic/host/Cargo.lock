@@ -1402,6 +1402,7 @@ dependencies = [
  "dirs",
  "fhs",
  "futures",
+ "hex",
  "ipfs",
  "ipld-dagpb",
  "lru",
@@ -1411,7 +1412,7 @@ dependencies = [
  "serde",
  "serde_ipld_dagcbor",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "tempfile",
  "tokio",
  "tracing",
@@ -3479,7 +3480,7 @@ dependencies = [
  "serde",
  "serde_ipld_dagcbor",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "tar",
  "tempfile",
  "tokio",
@@ -5478,7 +5479,7 @@ dependencies = [
  "libp2p-identity",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.0",
 ]
 
 [[package]]
@@ -8239,7 +8240,7 @@ dependencies = [
  "rust-ipns",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "socket2",
  "tempfile",
  "tokio",

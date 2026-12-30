@@ -160,8 +160,7 @@ pub fn verify_inventory(inventory: &Path, root: &Path) -> Result<BTreeMap<String
     for entry in entries {
         let bytes = read_bounded(&root.join(&entry.path), entry.size)?;
         ensure!(
-            entry.size == bytes.len() as u64
-                && entry.sha256 == format!("{:x}", Sha256::digest(&bytes)),
+            entry.size == bytes.len() as u64 && entry.sha256 == hex::encode(Sha256::digest(&bytes)),
             "FHS inventory mismatch: {}",
             entry.path
         );
@@ -220,7 +219,7 @@ pub fn stage_fhs(sources: &Path, inventory: &Path, root: &Path) -> Result<()> {
         manifest.files.push(File {
             path: path.clone(),
             size: bytes.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: hex::encode(Sha256::digest(bytes)),
         });
     }
     verify_contents(root, &files)?;
