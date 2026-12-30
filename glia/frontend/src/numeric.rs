@@ -36,6 +36,19 @@ pub enum IntegerKind {
     U64,
 }
 
+impl IntegerKind {
+    /// Returns the canonical source name of this integer kind.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::U8 => "u8",
+            Self::I32 => "i32",
+            Self::U32 => "u32",
+            Self::I64 => "i64",
+            Self::U64 => "u64",
+        }
+    }
+}
+
 /// Closed set of fixed-width integer values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Integer {

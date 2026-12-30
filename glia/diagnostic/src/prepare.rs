@@ -4,6 +4,7 @@ use crate::{Limits, Report, Source};
 use glia_frontend::{
     command::{EmitFailure, IrFailure, SpecializationFailure},
     diagnostic::{Class, Detail, Effect, Observation, Stage},
+    numeric::IntegerKind,
     types::{Constructor, Derivation, Error, InstanceId, Pin, Reason, ReplayEvidence, Step},
     DiagnosticKind,
 };
@@ -1071,7 +1072,10 @@ fn parse_guidance(diagnostic: &glia_frontend::Diagnostic) -> (String, String) {
 fn expected_action(expected: Constructor) -> &'static str {
     match expected {
         Constructor::Unit => "Use an expression with type `unit`, such as `()`.",
-        Constructor::I32 => "Use an expression with type `i32`.",
+        Constructor::Integer(IntegerKind::I32) => "Use an expression with type `i32`.",
+        Constructor::Integer(IntegerKind::U32) => "Use an expression with type `u32`.",
+        Constructor::Integer(IntegerKind::I64) => "Use an expression with type `i64`.",
+        Constructor::Integer(IntegerKind::U64) => "Use an expression with type `u64`.",
         Constructor::Bool => "Use an expression with type `bool`, such as `true` or `false`.",
         Constructor::Byte => "Use an expression with type `byte`.",
         Constructor::String => "Use an expression with type `string`.",
@@ -1168,9 +1172,9 @@ fn emission_guidance(failure: &EmitFailure) -> (String, String) {
 fn constructor(constructor: Constructor) -> &'static str {
     match constructor {
         Constructor::Unit => "unit",
-        Constructor::I32 => "i32",
-        Constructor::Bool => "bool",
         Constructor::Byte => "byte",
+        Constructor::Integer(kind) => kind.name(),
+        Constructor::Bool => "bool",
         Constructor::String => "string",
         Constructor::Option => "option",
         Constructor::Map => "map",

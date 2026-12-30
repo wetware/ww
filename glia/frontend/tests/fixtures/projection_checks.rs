@@ -73,7 +73,7 @@ pub fn success(name: &str, a: &Analysis<'_>, work: &mut u32) {
     );
 }
 pub fn rejection(name: &str, src: &str, e: Failure) -> &'static str {
-    use glia_frontend::types::Constructor::*;
+    use glia_frontend::types::{Constructor, Constructor::*};
     match e {
         Failure::Conflict(c) => {
             assert_eq!(c.label.name(), "output");
@@ -109,11 +109,13 @@ pub fn rejection(name: &str, src: &str, e: Failure) -> &'static str {
             site,
         } => {
             let target = match name {
-                "bad" => (Pair, I32, "1"),
-                "capture" => (Unit, I32, "(Pair::second (both ()))"),
-                "select-wrong" => (I32, Unit, "Pair::second (1, ())"),
-                "map-mixed" => (I32, Unit, "(1, ())"),
-                "computed-weak" | "shared-weak" | "projected-weak" => (I32, Unit, "()"),
+                "bad" => (Pair, Constructor::I32, "1"),
+                "capture" => (Unit, Constructor::I32, "(Pair::second (both ()))"),
+                "select-wrong" => (Constructor::I32, Unit, "Pair::second (1, ())"),
+                "map-mixed" => (Constructor::I32, Unit, "(1, ())"),
+                "computed-weak" | "shared-weak" | "projected-weak" => {
+                    (Constructor::I32, Unit, "()")
+                }
                 _ => panic!(),
             };
             assert_eq!((expected, actual, &src[site.span]), target);

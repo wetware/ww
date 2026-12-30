@@ -31,9 +31,13 @@ pub fn rejection(name: &str, src: &str, error: Failure) -> &'static str {
             use Constructor::*;
             let bad = &src[site.span];
             match name {
-                "function" => assert_eq!((bad, expected, actual), ("id", I32, Function)),
-                "main-result" => assert_eq!((bad, expected, actual), ("1 + 1", Unit, I32)),
-                _ => assert_eq!((bad, expected, actual), ("()", I32, Unit)),
+                "function" => {
+                    assert_eq!((bad, expected, actual), ("id", Constructor::I32, Function))
+                }
+                "main-result" => {
+                    assert_eq!((bad, expected, actual), ("1 + 1", Unit, Constructor::I32))
+                }
+                _ => assert_eq!((bad, expected, actual), ("()", Constructor::I32, Unit)),
             }
             "Mismatch"
         }

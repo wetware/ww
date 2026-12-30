@@ -1,5 +1,5 @@
 //! Exercise the frontend without source inference. Each case returns charged work.
-use glia_frontend::types::{Error, Graph, Shape::*, MAX_NODES};
+use glia_frontend::types::{Error, Graph, Shape, Shape::*, MAX_NODES};
 
 pub fn run(case: &str) -> u32 {
     const WORK: u32 = 1 << 21;
@@ -18,7 +18,7 @@ pub fn run(case: &str) -> u32 {
     match case {
         "stages" => {
             let r3 = tx.unknown().unwrap();
-            let byte = tx.alloc(Byte).unwrap();
+            let byte = tx.alloc(Shape::Byte).unwrap();
             let option = tx.alloc(Option(byte)).unwrap();
             let inner = tx.alloc(arrow(option, r2, unit)).unwrap();
             let outer = tx.alloc(arrow(unit, r1, inner)).unwrap();
@@ -46,7 +46,7 @@ pub fn run(case: &str) -> u32 {
                 )
                 .unwrap();
             let instance = tx.instantiate(scheme, 2..3).unwrap();
-            let i = tx.alloc(I32).unwrap();
+            let i = tx.alloc(Shape::I32).unwrap();
             let mut target = tx.alloc(Pair(i, unit)).unwrap();
             for _ in 0..4096 {
                 target = tx.alloc(Pair(target, target)).unwrap();
@@ -59,7 +59,7 @@ pub fn run(case: &str) -> u32 {
             else {
                 panic!("missing product variable")
             };
-            assert_eq!(graph.resolve(fresh, &mut work).unwrap().1, I32);
+            assert_eq!(graph.resolve(fresh, &mut work).unwrap().1, Shape::I32);
             return WORK - work;
         }
         "aliases" => {

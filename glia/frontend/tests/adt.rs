@@ -198,7 +198,11 @@ fn admission_resolves_the_original_constructor_after_redefinition() {
             let (pattern, _) = arms.iter().next_back().unwrap();
             assert_eq!(view.pattern(pattern).unwrap().constructor, Some(current));
             for (id, other, expected) in [
-                (old, current, TypeTemplateKind::I32),
+                (
+                    old,
+                    current,
+                    TypeTemplateKind::Integer(glia_frontend::numeric::IntegerKind::I32),
+                ),
                 (current, old, TypeTemplateKind::Bool),
             ] {
                 let family = view.declaration(id.declaration()).unwrap();

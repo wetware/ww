@@ -7,6 +7,7 @@ mod effects;
 #[cfg(test)]
 mod preparation_tests;
 mod schemes;
+use crate::numeric::IntegerKind;
 pub use declarations::{
     ConstructorDeclaration, ConstructorId, DeclarationId, EqualitySummary, TypeDeclaration,
     TypeParameter, TypeTemplate, TypeTemplateKind, TypeVisibility,
@@ -52,9 +53,8 @@ pub struct Judgment {
 pub enum Shape {
     Variable,
     Unit,
-    I32,
+    Integer(IntegerKind),
     Bool,
-    Byte,
     String,
     Option(Ty),
     /// Immutable resident map with string keys and one value type.
@@ -86,9 +86,8 @@ pub struct ArgumentSetId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Constructor {
     Unit,
-    I32,
+    Integer(IntegerKind),
     Bool,
-    Byte,
     String,
     Option,
     Map,
@@ -99,7 +98,23 @@ pub enum Constructor {
     Function,
 }
 
+impl Constructor {
+    /// Signed 32-bit integer constructor.
+    pub const I32: Self = Self::Integer(IntegerKind::I32);
+
+    /// Compatibility spelling for the unsigned eight-bit integer.
+    #[allow(non_upper_case_globals)]
+    pub const Byte: Self = Self::Integer(IntegerKind::U8);
+}
+
 impl Shape {
+    /// Signed 32-bit integer shape.
+    pub const I32: Self = Self::Integer(IntegerKind::I32);
+
+    /// Compatibility spelling for the unsigned eight-bit integer.
+    #[allow(non_upper_case_globals)]
+    pub const Byte: Self = Self::Integer(IntegerKind::U8);
+
     fn with_arguments(self, arguments: ArgumentSetId) -> Result<Self, Error> {
         match self {
             Self::Tuple(_) => Ok(Self::Tuple(arguments)),
@@ -115,9 +130,8 @@ impl Shape {
         match self {
             Self::Variable => unreachable!("variable handled before decomposition"),
             Self::Unit => Constructor::Unit,
-            Self::I32 => Constructor::I32,
+            Self::Integer(kind) => Constructor::Integer(kind),
             Self::Bool => Constructor::Bool,
-            Self::Byte => Constructor::Byte,
             Self::String => Constructor::String,
             Self::Option(_) => Constructor::Option,
             Self::Map(_) => Constructor::Map,
@@ -693,7 +707,7 @@ impl<'a> Transaction<'a> {
                             tx.graph.nodes[root.index as usize].requires_equality = true;
                         }
                     }
-                    Shape::Unit | Shape::I32 | Shape::Bool | Shape::String | Shape::Byte => (),
+                    Shape::Unit | Shape::Integer(_) | Shape::Bool | Shape::String => {}
                     Shape::Arrow { .. } => {
                         tx.pending_equality.push(root);
                         return Ok(false);
@@ -776,13 +790,8 @@ impl<'a> Transaction<'a> {
                 continue;
             }
             match (left.shape, right.shape) {
-                (Variable, _)
-                | (_, Variable)
-                | (Unit, Unit)
-                | (I32, I32)
-                | (Bool, Bool)
-                | (Byte, Byte)
-                | (String, String) => {}
+                (Variable, _) | (_, Variable) | (Unit, Unit) | (Bool, Bool) | (String, String) => {}
+                (Integer(left_kind), Integer(right_kind)) if left_kind == right_kind => {}
                 (Option(x), Option(y)) | (Map(x), Map(y)) | (List(x), List(y)) => {
                     push(&mut self.equations, (x, y))?
                 }
