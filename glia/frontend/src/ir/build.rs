@@ -787,6 +787,7 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                 Expression::Magnitude { .. } => return Err(unsupported()),
                 Expression::Bool(value) => Op::Bool(value),
                 Expression::String(s) => Op::String(s),
+                Expression::Bytes(s) => Op::Bytes(s),
                 Expression::Negate(_, first) | Expression::Infix(first, _) => {
                     self.arithmetic(expr, first, fact.judgment)?
                 }

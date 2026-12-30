@@ -305,7 +305,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
     fn machine_slot(&self, kind: ValueKind, index: usize) -> Machine {
         match kind {
             ValueKind::Scalar(crate::ir::Scalar::Unit) => unreachable!("unit has no slots"),
-            ValueKind::Scalar(crate::ir::Scalar::Text) => {
+            ValueKind::Scalar(crate::ir::Scalar::Text | crate::ir::Scalar::Bytes) => {
                 debug_assert!(index < 2);
                 Machine::I32
             }
@@ -480,7 +480,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
     fn default_values(&mut self, ctx: &mut FunctionCtx, kind: ValueKind) -> EmitResult<()> {
         match kind {
             ValueKind::Scalar(crate::ir::Scalar::Unit) => {}
-            ValueKind::Scalar(crate::ir::Scalar::Text) => {
+            ValueKind::Scalar(crate::ir::Scalar::Text | crate::ir::Scalar::Bytes) => {
                 self.instr(ctx, format_args!("i32.const 0"))?;
                 self.instr(ctx, format_args!("i32.const 0"))?;
             }
@@ -512,13 +512,13 @@ impl<'p, 'w> Emitter<'p, 'w> {
         Ok(())
     }
 
-    fn string_range(&mut self, text: &str) -> EmitResult<(usize, usize)> {
+    fn literal_range(&mut self, text: &[u8]) -> EmitResult<(usize, usize)> {
         self.uses_memory = true;
         let offset = STRING_START
             .checked_add(self.data.len())
             .ok_or(OutputLimit)?;
         let needed = self.data.len().checked_add(text.len()).ok_or(OutputLimit)?;
-        let encoded = encoded_len(text.as_bytes()).ok_or(OutputLimit)?;
+        let encoded = encoded_len(text).ok_or(OutputLimit)?;
         if needed > self.limits.output_bytes.min(STAGE_LIMIT) {
             return Err(OutputLimit);
         }
@@ -533,7 +533,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 .try_reserve(desired.saturating_sub(self.data.len()))
                 .map_err(|_| Allocation)?;
         }
-        self.data.extend_from_slice(text.as_bytes());
+        self.data.extend_from_slice(text);
         Ok((offset, text.len()))
     }
 
@@ -667,8 +667,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
         self.charge(1)?;
         match action {
             Action::Value(node, kind)
-                if *kind == ValueKind::Scalar(crate::ir::Scalar::Text)
-                    && matches!(node.op, Op::String(_)) =>
+                if kind.is_byte_range() && matches!(node.op, Op::String(_) | Op::Bytes(_)) =>
             {
                 self.uses_memory = true;
             }
@@ -680,7 +679,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 self.uses_write = true;
                 self.uses_memory = true;
             }
-            Action::Compare(node, kind) if *kind == ValueKind::Scalar(crate::ir::Scalar::Text) => {
+            Action::Compare(node, kind) if kind.is_byte_range() => {
                 if let Op::Compare { comparison, .. } = node.op {
                     if matches!(
                         comparison,

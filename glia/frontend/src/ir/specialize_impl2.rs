@@ -85,6 +85,11 @@ impl<'p, 'w> Planner<'p, 'w> {
                 self.verify_kind(judgment.ty, kind, &draft.subst, &span)?;
                 self.push_action(draft, Action::Value(node, kind))
             }
+            Op::Bytes(_) => {
+                let kind = ValueKind::Scalar(Scalar::Bytes);
+                self.verify_kind(judgment.ty, kind, &draft.subst, &span)?;
+                self.push_action(draft, Action::Value(node, kind))
+            }
             Op::Session(..) | Op::StoredFunction(_) => self.push_action(draft, Action::Session { reference: node, call: None }),
             Op::Reference(instance) => self.plan_reference(draft, node, instance, id),
             Op::Pinned(_) | Op::Ordinary { .. } | Op::Callback(_) => Err(self.unsupported(&span)),
@@ -257,7 +262,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 let valid = match left_kind {
                     ValueKind::Scalar(Scalar::I32) => true,
                     ValueKind::Byte | ValueKind::Scalar(Scalar::Bool) => comparison.is_equality(),
-                    ValueKind::Scalar(Scalar::Text) => comparison.is_equality(),
+                    ValueKind::Scalar(Scalar::Text | Scalar::Bytes) => comparison.is_equality(),
                     ValueKind::Managed(_) | ValueKind::Scalar(Scalar::Unit)
                         if self.budget.algebraic => comparison.is_equality(),
                     _ => false,

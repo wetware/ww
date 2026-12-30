@@ -352,7 +352,11 @@ impl SchemeTraversal {
                         push(&mut self.types, result)?;
                         push(&mut self.rows, latent)?;
                     }
-                    Shape::Unit | Shape::Integer(_) | Shape::Bool | Shape::String => {}
+                    Shape::Unit
+                    | Shape::Integer(_)
+                    | Shape::Bool
+                    | Shape::String
+                    | Shape::Bytes => {}
                 }
                 continue;
             }
@@ -1308,7 +1312,12 @@ fn precopy_ty(
                 depth + 1,
             )?;
         }
-        Shape::Variable | Shape::Unit | Shape::Integer(_) | Shape::Bool | Shape::String => {}
+        Shape::Variable
+        | Shape::Unit
+        | Shape::Integer(_)
+        | Shape::Bool
+        | Shape::String
+        | Shape::Bytes => {}
     }
     Ok(())
 }
@@ -1359,6 +1368,7 @@ fn import_shared_ty(
         Shape::Integer(kind) => Shape::Integer(kind),
         Shape::Bool => Shape::Bool,
         Shape::String => Shape::String,
+        Shape::Bytes => Shape::Bytes,
         Shape::Option(t) => Shape::Option(import_shared_ty(tx, source, shared, t, depth + 1)?),
         Shape::Map(t) => Shape::Map(import_shared_ty(tx, source, shared, t, depth + 1)?),
         Shape::List(t) => Shape::List(import_shared_ty(tx, source, shared, t, depth + 1)?),
@@ -1459,6 +1469,7 @@ fn import_local_ty(
         Shape::Integer(kind) => Shape::Integer(kind),
         Shape::Bool => Shape::Bool,
         Shape::String => Shape::String,
+        Shape::Bytes => Shape::Bytes,
         Shape::Option(t) => Shape::Option(import_local_ty(
             tx,
             source,

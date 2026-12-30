@@ -89,6 +89,14 @@ includes the quotes and uses the original source byte offsets. The
 literal has type `string` and an empty evaluation row. Leave a gap
 in `f "x"`. The adjacent form `f"x"` is reserved for interpolation.
 
+An adjacent `b"..."` denotes immutable `bytes`. A space in `b "x"`
+keeps ordinary function application. Byte literals accept ASCII with
+the same escapes as strings and `\xHH` for one byte with two hexadecimal
+digits. For example, `b"\x00\xff"` contains two bytes. Reject unescaped
+non-ASCII characters, raw CR or LF and incomplete escapes. Byte literals
+have an empty evaluation row. Equality compares bytes exactly. The
+checker rejects mixed equality and passing bytes to `IO::write_string`.
+
 A map literal has one value type and string keys written as string literals.
 `{}` introduces a fresh value type. Each nonempty entry evaluates its value
 from left to right and unifies it with the shared value type. A conflicting

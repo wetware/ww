@@ -176,6 +176,10 @@ impl<'p, 'w> Planner<'p, 'w> {
                                 let id = self.intern_key_checked(TypeKey::String)?;
                                 self.budget.push(&mut results, id)?;
                             }
+                            Shape::Bytes => {
+                                let id = self.intern_key_checked(TypeKey::Bytes)?;
+                                self.budget.push(&mut results, id)?;
+                            }
                             Shape::Option(inner) => {
                                 self.budget.enqueue(&mut tasks, TypeTask::Option)?;
                                 self.budget.enqueue(&mut tasks, TypeTask::Resolve(inner))?;
@@ -300,6 +304,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                     Shape::Bool if actual == ValueKind::Scalar(Scalar::Bool) => {}
                     Shape::Byte if actual == ValueKind::Byte => {}
                     Shape::String if actual == ValueKind::Scalar(Scalar::Text) => {}
+                    Shape::Bytes if actual == ValueKind::Scalar(Scalar::Bytes) => {}
                     Shape::Option(inner) => {
                         let actual_inner = match actual.key(&self.types) {
                             TypeKey::OptionByte => ValueKind::Byte,

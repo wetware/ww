@@ -371,11 +371,13 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 ctx.push_stack(kind)?;
                 Ok(())
             }
-            Op::String(text) => {
-                if kind != ValueKind::Scalar(crate::ir::Scalar::Text) {
-                    return Err(self.invalid(ctx));
-                }
-                let (offset, len) = self.string_range(text)?;
+            Op::String(_) | Op::Bytes(_) => {
+                let bytes = match node.op {
+                    Op::String(text) if kind == ValueKind::TEXT => text.as_bytes(),
+                    Op::Bytes(bytes) if kind == ValueKind::Scalar(crate::ir::Scalar::Bytes) => bytes,
+                    _ => return Err(self.invalid(ctx)),
+                };
+                let (offset, len) = self.literal_range(bytes)?;
                 self.instr(ctx, format_args!("i32.const {offset}"))?;
                 self.instr(ctx, format_args!("i32.const {len}"))?;
                 ctx.push_stack(kind)?;
@@ -608,7 +610,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 };
                 self.instr(ctx, format_args!("{instruction}"))?;
             }
-            ValueKind::Scalar(crate::ir::Scalar::Text) => {
+            ValueKind::Scalar(crate::ir::Scalar::Text | crate::ir::Scalar::Bytes) => {
                 if !matches!(comparison, Comparison::Equal | Comparison::NotEqual) {
                     return Err(self.invalid(ctx));
                 }

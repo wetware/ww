@@ -11,8 +11,13 @@ pub struct Spanned<T> {
 pub type Token<'a> = Spanned<&'a str>;
 
 impl Token<'_> {
+    pub fn byte_literal(&self) -> bool {
+        self.value.starts_with("b\"")
+    }
+
     pub fn identifier(&self) -> bool {
         self.value.starts_with(|c: char| c.is_ascii_alphabetic())
+            && !self.byte_literal()
             && !matches!(self.value, "let" | "in" | "func" | "perform" | "operation")
     }
 
@@ -57,6 +62,7 @@ impl Token<'_> {
                     | "and"
             ))
             || self.decimal()
+            || self.byte_literal()
             || self.value.starts_with('"')
             || matches!(self.value, "(" | "[" | "{")
     }
@@ -73,12 +79,13 @@ pub fn next(source: &str, offset: usize) -> Token<'_> {
     let start = source.len() - tail.len();
     let len = match tail.chars().next() {
         None => 0,
-        Some(c) if c.is_ascii_alphabetic() => tail.find(|c| !word_char(c)).unwrap_or(tail.len()),
         Some(c) if c.is_ascii_digit() => tail.find(|c: char| !word_char(c)).unwrap_or(tail.len()),
         // A quoted token includes its delimiters. Keep punctuation and
         // keywords inside the literal invisible to parser lookahead.
-        Some('"') => {
-            let mut chars = tail.char_indices().skip(1);
+        Some(_) if tail.starts_with('"') || tail.starts_with("b\"") => {
+            let mut chars = tail
+                .char_indices()
+                .skip(if tail.starts_with('b') { 2 } else { 1 });
             let mut end = tail.len();
             while let Some((i, ch)) = chars.next() {
                 match ch {
@@ -94,6 +101,7 @@ pub fn next(source: &str, offset: usize) -> Token<'_> {
             }
             end
         }
+        Some(c) if c.is_ascii_alphabetic() => tail.find(|c| !word_char(c)).unwrap_or(tail.len()),
         Some('=' | '!' | '<' | '>') if tail.as_bytes().get(1) == Some(&b'=') => 2,
         // Keep short-circuit operators distinct from single-bar forward stages.
         Some('|') if tail.starts_with("||") => 2,
@@ -198,7 +206,7 @@ fn classify(token: &Token<'_>) -> LexicalClass {
         LexicalClass::Identifier
     } else if token.decimal() {
         LexicalClass::Number
-    } else if value.starts_with('"') {
+    } else if token.byte_literal() || value.starts_with('"') {
         LexicalClass::String
     } else if matches!(
         value,
