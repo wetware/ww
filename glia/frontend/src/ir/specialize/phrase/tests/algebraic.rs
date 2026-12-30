@@ -187,3 +187,40 @@ fn exact_allocation_and_pending_cutoffs_allow_retry() {
         })
         .unwrap();
 }
+
+#[test]
+fn nullary_let_uses_the_checked_constructor() {
+    let mut s = Session::default();
+    let source = parse_phrase("type one { Only }").unwrap();
+    let mut work = 100000;
+    let prepared = s
+        .prepare(&source, 1, &mut work, |_, _| Ok::<_, ()>(()))
+        .unwrap();
+    assert!(prepared.begin_evaluation().1.publish_types());
+    let p = admit(&mut s, 2, "let Only = Only in ()");
+    let Kind::Construct { id, payload: false } = p.operations()[0].kind else {
+        panic!()
+    };
+    assert_eq!(p.patterns()[0].test, Test::Constructor(id));
+}
+
+#[test]
+fn irrefutable_patterns_respect_pending_capacity() {
+    let mut s = Session::default();
+    admit(&mut s, 1, "let t = (1,2,(3,4,(5,6,7)))");
+    let parsed = parse_phrase("let (_,_,(_,_,(_,_,_))) = t in ()").unwrap();
+    let mut work = 100000;
+    let _cancel = s
+        .prepare(&parsed, 2, &mut work, |checked, work| {
+            let small = Limits {
+                pending: 6,
+                ..Limits::default()
+            };
+            assert_eq!(
+                plan_algebraic(checked, work, small).unwrap_err(),
+                Rejection::Submission(Failure::PendingLimit)
+            );
+            plan_algebraic(checked, work, Limits::default())
+        })
+        .unwrap();
+}

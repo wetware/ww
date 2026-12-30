@@ -199,7 +199,7 @@ impl<'p, 'w> Planner<'p, 'w> {
 
     fn irrefutable(&mut self, pattern: PatternId) -> Result<bool> {
         let mut pending: Vec<PatternId> = Vec::new();
-        self.budget.push(&mut pending, pattern)?;
+        self.budget.enqueue(&mut pending, pattern)?;
         while let Some(pattern) = pending.pop() {
             self.charge(1)?;
             let plan = self
@@ -209,19 +209,19 @@ impl<'p, 'w> Planner<'p, 'w> {
             match plan.kind {
                 PatternPlanKind::Bind { .. } => {}
                 PatternPlanKind::Pair(left, right) => {
-                    self.budget.push(&mut pending, right)?;
-                    self.budget.push(&mut pending, left)?;
+                    self.budget.enqueue(&mut pending, right)?;
+                    self.budget.enqueue(&mut pending, left)?;
                 }
                 PatternPlanKind::Tuple { start, len } => {
                     for &child in &self.pattern_fields[start as usize..][..len as usize] {
-                        self.budget.push(&mut pending, child)?;
+                        self.budget.enqueue(&mut pending, child)?;
                     }
                 }
                 // The checker admits constructor destructuring only for a
                 // single-constructor family. Nested tests still need checking.
                 PatternPlanKind::Constructor(_, child) => {
                     if let Some(child) = child {
-                        self.budget.push(&mut pending, child)?;
+                        self.budget.enqueue(&mut pending, child)?;
                     }
                 }
                 _ => return Ok(false),

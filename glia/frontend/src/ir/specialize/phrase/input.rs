@@ -155,6 +155,20 @@ impl Arena<'_> {
         };
         let fact = input.fact(expr).ok_or(Invalid)?;
         Ok(match expr.kind() {
+            Expression::Let(def, tail) if fact.constructor.is_some() => {
+                let pattern = expr.let_pattern().ok_or(Invalid)?;
+                if input.pattern(pattern).and_then(|p| p.constructor) != fact.constructor
+                    || def.body.index() >= expr.index()
+                    || tail.index() >= expr.index()
+                {
+                    return Err(Invalid);
+                }
+                Op::Destructure {
+                    pattern: self.pattern(input, pattern, budget)?,
+                    value: Id(def.body.index()),
+                    body: Id(tail.index()),
+                }
+            }
             Expression::Bool(b) => Op::Bool(b),
             Expression::Pair(left, right) => {
                 let j = join(effect(expr)?, span.end)?;

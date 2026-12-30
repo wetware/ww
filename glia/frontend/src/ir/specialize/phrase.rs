@@ -714,7 +714,10 @@ fn build<'a, V>(
             _ if (fact.constructor.is_some()
                 && matches!(
                     expr.kind(),
-                    Expression::Name(_) | Expression::OptionSome(_) | Expression::OptionNone
+                    Expression::Name(_)
+                        | Expression::OptionSome(_)
+                        | Expression::OptionNone
+                        | Expression::Let(..)
                 ))
                 || matches!(
                     expr.kind(),
