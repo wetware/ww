@@ -6,7 +6,7 @@ use futures::future::{try_join_all, LocalBoxFuture};
 use std::{cell::Cell, future::Future, rc::Rc, time::Duration};
 use tokio::io::AsyncWriteExt;
 
-type Drain = LocalBoxFuture<'static, capnp::Result<()>>;
+type Drain = LocalBoxFuture<'static, capnp::Result<bool>>;
 const BUFFER: usize = 64 << 10;
 
 struct Output {
@@ -58,11 +58,12 @@ pub(super) fn buffer(remote: byte_stream::Client, drains: &mut Vec<Drain>) -> by
             let data = reply.get()?.get_data()?;
             if data.is_empty() {
                 eof.set(true);
-                return Ok(());
+                return Ok(true);
             }
             if writer.write_all(data).await.is_err() {
                 // The public stream was closed or its last owner disappeared.
-                return Ok(());
+                // Keep draining the sibling independently.
+                return Ok(false);
             }
         }
     }));
@@ -77,13 +78,16 @@ pub(super) async fn observe<T>(
     grace: Duration,
 ) -> (capnp::Result<T>, bool) {
     tokio::pin!(wait);
+    let both_eof = |result: capnp::Result<Vec<bool>>| {
+        result.is_ok_and(|streams| streams.into_iter().all(|eof| eof))
+    };
     let mut output = try_join_all(drains);
     tokio::select! {
         result = &mut wait => {
-            let complete = result.is_ok() && matches!(tokio::time::timeout(grace, output).await, Ok(Ok(_)));
+            let complete = result.is_ok() && tokio::time::timeout(grace, output).await.is_ok_and(both_eof);
             (result, complete)
         }
-        delivered = &mut output => (wait.await, delivered.is_ok()),
+        delivered = &mut output => (wait.await, both_eof(delivered)),
     }
 }
 
@@ -114,6 +118,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn early_close_does_not_claim_eof_or_cancel_the_sibling() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut drains = Vec::new();
+                let make =
+                    |bytes| capnp_rpc::new_client(Source(Rc::default(), RefCell::new(Some(bytes))));
+                let abandoned = buffer(make(vec![1; BUFFER + 1]), &mut drains);
+                let sibling = buffer(make(vec![2]), &mut drains);
+                let wait = async {
+                    abandoned.close_request().send().promise.await?;
+                    Ok(23)
+                };
+                let (result, complete) = observe(wait, drains, Duration::from_secs(1)).await;
+                assert_eq!(result.unwrap(), 23);
+                assert!(!complete);
+                for expected in [vec![2u8], vec![]] {
+                    let mut read = sibling.read_request();
+                    read.get().set_max_bytes(16);
+                    let reply = read.send().promise.await.unwrap();
+                    assert_eq!(reply.get().unwrap().get_data().unwrap(), expected);
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn stalled_output_and_sibling_errors_preserve_wait_and_drop_readers() {
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -134,6 +164,7 @@ mod tests {
                     assert!(!complete);
                     tokio::task::yield_now().await;
                     assert!(sources.iter().all(|d| d.get()));
+                    let mut incomplete = false;
                     for _ in 0..2 {
                         let mut read = streams[0].read_request();
                         read.get().set_max_bytes(BUFFER as u32);
@@ -143,10 +174,12 @@ mod tests {
                             }
                             Err(error) => {
                                 assert!(error.to_string().contains("native output incomplete"));
+                                incomplete = true;
                                 break;
                             }
                         }
                     }
+                    assert!(incomplete);
                 }
             })
             .await;

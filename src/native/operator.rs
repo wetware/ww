@@ -313,3 +313,82 @@ impl Operator {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::Trial;
+    use serde_json::json;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn template(dir: &Path) -> serde_json::Value {
+        let image = Trial::ALPINE;
+        let mut profile = json!({
+            "route":"runtime", "kernel_sha256":"a".repeat(64), "policy_sha256":"b".repeat(64),
+            "reference":image.reference, "manifest_digest":image.manifest_digest,
+            "config_digest":image.config_digest, "argv":["/bin/true"],
+            "supervisor_sha256":Trial::SUPERVISOR_SHA256, "adapter_sha256":Trial::ADAPTER_SHA256,
+            "archive_sha256":image.store_sha256, "inventory_sha256":"c".repeat(64),
+            "state":dir, "cache":dir, "store":dir, "fhs":dir,
+            "limits":{"memory_bytes":67108864,"pids_max":16,"cpu_quota_micros":50000,
+                "cpu_period_micros":100000,"nofile":128,"wall_millis":10000}
+        });
+        #[cfg(target_os = "linux")]
+        {
+            profile["cgroup_base"] = json!("/user.slice/test");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            profile["domain"] = json!("d".repeat(64));
+        }
+        profile
+    }
+
+    #[test]
+    fn private_profile_rejects_ambiguous_or_unpinned_inputs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profile.json");
+        let template = template(dir.path());
+        let mode = std::fs::Permissions::from_mode;
+        std::fs::set_permissions(dir.path(), mode(0o700))?;
+        std::fs::write(&path, template.to_string())?;
+        std::fs::set_permissions(&path, mode(0o644))?;
+        assert!(Profile::read(&path).is_err());
+        std::fs::set_permissions(&path, mode(0o600))?;
+        let link = dir.path().join("link");
+        symlink(&path, &link)?;
+        assert!(Profile::read(&link).is_err());
+        let job = Profile::read(&path)?.validate()?;
+        assert!(job.fixed_command);
+        assert_eq!(job.identity()?, Trial::job().identity()?);
+        for (field, invalid) in [
+            ("route", json!("both")),
+            ("acquire", json!(true)),
+            ("argv", json!(["sh"])),
+            ("manifest_digest", json!("latest")),
+            ("reference", json!("alpine:latest")),
+            ("adapter_sha256", json!("A".repeat(64))),
+            ("policy_sha256", json!("")),
+            ("cache", json!(".")),
+        ] {
+            let mut profile = template.clone();
+            profile[field] = invalid;
+            std::fs::write(&path, profile.to_string())?;
+            assert!(
+                Profile::read(&path).and_then(|p| p.validate()).is_err(),
+                "{field}"
+            );
+        }
+        let mut profile = template;
+        profile["limits"]["wall_millis"] = json!(0);
+        std::fs::write(&path, profile.to_string())?;
+        assert!(Profile::read(&path)?.validate().is_err());
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            profile["limits"]["wall_millis"] = json!(90001);
+            std::fs::write(&path, profile.to_string())?;
+            assert!(Profile::read(&path)?.validate().is_err());
+        }
+        Ok(())
+    }
+}
