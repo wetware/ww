@@ -1,7 +1,7 @@
 //! Set equations with fixed exclusions. Keep the expressions and equalities, never the
 //! scratch assignment used to establish consistency.
 use super::{push, Error, Graph, ReplayEvidence, Row, RowEquality, Transaction};
-use crate::{Operation, Span};
+use crate::{numeric::NumericFailure, Operation, Span};
 
 pub const MAX_ROWS: usize = 1 << 16;
 pub const MAX_EQUALITIES: usize = 1 << 17;
@@ -27,6 +27,34 @@ impl From<Span> for Origin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AbortId(pub super::DeclarationId);
 
+/// Identity supplied by the compiler-owned numeric declaration, never
+/// reconstructed by parsing the displayed fail(...) label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FailureId {
+    Numeric(NumericFailure),
+}
+
+impl FailureId {
+    pub fn name(self) -> &'static str {
+        use NumericFailure::*;
+        match self {
+            Self::Numeric(Overflow) => "Overflow",
+            Self::Numeric(DivisionByZero) => "DivisionByZero",
+            Self::Numeric(PrecisionLoss) => "PrecisionLoss",
+            Self::Numeric(InvalidInteger) => "InvalidInteger",
+            Self::Numeric(InvalidBounds) => "InvalidBounds",
+        }
+    }
+}
+
+/// A typed transfer key. Equality selects an individual arm. Failure
+/// classification permits attempt to select a closed group of alternatives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExitId {
+    Abort(AbortId),
+    Failure(FailureId),
+}
+
 #[derive(Clone, Debug, Eq)]
 pub struct Label {
     // Keep the ordinary path and its single fallible allocation. For a
@@ -39,22 +67,24 @@ pub struct Label {
 enum StoredKey {
     Named(Option<u16>),
     Abort(Box<[AbortId; 1]>),
+    Failure(FailureId),
 }
 
 impl PartialEq for Label {
     fn eq(&self, other: &Self) -> bool {
-        self.matches(other.name(), other.argument(), other.abort_id())
+        self.matches(other.name(), other.argument(), other.exit_id())
     }
 }
 
 impl Label {
-    fn matches(&self, name: &str, argument: Option<&str>, id: Option<AbortId>) -> bool {
-        self.abort_id() == id
+    fn matches(&self, name: &str, argument: Option<&str>, id: Option<ExitId>) -> bool {
+        self.exit_id() == id
             && (id.is_some() || (self.name() == name && self.argument() == argument))
     }
 
     pub fn name(&self) -> &str {
         match self.key {
+            StoredKey::Failure(_) => "fail",
             StoredKey::Named(Some(split)) => &self.text[..usize::from(split)],
             _ => &self.text,
         }
@@ -62,19 +92,35 @@ impl Label {
 
     pub fn argument(&self) -> Option<&str> {
         match self.key {
+            StoredKey::Failure(id) => Some(id.name()),
             StoredKey::Named(Some(split)) => Some(&self.text[usize::from(split)..]),
             _ => None,
         }
     }
 
     pub fn abort_id(&self) -> Option<AbortId> {
+        match self.exit_id() {
+            Some(ExitId::Abort(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn failure_id(&self) -> Option<FailureId> {
+        match self.exit_id() {
+            Some(ExitId::Failure(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn exit_id(&self) -> Option<ExitId> {
         match &self.key {
-            StoredKey::Abort(id) => Some(id[0]),
+            StoredKey::Abort(id) => Some(ExitId::Abort(id[0])),
+            StoredKey::Failure(id) => Some(ExitId::Failure(*id)),
             StoredKey::Named(_) => None,
         }
     }
 
-    fn copy(name: &str, argument: Option<&str>, id: Option<AbortId>) -> Result<Self, Error> {
+    fn copy(name: &str, argument: Option<&str>, id: Option<ExitId>) -> Result<Self, Error> {
         let mut text = String::new();
         text.try_reserve_exact(name.len() + argument.map_or(0, str::len))
             .map_err(|_| Error::Allocation)?;
@@ -83,7 +129,7 @@ impl Label {
             text.push_str(arg);
         }
         let mut slot = Vec::new();
-        if id.is_some() {
+        if matches!(id, Some(ExitId::Abort(_))) {
             slot.try_reserve_exact(1).map_err(|_| Error::Allocation)?;
         }
         Ok(Self {
@@ -97,7 +143,7 @@ impl StoredKey {
     // A separate 16-byte allocation only for nominal keys keeps Conflict
     // within its inline error budget. The caller reserves exactly one
     // element before propagation so boxing cannot require another allocation.
-    fn from_reserved(id: Option<AbortId>, split: Option<usize>, mut slot: Vec<AbortId>) -> Self {
+    fn from_reserved(id: Option<ExitId>, split: Option<usize>, mut slot: Vec<AbortId>) -> Self {
         match id {
             None => {
                 const {
@@ -105,7 +151,8 @@ impl StoredKey {
                 }
                 Self::Named(split.map(|i| i as u16))
             }
-            Some(id) => {
+            Some(ExitId::Failure(failure)) => Self::Failure(failure),
+            Some(ExitId::Abort(id)) => {
                 debug_assert_eq!(slot.capacity(), 1);
                 slot.push(id);
                 Self::Abort(slot.into_boxed_slice().try_into().expect("one abort ID"))
@@ -357,7 +404,7 @@ impl Transaction<'_> {
         &mut self,
         name: &str,
         argument: Option<&str>,
-        id: Option<AbortId>,
+        id: Option<ExitId>,
     ) -> Result<u32, Error> {
         self.step()?;
         if name.len().saturating_add(argument.map_or(0, str::len)) > MAX_LABEL_BYTES {
@@ -402,7 +449,23 @@ impl Transaction<'_> {
         self.attempt(|tx| {
             let mut set = 0;
             for (id, name) in declarations {
-                set |= tx.intern(name, None, Some(id))?;
+                set |= tx.intern(name, None, Some(ExitId::Abort(id)))?;
+            }
+            tx.add_row(Kind::Fixed(set, origin.into()))
+        })
+    }
+
+    /// Each numeric failure carries unit. A textual label with the same
+    /// spelling belongs to the ordinary vocabulary and cannot catch it.
+    pub fn failures(
+        &mut self,
+        failures: impl IntoIterator<Item = FailureId>,
+        origin: impl Into<Origin>,
+    ) -> Result<Row, Error> {
+        self.attempt(|tx| {
+            let mut set = 0;
+            for id in failures {
+                set |= tx.intern("fail", Some(id.name()), Some(ExitId::Failure(id)))?;
             }
             tx.add_row(Kind::Fixed(set, origin.into()))
         })
@@ -411,7 +474,7 @@ impl Transaction<'_> {
     pub(super) fn import_fixed(&mut self, labels: Labels<'_>, site: Origin) -> Result<Row, Error> {
         let mut set = 0;
         for label in labels {
-            set |= self.intern(label.name(), label.argument(), label.abort_id())?;
+            set |= self.intern(label.name(), label.argument(), label.exit_id())?;
         }
         self.add_row(Kind::Fixed(set, site))
     }
@@ -831,7 +894,7 @@ impl<'a> Solver<'a> {
             label: Label {
                 text,
                 key: StoredKey::from_reserved(
-                    label.abort_id(),
+                    label.exit_id(),
                     label.argument().map(|_| label.name().len()),
                     std::mem::take(&mut self.label_id),
                 ),
