@@ -88,7 +88,7 @@ pub(super) fn describe<V>(
             let (_, site, _) = checked.graph.initializer(id)?;
             definition.parameter = Some(id);
             definition.parameter_origin = Some(site.clone());
-            function(checked.graph, judgment.ty, origin, budget)?;
+            function(checked.graph, judgment.ty, origin, 0, budget)?;
         }
         BindingKind::Value if alias.is_none() => {}
         BindingKind::Alias(target) if alias == Some(target) => {}
@@ -136,6 +136,7 @@ pub(in crate::ir::specialize) fn function(
     graph: &Graph,
     ty: Ty,
     site: &Origin,
+    suspended: usize,
     budget: &mut Budget<'_>,
 ) -> Result<()> {
     let unsupported = || Failure::Unsupported(site.clone());
@@ -148,17 +149,55 @@ pub(in crate::ir::specialize) fn function(
     else {
         return Err(unsupported());
     };
-    for ty in [argument, result] {
-        if graph.resolve(ty, budget.work)?.1 != Shape::I32 {
-            return Err(unsupported());
+    if !budget.algebraic {
+        for ty in [argument, result] {
+            if graph.resolve(ty, budget.work)?.1 != Shape::I32 {
+                return Err(unsupported());
+            }
+        }
+        return Ok(());
+    }
+
+    // Check the whole signature, including unused parameters and phantom
+    // arguments. Follow type arguments without unfolding recursive families.
+    let mut pending = Vec::new();
+    let enqueue = |budget: &mut Budget<'_>, pending: &mut Vec<Ty>, ty| {
+        budget.pending(suspended, pending.len())?;
+        budget.push(pending, ty)
+    };
+    enqueue(budget, &mut pending, result)?;
+    enqueue(budget, &mut pending, argument)?;
+    while let Some(ty) = pending.pop() {
+        match graph.resolve(ty, budget.work)?.1 {
+            Shape::I32 | Shape::Unit | Shape::Bool => {}
+            Shape::Pair(left, right) => {
+                enqueue(budget, &mut pending, right)?;
+                enqueue(budget, &mut pending, left)?;
+            }
+            Shape::Tuple(args)
+            | Shape::Nominal {
+                arguments: args, ..
+            } => {
+                let children = graph.arguments(args).ok_or(Failure::InconsistentAnalysis)?;
+                for &child in children.iter().rev() {
+                    enqueue(budget, &mut pending, child)?;
+                }
+            }
+            _ => return Err(unsupported()),
         }
     }
     Ok(())
 }
 
-fn stored_value(graph: &Graph, ty: Ty, site: &Origin, budget: &mut Budget<'_>) -> Result<()> {
+fn stored_value(
+    graph: &Graph,
+    ty: Ty,
+    site: &Origin,
+    suspended: usize,
+    budget: &mut Budget<'_>,
+) -> Result<()> {
     match graph.resolve(ty, budget.work)?.1 {
-        Shape::Arrow { .. } => function(graph, ty, site, budget),
+        Shape::Arrow { .. } => function(graph, ty, site, suspended, budget),
         Shape::I32 | Shape::Unit => Ok(()),
         Shape::Bool | Shape::Pair(..) | Shape::Tuple(_) | Shape::Nominal { .. }
             if budget.algebraic =>
@@ -284,7 +323,7 @@ pub(super) fn dependencies<V>(
                 }
                 // The published alias owns the value. Its imported target is
                 // a scheme in this graph, never a published session name.
-                stored_value(graph, judgment.ty, site, budget)?;
+                stored_value(graph, judgment.ty, site, queue.len(), budget)?;
                 continue;
             }
             // Reuse the slot just popped. No growth or additional live task.
@@ -298,8 +337,10 @@ pub(super) fn dependencies<V>(
             return Err(Failure::InconsistentAnalysis);
         }
         match published.parameters {
-            Some([param]) if param.binding.is_some() => function(graph, judgment.ty, site, budget)?,
-            None => stored_value(graph, judgment.ty, site, budget)?,
+            Some([param]) if param.binding.is_some() => {
+                function(graph, judgment.ty, site, queue.len(), budget)?
+            }
+            None => stored_value(graph, judgment.ty, site, queue.len(), budget)?,
             _ => return Err(Failure::Unsupported(site.clone())),
         }
     }

@@ -103,7 +103,9 @@ impl TypeTable {
         self.sequences.get(id.0 as usize)?.0
     }
 
-    pub(crate) fn retained_bytes(&self) -> usize {
+    /// Heap capacity of the compact keys and argument vectors in a phrase
+    /// block. Excludes the inline table and the block's other vectors.
+    pub fn retained_bytes(&self) -> usize {
         self.keys.capacity() * size_of::<TypeKey>()
             + self.sequences.capacity()
                 * size_of::<(Option<crate::types::DeclarationId>, Vec<TypeId>)>()
