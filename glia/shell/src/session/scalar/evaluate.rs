@@ -15,6 +15,7 @@ use glia_frontend::phrase::equality::{
 use glia_frontend::phrase::{Call, Kind, Operation, Pattern, Test, TypeId, TypeKey, TypeTable};
 use glia_frontend::types::{BindingId, Error, Origin};
 use glia_frontend::{Comparison, Operator};
+use std::collections::HashMap;
 use std::ops::{AsyncFnMut, ControlFlow, Range};
 use std::sync::Arc;
 
@@ -109,6 +110,18 @@ struct PendingEquality {
     state: Equality<Arc<Root>>,
     origin: Origin,
     body: BodyId,
+}
+
+struct PendingPattern {
+    body: BodyId,
+    start: usize,
+    end: usize,
+    otherwise: Option<usize>,
+    site: Origin,
+    subject: Value,
+    values: Vec<Option<Value>>,
+    bindings: Vec<(BindingId, Value)>,
+    index: usize,
 }
 
 fn equality_value(value: Value) -> Result<EqualityValue<Arc<Root>>, EvalError> {
@@ -552,7 +565,7 @@ struct Frame {
     pc: usize,
     base: usize,
     parameter: Option<(BindingId, Value)>,
-    locals: Vec<(BindingId, Value)>,
+    locals: HashMap<BindingId, Value>,
     owner: Option<usize>,
 }
 
@@ -573,7 +586,7 @@ impl Frame {
             pc,
             base,
             parameter,
-            locals: Vec::new(),
+            locals: HashMap::new(),
             owner,
         }
     }
@@ -612,10 +625,36 @@ impl Running<'_, Stored> {
             Value::Unit => Scalar::Unit,
             Value::I32(value, _) => Scalar::I32(*value),
             Value::Bool(value) => Scalar::Bool(*value),
-            Value::Function(_) => Scalar::Function,
+            Value::Function(handle) => match self.function_display(*handle) {
+                Some(display) if display == "i32 -> i32" => Scalar::Function,
+                Some(display) => {
+                    let mut ty = String::new();
+                    ty.try_reserve_exact(display.len())
+                        .map_err(|_| EvalError::InvalidBody)?;
+                    ty.push_str(&display);
+                    Scalar::FunctionWithType { ty }
+                }
+                None => Scalar::Function,
+            },
             Value::Composite(root) => super::display::composite_scalar(&self.store().types, root)
                 .ok_or(EvalError::InvalidBody)?,
         })
+    }
+
+    fn function_display(&self, handle: Option<Handle>) -> Option<String> {
+        let Some(handle) = handle else {
+            return self.plan.function_display.clone();
+        };
+        match handle {
+            Handle::User { index, .. } => {
+                if self.revision() == Some(index) {
+                    self.plan.function_display.clone()
+                } else {
+                    self.store().plan(index)?.function_display.clone()
+                }
+            }
+            Handle::Module { index } => self.module_entry(index).ok()?.function_display.clone(),
+        }
     }
 }
 
@@ -623,6 +662,7 @@ pub(super) struct Stack {
     callers: Vec<Frame>,
     values: Vec<Value>,
     equality: Option<PendingEquality>,
+    pattern: Option<PendingPattern>,
     fuel: u32,
 }
 
@@ -641,6 +681,7 @@ impl Stack {
             callers,
             values,
             equality: None,
+            pattern: None,
             fuel,
         })
     }
@@ -747,11 +788,11 @@ impl Stack {
         }
     }
 
-    fn try_pattern(
+    fn begin_pattern(
         &mut self,
         running: &Running<'_, Stored>,
         view: &BodyView<'_>,
-        frame: &mut Frame,
+        body: BodyId,
         kind: &Kind,
         site: &Origin,
     ) -> Result<(), EvalError> {
@@ -772,94 +813,118 @@ impl Stack {
         let mut values = Vec::new();
         values
             .try_reserve_exact(span)
-            .map_err(|_| running.error(ModuleErrorKind::Storage, frame.body, site))?;
+            .map_err(|_| running.error(ModuleErrorKind::Storage, body, site))?;
         for _ in 0..span {
             values.push(None);
         }
         let mut bindings = Vec::new();
         bindings
             .try_reserve_exact(span)
-            .map_err(|_| running.error(ModuleErrorKind::Storage, frame.body, site))?;
-        let mut matched = true;
-        for index in start..end {
-            let pattern = view.patterns.get(index).ok_or(EvalError::InvalidBody)?;
-            self.charge_site(1, &pattern.origin, running, frame.body)?;
-            let value = match pattern.projection {
-                None => subject.clone(),
-                Some((parent, field)) => {
-                    if parent < start || parent >= index {
-                        return Err(EvalError::InvalidBody);
-                    }
-                    let parent = values
-                        .get(parent - start)
-                        .and_then(Option::as_ref)
-                        .ok_or(EvalError::InvalidBody)?;
-                    self.project_field(running, view, frame.body, parent, field as usize, pattern)?
-                }
-            };
-            let ok = match pattern.test {
-                Test::Bind(binder) => {
-                    if let Some(binding) = binder {
-                        bindings.push((binding, value.clone()));
-                    }
-                    true
-                }
-                Test::Bool(expected) => {
-                    matches!(&value, Value::Bool(actual) if *actual == expected)
-                }
-                Test::Tuple(arity) => {
-                    let Some(descriptor) = view.descriptors.descriptor(pattern.ty) else {
-                        return Err(EvalError::InvalidBody);
-                    };
-                    match &value {
-                        Value::Composite(root) => {
-                            root.kind() == Some(RootKind::Record)
-                                && root.tag(0) == Some(descriptor as i64)
-                                && root.tag(1) == Some(-1)
-                                && root.field_count() == Some(arity as usize)
-                        }
-                        _ => false,
-                    }
-                }
-                Test::Constructor(id) => {
-                    let Some(descriptor) = view.descriptors.descriptor(pattern.ty) else {
-                        return Err(EvalError::InvalidBody);
-                    };
-                    match &value {
-                        Value::Composite(root) => {
-                            root.kind() == Some(RootKind::Record)
-                                && root.tag(0) == Some(descriptor as i64)
-                                && root.tag(1) == Some(i64::from(id.ordinal()))
-                        }
-                        _ => false,
-                    }
-                }
-            };
-            values[index - start] = Some(value);
-            if !ok {
-                matched = false;
-                break;
-            }
+            .map_err(|_| running.error(ModuleErrorKind::Storage, body, site))?;
+        self.pattern = Some(PendingPattern {
+            body,
+            start,
+            end,
+            otherwise,
+            site: site.clone(),
+            subject,
+            values,
+            bindings,
+            index: start,
+        });
+        Ok(())
+    }
+
+    fn advance_pattern(
+        &mut self,
+        running: &Running<'_, Stored>,
+        view: &BodyView<'_>,
+        frame: &mut Frame,
+        mut pending: PendingPattern,
+    ) -> Result<Option<PendingPattern>, EvalError> {
+        if pending.body != frame.body || pending.index >= pending.end {
+            return Err(EvalError::InvalidBody);
         }
-        if !matched {
-            let Some(target) = otherwise else {
+        let index = pending.index;
+        let start = pending.start;
+        let pattern = view.patterns.get(index).ok_or(EvalError::InvalidBody)?;
+        self.charge_site(1, &pattern.origin, running, pending.body)?;
+        let value = match pattern.projection {
+            None => pending.subject.clone(),
+            Some((parent, field)) => {
+                if parent < start || parent >= index {
+                    return Err(EvalError::InvalidBody);
+                }
+                let parent = pending
+                    .values
+                    .get(parent - start)
+                    .and_then(Option::as_ref)
+                    .ok_or(EvalError::InvalidBody)?;
+                self.project_field(running, view, pending.body, parent, field as usize, pattern)?
+            }
+        };
+        let ok = match pattern.test {
+            Test::Bind(binder) => {
+                if let Some(binding) = binder {
+                    pending.bindings.push((binding, value.clone()));
+                }
+                true
+            }
+            Test::Bool(expected) => matches!(&value, Value::Bool(actual) if *actual == expected),
+            Test::Tuple(arity) => {
+                let Some(descriptor) = view.descriptors.descriptor(pattern.ty) else {
+                    return Err(EvalError::InvalidBody);
+                };
+                match &value {
+                    Value::Composite(root) => {
+                        root.kind() == Some(RootKind::Record)
+                            && root.tag(0) == Some(descriptor as i64)
+                            && root.tag(1) == Some(-1)
+                            && root.field_count() == Some(arity as usize)
+                    }
+                    _ => false,
+                }
+            }
+            Test::Constructor(id) => {
+                let Some(descriptor) = view.descriptors.descriptor(pattern.ty) else {
+                    return Err(EvalError::InvalidBody);
+                };
+                match &value {
+                    Value::Composite(root) => {
+                        root.kind() == Some(RootKind::Record)
+                            && root.tag(0) == Some(descriptor as i64)
+                            && root.tag(1) == Some(i64::from(id.ordinal()))
+                    }
+                    _ => false,
+                }
+            }
+        };
+        pending.values[index - start] = Some(value);
+        if !ok {
+            let Some(target) = pending.otherwise else {
                 return Err(EvalError::InvalidBody);
             };
             frame.jump(target)?;
-            return Ok(());
+            return Ok(None);
         }
-        let _subject = self.pop(frame.base)?;
-        frame
-            .locals
-            .try_reserve_exact(bindings.len())
-            .map_err(|_| running.error(ModuleErrorKind::Storage, frame.body, site))?;
-        for (id, value) in bindings {
-            if frame.locals.iter().any(|(existing, _)| *existing == id) {
-                return Err(EvalError::InvalidBody);
+        pending.index += 1;
+        if pending.index == pending.end {
+            let _subject = self.pop(frame.base)?;
+            frame
+                .locals
+                .try_reserve(pending.bindings.len())
+                .map_err(|_| {
+                    running.error(ModuleErrorKind::Storage, pending.body, &pending.site)
+                })?;
+            for (id, value) in pending.bindings.drain(..) {
+                if frame.locals.insert(id, value).is_some() {
+                    return Err(EvalError::InvalidBody);
+                }
             }
-            frame.locals.push((id, value));
+            Ok(None)
+        } else {
+            Ok(Some(pending))
         }
-        Ok(())
     }
 
     pub(super) async fn execute(
@@ -994,6 +1059,15 @@ impl Stack {
                     }
                 }
             }
+            if let Some(pending) = self.pattern.take() {
+                batch += 1;
+                let body = pending.body;
+                let view = running.view(body)?;
+                if let Some(next) = self.advance_pattern(running, &view, &mut frame, pending)? {
+                    self.pattern = Some(next);
+                }
+                continue;
+            }
             if frame.pc >= frame.operations.end {
                 if self.values.len() != frame.base + 1 {
                     return Err(EvalError::InvalidBody);
@@ -1055,17 +1129,11 @@ impl Stack {
                     }
                     Resolved::None => return Err(EvalError::InvalidBody),
                 },
-                Kind::Local(reference) => {
-                    let Some((_, value)) = frame
-                        .locals
-                        .iter()
-                        .rev()
-                        .find(|(id, _)| *id == reference.binding)
-                    else {
-                        return Err(EvalError::InvalidBody);
-                    };
-                    value.clone()
-                }
+                Kind::Local(reference) => frame
+                    .locals
+                    .get(&reference.binding)
+                    .cloned()
+                    .ok_or(EvalError::InvalidBody)?,
                 Kind::Compare(operator) => {
                     let right = self.integer(frame.base)?;
                     let left = self.integer(frame.base)?;
@@ -1156,7 +1224,7 @@ impl Stack {
                     Value::Composite(Arc::new(root))
                 }
                 Kind::Try { .. } => {
-                    self.try_pattern(running, &view, &mut frame, &operation.kind, site)?;
+                    self.begin_pattern(running, &view, frame.body, &operation.kind, site)?;
                     continue;
                 }
                 Kind::Equal { .. } => {

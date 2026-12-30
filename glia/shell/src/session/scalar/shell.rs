@@ -17,6 +17,7 @@ pub enum Scalar {
     I32(i32),
     Bool(bool),
     Function,
+    FunctionWithType { ty: String },
     Composite { ty: String, text: String },
 }
 

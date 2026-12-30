@@ -243,6 +243,18 @@ impl TestHeap {
             .call(&mut self.store, ())
     }
 
+    fn retained_bytes(&mut self) -> wasmtime::Result<i64> {
+        self.heap
+            .get_typed_func::<(), i64>(&mut self.store, "retained_bytes")?
+            .call(&mut self.store, ())
+    }
+
+    fn set_retained_limit(&mut self, limit: i64) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<i64, i32>(&mut self.store, "set_retained_limit")?
+            .call(&mut self.store, limit)
+    }
+
     fn gc(&mut self) -> wasmtime::Result<()> {
         self.store.gc(None)?;
         Ok(())
@@ -890,6 +902,61 @@ fn composite_dag_measures_shared_records_edges_roots_and_rollback() -> wasmtime:
     assert_eq!(heap.retained_arrays()?, 0);
     heap.gc()?;
     assert_eq!(heap.retained_nodes()?, 0);
+    Ok(())
+}
+
+#[test]
+fn composite_retained_budget_blocks_before_allocation_and_refunds() -> wasmtime::Result<()> {
+    let mut heap = TestHeap::new()?;
+    assert_eq!(heap.set_retained_limit(200)?, 1);
+
+    let root = heap.reserve()?;
+    assert_eq!(heap.retained_bytes()?, 64);
+    assert_eq!(heap.set_retained_limit(0)?, 0);
+    assert_eq!(heap.record_new(root, 1, 2, 3, 2)?, 1);
+    assert_eq!(heap.retained_bytes()?, 96);
+    assert_eq!(heap.record_set_i32(root, 0, 42)?, 1);
+    assert_eq!(heap.retained_bytes()?, 160);
+    // The second scalar node would exceed the live graph budget before any
+    // allocation or field mutation; the builder remains recoverable.
+    assert_eq!(heap.record_set_i32(root, 1, 43)?, 0);
+    assert_eq!(heap.retained_bytes()?, 160);
+    assert_eq!(heap.record_seal(root)?, 0);
+    assert_eq!(heap.set_retained_limit(160)?, 1);
+    assert_eq!(heap.set_retained_limit(159)?, 0);
+    assert_eq!(heap.record_set_unit(root, 1)?, 1);
+    assert_eq!(heap.record_seal(root)?, 1);
+    assert_eq!(heap.field_i32(root, 0)?, 42);
+    assert_eq!(heap.field_kind(root, 1)?, 3);
+    assert_eq!(heap.release(root)?, 1);
+    assert_eq!(heap.retained_bytes()?, 0);
+
+    // Exhaustion does not consume a slot, and release refunds capacity.
+    assert_eq!(heap.set_retained_limit(0)?, 1);
+    assert_eq!(heap.reserve()?, 0);
+    assert_eq!(heap.live_roots()?, 0);
+    assert_eq!(heap.set_retained_limit(400)?, 1);
+    let child = heap.reserve()?;
+    assert_eq!(heap.record_new(child, 1, 0, 0, 2)?, 1);
+    assert_eq!(heap.record_set_i32(child, 0, 7)?, 1);
+    assert_eq!(heap.record_set_i32(child, 1, 8)?, 1);
+    assert_eq!(heap.record_seal(child)?, 1);
+    assert_eq!(heap.retained_bytes()?, 224);
+    let parent = heap.reserve()?;
+    assert_eq!(heap.record_new(parent, 2, 0, 0, 2)?, 1);
+    assert_eq!(heap.record_set_alias(parent, 0, child)?, 1);
+    assert_eq!(heap.record_set_alias(parent, 1, child)?, 1);
+    assert_eq!(heap.record_seal(parent)?, 1);
+    assert_eq!(heap.retained_bytes()?, 320);
+    assert_eq!(heap.release(child)?, 1);
+    assert_eq!(heap.retained_bytes()?, 320);
+    assert_eq!(heap.release(parent)?, 1);
+    assert_eq!(heap.retained_bytes()?, 0);
+    assert_eq!(heap.live_roots()?, 0);
+    let again = heap.reserve()?;
+    assert_eq!(heap.retained_bytes()?, 64);
+    assert_eq!(heap.release(again)?, 1);
+    assert_eq!(heap.retained_bytes()?, 0);
     Ok(())
 }
 

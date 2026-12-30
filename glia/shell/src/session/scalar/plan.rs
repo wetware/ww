@@ -41,6 +41,7 @@ pub(super) struct BodyRange {
 pub(super) struct Admitted {
     pub plan: Plan,
     pub descriptors: Translation,
+    pub function_display: Option<String>,
     pub refs: Vec<Resolved>,
     pub records: usize,
     pub retained: usize,
@@ -112,19 +113,40 @@ pub(super) fn admit<V>(
     let catalog = types::Catalog::new(view, work)?;
     let plan =
         phrase::plan_algebraic(view, work, LIMITS).map_err(|error| map_rejection(view, error))?;
+    let operation_count = plan.operations().len();
+    let mut next_types = store.types.begin(work)?;
+    next_types.remember(&catalog, work)?;
+    let function_display =
+        types::describe_function(view.graph, view.judgment.ty, &next_types, &catalog, work)?;
+    let function_bytes = function_display
+        .as_ref()
+        .map_or(0, |display| display.capacity());
+    let existing = store
+        .retained
+        .saturating_add(store.descriptors.retained_bytes())
+        .saturating_add(store.types.retained_bytes());
+    let plan_base = plan
+        .retained_bytes()
+        .saturating_add(function_bytes)
+        .saturating_add(operation_count.saturating_mul(size_of::<Resolved>()));
+    let required = existing.saturating_add(plan_base);
+    if required > super::MAX_RETAINED_BYTES {
+        return Err(Failure::Limit);
+    }
+    let descriptor_limits = Limits {
+        bytes: super::MAX_RETAINED_BYTES - required,
+        ..LIMITS
+    };
     let prepared = store
         .descriptors
-        .prepare(&plan, work, LIMITS)
+        .prepare(&plan, work, descriptor_limits)
         .map_err(map_failure)?;
-    let descriptor_retained = prepared.retained_bytes();
     let descriptors::Prepared {
         next,
         submission,
         producers,
         ..
     } = prepared;
-    let mut next_types = store.types.begin(work)?;
-    next_types.remember(&catalog, work)?;
     let (producer_handles, module_admission) = modules::admit(
         view,
         &mut store.modules,
@@ -143,17 +165,17 @@ pub(super) fn admit<V>(
         &catalog,
         work,
     )?;
-    if store
-        .retained
-        .saturating_add(store.descriptors.retained_bytes())
-        .saturating_add(store.types.retained_bytes())
-        .saturating_add(descriptor_retained)
-        .saturating_add(next_types.retained_bytes())
-        > super::MAX_RETAINED_BYTES
-    {
+    let peak = existing
+        .saturating_add(plan.retained_bytes())
+        .saturating_add(function_bytes)
+        .saturating_add(operation_count.saturating_mul(size_of::<Resolved>()))
+        .saturating_add(submission.retained_bytes())
+        .saturating_add(module_admission.retained)
+        .saturating_add(next.retained_bytes())
+        .saturating_add(next_types.retained_bytes());
+    if peak > super::MAX_RETAINED_BYTES {
         return Err(Failure::Limit);
     }
-    let operation_count = plan.operations().len();
     charge(work, operation_count)?;
     let mut refs = Vec::new();
     refs.try_reserve_exact(operation_count)
@@ -267,17 +289,17 @@ pub(super) fn admit<V>(
         };
         refs.push(resolved);
     }
-    // Keep the pre-existing record budget measured in executable operations.
-    // Compiler-owned side tables are bounded by their own admission limits.
     let records = plan.operations().len();
     let retained = plan
         .retained_bytes()
+        .saturating_add(function_bytes)
         .saturating_add(refs.capacity().saturating_mul(size_of::<Resolved>()))
         .saturating_add(submission.retained_bytes());
     Ok(PlanAdmission {
         admitted: Admitted {
             plan,
             descriptors: submission,
+            function_display,
             refs,
             records,
             retained,

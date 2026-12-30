@@ -25,6 +25,7 @@ struct ProducerInfo {
     key: ModuleKey,
     shape: Shape,
     identity: ModuleIdentity,
+    function_display: Option<String>,
 }
 
 pub(super) struct ModuleBody {
@@ -39,8 +40,8 @@ pub(super) struct ModuleBody {
 
 impl ModuleBody {
     pub(super) fn retained(&self) -> usize {
-        size_of::<TypeTable>()
-            .saturating_add(self.types.retained_bytes())
+        self.types
+            .retained_bytes()
             .saturating_add(
                 self.results
                     .capacity()
@@ -71,11 +72,19 @@ pub(super) struct ModuleEntry {
     pub initialized: bool,
     pub value: Option<Stored>,
     pub body: Option<ModuleBody>,
+    pub function_display: Option<String>,
 }
 
 impl ModuleEntry {
     pub(super) fn body_bytes(&self) -> usize {
-        self.body.as_ref().map_or(0, ModuleBody::retained)
+        self.body
+            .as_ref()
+            .map_or(0, ModuleBody::retained)
+            .saturating_add(
+                self.function_display
+                    .as_ref()
+                    .map_or(0, |display| display.capacity()),
+            )
     }
 }
 
@@ -145,6 +154,8 @@ fn supported_shape(
 fn producer_info<V>(
     view: &Checked<'_, V>,
     producer: &Producer,
+    names: &TypeRegistry,
+    catalog: &Catalog,
     work: &mut u32,
 ) -> Result<ProducerInfo, Failure> {
     let mut analysis = None;
@@ -176,6 +187,8 @@ fn producer_info<V>(
         work,
         &producer.declaration.origin,
     )?;
+    let function_display =
+        super::types::describe_function(dependency.graph(), judgment.ty, names, catalog, work)?;
     Ok(ProducerInfo {
         key: ModuleKey {
             generation: producer.generation,
@@ -186,6 +199,7 @@ fn producer_info<V>(
             .module_identity()
             .ok_or(Error::InvalidHandle)?
             .clone(),
+        function_display,
     })
 }
 
@@ -378,7 +392,7 @@ pub(super) fn admit(
         .map_err(|_| Error::Allocation)?;
     for producer in producers {
         charge(work, 1)?;
-        infos.push(producer_info(view, producer, work)?);
+        infos.push(producer_info(view, producer, registry, catalog, work)?);
     }
 
     let base = modules.entries.len();
@@ -437,15 +451,20 @@ pub(super) fn admit(
             .and_then(Option::take)
             .ok_or(Error::InvalidHandle)?;
         let body = copy_block(producer, &handles, registry, catalog, translation, work)?;
+        let identity = infos[*producer_index].identity.clone();
+        let function_display = infos
+            .get_mut(*producer_index)
+            .and_then(|info| info.function_display.take());
         pending.push(ModuleEntry {
             key: *key,
-            identity: infos[*producer_index].identity.clone(),
+            identity,
             parameter,
             discard: producer.discard,
             needs_root,
             initialized,
             value: None,
             body: Some(body),
+            function_display,
         });
     }
 

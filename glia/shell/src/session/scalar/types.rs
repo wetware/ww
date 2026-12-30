@@ -6,7 +6,9 @@ use super::{charge, Failure};
 use glia_frontend::analysis::session::Checked;
 use glia_frontend::phrase::descriptors::Translation;
 use glia_frontend::phrase::{Kind, Operation, Pattern, TypeId, TypeKey, TypeTable};
-use glia_frontend::types::{DeclarationId, Error, TypeDeclaration, TypeVisibility};
+use glia_frontend::types::{
+    DeclarationId, Error, Graph, Shape, Ty, TypeDeclaration, TypeVisibility,
+};
 
 const MAX_REGISTRY_BYTES: usize = 1 << 20;
 
@@ -24,7 +26,8 @@ pub(super) enum TypeDisplay {
     Nominal(DeclarationId, Vec<u64>),
 }
 
-fn clone_vec(items: &[u64]) -> Result<Vec<u64>, Failure> {
+fn clone_vec(items: &[u64], work: &mut u32) -> Result<Vec<u64>, Failure> {
+    charge(work, 1 + items.len())?;
     let mut cloned = Vec::new();
     cloned
         .try_reserve_exact(items.len())
@@ -33,7 +36,8 @@ fn clone_vec(items: &[u64]) -> Result<Vec<u64>, Failure> {
     Ok(cloned)
 }
 
-fn clone_display(display: &TypeDisplay) -> Result<TypeDisplay, Failure> {
+fn clone_display(display: &TypeDisplay, work: &mut u32) -> Result<TypeDisplay, Failure> {
+    charge(work, 1)?;
     Ok(match display {
         TypeDisplay::Unit => TypeDisplay::Unit,
         TypeDisplay::I32 => TypeDisplay::I32,
@@ -43,8 +47,8 @@ fn clone_display(display: &TypeDisplay) -> Result<TypeDisplay, Failure> {
         TypeDisplay::String => TypeDisplay::String,
         TypeDisplay::Option(inner) => TypeDisplay::Option(*inner),
         TypeDisplay::List(inner) => TypeDisplay::List(*inner),
-        TypeDisplay::Tuple(items) => TypeDisplay::Tuple(clone_vec(items)?),
-        TypeDisplay::Nominal(id, items) => TypeDisplay::Nominal(*id, clone_vec(items)?),
+        TypeDisplay::Tuple(items) => TypeDisplay::Tuple(clone_vec(items, work)?),
+        TypeDisplay::Nominal(id, items) => TypeDisplay::Nominal(*id, clone_vec(items, work)?),
     })
 }
 
@@ -65,7 +69,6 @@ impl DeclarationInfo {
 pub(super) struct TypeRegistry {
     display: Vec<(u64, TypeDisplay)>,
     declarations: Vec<(DeclarationId, DeclarationInfo)>,
-    bytes: usize,
 }
 
 fn owned_info(declaration: &TypeDeclaration, work: &mut u32) -> Result<DeclarationInfo, Failure> {
@@ -94,23 +97,104 @@ fn owned_info(declaration: &TypeDeclaration, work: &mut u32) -> Result<Declarati
     })
 }
 
+fn clone_declaration(
+    declaration: &DeclarationInfo,
+    work: &mut u32,
+) -> Result<DeclarationInfo, Failure> {
+    charge(
+        work,
+        1 + declaration.name.len()
+            + declaration
+                .constructors
+                .iter()
+                .map(|constructor| 1 + constructor.len())
+                .sum::<usize>(),
+    )?;
+    let mut name = String::new();
+    name.try_reserve_exact(declaration.name.len())
+        .map_err(|_| Error::Allocation)?;
+    name.push_str(&declaration.name);
+    let mut constructors = Vec::new();
+    constructors
+        .try_reserve_exact(declaration.constructors.len())
+        .map_err(|_| Error::Allocation)?;
+    for constructor in &declaration.constructors {
+        let mut owned = String::new();
+        owned
+            .try_reserve_exact(constructor.len())
+            .map_err(|_| Error::Allocation)?;
+        owned.push_str(constructor);
+        constructors.push(owned);
+    }
+    Ok(DeclarationInfo {
+        name,
+        visibility: declaration.visibility,
+        constructors,
+    })
+}
+
 impl TypeRegistry {
     pub(super) fn new() -> Self {
         Self::default()
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        self.bytes
+        self.display
+            .capacity()
+            .saturating_mul(size_of::<(u64, TypeDisplay)>())
+            .saturating_add(
+                self.display
+                    .iter()
+                    .map(|(_, display)| match display {
+                        TypeDisplay::Tuple(items) | TypeDisplay::Nominal(_, items) => {
+                            items.capacity().saturating_mul(size_of::<u64>())
+                        }
+                        _ => 0,
+                    })
+                    .sum::<usize>(),
+            )
+            .saturating_add(
+                self.declarations
+                    .capacity()
+                    .saturating_mul(size_of::<(DeclarationId, DeclarationInfo)>()),
+            )
+            .saturating_add(
+                self.declarations
+                    .iter()
+                    .map(|(_, declaration)| {
+                        declaration.name.capacity()
+                            + declaration
+                                .constructors
+                                .capacity()
+                                .saturating_mul(size_of::<String>())
+                            + declaration
+                                .constructors
+                                .iter()
+                                .map(|constructor| constructor.capacity())
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>(),
+            )
     }
 
     pub(super) fn begin(&self, work: &mut u32) -> Result<Self, Failure> {
         let mut next = Self::default();
+        next.display
+            .try_reserve_exact(self.display.len())
+            .map_err(|_| Error::Allocation)?;
         for (descriptor, display) in &self.display {
-            let display = clone_display(display)?;
-            next.insert_display(*descriptor, display, work)?;
+            let display = clone_display(display, work)?;
+            next.display.push((*descriptor, display));
         }
+        next.declarations
+            .try_reserve_exact(self.declarations.len())
+            .map_err(|_| Error::Allocation)?;
         for (id, declaration) in &self.declarations {
-            next.insert_declaration(*id, declaration, work)?;
+            let declaration = clone_declaration(declaration, work)?;
+            next.declarations.push((*id, declaration));
+        }
+        if next.retained_bytes() > MAX_REGISTRY_BYTES {
+            return Err(Failure::Limit);
         }
         Ok(next)
     }
@@ -125,20 +209,15 @@ impl TypeRegistry {
         if self.entry(descriptor).is_some() {
             return Ok(());
         }
-        let added = size_of::<(u64, TypeDisplay)>().saturating_add(match &display {
-            TypeDisplay::Tuple(items) | TypeDisplay::Nominal(_, items) => {
-                items.capacity().saturating_mul(size_of::<u64>())
-            }
-            _ => 0,
-        });
-        if self.bytes.saturating_add(added) > MAX_REGISTRY_BYTES {
+        self.display.try_reserve(1).map_err(|_| Error::Allocation)?;
+        self.display.push((descriptor, display));
+        if self.retained_bytes() > MAX_REGISTRY_BYTES {
+            self.display.pop();
             return Err(Failure::Limit);
         }
-        self.display.try_reserve(1).map_err(|_| Error::Allocation)?;
-        self.bytes = self.bytes.saturating_add(added);
-        self.display.push((descriptor, display));
         Ok(())
     }
+
     pub(super) fn entry(&self, descriptor: u64) -> Option<&TypeDisplay> {
         self.display
             .iter()
@@ -169,44 +248,15 @@ impl TypeRegistry {
         if self.declaration(id).is_some() {
             return Ok(());
         }
-        charge(work, 1 + declaration.name.len())?;
-        let mut name = String::new();
-        name.try_reserve_exact(declaration.name.len())
-            .map_err(|_| Error::Allocation)?;
-        name.push_str(&declaration.name);
-        let mut constructors = Vec::new();
-        constructors
-            .try_reserve_exact(declaration.constructors.len())
-            .map_err(|_| Error::Allocation)?;
-        let mut constructor_bytes = 0usize;
-        for constructor in &declaration.constructors {
-            charge(work, 1 + constructor.len())?;
-            let mut owned = String::new();
-            owned
-                .try_reserve_exact(constructor.len())
-                .map_err(|_| Error::Allocation)?;
-            owned.push_str(constructor);
-            constructor_bytes = constructor_bytes.saturating_add(owned.len());
-            constructors.push(owned);
-        }
-        let added = size_of::<(DeclarationId, DeclarationInfo)>()
-            .saturating_add(name.len())
-            .saturating_add(constructor_bytes);
-        if self.bytes.saturating_add(added) > MAX_REGISTRY_BYTES {
-            return Err(Failure::Limit);
-        }
+        let declaration = clone_declaration(declaration, work)?;
         self.declarations
             .try_reserve(1)
             .map_err(|_| Error::Allocation)?;
-        self.bytes = self.bytes.saturating_add(added);
-        self.declarations.push((
-            id,
-            DeclarationInfo {
-                name,
-                visibility: declaration.visibility,
-                constructors,
-            },
-        ));
+        self.declarations.push((id, declaration));
+        if self.retained_bytes() > MAX_REGISTRY_BYTES {
+            self.declarations.pop();
+            return Err(Failure::Limit);
+        }
         Ok(())
     }
 
@@ -327,6 +377,115 @@ impl TypeRegistry {
         };
         self.insert_display(descriptor, display, work)
     }
+}
+
+fn push_text(out: &mut String, text: &str, work: &mut u32) -> Result<(), Failure> {
+    out.try_reserve(text.len()).map_err(|_| Error::Allocation)?;
+    charge(work, text.len())?;
+    out.push_str(text);
+    Ok(())
+}
+
+fn write_shape(
+    graph: &Graph,
+    ty: Ty,
+    names: &TypeRegistry,
+    catalog: &Catalog,
+    work: &mut u32,
+    out: &mut String,
+) -> Result<(), Failure> {
+    charge(work, 1)?;
+    let (_, shape) = graph.resolve(ty, work)?;
+    match shape {
+        Shape::Unit => push_text(out, "unit", work),
+        Shape::Integer(kind) => push_text(out, kind.name(), work),
+        Shape::Bool => push_text(out, "bool", work),
+        Shape::String => push_text(out, "string", work),
+        Shape::Option(inner) => {
+            push_text(out, "option<", work)?;
+            write_shape(graph, inner, names, catalog, work, out)?;
+            push_text(out, ">", work)
+        }
+        Shape::Map(inner) => {
+            push_text(out, "map<", work)?;
+            write_shape(graph, inner, names, catalog, work, out)?;
+            push_text(out, ">", work)
+        }
+        Shape::List(inner) => {
+            push_text(out, "list<", work)?;
+            write_shape(graph, inner, names, catalog, work, out)?;
+            push_text(out, ">", work)
+        }
+        Shape::Pair(left, right) => {
+            push_text(out, "(", work)?;
+            write_shape(graph, left, names, catalog, work, out)?;
+            push_text(out, ", ", work)?;
+            write_shape(graph, right, names, catalog, work, out)?;
+            push_text(out, ")", work)
+        }
+        Shape::Tuple(arguments) => {
+            let fields = graph.arguments(arguments).ok_or(Error::InvalidHandle)?;
+            push_text(out, "(", work)?;
+            for (index, &field) in fields.iter().enumerate() {
+                if index > 0 {
+                    push_text(out, ", ", work)?;
+                }
+                write_shape(graph, field, names, catalog, work, out)?;
+            }
+            push_text(out, ")", work)
+        }
+        Shape::Nominal {
+            declaration,
+            arguments,
+        } => {
+            let name = names
+                .declaration(declaration)
+                .or_else(|| catalog.declaration(declaration))
+                .map_or("declared type", |declaration| declaration.name.as_str());
+            push_text(out, name, work)?;
+            let values = graph.arguments(arguments).ok_or(Error::InvalidHandle)?;
+            if !values.is_empty() {
+                push_text(out, "<", work)?;
+                for (index, &value) in values.iter().enumerate() {
+                    if index > 0 {
+                        push_text(out, ", ", work)?;
+                    }
+                    write_shape(graph, value, names, catalog, work, out)?;
+                }
+                push_text(out, ">", work)?;
+            }
+            Ok(())
+        }
+        Shape::Arrow {
+            argument, result, ..
+        } => {
+            write_shape(graph, argument, names, catalog, work, out)?;
+            push_text(out, " -> ", work)?;
+            write_shape(graph, result, names, catalog, work, out)
+        }
+        _ => push_text(out, "type", work),
+    }
+}
+
+pub(super) fn describe_function(
+    graph: &Graph,
+    ty: Ty,
+    names: &TypeRegistry,
+    catalog: &Catalog,
+    work: &mut u32,
+) -> Result<Option<String>, Failure> {
+    let (_, shape) = graph.resolve(ty, work)?;
+    let Shape::Arrow {
+        argument, result, ..
+    } = shape
+    else {
+        return Ok(None);
+    };
+    let mut out = String::new();
+    write_shape(graph, argument, names, catalog, work, &mut out)?;
+    push_text(&mut out, " -> ", work)?;
+    write_shape(graph, result, names, catalog, work, &mut out)?;
+    Ok(Some(out))
 }
 
 pub(super) struct Catalog {

@@ -562,6 +562,16 @@ impl RealDriver {
     }
 
     fn run_until(&mut self, text: &str, fuel: u32, stop: Option<usize>) -> (Report, usize) {
+        let (report, polls, _) = self.run_until_observed(text, fuel, stop);
+        (report, polls)
+    }
+
+    fn run_until_observed(
+        &mut self,
+        text: &str,
+        fuel: u32,
+        stop: Option<usize>,
+    ) -> (Report, usize, usize) {
         use crate::transport::{Action, Event};
         let len = self.endpoint.editor().unwrap().draft().len();
         self.client
@@ -583,16 +593,20 @@ impl RealDriver {
             state,
         } = self;
         let mut polls = 0usize;
-        let mut service = async |cell: &mut crate::transport::Endpoint| {
-            polls += 1;
-            if stop == Some(polls) {
-                let control = client.interrupt(std::time::Instant::now());
-                assert!(matches!(control, crate::transport::Control::Deadline(_)));
-                let frame = client.next_write().unwrap().unwrap();
-                assert!(cell.receive(&mut frame.as_slice()).unwrap().is_none());
-            }
+        let mut observed = 0usize;
+        let report = {
+            let mut service = async |cell: &mut crate::transport::Endpoint| {
+                polls += 1;
+                if stop == Some(polls) {
+                    observed = crate::session::scalar::heap::Root::live_count();
+                    let control = client.interrupt(std::time::Instant::now());
+                    assert!(matches!(control, crate::transport::Control::Deadline(_)));
+                    let frame = client.next_write().unwrap().unwrap();
+                    assert!(cell.receive(&mut frame.as_slice()).unwrap().is_none());
+                }
+            };
+            ready(state.run(endpoint, &input, &mut work, fuel, &mut service)).unwrap()
         };
-        let report = ready(state.run(endpoint, &input, &mut work, fuel, &mut service)).unwrap();
         let _ = ticket;
         endpoint.complete(input, report.outcome, None).unwrap();
         loop {
@@ -604,10 +618,9 @@ impl RealDriver {
                 break;
             }
         }
-        (report, polls)
+        (report, polls, observed)
     }
 }
-
 fn ready<T>(f: impl std::future::Future<Output = T>) -> T {
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
@@ -1142,14 +1155,18 @@ fn algebraic_adt_values_tuples_patterns_and_bool_execute() {
         .result,
         Ok(Scalar::I32(42))
     );
-    assert_eq!(
-        d.run(
-            "let rec sum t = match t { case Empty -> 0 case Leaf n -> n case Branch (l, r) -> sum l + sum r }",
-            10_000
-        )
-        .result,
-        Ok(Scalar::Function)
+    let sum = d.run(
+        "let rec sum t = match t { case Empty -> 0 case Leaf n -> n case Branch (l, r) -> sum l + sum r }",
+        10_000,
     );
+    assert_eq!(
+        sum.result,
+        Ok(Scalar::FunctionWithType {
+            ty: "tree -> i32".into()
+        })
+    );
+    let display = super::display::render(&sum, 7, "", |_| None).unwrap();
+    assert_eq!(display.text, "- : tree -> i32 = <fun>");
     assert_eq!(d.run("sum saved", 10_000).result, Ok(Scalar::I32(42)));
     assert_eq!(
         d.run("let eq = t == saved", 10_000).result,
@@ -1208,6 +1225,12 @@ fn imported_module_adt_values_isolate_generations_and_keep_old_aliases() {
         Ok(Scalar::Composite {
             ty: "tree".into(),
             text: "Branch (Leaf 7, Empty)".into(),
+        })
+    );
+    assert_eq!(
+        d.run("Mod::unwrap", 10_000).result,
+        Ok(Scalar::FunctionWithType {
+            ty: "tree -> i32".into()
         })
     );
     assert_eq!(
@@ -1408,10 +1431,15 @@ fn algebraic_cancellation_before_publication_releases_provisional_composite() {
         })
     );
     let baseline = crate::session::scalar::heap::Root::live_count();
-    let tuple = format!("let big = ({})", vec!["0"; 512].join(","));
-    let (report, _) = d.run_until(&tuple, 100_000, Some(2));
+    let items = vec!["Leaf 1"; 40].join(",");
+    let tuple = format!("let big = ({items})");
+    let (report, _, observed) = d.run_until_observed(&tuple, 100_000, Some(2));
     assert_eq!(report.outcome, Outcome::Consumed, "{report:?}");
     assert_eq!(report.result, Err(EvalError::Cancelled));
+    assert!(
+        observed > baseline,
+        "expected staged composite roots before cancellation: {observed} <= {baseline}"
+    );
     assert_eq!(crate::session::scalar::heap::Root::live_count(), baseline);
     let unresolved = d.run("big", 10_000);
     assert_eq!(unresolved.outcome, Outcome::Rejected, "{unresolved:?}");

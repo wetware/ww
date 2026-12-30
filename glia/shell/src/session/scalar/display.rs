@@ -396,6 +396,7 @@ fn message(out: &mut Line, result: &Result<Scalar, EvalError>) -> fmt::Result {
         Ok(Scalar::Bool(value)) => return write!(out, "- : bool = {value}"),
         Ok(Scalar::Unit) => return out.write_str("- : unit = ()"),
         Ok(Scalar::Function) => return out.write_str("- : i32 -> i32 = <fun>"),
+        Ok(Scalar::FunctionWithType { ty }) => return write!(out, "- : {ty} = <fun>"),
         Ok(Scalar::Composite { ty, text }) => return write!(out, "- : {ty} = {text}"),
         Err(e) => e,
     };

@@ -392,11 +392,6 @@ fn admit<V>(
     if added_records > MAX_RECORDS.saturating_sub(store.records) {
         return Err(Failure::Limit);
     }
-    let user_retained = if retained { admitted.retained } else { 0 };
-    let added_retained = user_retained.saturating_add(modules.retained);
-    if added_retained > MAX_RETAINED_BYTES.saturating_sub(store.retained) {
-        return Err(Failure::Limit);
-    }
     let mut displaced = Vec::new();
     for ordinal in 0..admitted.members().len().max(1) {
         if let Some(id) = view.shadowed(ordinal, work)? {
