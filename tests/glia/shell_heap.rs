@@ -72,6 +72,370 @@ fn shell_roots_reject_stale_handles_and_retain_aliases() -> wasmtime::Result<()>
     Ok(())
 }
 
+struct TestHeap {
+    store: Store<()>,
+    heap: Instance,
+}
+
+impl TestHeap {
+    fn new() -> wasmtime::Result<Self> {
+        let engine = Engine::new(Config::new().wasm_gc(true))?;
+        let module = Module::new(&engine, include_str!("../../glia/shell-cell/heap.wat"))?;
+        let mut store = Store::new(&engine, ());
+        let heap = Instance::new(&mut store, &module, &[])?;
+        Ok(Self { store, heap })
+    }
+
+    fn reserve(&mut self) -> wasmtime::Result<i64> {
+        self.heap
+            .get_typed_func::<(), i64>(&mut self.store, "reserve")?
+            .call(&mut self.store, ())
+    }
+
+    fn release(&mut self, handle: i64) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<i64, i32>(&mut self.store, "release")?
+            .call(&mut self.store, handle)
+    }
+
+    fn put(&mut self, handle: i64, value: i32) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<(i64, i32), i32>(&mut self.store, "put")?
+            .call(&mut self.store, (handle, value))
+    }
+
+    fn read(&mut self, handle: i64) -> wasmtime::Result<i64> {
+        self.heap
+            .get_typed_func::<i64, i64>(&mut self.store, "read")?
+            .call(&mut self.store, handle)
+    }
+
+    fn alias(&mut self, dest: i64, source: i64) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<(i64, i64), i32>(&mut self.store, "alias")?
+            .call(&mut self.store, (dest, source))
+    }
+
+    fn root_kind(&mut self, handle: i64) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<i64, i32>(&mut self.store, "root_kind")?
+            .call(&mut self.store, handle)
+    }
+
+    fn record_new(
+        &mut self,
+        dest: i64,
+        tag0: i64,
+        tag1: i64,
+        tag2: i64,
+        arity: i32,
+    ) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<(i64, i64, i64, i64, i32), i32>(&mut self.store, "record_new")?
+            .call(&mut self.store, (dest, tag0, tag1, tag2, arity))
+    }
+
+    fn record_set_i32(&mut self, dest: i64, index: i32, value: i32) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<(i64, i32, i32), i32>(&mut self.store, "record_set_i32")?
+            .call(&mut self.store, (dest, index, value))
+    }
+
+    fn record_set_unit(&mut self, dest: i64, index: i32) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<(i64, i32), i32>(&mut self.store, "record_set_unit")?
+            .call(&mut self.store, (dest, index))
+    }
+
+    fn record_set_alias(&mut self, dest: i64, index: i32, source: i64) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<(i64, i32, i64), i32>(&mut self.store, "record_set_alias")?
+            .call(&mut self.store, (dest, index, source))
+    }
+
+    fn record_seal(&mut self, dest: i64) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<i64, i32>(&mut self.store, "record_seal")?
+            .call(&mut self.store, dest)
+    }
+
+    fn field_count(&mut self, handle: i64) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<i64, i32>(&mut self.store, "field_count")?
+            .call(&mut self.store, handle)
+    }
+
+    fn field_kind(&mut self, handle: i64, index: i32) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<(i64, i32), i32>(&mut self.store, "field_kind")?
+            .call(&mut self.store, (handle, index))
+    }
+
+    fn field_i32(&mut self, handle: i64, index: i32) -> wasmtime::Result<i64> {
+        self.heap
+            .get_typed_func::<(i64, i32), i64>(&mut self.store, "field_i32")?
+            .call(&mut self.store, (handle, index))
+    }
+
+    fn field_alias(&mut self, dest: i64, handle: i64, index: i32) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<(i64, i64, i32), i32>(&mut self.store, "field_alias")?
+            .call(&mut self.store, (dest, handle, index))
+    }
+
+    fn tag_word(&mut self, handle: i64, word: i32) -> wasmtime::Result<i64> {
+        self.heap
+            .get_typed_func::<(i64, i32), i64>(&mut self.store, "tag_word")?
+            .call(&mut self.store, (handle, word))
+    }
+
+    fn same(&mut self, left: i64, right: i64) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<(i64, i64), i32>(&mut self.store, "same")?
+            .call(&mut self.store, (left, right))
+    }
+
+    fn live_roots(&mut self) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<(), i32>(&mut self.store, "live_roots")?
+            .call(&mut self.store, ())
+    }
+
+    fn allocated_nodes(&mut self) -> wasmtime::Result<i64> {
+        self.heap
+            .get_typed_func::<(), i64>(&mut self.store, "allocated_nodes")?
+            .call(&mut self.store, ())
+    }
+
+    fn allocated_fields(&mut self) -> wasmtime::Result<i64> {
+        self.heap
+            .get_typed_func::<(), i64>(&mut self.store, "allocated_fields")?
+            .call(&mut self.store, ())
+    }
+
+    fn gc(&mut self) -> wasmtime::Result<()> {
+        self.store.gc(None)?;
+        Ok(())
+    }
+}
+
+#[test]
+fn composite_roots_preserve_shared_payloads_and_transaction_boundaries() -> wasmtime::Result<()> {
+    let mut heap = TestHeap::new()?;
+
+    for invalid in [0, -1] {
+        assert_eq!(heap.root_kind(invalid)?, -1);
+        assert_eq!(heap.record_new(invalid, 1, 2, 3, 1)?, 0);
+        assert_eq!(heap.field_count(invalid)?, -1);
+        assert_eq!(heap.field_kind(invalid, 0)?, -1);
+        assert_eq!(heap.field_i32(invalid, 0)?, -1);
+        assert_eq!(heap.field_alias(0, invalid, 0)?, 0);
+        assert_eq!(heap.same(invalid, invalid)?, -1);
+        assert_eq!(heap.read(invalid)?, -1);
+    }
+
+    let leaf = heap.reserve()?;
+    let leaf_alias = heap.reserve()?;
+    let parent = heap.reserve()?;
+    let parent_alias = heap.reserve()?;
+    let parent_child = heap.reserve()?;
+    let scalar = heap.reserve()?;
+    let scalar_alias = heap.reserve()?;
+    let unit_alias = heap.reserve()?;
+    let failed = heap.reserve()?;
+    let probe = heap.reserve()?;
+    assert_eq!(heap.put(scalar, -1)?, 1);
+
+    assert_eq!(heap.record_new(leaf, 0x11, -2, 0x33, 3)?, 1);
+    assert_eq!(heap.record_set_i32(leaf, 0, 42)?, 1);
+    assert_eq!(heap.record_set_i32(leaf, 0, 7)?, 0);
+    assert_eq!(heap.record_set_unit(leaf, 1)?, 1);
+    assert_eq!(heap.record_set_alias(leaf, 2, scalar)?, 1);
+    assert_eq!(heap.record_set_alias(leaf, 2, scalar)?, 0);
+    assert_eq!(heap.record_set_i32(leaf, 3, 1)?, 0);
+    assert_eq!(heap.record_set_i32(leaf, -1, 1)?, 0);
+    assert_eq!(heap.record_set_alias(leaf, 1, leaf)?, 0);
+    assert_eq!(heap.record_seal(leaf)?, 1);
+    assert_eq!(heap.record_seal(leaf)?, 0);
+    assert_eq!(heap.record_new(leaf, 0, 0, 0, 0)?, 0);
+    assert_eq!(heap.put(leaf, 0)?, 0);
+    assert_eq!(heap.record_set_i32(leaf, 0, 1)?, 0);
+    assert_eq!(heap.root_kind(leaf)?, 2);
+    assert_eq!(heap.field_count(leaf)?, 3);
+    assert_eq!(heap.field_kind(leaf, 0)?, 1);
+    assert_eq!(heap.field_kind(leaf, 1)?, 3);
+    assert_eq!(heap.field_kind(leaf, 2)?, 1);
+    assert_eq!(heap.field_i32(leaf, 0)?, 42);
+    assert_eq!(heap.field_i32(leaf, 1)?, -1);
+    assert_eq!(heap.field_i32(leaf, 2)?, i64::from(u32::MAX));
+    assert_eq!(heap.field_kind(leaf, 3)?, -1);
+    assert_eq!(heap.tag_word(leaf, 0)?, 0x11);
+    assert_eq!(heap.tag_word(leaf, 1)?, -2);
+    assert_eq!(heap.tag_word(leaf, 2)?, 0x33);
+    assert_eq!(heap.tag_word(leaf, 3)?, 0);
+
+    assert_eq!(heap.alias(leaf_alias, leaf)?, 1);
+    assert_eq!(heap.alias(leaf_alias, leaf)?, 0);
+    assert_eq!(heap.same(leaf, leaf_alias)?, 1);
+    assert_eq!(heap.field_alias(unit_alias, leaf, 1)?, 1);
+    assert_eq!(heap.root_kind(unit_alias)?, 3);
+    assert_eq!(heap.field_alias(scalar_alias, leaf, 2)?, 1);
+    assert_eq!(heap.read(scalar_alias)?, i64::from(u32::MAX));
+    assert_eq!(heap.same(scalar_alias, scalar)?, 1);
+
+    assert_eq!(heap.record_new(parent, 9, 8, 7, 2)?, 1);
+    assert_eq!(heap.record_set_alias(parent, 0, leaf)?, 1);
+    assert_eq!(heap.record_set_unit(parent, 1)?, 1);
+    assert_eq!(heap.record_seal(parent)?, 1);
+    assert_eq!(heap.alias(parent_alias, parent)?, 1);
+    assert_eq!(heap.same(parent, parent_alias)?, 1);
+    assert_eq!(heap.field_count(parent_alias)?, 2);
+
+    let nodes_before_alias = heap.allocated_nodes()?;
+    let fields_before_alias = heap.allocated_fields()?;
+    assert_eq!(heap.field_alias(parent_child, parent_alias, 0)?, 1);
+    assert_eq!(heap.same(parent_child, leaf_alias)?, 1);
+    assert_eq!(heap.allocated_nodes()?, nodes_before_alias);
+    assert_eq!(heap.allocated_fields()?, fields_before_alias);
+
+    // Releasing the defining roots must not invalidate a shared graph.
+    assert_eq!(heap.release(leaf)?, 1);
+    assert_eq!(heap.release(scalar)?, 1);
+    assert_eq!(heap.release(parent)?, 1);
+    heap.gc()?;
+    assert_eq!(heap.root_kind(leaf)?, -1);
+    assert_eq!(heap.root_kind(scalar)?, -1);
+    assert_eq!(heap.field_count(leaf_alias)?, 3);
+    assert_eq!(heap.field_i32(leaf_alias, 0)?, 42);
+    assert_eq!(heap.field_i32(parent_child, 0)?, 42);
+    assert_eq!(heap.same(leaf_alias, parent_child)?, 1);
+    assert_eq!(heap.root_kind(parent_alias)?, 2);
+
+    // An unsealed record is never visible through alias/projection and can be
+    // abandoned with its reserved root.
+    assert_eq!(heap.record_new(failed, 4, 5, 6, 2)?, 1);
+    assert_eq!(heap.record_set_i32(failed, 0, 9)?, 1);
+    assert_eq!(heap.field_count(failed)?, -1);
+    assert_eq!(heap.field_kind(failed, 0)?, -1);
+    assert_eq!(heap.field_alias(probe, failed, 0)?, 0);
+    assert_eq!(heap.alias(leaf_alias, failed)?, 0);
+    assert_eq!(heap.same(failed, failed)?, -1);
+    assert_eq!(heap.record_seal(failed)?, 0);
+    assert_eq!(heap.release(failed)?, 1);
+    assert_eq!(heap.root_kind(failed)?, -1);
+    heap.gc()?;
+
+    // Reuse the freed slot; the stale handle stays invalid, and an arity
+    // failure leaves a reserved root empty and reusable.
+    let reused = heap.reserve()?;
+    assert_ne!(reused, failed);
+    assert_eq!(heap.record_new(reused, 1, 2, 3, 257)?, 0);
+    assert_eq!(heap.root_kind(reused)?, 0);
+    assert_eq!(heap.put(reused, 5)?, 1);
+    assert_eq!(heap.read(reused)?, 5);
+    assert_eq!(heap.record_new(failed, 1, 2, 3, 0)?, 0);
+    assert_eq!(heap.release(failed)?, 0);
+    assert_eq!(heap.release(reused)?, 1);
+
+    for root in [
+        leaf_alias,
+        parent_alias,
+        parent_child,
+        scalar_alias,
+        unit_alias,
+        probe,
+    ] {
+        assert_eq!(heap.release(root)?, 1);
+    }
+    assert_eq!(heap.live_roots()?, 0);
+    heap.gc()?;
+    assert_eq!(heap.live_roots()?, 0);
+    assert_eq!(heap.allocated_nodes()?, 13);
+    assert_eq!(heap.allocated_fields()?, 7);
+    Ok(())
+}
+
+#[test]
+fn composite_churn_retains_versions_and_accounts_for_wide_fields() -> wasmtime::Result<()> {
+    let mut heap = TestHeap::new()?;
+
+    let mut snapshot = 0;
+    let mut current = 0;
+    for depth in 1..=32i32 {
+        let next = heap.reserve()?;
+        assert_eq!(heap.record_new(next, i64::from(depth), 0, 1, 1)?, 1);
+        if depth % 8 == 0 {
+            let child = heap.reserve()?;
+            assert_eq!(heap.field_alias(child, next, 0)?, 0);
+            assert_eq!(heap.release(child)?, 1);
+        }
+        if current == 0 {
+            assert_eq!(heap.record_set_i32(next, 0, depth)?, 1);
+        } else {
+            assert_eq!(heap.record_set_alias(next, 0, current)?, 1);
+        }
+        assert_eq!(heap.record_seal(next)?, 1);
+        if depth == 16 {
+            snapshot = heap.reserve()?;
+            assert_eq!(heap.alias(snapshot, next)?, 1);
+        }
+        if current != 0 {
+            assert_eq!(heap.release(current)?, 1);
+        }
+        current = next;
+        if depth % 8 == 0 {
+            heap.gc()?;
+        }
+    }
+
+    let mut walk = heap.reserve()?;
+    assert_eq!(heap.alias(walk, current)?, 1);
+    for expected in (1..=32i32).rev() {
+        if expected == 1 {
+            assert_eq!(heap.field_i32(walk, 0)?, 1);
+        } else {
+            let child = heap.reserve()?;
+            assert_eq!(heap.field_alias(child, walk, 0)?, 1);
+            assert_eq!(heap.release(walk)?, 1);
+            walk = child;
+        }
+    }
+    assert_eq!(heap.release(walk)?, 1);
+
+    assert_eq!(heap.field_count(snapshot)?, 1);
+    let snapshot_child = heap.reserve()?;
+    assert_eq!(heap.field_alias(snapshot_child, snapshot, 0)?, 1);
+    assert_eq!(heap.root_kind(snapshot)?, 2);
+    assert_eq!(heap.release(snapshot_child)?, 1);
+    assert_eq!(heap.release(snapshot)?, 1);
+    assert_eq!(heap.release(current)?, 1);
+
+    let wide = heap.reserve()?;
+    assert_eq!(heap.record_new(wide, 10, 11, 12, 256)?, 1);
+    for index in 0..256 {
+        assert_eq!(heap.record_set_i32(wide, index, index - 128)?, 1);
+    }
+    assert_eq!(heap.record_seal(wide)?, 1);
+    assert_eq!(heap.field_count(wide)?, 256);
+    for index in 0..256 {
+        assert_eq!(
+            heap.field_i32(wide, index)?,
+            i64::from((index - 128) as u32)
+        );
+        assert_eq!(heap.field_kind(wide, index)?, 1);
+    }
+    assert_eq!(heap.field_kind(wide, 256)?, -1);
+    assert_eq!(heap.field_i32(wide, -1)?, -1);
+    assert_eq!(heap.field_alias(snapshot, wide, 256)?, 0);
+    assert_eq!(heap.release(wide)?, 1);
+    assert_eq!(heap.live_roots()?, 0);
+    heap.gc()?;
+    assert_eq!(heap.live_roots()?, 0);
+    assert!(heap.allocated_nodes()? >= 32 + 256);
+    assert!(heap.allocated_fields()? >= 32 + 256);
+    Ok(())
+}
+
 struct Probe {
     client: Client,
     stdin: byte_stream::Client,
