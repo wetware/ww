@@ -590,3 +590,31 @@ fn descriptors_keep_owner_and_parameter_order_across_blocks() {
         registry = staged.next;
     }
 }
+
+#[test]
+fn imported_algebraic_calls_retain_payload_and_result_type() {
+    let p=prepare(&mut Session::default(),1,"Lib::flip (Lib::Flag true)",
+        &[("Lib","pub type flag { Flag bool } pub let flip f = match f { case Flag b -> Flag (if b then false else true) }")],
+        Planning::Guarded, |v,w| Ok(plan_algebraic(v,w,Limits::default()).unwrap()));
+    let call = p.calls().first().unwrap();
+    let producer = target(&p.operations()[call.operation]);
+    let body = &p.producers()[producer].body;
+    assert!(p.producers()[producer].declaration.parameter.is_some());
+    assert!(body.types.retained_bytes() > 0);
+    let maps = descriptors::Registry::default()
+        .prepare(&p, &mut 100000, Limits::default())
+        .unwrap();
+    let returned = maps
+        .submission
+        .descriptor(p.results()[call.operation].unwrap())
+        .unwrap();
+    let inner = body
+        .operations
+        .iter()
+        .position(|op| matches!(op.kind, Kind::Construct { .. }))
+        .unwrap();
+    assert_eq!(
+        maps.producers[producer].descriptor(body.results[inner].unwrap()),
+        Some(returned)
+    );
+}
