@@ -45,7 +45,7 @@ product    = unary { "*" unary }
 unary      = "-" unary | apply
 apply      = ( atom | "perform" name atom ) { atom }
 atom       = "None" | "Some" atom
-           | name | integer | string_literal | "true" | "false"
+           | name | integer | string_literal | bytes_literal | "true" | "false"
            | "[" [ expr { "," expr } [ "," ".." expr ] ] "]"
            | "(" [ expr { "," expr } ] ")" | map
 map        = "{" [ map_entry { "," map_entry } ] "}"
