@@ -324,3 +324,21 @@ fn local_and_top_level_specializations_share_definition_order() {
     let a = analyze(source, Profile::Plain, Planning::Guarded);
     command::core_wat(&a, &mut 100000, PLAN, EMIT).unwrap();
 }
+
+#[test]
+fn existing_closed_callback_can_still_use_polymorphic_none() {
+    let source = "let none = None
+        let visit n = match none { case Some x -> n+x case None -> n }
+        let main () = let _ = List::map visit [1] in ()";
+    let a = analyze(source, Profile::List, Planning::Guarded);
+    command::core_wat(&a, &mut 100000, PLAN, EMIT).unwrap();
+}
+
+#[test]
+fn existing_closed_fold_can_still_use_polymorphic_empty_list() {
+    let source = "let empty = []
+        let visit acc n = match empty { case [] -> acc+n case [x, ..xs] -> x+n }
+        let main () = let _ = List::fold visit 0 [1] in ()";
+    let a = analyze(source, Profile::List, Planning::Guarded);
+    command::core_wat(&a, &mut 100000, PLAN, EMIT).unwrap();
+}

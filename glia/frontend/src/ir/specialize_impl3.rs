@@ -7,6 +7,29 @@ enum Callable {
 }
 
 impl<'p, 'w> Planner<'p, 'w> {
+    // Existing pure polymorphic None and [] specializations are closed
+    // calls. A synthetic capture would make a closed List callback invalid.
+    // Follow containers too: a pair of variants can carry shared subtrees.
+    fn contains_algebraic_value(&mut self, kind: ValueKind) -> Result<bool> {
+        let ValueKind::Managed(root) = kind else { return Ok(false) };
+        let mut pending = Vec::new();
+        self.budget.enqueue(&mut pending, root)?;
+        while let Some(id) = pending.pop() {
+            match self.types.key(id) {
+                TypeKey::Nominal(_) | TypeKey::Tuple(_) => return Ok(true),
+                TypeKey::List(child) | TypeKey::Option(child) => {
+                    self.budget.enqueue(&mut pending, child)?;
+                }
+                TypeKey::Pair(left, right) => {
+                    self.budget.enqueue(&mut pending, right)?;
+                    self.budget.enqueue(&mut pending, left)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
     fn plan_reference(
         &mut self,
         draft: &mut Draft<'p>,
@@ -27,7 +50,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             let actual = self.kind_of_ty(node.judgment.ty, &draft.subst, &span)?;
             let site = poly.site;
             let target = self.intern_poly_body(poly, actual, parent, &span)?;
-            if matches!(actual, ValueKind::Managed(_)) {
+            if self.contains_algebraic_value(actual)? {
                 let slot = Self::specialized_slot(target)?;
                 if self.own_binding(site.context, slot).is_none() {
                     let available = self.contexts[site.context as usize].bindings.len();
