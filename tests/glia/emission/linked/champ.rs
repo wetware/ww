@@ -1,22 +1,31 @@
 //! Exercise private helpers inside the producer. Only test wrappers expose
-//! operations. The arithmetic I32 fixture stands in for command bit lowering.
-//! The separate frontend test checks Map.glia against ordinary declarations.
-use super::{compile, ranges, Config, Engine};
+//! operations. No I32 module is supplied, so lowering must use the selected
+//! numeric declarations.
+use super::{compile_with_bits, ranges, Config, Engine};
+use glia_frontend::numeric::BitOp::{self, And, Or, Popcount, Shl, Shr, Xor};
 
+const BITS: &[BitOp] = &[And, Or, Xor, Shl, Shr, Popcount];
 const PROVIDER: &str = include_str!("../../../../glia/stdlib/Map.glia");
-const BITS: &str = include_str!("../../../../glia/frontend/tests/fixtures/champ/I32.glia");
+
+fn exercise(source: &str, module: &str, expected: &[&[u8]]) {
+    let wat = compile_with_bits(source, &[("Map", module)], BITS);
+    assert!(!wat.contains("call_indirect") && !wat.contains("call_ref"));
+    let engine = Engine::new(Config::new().wasm_gc(true).consume_fuel(true)).unwrap();
+    let bytes = wat::parse_str(wat).unwrap();
+    for fail in 0..=expected.len() {
+        ranges(&engine, &bytes, expected, fail);
+    }
+}
 
 fn check(case: &str, name: &str) {
     let module = format!("{PROVIDER}\n{case}\npub let run () = {name} ()");
-    let wat = compile(
+    exercise(
         r#"let main () =
              if Map::run () then perform IO::write_string "pass"
              else perform IO::write_string "fail""#,
-        &[("Map", &module), ("I32", BITS)],
+        &module,
+        &[b"pass"],
     );
-    assert!(!wat.contains("call_indirect") && !wat.contains("call_ref"));
-    let engine = Engine::new(Config::new().wasm_gc(true).consume_fuel(true)).unwrap();
-    ranges(&engine, &wat::parse_str(wat).unwrap(), &[b"pass"], 0);
 }
 
 #[test]
@@ -57,9 +66,30 @@ fn all_bitmap_positions_and_partial_final_digit_preserve_order() {
 fn caller_callbacks_run_once_and_stop_at_the_first_failed_write() {
     let wrapper = include_str!("../../../../glia/frontend/tests/fixtures/champ/effects.glia");
     let module = format!("{PROVIDER}\n{wrapper}");
-    super::writes(
+    exercise(
         include_str!("../../../../glia/frontend/tests/fixtures/champ/client.glia"),
-        &[("Map", &module), ("I32", BITS)],
+        &module,
         &[b"new", b"new", b"old", b"one", b"two"],
+    );
+}
+
+// The test hash and bytewise comparison are fixture operations. The two
+// spellings of é must stay distinct. "costarring" and "liquid" collide
+// under the fixture's FNV-1a routing word.
+#[test]
+fn utf8_bytes_identify_keys_even_when_hashes_collide() {
+    check(
+        include_str!("../../../../glia/frontend/tests/fixtures/champ/utf8.glia"),
+        "utf8",
+    );
+}
+
+// These closed callbacks digest and compare the logical entries of each
+// inner map. The two insertion orders produce different AVL shapes.
+#[test]
+fn inner_maps_as_keys_ignore_history_but_observe_values() {
+    check(
+        include_str!("../../../../glia/frontend/tests/fixtures/champ/nested.glia"),
+        "nested",
     );
 }
