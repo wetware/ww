@@ -229,3 +229,19 @@ fn imported_wrapper_preserves_callback_identity_operand_order_and_failure() {
         &[b"a", b"b", b"local", b"other"],
     );
 }
+
+#[test]
+fn unit_and_optional_byte_equality_preserve_operand_effects() {
+    writes(
+        r#"let main () =
+            if Same::equal (perform IO::write_string "a") (perform IO::write_string "b")
+                && ((perform IO::write_string "c") != (perform IO::write_string "d")) == false
+                && Same::equal (Byte::of_i32 (-1)) (Byte::of_i32 256)
+                && Byte::of_i32 0 != Byte::of_i32 256
+                && Byte::of_i32 0 != Byte::of_i32 255
+                && Same::equal (Byte::of_i32 255) (Bytes::get b"\xFF" 0)
+            then perform IO::write_string "Y" else perform IO::write_string "N""#,
+        &[("Same", "pub let equal a b = a == b")],
+        &[b"a", b"b", b"c", b"d", b"Y"],
+    );
+}
