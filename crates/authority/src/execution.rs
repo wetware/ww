@@ -45,8 +45,10 @@ impl PendingExecution {
 pub struct ExecutionAttempt {
     pub issuer: execution_issuer::Client,
     /// Available Wasm Runtime and whether its provisioned sources may be used.
-    /// None denotes a direct-only issuer. Never disclose the selection list.
+    /// None withholds the Wasm backend. Never disclose the selection list.
     pub wasm_runtime: Option<bool>,
+    /// Prepared containers only. Never implies permission to acquire images.
+    pub container_runtime: bool,
     pub applications: Vec<(&'static str, capnp::capability::Client)>,
     guard: EpochGuard,
     pending: Rc<RefCell<Vec<Activation>>>,
@@ -62,6 +64,7 @@ impl ExecutionAttempt {
         Self {
             issuer,
             wasm_runtime: None,
+            container_runtime: false,
             applications: Vec::new(),
             guard,
             pending,

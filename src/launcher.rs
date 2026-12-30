@@ -356,6 +356,8 @@ fn runtime_with_options(
         rights: scope::Rights {
             wasm: scope::WasmAccess::general(options.content_client.is_some()),
             fuel: options.grant.limits,
+            #[cfg(native_cells)]
+            native: None,
         },
         content_client: options.content_client,
         owner: options.grant.owner,
@@ -1010,6 +1012,12 @@ fn read_limits(limits: system_capnp::resource_limits::Reader<'_>) -> capnp::Resu
             "native limits unavailable for Wasm".into(),
         ));
     }
+    read_wasm_limits(limits)
+}
+
+fn read_wasm_limits(
+    limits: system_capnp::resource_limits::Reader<'_>,
+) -> capnp::Result<FuelLimits> {
     let wasm = limits.get_wasm()?;
     let lifetime = wasm.get_lifetime()?;
     let per_epoch = wasm.get_per_interval()?;
@@ -1025,7 +1033,7 @@ fn read_limits(limits: system_capnp::resource_limits::Reader<'_>) -> capnp::Resu
     })
 }
 
-fn read_limit(limit: system_capnp::limit::Reader<'_>) -> capnp::Result<Option<u64>> {
+pub(crate) fn read_limit(limit: system_capnp::limit::Reader<'_>) -> capnp::Result<Option<u64>> {
     match limit.which()? {
         system_capnp::limit::Inherit(()) => Ok(None),
         system_capnp::limit::RestrictTo(n) => Ok(Some(n)),

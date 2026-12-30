@@ -662,8 +662,9 @@ preserve the capability reference across the asynchronous reply.
 
 ### Execution issuance contract
 
-The [Host factory](../src/launcher_issuance.rs) stages Wasm grants for
-one verified login. Only the trusted policy receives the `ExecutionIssuer`.
+The [Host factory](../src/launcher_issuance.rs) stages grants for one verified login.
+An explicit [prepared allocation](native-cells.md) enables the corresponding
+container route independently of Wasm. Only the trusted policy receives the `ExecutionIssuer`.
 Keep the issuer private. The policy can wrap or retain grants. Terminal
 cannot inspect which grants the policy placed inside the session.
 
@@ -677,7 +678,8 @@ cannot inspect which grants the policy placed inside the session.
    for the effective ceiling. `AuthPolicy.authorize` receives the verified
    key, optional `execution` issuer and optional named `applications` from
    the same attempt. When Runtime issuance is available,
-   `availableRuntime` contains `wasm.any` and the permitted acquisition flag.
+   `availableRuntime` contains `any` for each eligible backend and the
+   permitted Wasm acquisition flag.
    This request template never discloses an allowlist. The Host enforces
    the actual ceiling. Never substitute PID0's Runtime.
 3. `ExecutionIssuer.runtime(scope, limits)` requires an explicit nonempty
@@ -685,7 +687,8 @@ cannot inspect which grants the policy placed inside the session.
    `ExecutionIssuer.executor(executable, limits, singleUse, acquire)`
    binds inline bytes with `acquire = false` or
    a canonical raw Wasm CID with `acquire = true` and separate authority to
-   retrieve that identity. Reject unresolved locators. The issuer performs
+   retrieve that identity. A container grant binds an authorized selected
+   manifest and platform with `acquire = false`. Reject unresolved locators. The issuer performs
    no provider reads or compilation during login. Each attempt can stage
    16 grants and retain 16 MiB including selections and descriptors. Each
    component is limited to 8 MiB. Dropping references does not refund usage.
