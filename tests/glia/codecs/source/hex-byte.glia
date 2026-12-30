@@ -1,0 +1,10 @@
+let emit n = Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 n)
+let main () =
+  match perform IO::read_byte () {
+    case None -> ()
+    case Some byte ->
+      let x = Byte::to_i32 byte in
+      let h = Hex::high x in
+      let _ = emit (Hex::lower h) in
+      emit (Hex::lower (x - 16 * h))
+  }

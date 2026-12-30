@@ -3,7 +3,7 @@
 use wasmtime::{Caller, Engine, Func, Instance, Memory, MemoryType, Module, Store};
 
 #[derive(Debug, PartialEq, Eq)]
-enum Event {
+pub(super) enum Event {
     Read(i32),
     Write(u8),
 }
@@ -23,8 +23,18 @@ fn run(
     fail_write: bool,
 ) -> (i32, Vec<Event>) {
     let module = Module::from_binary(engine, core).unwrap();
+    let (status, events, _) = run_module(&module, chunks, terminal, fail_write);
+    (status, events)
+}
+
+pub(super) fn run_module(
+    module: &Module,
+    chunks: &[&[u8]],
+    terminal: i32,
+    fail_write: bool,
+) -> (i32, Vec<Event>, u64) {
     let mut store = Store::new(
-        engine,
+        module.engine(),
         Input {
             chunks: chunks.iter().map(|b| b.to_vec()).collect(),
             terminal,
@@ -59,7 +69,7 @@ fn run(
     );
     let instance = Instance::new(
         &mut store,
-        &module,
+        module,
         &[write.into(), read.into(), memory.into()],
     )
     .unwrap();
@@ -67,7 +77,11 @@ fn run(
         .get_typed_func::<(), i32>(&mut store, "glia_main_v2")
         .unwrap();
     let status = main.call(&mut store, ()).unwrap();
-    (status, std::mem::take(&mut store.data_mut().events))
+    (
+        status,
+        std::mem::take(&mut store.data_mut().events),
+        10_000_000 - store.get_fuel().unwrap(),
+    )
 }
 
 pub(super) fn test(engine: &Engine, echo: &[u8], repeated: &[u8], action: &str) {

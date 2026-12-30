@@ -1,0 +1,1 @@
+pub let word a b c d = ((a * 256 + b) * 256 + c) * 256 + d
