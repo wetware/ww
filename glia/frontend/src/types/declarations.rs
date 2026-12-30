@@ -1,6 +1,6 @@
 //! Shared declaration identities and payload templates. A declaration
 //! identity is stable across graphs, interface copies and diamond imports.
-use super::{push, Error, Origin, Shape, Transaction, Ty};
+use super::{push, Error, Origin, Requirement, Shape, Transaction, Ty};
 use crate::numeric::IntegerKind;
 
 mod resolve;
@@ -107,6 +107,8 @@ pub struct TypeTemplate {
 struct Node {
     span: Span,
     kind: TypeTemplateKind,
+    // Set on parameter occurrences after key propagation through the group.
+    key_parameter: bool,
     arguments: Vec<usize>,
 }
 
@@ -135,12 +137,15 @@ impl TypeTemplate {
 
     /// Substitute the same parameter handles at each occurrence, even in
     /// another nominal application. Never instantiate its constructors.
+    /// Discharge new key obligations with [Transaction::check_equality].
     pub fn instantiate(&self, tx: &mut Transaction<'_>, parameters: &[Ty]) -> Result<Ty, Error> {
         tx.attempt(|tx| {
             use TypeTemplateKind as K;
             let mut types = Vec::new();
             let mut arguments = Vec::new();
-            for (_, kind, children) in self.nodes() {
+            for node in &self.nodes {
+                let kind = node.kind;
+                let children = &node.arguments;
                 tx.charge(1 + children.len())?;
                 arguments.clear();
                 for &index in children {
@@ -154,12 +159,20 @@ impl TypeTemplate {
                     K::Bytes => tx.alloc(Shape::Bytes)?,
                     K::Variable(i) => {
                         let ty = *parameters.get(i as usize).ok_or(Error::InvalidHandle)?;
-                        tx.node(ty)?;
+                        if node.key_parameter {
+                            // A losing handle can still carry its old constraint.
+                            let (root, argument) = tx.find(ty)?;
+                            if argument.requirement != Requirement::Key {
+                                tx.require_key(root)?;
+                            }
+                        } else {
+                            tx.node(ty)?;
+                        }
                         ty
                     }
                     K::Option => tx.alloc(Shape::Option(arguments[0]))?,
                     K::List => tx.alloc(Shape::List(arguments[0]))?,
-                    K::Map => tx.alloc(Shape::Map(arguments[0]))?,
+                    K::Map => tx.alloc_validated(Shape::Map(arguments[0], arguments[1]))?,
                     K::Pair => tx.alloc(Shape::Pair(arguments[0], arguments[1]))?,
                     K::Tuple => tx.alloc_tuple(&arguments)?,
                     K::Nominal(id) => tx.alloc_nominal(id, &arguments)?,
@@ -220,6 +233,8 @@ pub struct TypeDeclaration {
     pub equality: EqualitySummary,
     /// As seen by clients, including opaque fields reached through other declarations.
     pub public_equality: EqualitySummary,
+    /// Type parameter positions whose arguments must be eligible map keys.
+    pub key_parameters: Vec<u32>,
 }
 
 impl TypeDeclaration {
@@ -234,6 +249,8 @@ impl TypeDeclaration {
     }
 
     /// Each construction or pattern receives fresh parameters.
+    /// After unification, resolve any key obligations with
+    /// [Transaction::check_equality] before committing.
     pub fn instantiate(
         &self,
         tx: &mut Transaction<'_>,
@@ -242,8 +259,17 @@ impl TypeDeclaration {
         tx.attempt(|tx| {
             let constructor = self.constructor_by_id(id).ok_or(Error::InvalidHandle)?;
             let mut arguments = Vec::new();
-            for _ in &self.parameters {
-                push(&mut arguments, tx.alloc(Shape::Variable)?)?;
+            let mut keys = self.key_parameters.iter().copied().peekable();
+            for index in 0..self.arity() {
+                let parameter = if keys.next_if_eq(&(index as u32)).is_some() {
+                    tx.fresh_key()?
+                } else {
+                    tx.alloc(Shape::Variable)?
+                };
+                push(&mut arguments, parameter)?;
+            }
+            if keys.next().is_some() {
+                return Err(Error::InvalidHandle);
             }
             let nominal = tx.alloc_nominal(self.id, &arguments)?;
             let payload = constructor

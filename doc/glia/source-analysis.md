@@ -12,7 +12,7 @@ The checker accepts sequential definitions, local bindings, discards,
 unqualified names, unit, contextual integer, string and Boolean literals,
 wrapping arithmetic, comparisons, expression-valued conditionals,
 left-associative forward pipelines, short-circuit Boolean conjunction and
-disjunction, grouping, string-key map literals, binary products, function
+disjunction, grouping, map literals, binary products, function
 literals, local pair patterns, immutable lists, Option constructors,
 exhaustive matches, grouped parameters, explicit
 `!pure` requirements, staged calls and operations from a selected prelude.
@@ -39,9 +39,19 @@ Ordering requires the same integer kind for both operands.
 Equality unifies the operands and checks the stored fields of their type.
 A mismatched right operand carries its own span. An arrow or an inaccessible
 opaque representation excludes equality. Tuples, options, lists and maps
-require equality on their components or values. The checker computes each
+require equality on all stored components. The checker computes each
 nominal family's required parameters to a fixed point. A parameter used
 only as a marker contributes no requirement.
+
+`pub type opaque(eq) port { Port i32 }` lets clients compare ports and
+use them as map keys. The compiler derives structural equality and
+compatible hashing together. The qualifier grants no public order,
+constructor access or permission to match the private representation.
+Plain `pub type opaque` withholds both operations. The checker derives the
+exported requirements from the defining module's stored fields, including
+private recursive types. An imported field must respect its owner's
+exported requirements. An ineligible representation rejects the opt-in
+at `eq`.
 
 The scheme for `let same x y = x == y` carries a comparison requirement
 on the shared parameter. Instantiation copies the requirement. Refining
@@ -286,35 +296,46 @@ checked a 4,096-head pattern and a 4,096-element literal.
 
 ## Map types and literals
 
-`Shape::Map(Ty)` is an immutable resident map with fixed string keys and one
-value type. `Constructor::Map` names it in diagnostics. `{}` allocates a
-fresh value variable. Each map entry key is a string literal; the parser
-decodes escapes with the same code as `string_literal` and preserves the
-decoded UTF-8 bytes without normalization. Duplicate-key literal semantics
-remain unspecified; no probe uses or asserts a duplicate key.
+`Shape::Map(key, value)` represents `map<'k, 'v>`. Diagnostics use
+`Constructor::Map`. Each use of a generalized `{}` has fresh key and value
+variables. Keys require structural equality and compatible hashing. The
+checker carries the key requirement through generalization and instantiation.
+Lookup and update impose no equality requirement on values. Comparing two
+maps requires equality for both keys and values.
 
-Entry values evaluate in source order and unify against one shared value
-type. A mismatch points at the conflicting value. The final map fact joins
-the value effects in that order, preserving identity joins even when rows
-coincide. Map values generalize through `Initializer::NonexpansiveMap` only
-when every value is nonexpansive. A bound expansive map remains monomorphic.
+`TypeDeclaration::key_parameters` lists the type parameters that must
+remain eligible as keys, even when a constructor omits the corresponding
+map field. Declaration checking propagates these requirements through
+recursive groups and imported types. A low-level graph caller must call
+`Transaction::check_equality` after allocating a map, substituting a
+constrained template or refining a constrained parameter. Discharge
+these obligations before freezing or committing. Supply the defining equality summary for local types
+and the public summary for imports. An unresolved requirement blocks commit.
 
-`Expression::Map(MapEntries)` exposes ordered entries with key span, decoded
-`key_text` and value expression. Every source entry occurrence is retained in
-source order, including repeated keys and equal-row joins; the observation
-does not apply a duplicate-key policy. `MapEntries::get` provides constant-time
-indexed access with exact length. `Analysis::map` and `Checked::map` return an
-allocation-free, source-ordered `MapItems` view over `MapItem` values: key
-span and decoded bytes, value expression, judgment, exact effect occurrence
-and cumulative prefix. The view supports constant-time absolute indexed
-access through `get(index)`, double-ended iteration and exact remaining
-length. The last prefix agrees with `Analysis::effect`. Foreign expressions
-return None. Command IR and scalar shell admission return `Unsupported` at
-the map literal span. Pinned `Map::get` and `Map::update` declarations are
-selected separately below; runtime lookup, update, persistence and map
-equality remain outside this checkpoint.
+Each entry contains two expressions. The checker visits the key before the
+value and processes entries in source order. It unifies all keys against
+one key type and all values against one value type. The effect prefix
+includes both expressions and preserves joins of identical rows. A map
+literal qualifies for `Initializer::NonexpansiveMap` only when every key
+and every value is nonexpansive.
 
-### Map qualification
+`Expression::Map(MapEntries)` retains both expressions and the key span.
+For a string literal, `key_text` contains the decoded UTF-8 bytes without
+normalization. Other expressions have no literal text. The frontend keeps
+every entry, including repeated keys. A replacement must retain the latest
+supplied key representation in the new map. Earlier roots retain the
+previous representation. The frontend does not execute replacements.
+
+`Analysis::map` and `Checked::map` return an allocation-free `MapItems`
+view. Each `MapItem` gives the judgment, effect occurrence and cumulative
+prefix for the key and value. The last prefix agrees with `Analysis::effect`.
+The view supports constant-time absolute indexing, double-ended iteration
+and exact remaining length. Foreign expressions return `None`. Command IR
+and scalar shell admission return `Unsupported` at the map literal span.
+Runtime lookup, update, persistence and map equality remain outside this
+checkpoint.
+
+### Map qualification before generic keys
 
 The 70-byte fixture `let table = {"é": 1, "e\u{301}": 2} let main () = let _ = table in ()`
 checked in an ordinary P3 Cell under both planners.
@@ -439,12 +460,13 @@ construction; the final application exposes the shared callback row `e`.
 |---|---|
 | `List::map` | `∀ a b e. (a → b !e) → list<a> → list<b> !e` |
 | `List::fold` | `∀ s a e. (s → a → s !e) → s → list<a> → s !e` |
-| `Map::get` | `∀ v. string → map<v> → option<v>` |
-| `Map::update` | `∀ v e. string → (option<v> → option<v> !e) → map<v> → map<v> !e` |
+| `Map::get` | `∀ k v. k → map<k,v> → option<v>` |
+| `Map::update` | `∀ k v e. k → (option<v> → option<v> !e) → map<k,v> → map<k,v> !e` |
 
-Each installed declaration is frozen as a function scheme with fresh type
-variables and one fresh effect row shared between the callback's latent
-arrow and the final invocation. Each use instantiates independently.
+Each installed declaration has fresh type variables. Both map schemes
+require key eligibility for `k`. Each callback scheme shares one fresh
+effect row between the callback's latent arrow and the final invocation.
+Each use instantiates independently.
 Callback construction is pure; evaluating the final argument adds the
 possible callback row, including typed failures such as
 `fail(WriteError)` from `Map::update`. A bound partial application stays
@@ -488,8 +510,9 @@ while mandatory evidence and exact-budget retries matched.
 ### Collection checker probes
 
 The [fixture corpus](../../glia/frontend/tests/fixtures/collections)
-preserves Bandung's 33 `checker.tsv` programs, `collections.prelude` and
-`collections.schemes.tsv` at pinned fixture `c2d1ff5e`. The native
+starts from Bandung's 33 cases at `c2d1ff5e`. The map schemes now quantify
+the key type. The key mismatch case uses a string-keyed map because
+`Map::get 1 {}` now infers an integer key. The native
 [probe test](../../glia/frontend/tests/pinned.rs) runs all 33 rows under both
 planners: 18 checked and 15 rejected per planner (11 `Mismatch`, three
 `Conflict` and one `NotCallable`), for 36 checked and 30 rejected runs total.

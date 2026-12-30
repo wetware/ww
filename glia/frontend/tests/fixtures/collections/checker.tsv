@@ -30,5 +30,5 @@ map-update-once	map	programs/map-update-once.glia	preludes/collections.prelude	p
 map-update-failure	map	programs/map-update-failure.glia	preludes/collections.prelude	preludes/collections.schemes.tsv	checked	blocked	option-patterns,pinned-declarations,map-type-literals	Typed failure effect propagates statically from the callback.
 map-update-reject-callback	map	programs/map-update-reject-callback.glia	-	preludes/collections.schemes.tsv	Mismatch	blocked	pinned-declarations,map-type-literals	Callback must return Option v, not i32.
 map-update-reject-pure	map	programs/map-update-reject-pure.glia	preludes/collections.prelude	preludes/collections.schemes.tsv	Conflict	blocked	pinned-declarations,map-type-literals	Final invocation exposes callback call effect under !pure.
-map-get-reject-key	map	programs/map-get-reject-key.glia	-	preludes/collections.schemes.tsv	Mismatch	blocked	pinned-declarations,map-type-literals	Map::get key must be string, not i32.
+map-get-reject-key	map	programs/map-get-reject-key.glia	-	preludes/collections.schemes.tsv	Mismatch	blocked	pinned-declarations,map-type-literals	The lookup key and stored string key have different types.
 map-literal-mixed	map	programs/map-literal-mixed.glia	-	-	Mismatch	blocked	map-type-literals	Map literal values must share one type; i32 and string conflict.

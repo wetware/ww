@@ -106,17 +106,22 @@ TypeDefinition: () =
         arena.types.last_mut().unwrap().span.end = r;
     };
 
-TypeVisibilitySpec: TypeVisibility = {
-    "type" => TypeVisibility::Private,
-    "pub" "type" => TypeVisibility::Public,
-    "pub" "type" "opaque" => TypeVisibility::Opaque,
+TypeVisibilitySpec: (TypeVisibility, Option<Span>) = {
+    "type" => (TypeVisibility::Private, None),
+    "pub" "type" => (TypeVisibility::Public, None),
+    "pub" "type" "opaque" => (TypeVisibility::Opaque, None),
+    "pub" "type" "opaque" "(" <flag:Lower> ")" =>? {
+        if flag.value == "eq" { Ok((TypeVisibility::Opaque, Some(flag.span))) }
+        else { Err(Failure::Syntax(flag.span, "eq").into()) }
+    },
 };
 
 TypeHeader: () =
     <l:@L> <visibility:TypeVisibilitySpec> <name:Lower> <params:("<" <Comma<Variable>> ">")?> =>? {
         arena.types.try_reserve(1).map_err(|_| Failure::Allocation(l))?;
+        let (visibility, opaque_equality) = visibility;
         arena.types.push(TypeSyntax {
-            span: l..name.span.end, name, visibility,
+            span: l..name.span.end, name, visibility, opaque_equality,
             parameters: params.unwrap_or_default(), constructors: Vec::new()
         });
         Ok(())
@@ -358,8 +363,8 @@ MapEntries: Vec<MapField> = {
     <at:@L> <item:MapEntry> =>? parser::append(Vec::new(), item, at),
     <items:MapEntries> "," <at:@L> <item:MapEntry> =>? parser::append(items, item, at),
 };
-MapEntry: MapField = <l:@L> "string" <end:@R> ":" <value:Expr> =>?
-    parser::map_entry(source, l..end, value).map_err(Into::into);
+MapEntry: MapField = <key:Expr> ":" <value:Expr> =>
+    MapField { key, value };
 
 Primary: ExprId = {
     <l:@L> "[" "]" <r:@R> =>? arena.push(l..r, Node::List(Vec::new(), false)).map_err(Into::into),
