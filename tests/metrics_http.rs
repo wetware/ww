@@ -828,7 +828,7 @@ async fn assert_spawn_limit_shapes(
     client: &reqwest::Client,
     admin: &Admin,
 ) {
-    // Classify the Store after both capability and legacy intersections.
+    // Classify the Store after initial and nested attenuation.
     let mut load = runtime.load_request();
     load.get()
         .init_executable()
@@ -842,11 +842,12 @@ async fn assert_spawn_limit_shapes(
     ] {
         let before = scrape(client, admin).await;
         let mut derive = root.with_limits_request();
+        let mut fuel = derive.get().init_limits().init_wasm();
         if let Some(n) = lifetime {
-            derive.get().init_lifetime().set_restrict_to(n);
+            fuel.reborrow().init_lifetime().set_restrict_to(n);
         }
         if let Some(n) = epoch {
-            derive.get().init_per_epoch().set_restrict_to(n);
+            fuel.init_per_interval().set_restrict_to(n);
         }
         let view = derive
             .send()
@@ -858,21 +859,23 @@ async fn assert_spawn_limit_shapes(
             .get_executor()
             .unwrap();
         scrape(client, admin).await.assert_fuel_unchanged(&before);
-        for policy in ["omitted", "scheduled", "oneshot"] {
+        for policy in ["direct", "inherit", "restrict"] {
             let before = scrape(client, admin).await;
-            let mut spawn = view.spawn_request();
+            let target = match policy {
+                "direct" => view.clone(),
+                "inherit" => view.with_limits_request().send().pipeline.get_executor(),
+                _ => {
+                    let mut request = view.with_limits_request();
+                    let mut fuel = request.get().init_limits().init_wasm();
+                    fuel.reborrow().init_lifetime().set_restrict_to(1000);
+                    fuel.init_per_interval().set_restrict_to(10_000_000);
+                    request.send().pipeline.get_executor()
+                }
+            };
+            let mut spawn = target.spawn_request();
             spawn
                 .get()
                 .set_membrane(capnp_rpc::new_client(EmptyMembrane));
-            match policy {
-                "scheduled" => spawn.get().init_fuel_policy().set_scheduled(()),
-                "oneshot" => spawn
-                    .get()
-                    .init_fuel_policy()
-                    .init_oneshot()
-                    .set_total_budget(1000),
-                _ => (),
-            }
             let process = spawn.send().pipeline.get_process();
             let response = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -883,7 +886,7 @@ async fn assert_spawn_limit_shapes(
             .unwrap();
             assert_eq!(response.get().unwrap().get_exit_code(), 0);
             let after = scrape(client, admin).await;
-            let expected_shape = if policy == "oneshot" { "both" } else { shape };
+            let expected_shape = if policy == "restrict" { "both" } else { shape };
             for bucket in ["none", "lifetime", "epoch", "both"] {
                 let expected = bucket == expected_shape;
                 // The pool can publish a new epoch during a spawn. Each grant
@@ -941,15 +944,14 @@ async fn fuel_http_runtime_spawn_uses_pool_collector_across_child_and_pool_teard
             .unwrap();
             for budget in [1, 0] {
                 let before = scrape(&client, &admin).await;
-                let mut spawn = executor.spawn_request();
+                let mut derive = executor.with_limits_request();
+                let mut fuel = derive.get().init_limits().init_wasm();
+                fuel.reborrow().init_lifetime().set_restrict_to(budget);
+                fuel.init_per_interval().set_restrict_to(10_000_000);
+                let mut spawn = derive.send().pipeline.get_executor().spawn_request();
                 spawn
                     .get()
                     .set_membrane(capnp_rpc::new_client(EmptyMembrane));
-                spawn
-                    .get()
-                    .init_fuel_policy()
-                    .init_oneshot()
-                    .set_total_budget(budget);
                 let process = spawn
                     .send()
                     .promise

@@ -245,7 +245,7 @@ impl stat::Server for PendingStat {
 
 pub(crate) fn serve(
     terminal: Terminal,
-    stream: tokio::io::DuplexStream,
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
 ) -> rpc::managed_rpc::ManagedRpc {
     use tokio_util::compat::TokioAsyncReadCompatExt;
 
@@ -265,7 +265,7 @@ pub(crate) fn serve(
 // No other tracked workers may start on this thread during the session.
 // Execution tests therefore run this client on a separate LocalSet thread.
 pub(crate) async fn exercise_client<T>(
-    client: tokio::io::DuplexStream,
+    client: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
     pin: PeerId,
     key: Keypair,
     interrupt: impl Future<Output = std::io::Result<()>>,

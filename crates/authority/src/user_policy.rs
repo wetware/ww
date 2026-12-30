@@ -81,14 +81,29 @@ async fn authorize_with_cell(
     let attempt = registration
         .issuer
         .as_ref()
-        .map(|issuer| issuer.begin())
+        .map(|issuer| issuer.begin_for(*identity.verifying_key()))
         .transpose()
         .map_err(|_| {
             AuthorizationError::BackendUnavailable("execution issuance unavailable".into())
         })?;
     let mut request = registration.policy.authorize_request();
     if let Some(attempt) = &attempt {
-        request.get().set_execution(attempt.offer.clone());
+        request.get().set_execution(attempt.issuer.clone());
+        if let Some(acquire) = attempt.wasm_runtime {
+            let mut template = request.get().init_available_runtime();
+            template.reborrow().init_wasm().set_any(());
+            template.set_acquire_wasm(acquire);
+        }
+        if !attempt.applications.is_empty() {
+            let mut list = request
+                .get()
+                .init_applications(attempt.applications.len() as u32);
+            for (index, (name, client)) in attempt.applications.iter().enumerate() {
+                let mut entry = list.reborrow().get(index as u32);
+                entry.set_name(*name);
+                entry.init_cap().set_as_capability(client.clone().hook);
+            }
+        }
     }
     request
         .get()

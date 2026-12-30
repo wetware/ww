@@ -207,7 +207,7 @@ impl Pending<'_> {
     async fn identity(&self, tool: &executor::Client) -> capnp::Result<Cid> {
         let reply = self
             .prepare(Boundary::Identity, || {
-                tool.bytecode_cid_request().send().promise
+                tool.executable_cid_request().send().promise
             })
             .await?;
         parse_identity(reply.get()?.get_cid()?)
@@ -233,10 +233,11 @@ impl Pending<'_> {
     }
 }
 
-fn parse_identity(cid: capnp::text::Reader<'_>) -> capnp::Result<Cid> {
-    cid.to_str()?
-        .parse()
-        .map_err(|_| capnp::Error::failed("invalid tool CID".into()))
+fn parse_identity(bytes: &[u8]) -> capnp::Result<Cid> {
+    ipfs::cid_identity::decode_cid(bytes)
+        .ok()
+        .filter(cell::routing_key::is_canonical)
+        .ok_or_else(|| capnp::Error::failed("invalid tool CID".into()))
 }
 
 struct Stage {
@@ -285,6 +286,12 @@ impl executor::Server for Stage {
         }
         let cid = pending.identity(&self.tool).await?;
         pending.request.set(params.get()?)?;
+        if self.role == Role::Frontend {
+            if let Some(ready) = self.reservation.trace.frontend_ready.take() {
+                let observed = super::super::spawn_tests::observe_grafts(child.clone(), ready);
+                pending.request.get().set_membrane(observed);
+            }
+        }
         if let Some(retire) = self.reservation.trace.before_tool.take() {
             retire();
         }

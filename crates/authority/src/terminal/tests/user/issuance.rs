@@ -1,12 +1,12 @@
 use super::{policy_cell::Reply, *};
 use crate::{
-    system_capnp::execution_offer, ExecutionAttempt, ExecutionIssuer, PendingExecution,
+    system_capnp::execution_issuer, ExecutionAttempt, ExecutionIssuer, PendingExecution,
     RegisteredPolicy,
 };
 use tokio::sync::Notify;
 
-struct Offer;
-impl execution_offer::Server for Offer {}
+struct LoginIssuer;
+impl execution_issuer::Server for LoginIssuer {}
 
 // Retain each staging handle and observe exactly which attempt activated.
 // A constructor holds one reference until activation or abort.
@@ -40,7 +40,7 @@ impl ExecutionIssuer for Issuer {
                 })
                 .unwrap();
             self.attempts.borrow_mut().push(pending);
-            capnp_rpc::new_client(Offer)
+            capnp_rpc::new_client(LoginIssuer)
         }))
     }
 }

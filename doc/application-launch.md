@@ -47,7 +47,7 @@ The provisioner selects an operator binding for that UserId,
 canonical package root CID and entry point before spawning. It verifies the UnixFS path and reads the
 selected executable from that root. The root CID identifies the package tree.
 The UnixFS file CID identifies the executable file object within that tree.
-`Executor.bytecodeCid()` identifies the loaded bytes as a CIDv1/raw/BLAKE3-256
+`Executor.executableCid()` identifies the exact Wasm bytes as a binary CIDv1/raw/BLAKE3-256
 value. Two packages can share both executable identities. The package root
 must still match the binding.
 
@@ -69,8 +69,8 @@ for WASI reads. The supervisor receives the granted capabilities through
 Prefer pre-bound sibling `Executor` capabilities when the operator knows
 the component set. Each `Executor` permits spawns of one loaded component.
 Grant `Runtime` explicitly when the supervisor needs to select and load
-components itself. `Runtime.load` accepts arbitrary compatible component bytes
-available to its holder. The supervisor can delegate a bound `Executor` without
+components itself. `Runtime.load` checks the final executable identity against
+the grant. Locator inputs require separate acquisition permission. The supervisor can delegate a bound `Executor` without
 delegating `Runtime`. Package-bound admission does not confine filesystem
 access. The existing filesystem policy governs reads of available known CIDs.
 

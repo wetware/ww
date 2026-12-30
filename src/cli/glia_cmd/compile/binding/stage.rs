@@ -19,7 +19,6 @@ impl executor::Server for Stage {
             "assembler"
         };
         if !a.has_membrane()
-            || a.has_fuel_policy()
             || !a.get_env()?.is_empty()
             || !a.get_pipe_stderr()
             || a.get_args()?.len() != 1
@@ -31,7 +30,7 @@ impl executor::Server for Stage {
         // guest graft or let a second graft acquire a fresh launch budget.
         let cancel = build.stop.clone().drop_guard();
         let (owner, id) = build
-            .dispatch(role, capnp_rpc::new_client(Empty))
+            .dispatch(role, &p, capnp_rpc::new_client(Empty))
             .await
             .map_err(|_| denied())?;
         let _live = build.generation().live().map_err(|_| denied())?;

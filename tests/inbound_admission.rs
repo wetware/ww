@@ -344,7 +344,7 @@ async fn epoch_retirement_wins_over_ready_backlogs_for_all_listener_types() {
                 let mut listen = stream.listen_request();
                 listen
                     .get()
-                    .set_executor(capnp_rpc::new_client(UnusedExecutor));
+                    .set_executor(rpc::wasm_executor(UnusedExecutor));
                 listen.get().set_protocol("raw");
                 listen.get().set_membrane(app.clone());
                 listen.send().promise.await.unwrap();

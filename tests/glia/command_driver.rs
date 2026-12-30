@@ -179,6 +179,8 @@ async fn bounded(image: &executor::Client) -> executor::Client {
     let mut request = image.with_limits_request();
     request
         .get()
+        .init_limits()
+        .init_wasm()
         .init_lifetime()
         .set_restrict_to(10_000_000_000);
     request

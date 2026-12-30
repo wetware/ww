@@ -980,6 +980,13 @@ const KERNEL_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KernelStartupFailure(std::borrow::Cow<'static, str>);
 
+impl KernelStartupFailure {
+    /// Only fixed Host role names can enter this operator diagnostic.
+    pub fn unpaired(role: &'static str) -> Self {
+        Self(format!("unpaired {role}").into())
+    }
+}
+
 impl std::fmt::Display for KernelStartupFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -4977,6 +4984,30 @@ mod tests {
             scheduler.total_remaining.expect("one-shot total ledger"),
             scheduler.epoch_remaining.expect("one-shot epoch ledger"),
         )
+    }
+
+    #[test]
+    fn legacy_oneshot_effective_ceilings_for_executor_migration() {
+        for (maximum, effective) in [(0, 10_000_000), (1, 1), (u64::MAX, 10_000_000)] {
+            for minimum in [0, u64::MAX] {
+                for total in [0, 11_000_000] {
+                    let legacy = FuelLimits::default().oneshot(total, maximum, minimum);
+                    assert_eq!(oneshot_ledgers(&legacy), (total, effective));
+                    let parent = FuelLimits {
+                        lifetime: Some(19),
+                        per_epoch: NonZeroU64::new(37),
+                    };
+                    let migrated = parent.intersect(FuelLimits {
+                        lifetime: Some(total),
+                        per_epoch: NonZeroU64::new(effective),
+                    });
+                    assert_eq!(
+                        oneshot_ledgers(&parent.oneshot(total, maximum, minimum)),
+                        oneshot_ledgers(&migrated.scheduled())
+                    );
+                }
+            }
+        }
     }
 
     #[test]

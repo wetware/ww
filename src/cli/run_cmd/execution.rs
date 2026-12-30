@@ -208,10 +208,10 @@ pub(super) async fn load_runtime_input(
         let mut executable = request.get().init_executable();
         match input {
             Executable::Bytecode(bytes) => executable.set_bytecode(bytes),
-            Executable::Cid(cid) => executable.init_cid().set_bytes(&cid.to_bytes()),
+            Executable::Cid(cid) => executable.set_cid(&cid.to_bytes()),
             Executable::Unixfs { root, components } => {
                 let mut path = executable.init_unixfs();
-                path.reborrow().init_root().set_bytes(&root.to_bytes());
+                path.reborrow().set_root(&root.to_bytes());
                 path.set_path(components.join("/"));
             }
         }
@@ -235,16 +235,23 @@ pub(super) async fn run_selected(
     io: CommandIo<'_>,
     mut interrupt: Interrupt<'_>,
 ) -> Result<ExitCode> {
-    let (granted, piped_stderr) = interruptible(interrupt.as_mut(), executor_info(&executor))
+    let granted = interruptible(interrupt.as_mut(), executor_info(&executor))
         .await
         .context("command not dispatched")?;
     ensure!(
-        granted == selected.to_string(),
+        granted == selected,
         "launch denied: granted Executor does not match the selected component ({selected})"
     );
-    ensure!(piped_stderr, "Host Executor lacks command stderr support");
 
     let process = spawn(peer, &executor, command, io.terminal, interrupt.as_mut()).await?;
+    run_process(process, io, interrupt).await
+}
+
+async fn run_process(
+    process: process::Client,
+    io: CommandIo<'_>,
+    interrupt: Interrupt<'_>,
+) -> Result<ExitCode> {
     // The Process owns execution. Keep it through both output drains and wait.
     match interruptible(interrupt, stream_command(&process, io)).await {
         Ok(code) => Ok(code),
@@ -311,12 +318,18 @@ async fn spawn(
     let pending = interruptible(interrupt.as_mut(), async { Ok(spawn.send().promise) })
         .await
         .context("command not dispatched")?;
+    finish_spawn(async { pending.await?.get()?.get_process() }, interrupt).await
+}
+
+async fn finish_spawn(
+    pending: impl Future<Output = capnp::Result<process::Client>>,
+    interrupt: Interrupt<'_>,
+) -> Result<process::Client> {
     let mut reply = std::pin::pin!(async {
-        let response = timeout(SETUP_TIMEOUT, pending)
+        timeout(SETUP_TIMEOUT, pending)
             .await
             .context("Host timed out admitting command Cell")?
-            .context("Host refused to spawn command Cell")?;
-        Ok(response.get()?.get_process()?)
+            .context("Host refused to spawn command Cell")
     });
     match interruptible(interrupt, async { Ok(reply.as_mut().await) }).await {
         Ok(result) => result.context("command cleanup unconfirmed"),
@@ -324,19 +337,21 @@ async fn spawn(
     }
 }
 
-pub(super) async fn executor_info(executor: &executor::Client) -> Result<(String, bool)> {
+async fn executor_info(executor: &executor::Client) -> Result<Cid> {
     let response = timeout(
         SETUP_TIMEOUT,
-        executor.bytecode_cid_request().send().promise,
+        executor.executable_cid_request().send().promise,
     )
     .await
     .context("Host timed out during Executor lookup")?
     .context("cannot inspect granted Executor")?;
     let info = response.get()?;
-    Ok((
-        info.get_cid()?.to_str()?.to_owned(),
-        info.get_supports_piped_stderr(),
-    ))
+    let id = ipfs::cid_identity::decode_cid(info.get_cid()?)?;
+    ensure!(
+        cell::routing_key::is_canonical(&id),
+        "invalid Wasm executable identity"
+    );
+    Ok(id)
 }
 
 async fn stream_command(process: &process::Client, io: CommandIo<'_>) -> Result<ExitCode> {

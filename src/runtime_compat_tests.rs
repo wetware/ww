@@ -60,13 +60,10 @@ async fn guest_pipelines_spawn_for_all_inputs() -> capnp::Result<()> {
                 let mut input = request.get().init_executable();
                 if path {
                     let mut selected = input.init_unixfs();
-                    selected
-                        .reborrow()
-                        .init_root()
-                        .set_bytes(&directory.to_bytes());
+                    selected.reborrow().set_root(&directory.to_bytes());
                     selected.set_path("app");
                 } else if let Some(cid) = source {
-                    input.init_cid().set_bytes(&cid.to_bytes());
+                    input.set_cid(&cid.to_bytes());
                 } else {
                     input.set_bytecode(&component());
                 }
@@ -76,22 +73,22 @@ async fn guest_pipelines_spawn_for_all_inputs() -> capnp::Result<()> {
                 let mut spawn = executor.spawn_request();
                 spawn.get().set_membrane(membrane.clone().cast_to());
                 let started = spawn.send();
-                let identity = executor.bytecode_cid_request().send();
+                let identity = executor.executable_cid_request().send();
                 let response = load.promise.await?;
                 let reply = response.get()?;
                 let guest::load_outcome::Loaded(loaded) = reply.get_outcome()?.which()? else {
                     panic!("expected a loaded image");
                 };
                 assert!(reply.has_executor());
-                assert_eq!(loaded.get_bytecode_cid()?.get_bytes()?, expected.to_bytes());
+                assert_eq!(loaded.get_executable_cid()?, expected.to_bytes());
                 assert_eq!(loaded.has_source_file(), source.is_some());
                 if let Some(cid) = source {
                     assert_ne!(cid, expected);
-                    assert_eq!(loaded.get_source_file()?.get_bytes()?, cid.to_bytes());
+                    assert_eq!(loaded.get_source_file()?, cid.to_bytes());
                 }
                 assert_eq!(
-                    identity.promise.await?.get()?.get_cid()?.to_str()?,
-                    expected.to_string()
+                    identity.promise.await?.get()?.get_cid()?,
+                    expected.to_bytes()
                 );
                 let process = started.promise.await?.get()?.get_process()?;
                 assert_eq!(super::fuel_tests::exit_code(process.cast_to()).await, 0);
@@ -112,13 +109,10 @@ async fn only_verified_absence_is_missing() -> capnp::Result<()> {
             for path in ["absent", "app", "../bad", ""] {
                 let mut request = client.load_request();
                 let mut selected = request.get().init_executable().init_unixfs();
-                selected
-                    .reborrow()
-                    .init_root()
-                    .set_bytes(&directory.to_bytes());
+                selected.reborrow().set_root(&directory.to_bytes());
                 selected.set_path(path);
                 let load = request.send();
-                let dependent = load.pipeline.get_executor().bytecode_cid_request().send();
+                let dependent = load.pipeline.get_executor().executable_cid_request().send();
                 let response = load.promise.await;
                 if path == "absent" {
                     let input = Executable::Unixfs {
@@ -137,16 +131,14 @@ async fn only_verified_absence_is_missing() -> capnp::Result<()> {
             request
                 .get()
                 .init_executable()
-                .init_cid()
-                .set_bytes(&unavailable.to_bytes());
+                .set_cid(&unavailable.to_bytes());
             assert!(request.send().promise.await.is_err());
 
             let mut request = client.load_request();
             request
                 .get()
                 .init_executable()
-                .init_cid()
-                .set_bytes(&directory.to_bytes());
+                .set_cid(&directory.to_bytes());
             let load = request.send();
             let dependent = load.pipeline.get_executor().spawn_request().send();
             let reply = load.promise.await?;
@@ -173,8 +165,7 @@ async fn standalone_runtime_rejects_bad_bytecode_and_unprovisioned_retrieval() {
             unavailable
                 .get()
                 .init_executable()
-                .init_cid()
-                .set_bytes(&raw().to_bytes());
+                .set_cid(&raw().to_bytes());
             for request in [invalid, unavailable] {
                 let load = request.send();
                 let spawn = load.pipeline.get_executor().spawn_request().send();
@@ -187,7 +178,7 @@ async fn standalone_runtime_rejects_bad_bytecode_and_unprovisioned_retrieval() {
 
 #[test]
 fn native_and_guest_agree_on_runtime_id() {
-    assert_eq!(runtime::Client::TYPE_ID, 0x9bdd_19be_8444_b694);
+    assert_eq!(runtime::Client::TYPE_ID, 0xa7d2_1406_442b_16c1);
     assert_eq!(guest::runtime::Client::TYPE_ID, runtime::Client::TYPE_ID);
 }
 
@@ -212,11 +203,7 @@ async fn method_guards_follow_executors() -> capnp::Result<()> {
             let scoped = membrane_with_guarded_handoff(provider, Rc::new(policy));
             let client: runtime::Client = connect(scoped.client);
             let mut request = client.load_request();
-            request
-                .get()
-                .init_executable()
-                .init_cid()
-                .set_bytes(&raw().to_bytes());
+            request.get().init_executable().set_cid(&raw().to_bytes());
             let load = request.send();
             let denied = load.pipeline.get_executor().spawn_request().send();
             let response = load.promise.await?;
@@ -243,10 +230,10 @@ async fn method_guards_follow_executors() -> capnp::Result<()> {
                 call_failure_code(&denied.promise.await.err().unwrap()),
                 Some(CallFailureCode::PermissionDenied)
             );
-            executor.bytecode_cid_request().send().promise.await?;
+            executor.executable_cid_request().send().promise.await?;
             guard.revoke();
             let error = executor
-                .bytecode_cid_request()
+                .executable_cid_request()
                 .send()
                 .promise
                 .await
@@ -289,8 +276,7 @@ fn rejects_malformed_inputs_before_retrieval() {
     ] {
         message
             .init_root::<guest::executable::Builder>()
-            .init_cid()
-            .set_bytes(&bytes);
+            .set_cid(&bytes);
         rejected(&message);
     }
     let deep = vec!["x"; 129].join("/");
@@ -301,17 +287,14 @@ fn rejects_malformed_inputs_before_retrieval() {
         let mut selected = message
             .init_root::<guest::executable::Builder>()
             .init_unixfs();
-        selected
-            .reborrow()
-            .init_root()
-            .set_bytes(&root().to_bytes());
+        selected.reborrow().set_root(&root().to_bytes());
         selected.set_path(path);
         rejected(&message);
     }
     let mut selected = message
         .init_root::<guest::executable::Builder>()
         .init_unixfs();
-    selected.reborrow().init_root().set_bytes(&raw().to_bytes());
+    selected.reborrow().set_root(&raw().to_bytes());
     selected.set_path("app");
     rejected(&message);
 }
@@ -332,14 +315,98 @@ fn rejects_inconsistent_or_uninitialized_outcomes() {
     reply
         .reborrow()
         .init_outcome()
-        .init_directory()
-        .set_bytes(&raw().to_bytes());
+        .set_directory(&raw().to_bytes());
     assert!(path.read_outcome(reply.reborrow_as_reader()).is_err());
     let mut loaded = reply.reborrow().init_outcome().init_loaded();
     loaded
         .reborrow()
-        .init_bytecode_cid()
-        .set_bytes(&routing_key::derive(&component()).to_bytes());
-    loaded.init_source_file().set_bytes(&file().to_bytes());
+        .set_executable_cid(&routing_key::derive(&component()).to_bytes());
+    loaded.set_source_file(&file().to_bytes());
     assert!(path.read_outcome(reply.into_reader()).is_err());
+}
+
+#[tokio::test]
+async fn stream_registration_checks_the_handed_back_target_over_rpc() -> capnp::Result<()> {
+    use crate::system_capnp::{membrane as bootstrap, stream_listener};
+    struct Grant(runtime::Client, stream_listener::Client);
+    impl bootstrap::Server for Grant {
+        async fn graft(
+            self: Rc<Self>,
+            _: bootstrap::GraftParams,
+            mut results: bootstrap::GraftResults,
+        ) -> capnp::Result<()> {
+            let mut grant = results.get();
+            grant.set_peer_id(b"test");
+            grant.set_runtime(self.0.clone());
+            grant
+                .init_network()
+                .get_stream()
+                .set_listener(self.1.clone());
+            Ok(())
+        }
+    }
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (provider, child, _publisher, _registry) = native_runtime(None);
+            let methods = Allowlist::new()
+                .allow(runtime::Client::TYPE_ID, 0)
+                .allow(executor::Client::TYPE_ID, 0);
+            let scoped = membrane_with_guarded_handoff(provider, Rc::new(methods));
+            let behaviour = libp2p_stream::Behaviour::new();
+            let listener = capnp_rpc::new_client(rpc::stream_listener::StreamListenerImpl::new(
+                behaviour.new_control(),
+                authority::EpochGuard::fixed(authority::Epoch::zero()),
+            ));
+            let local: bootstrap::Client = capnp_rpc::new_client(Grant(scoped, listener));
+            let remote: bootstrap::Client = connect(local.client);
+            let response = remote.graft_request().send().promise.await?;
+            let grant = response.get()?;
+            let listener = grant.get_network()?.get_stream().get_listener()?;
+            let listen = |target, protocol: &'static str| {
+                let mut req = listener.listen_request();
+                req.get().set_executor(target);
+                req.get().set_protocol(protocol);
+                req.get().set_membrane(child.clone());
+                req.send().promise
+            };
+            let spawns = Rc::new(std::cell::Cell::new(0));
+            let old: super::legacy::Client =
+                capnp_rpc::new_client(super::LegacyServer(spawns.clone()));
+            let denied = listen(old.cast_to(), "paired").await.err().unwrap();
+            assert!(denied.to_string().contains("unpaired listener"));
+            assert_eq!(spawns.get(), 0);
+
+            let mut req = grant.get_runtime()?.load_request();
+            req.get().init_executable().set_bytecode(&component());
+            let load = req.send();
+            let pipelined = listen(load.pipeline.get_executor(), "paired");
+            let target = load.promise.await?.get()?.get_executor()?;
+            pipelined.await?;
+            listen(target.clone(), "settled").await?;
+            let denied = target
+                .executable_cid_request()
+                .send()
+                .promise
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(
+                call_failure_code(&denied),
+                Some(CallFailureCode::PermissionDenied)
+            );
+
+            let mut stale = listener.client.new_call::<stream_listener::listen_params::Owned,
+                stream_listener::listen_results::Owned>(0xb216_08b1_a223_181b, 0, None);
+            stale.get().set_executor(target.clone());
+            stale.get().set_protocol("obsolete");
+            stale.get().set_membrane(child.clone());
+            assert_eq!(
+                stale.send().promise.await.err().unwrap().kind,
+                capnp::ErrorKind::Unimplemented
+            );
+            listen(target, "obsolete").await?;
+            Ok(())
+        })
+        .await
 }

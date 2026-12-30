@@ -34,6 +34,43 @@ impl PreparedKernel {
         })
     }
 
+    /// Check the exact kernel and service bytes selected under the immutable
+    /// effective root, including overlays. Missing optional services remain
+    /// absent. A different root cannot supply a compatible replacement.
+    pub(super) async fn check_execution_generation(
+        &self,
+        client: &ipfs::HttpClient,
+        http: bool,
+        discovery: bool,
+    ) -> Result<()> {
+        use anyhow::Context;
+        use cell::image::{select_executable, ExecutableSelection};
+        use cell::packaging::{
+            verify_execution_generation, AUTH_PATH, DISCOVERY_PATH, STATUS_PATH,
+        };
+        use cell::proc::KernelStartupFailure;
+
+        verify_execution_generation(self.file.bytes())
+            .context(KernelStartupFailure::unpaired(cell::packaging::KERNEL_PATH))?;
+        for (path, selected) in [
+            (AUTH_PATH, self.auth_required()),
+            (STATUS_PATH, http),
+            (DISCOVERY_PATH, discovery),
+        ] {
+            if !selected {
+                continue;
+            }
+            let parts = path.split('/').map(str::to_owned).collect::<Vec<_>>();
+            match select_executable(client, self.effective_root(), &parts).await? {
+                ExecutableSelection::File { bytes, .. } => verify_execution_generation(&bytes)
+                    .with_context(|| KernelStartupFailure::unpaired(path))?,
+                ExecutableSelection::Missing if path != AUTH_PATH => (),
+                _ => anyhow::bail!("invalid execution service {path}"),
+            }
+        }
+        Ok(())
+    }
+
     pub fn effective_root(&self) -> Cid {
         self.file.effective_root()
     }
@@ -83,42 +120,42 @@ impl std::fmt::Debug for PreparedKernel {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    pub(crate) const ROOT: &str = "bafybeicnpunex22fufquxpeoy5cibbzvitqvdsi7kahmbpvzyxyskns3vi";
+    pub(crate) const ROOT: &str = "bafybeiflczhrod5c3bpfutmgiw4mhubxniblsrhpskr6mmtg5iw5lzxzvi";
     pub(crate) const INVALID_ROOT: &str =
         "bafybeif6swmcwmeyn3svkhkt6sdn7jjv5gtathttjyhfqhxnpqf7x326oq";
     pub(crate) const EMPTY_ROOT: &str =
         "bafybeiczsscdsbs7ffqz55asqdf3smv6klcw3gofszvwlyarci47bgf354";
     pub(crate) const BLOCKS: &[(&str, &[u8])] = &[
         (
-            "bafybeicnpunex22fufquxpeoy5cibbzvitqvdsi7kahmbpvzyxyskns3vi",
+            "bafybeiflczhrod5c3bpfutmgiw4mhubxniblsrhpskr6mmtg5iw5lzxzvi",
             &[
-                18, 47, 10, 36, 1, 112, 18, 32, 202, 162, 43, 7, 43, 186, 64, 123, 68, 204, 241,
-                158, 181, 228, 167, 9, 199, 171, 49, 69, 116, 6, 153, 192, 17, 151, 122, 56, 186,
-                51, 7, 130, 18, 4, 98, 111, 111, 116, 24, 217, 6, 10, 2, 8, 1,
+                18, 47, 10, 36, 1, 112, 18, 32, 28, 27, 72, 101, 141, 189, 210, 129, 21, 165, 81,
+                162, 72, 199, 44, 52, 32, 193, 242, 164, 37, 223, 245, 7, 212, 110, 118, 14, 157,
+                132, 167, 244, 18, 4, 98, 111, 111, 116, 24, 240, 6, 10, 2, 8, 1,
             ],
         ),
         (
-            "bafybeie6rekhy5jlua2yrhosnsgjrrq6op7vo7bh7ebrns3gbpe4k5ng64",
+            "bafybeig23zpb6l5btdh7omkrghawys36tskeycmwdau3qnfainpz6owo64",
             &[
-                18, 47, 10, 36, 1, 112, 18, 32, 202, 162, 43, 7, 43, 186, 64, 123, 68, 204, 241,
-                158, 181, 228, 167, 9, 199, 171, 49, 69, 116, 6, 153, 192, 17, 151, 122, 56, 186,
-                51, 7, 130, 18, 4, 98, 111, 111, 116, 24, 217, 6, 10, 6, 8, 1, 66, 2, 8, 1,
+                18, 47, 10, 36, 1, 112, 18, 32, 28, 27, 72, 101, 141, 189, 210, 129, 21, 165, 81,
+                162, 72, 199, 44, 52, 32, 193, 242, 164, 37, 223, 245, 7, 212, 110, 118, 14, 157,
+                132, 167, 244, 18, 4, 98, 111, 111, 116, 24, 240, 6, 10, 6, 8, 1, 66, 2, 8, 1,
             ],
         ),
         (
-            "bafybeiecoj6yo7zkdrz5grcmqu2ygnz4kbskxoyexng3vqjisu47icyowi",
+            "bafybeiein3sym4z3mzsgpzvgrljafmqpasegpo4thojsskgumj5cfsm6qu",
             &[
-                18, 47, 10, 36, 1, 112, 18, 32, 202, 162, 43, 7, 43, 186, 64, 123, 68, 204, 241,
-                158, 181, 228, 167, 9, 199, 171, 49, 69, 116, 6, 153, 192, 17, 151, 122, 56, 186,
-                51, 7, 130, 18, 4, 98, 111, 111, 116, 24, 217, 6, 10, 6, 8, 1, 66, 2, 8, 2,
+                18, 47, 10, 36, 1, 112, 18, 32, 28, 27, 72, 101, 141, 189, 210, 129, 21, 165, 81,
+                162, 72, 199, 44, 52, 32, 193, 242, 164, 37, 223, 245, 7, 212, 110, 118, 14, 157,
+                132, 167, 244, 18, 4, 98, 111, 111, 116, 24, 240, 6, 10, 6, 8, 1, 66, 2, 8, 2,
             ],
         ),
         (
-            "bafybeiavjn343t664xztekdamkehrsuworcxsh52nah4ibun5b34bh6qi4",
+            "bafybeidkd7afgr4hqsbzx6ehp54shg6wj5chzrwi7k2yqhdxv2bbhl6fmm",
             &[
-                18, 47, 10, 36, 1, 112, 18, 32, 202, 162, 43, 7, 43, 186, 64, 123, 68, 204, 241,
-                158, 181, 228, 167, 9, 199, 171, 49, 69, 116, 6, 153, 192, 17, 151, 122, 56, 186,
-                51, 7, 130, 18, 4, 98, 111, 111, 116, 24, 217, 6, 18, 46, 10, 36, 1, 85, 18, 32,
+                18, 47, 10, 36, 1, 112, 18, 32, 28, 27, 72, 101, 141, 189, 210, 129, 21, 165, 81,
+                162, 72, 199, 44, 52, 32, 193, 242, 164, 37, 223, 245, 7, 212, 110, 118, 14, 157,
+                132, 167, 244, 18, 4, 98, 111, 111, 116, 24, 240, 6, 18, 46, 10, 36, 1, 85, 18, 32,
                 202, 230, 98, 23, 47, 212, 80, 187, 12, 215, 16, 167, 105, 7, 156, 5, 191, 197,
                 216, 227, 94, 250, 101, 118, 237, 199, 208, 55, 122, 253, 212, 162, 18, 4, 107,
                 101, 101, 112, 24, 4, 18, 48, 10, 36, 1, 85, 18, 32, 203, 160, 107, 87, 54, 250,
@@ -128,22 +165,22 @@ pub(crate) mod test_support {
             ],
         ),
         (
-            "bafybeihs4zq4xr7ipdhhyq4ex5gzo3dewsmzsd4455aleebcnnwxcnnjeq",
+            "bafybeibgq6feoqaiwrzh75j5qi73y3wgqisbrdl56l5id5uh2xecommyd4",
             &[
-                18, 47, 10, 36, 1, 112, 18, 32, 202, 162, 43, 7, 43, 186, 64, 123, 68, 204, 241,
-                158, 181, 228, 167, 9, 199, 171, 49, 69, 116, 6, 153, 192, 17, 151, 122, 56, 186,
-                51, 7, 130, 18, 4, 98, 111, 111, 116, 24, 217, 6, 18, 48, 10, 36, 1, 85, 18, 32,
+                18, 47, 10, 36, 1, 112, 18, 32, 28, 27, 72, 101, 141, 189, 210, 129, 21, 165, 81,
+                162, 72, 199, 44, 52, 32, 193, 242, 164, 37, 223, 245, 7, 212, 110, 118, 14, 157,
+                132, 167, 244, 18, 4, 98, 111, 111, 116, 24, 240, 6, 18, 48, 10, 36, 1, 85, 18, 32,
                 17, 80, 122, 14, 47, 94, 105, 213, 223, 164, 10, 98, 161, 189, 123, 110, 229, 126,
                 107, 205, 133, 198, 124, 155, 132, 49, 179, 111, 255, 33, 196, 55, 18, 6, 116, 97,
                 114, 103, 101, 116, 24, 3, 10, 2, 8, 1,
             ],
         ),
         (
-            "bafybeiabih4tpkul3jsfykqtn3su6bbes2e2lbio6pumfta3lyqnwlwbce",
+            "bafybeig7vgmcdyh5wh2zqn5qtddypbys5zmxr5ddvukveglgolonm6hhhm",
             &[
-                18, 47, 10, 36, 1, 112, 18, 32, 202, 162, 43, 7, 43, 186, 64, 123, 68, 204, 241,
-                158, 181, 228, 167, 9, 199, 171, 49, 69, 116, 6, 153, 192, 17, 151, 122, 56, 186,
-                51, 7, 130, 18, 4, 98, 111, 111, 116, 24, 217, 6, 18, 46, 10, 36, 1, 85, 18, 32,
+                18, 47, 10, 36, 1, 112, 18, 32, 28, 27, 72, 101, 141, 189, 210, 129, 21, 165, 81,
+                162, 72, 199, 44, 52, 32, 193, 242, 164, 37, 223, 245, 7, 212, 110, 118, 14, 157,
+                132, 167, 244, 18, 4, 98, 111, 111, 116, 24, 240, 6, 18, 46, 10, 36, 1, 85, 18, 32,
                 202, 230, 98, 23, 47, 212, 80, 187, 12, 215, 16, 167, 105, 7, 156, 5, 191, 197,
                 216, 227, 94, 250, 101, 118, 237, 199, 208, 55, 122, 253, 212, 162, 18, 4, 107,
                 101, 101, 112, 24, 4, 18, 48, 10, 36, 1, 85, 18, 32, 17, 80, 122, 14, 47, 94, 105,
@@ -153,16 +190,16 @@ pub(crate) mod test_support {
             ],
         ),
         (
-            "bafybeigkuivqok52ib5ujthrt226jjyjy6vtcrlua2m4aemxpi4lumyhqi",
+            "bafybeia4dnegldn52karljkrujemolbueda7fjbf372qpvdooyhj3bfh6q",
             &[
-                18, 54, 10, 36, 1, 85, 18, 32, 173, 195, 27, 144, 220, 177, 48, 174, 230, 241, 103,
-                189, 142, 176, 97, 32, 241, 157, 252, 83, 112, 98, 151, 43, 147, 252, 113, 12, 52,
-                74, 131, 107, 18, 11, 107, 101, 114, 110, 101, 108, 46, 119, 97, 115, 109, 24, 157,
-                6, 10, 2, 8, 1,
+                18, 54, 10, 36, 1, 85, 18, 32, 46, 82, 46, 35, 184, 214, 133, 35, 187, 115, 182,
+                156, 152, 59, 54, 4, 30, 0, 234, 91, 245, 65, 37, 71, 55, 68, 80, 130, 59, 96, 47,
+                101, 18, 11, 107, 101, 114, 110, 101, 108, 46, 119, 97, 115, 109, 24, 180, 6, 10,
+                2, 8, 1,
             ],
         ),
         (
-            "bafkreifnymnzbxfrgcxon4lhxwhlayja6go7yu3qmklsxe74oegdisudnm",
+            "bafkreibokixchogwqur3w45wtsmdwnqedyaouw7viesuon2ekcbdwybpmu",
             &[
                 0, 97, 115, 109, 13, 0, 1, 0, 7, 83, 1, 66, 9, 1, 113, 1, 6, 102, 97, 105, 108,
                 101, 100, 1, 115, 0, 4, 0, 15, 116, 114, 97, 110, 115, 112, 111, 114, 116, 45, 101,
@@ -203,7 +240,8 @@ pub(crate) mod test_support {
                 8, 105, 110, 115, 116, 97, 110, 99, 101, 1, 19, 1, 2, 0, 10, 105, 110, 105, 116,
                 105, 97, 108, 105, 122, 101, 1, 3, 114, 117, 110, 1, 29, 3, 2, 2, 11, 98, 111, 111,
                 116, 45, 114, 101, 115, 117, 108, 116, 4, 12, 101, 114, 114, 111, 114, 45, 114,
-                101, 99, 111, 114, 100,
+                101, 99, 111, 114, 100, 0, 21, 12, 119, 119, 46, 101, 120, 101, 99, 117, 116, 105,
+                111, 110, 169, 167, 224, 215, 84, 27, 88, 229,
             ],
         ),
         (

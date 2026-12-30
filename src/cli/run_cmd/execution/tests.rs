@@ -99,16 +99,24 @@ impl auth_policy::Server for Policy {
         self.calls.logins.set(self.calls.logins.get() + 1);
         let mut extras = Vec::new();
         if let Case::Image(image) = self.case {
-            let offer = params.get()?.get_execution()?;
+            let issuer = params.get()?.get_execution()?;
             let code = if image == Image::Mismatch {
                 SPIN
             } else {
                 COMMAND
             };
-            let mut request = offer.executor_request();
-            request.get().set_wasm(&wat::parse_str(code).unwrap());
+            let mut request = issuer.executor_request();
+            request
+                .get()
+                .init_executable()
+                .set_bytecode(&wat::parse_str(code).unwrap());
             if image == Image::ZeroFuel {
-                request.get().init_lifetime().set_restrict_to(0);
+                request
+                    .get()
+                    .init_limits()
+                    .init_wasm()
+                    .init_lifetime()
+                    .set_restrict_to(0);
             }
             let issued = request.send().promise.await?.get()?.get_executor()?;
             let program: executor::Client = capnp_rpc::new_client(AdmissionProbe {
@@ -122,8 +130,11 @@ impl auth_policy::Server for Policy {
             if matches!(image, Image::Unrelated | Image::ZeroFuel) {
                 // Same image, no fuel restriction. This capability must never
                 // substitute for a missing or more restricted program grant.
-                let mut other = offer.executor_request();
-                other.get().set_wasm(&wat::parse_str(COMMAND).unwrap());
+                let mut other = issuer.executor_request();
+                other
+                    .get()
+                    .init_executable()
+                    .set_bytecode(&wat::parse_str(COMMAND).unwrap());
                 extras.push((
                     "command",
                     other.send().promise.await?.get()?.get_executor()?,
@@ -138,8 +149,10 @@ impl auth_policy::Server for Policy {
         {
             None
         } else {
-            let offer = params.get()?.get_execution()?;
-            let reply = offer.runtime_request().send().promise.await?;
+            let issuer = params.get()?.get_execution()?;
+            let mut request = issuer.runtime_request();
+            request.get().init_scope().init_wasm().set_any(());
+            let reply = request.send().promise.await?;
             Some(capnp_rpc::new_client(Loader {
                 issued: reply.get()?.get_runtime()?,
                 case: self.case,
@@ -234,8 +247,7 @@ impl runtime::Server for Loader {
                 results
                     .get()
                     .init_outcome()
-                    .init_directory()
-                    .set_bytes(&directory.to_bytes());
+                    .set_directory(&directory.to_bytes());
                 return Ok(());
             }
             Case::Substitute => load
@@ -257,12 +269,9 @@ impl runtime::Server for Loader {
                     cell::routing_key::derive(bytes)
                 };
                 let mut loaded = results.get().init_outcome().init_loaded();
-                loaded
-                    .reborrow()
-                    .init_bytecode_cid()
-                    .set_bytes(&cid.to_bytes());
+                loaded.reborrow().set_executable_cid(&cid.to_bytes());
                 if self.case == Case::UnexpectedSource {
-                    loaded.init_source_file().set_bytes(&cid.to_bytes());
+                    loaded.set_source_file(&cid.to_bytes());
                 }
             }
             _ => results.get().set_outcome(reply.get_outcome()?)?,
@@ -286,16 +295,16 @@ struct AdmissionProbe {
 }
 
 impl executor::Server for AdmissionProbe {
-    async fn bytecode_cid(
+    async fn executable_cid(
         self: Rc<Self>,
-        _: executor::BytecodeCidParams,
-        mut results: executor::BytecodeCidResults,
+        _: executor::ExecutableCidParams,
+        mut results: executor::ExecutableCidResults,
     ) -> capnp::Result<()> {
         if self.case == Case::CancelInspect {
             self.calls.signals.cancel.notify_one();
             return std::future::pending().await;
         }
-        let info = self.issued.bytecode_cid_request().send().promise.await?;
+        let info = self.issued.executable_cid_request().send().promise.await?;
         results.set(info.get()?)
     }
 
@@ -534,6 +543,7 @@ impl Case {
                         terminal: false,
                     };
                     let command = RunArgs {
+                        container: false,
                         host: crate::auth_cmd::LocalHost::default(),
                         argv: ["hello.glia", "--flag", "two words"]
                             .map(String::from)
@@ -840,6 +850,7 @@ async fn interruption_on_either_side_of_dispatch_respects_the_admission_deadline
                     PeerId::random(),
                     &executor,
                     RunArgs {
+                        container: false,
                         host: crate::auth_cmd::LocalHost::default(),
                         argv: vec!["command".into()],
                     },
@@ -883,6 +894,7 @@ async fn owner_terminal_duplex_command() -> Result<()> {
     let input = vec![0xab; 300_000];
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let command = RunArgs {
+        container: false,
         host: host.clone(),
         argv: ["hello.glia", "--flag", "two words", "hello.glia"]
             .map(String::from)
@@ -924,6 +936,7 @@ fn owner_terminal_local_files(matches: clap::ArgMatches) -> Result<()> {
     let wasm = dir.path().join("hello.wasm");
     let host = LocalHost::from_arg_matches(&matches)?;
     let command = |path: &Path| RunArgs {
+        container: false,
         host: host.clone(),
         argv: vec![path.to_str().unwrap().into()],
     };
@@ -953,4 +966,30 @@ fn owner_terminal_local_files(matches: clap::ArgMatches) -> Result<()> {
     )?;
     assert_eq!(result, ExitCode::SUCCESS);
     Ok(())
+}
+
+#[tokio::test]
+async fn executor_identity_requires_canonical_binary_wasm_cid() {
+    struct Id(Vec<u8>);
+    impl executor::Server for Id {
+        async fn executable_cid(
+            self: Rc<Self>,
+            _: executor::ExecutableCidParams,
+            mut results: executor::ExecutableCidResults,
+        ) -> capnp::Result<()> {
+            results.get().set_cid(&self.0);
+            Ok(())
+        }
+    }
+
+    let cid = cell::routing_key::derive(b"identity");
+    let valid = capnp_rpc::new_client(Id(cid.to_bytes()));
+    assert_eq!(super::executor_info(&valid).await.unwrap(), cid);
+    let mut trailing = cid.to_bytes();
+    trailing.push(0);
+    let manifest = [vec![1, 0x55, 0x12, 32], vec![7; 32]].concat();
+    for invalid in [vec![], cid.to_string().into_bytes(), trailing, manifest] {
+        let client = capnp_rpc::new_client(Id(invalid));
+        assert!(super::executor_info(&client).await.is_err());
+    }
 }

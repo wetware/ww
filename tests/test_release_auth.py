@@ -462,7 +462,7 @@ exit 0
         if inventory is not None:
             fields['schema'] = 2
             fields['deployment'] = {'root': {'/': cid_text(b'fhs')},
-                                    'compatibility': 'wetware-host-pid0-p3-v1',
+                                    'compatibility': 'wetware-host-pid0-p3-v2',
                                     'files': [artifact(path) for path in inventory]}
 
         def header(major, value):

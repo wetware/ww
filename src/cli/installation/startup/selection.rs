@@ -63,6 +63,19 @@ impl Installed {
         self.capture.images.get(path).copied()
     }
 
+    pub(crate) fn pin(&self, path: &'static str) -> Result<(Cid, usize)> {
+        let file = self
+            .capture
+            .signed
+            .artifacts()
+            .find(|f| f.path.strip_prefix("fhs/") == Some(path))
+            .ok_or(MissingImage(path))?;
+        Ok((
+            self.image(path).context("invalid image size")?,
+            file.size.try_into()?,
+        ))
+    }
+
     pub(crate) fn signed_hash(&self, path: &str) -> Option<[u8; 32]> {
         self.capture
             .signed
@@ -73,20 +86,6 @@ impl Installed {
 
     pub(crate) fn contains_image(&self, cid: Cid) -> bool {
         self.capture.images.values().any(|id| *id == cid)
-    }
-
-    /// The program is independently selected by policy. It is not part of
-    /// the authenticated installation. Treat the block provider as untrusted.
-    pub(crate) async fn program(&self, approved: Cid) -> Result<Vec<u8>> {
-        let bytes = self
-            .client
-            .block_get(&approved, MAX_COMPONENT_BYTES)
-            .await?;
-        ensure!(
-            !bytes.is_empty() && cell::routing_key::derive(&bytes) == approved,
-            "program identity mismatch"
-        );
-        Ok(bytes)
     }
 
     pub(crate) fn trace(&self) {
@@ -140,6 +139,12 @@ impl Generation {
     #[cfg(test)]
     pub(crate) fn for_test(guard: EpochGuard, root: Cid) -> Self {
         Self { guard, root }
+    }
+
+    pub(crate) fn matches(&self, guard: &EpochGuard) -> bool {
+        self.guard.issued_seq == guard.issued_seq
+            && self.guard.receiver.same_channel(&guard.receiver)
+            && self.live().is_ok()
     }
 
     pub(crate) fn live(&self) -> Result<watch::Ref<'_, Epoch>> {
@@ -233,6 +238,45 @@ impl Installed {
         }
         generation.live()?;
         Ok(Selected { generation, images })
+    }
+}
+
+#[cfg(test)]
+impl Installed {
+    pub(crate) fn fixture(
+        deployment: watch::Receiver<Epoch>,
+        client: ipfs::HttpClient,
+        images: &[(&str, &[u8])],
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+        use ww::release::descriptor::{Artifact, DeploymentArtifact};
+        let identity = cell::routing_key::derive;
+        Self::new(
+            Provenance {
+                descriptor: identity(b"fixture descriptor"),
+                captured: identity(b"fixture capture"),
+                signed: DeploymentArtifact {
+                    root: identity(b"fixture release"),
+                    schema: 2,
+                    files: images
+                        .iter()
+                        .map(|(path, bytes)| Artifact {
+                            path: format!("fhs/{path}"),
+                            size: bytes.len() as u64,
+                            root: identity(bytes),
+                            sha256: Sha256::digest(bytes).into(),
+                        })
+                        .collect(),
+                    compatibility: String::new(),
+                },
+                images: images
+                    .iter()
+                    .map(|(p, b)| (p.to_string(), identity(b)))
+                    .collect(),
+            },
+            deployment,
+            client,
+        )
     }
 }
 

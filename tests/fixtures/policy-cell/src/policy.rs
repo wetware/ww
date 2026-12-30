@@ -6,7 +6,7 @@ use crate::{
 };
 use ::membrane::{membrane_with_guarded_handoff, MethodProfile};
 use std::{fs, io::Write, path::PathBuf, rc::Rc};
-use system::system_capnp::{auth_policy, execution_offer, executor, membrane, runtime, stat};
+use system::system_capnp::{auth_policy, execution_issuer, executor, membrane, runtime, stat};
 
 enum Execution {
     Runtime(runtime::Client),
@@ -21,20 +21,22 @@ fn expect_rejection<T>(result: capnp::Result<T>, reason: &str) -> capnp::Result<
     }
 }
 
-// Keep the offer entirely inside the policy. Require the precise pending
+// Keep the issuer entirely inside the policy. Require the precise pending
 // error so a disconnected or broken capability cannot satisfy the probe.
-async fn stage(offer: execution_offer::Client, image: Option<&[u8]>) -> capnp::Result<Execution> {
-    let response = offer.runtime_request().send().promise.await;
+async fn stage(issuer: execution_issuer::Client, image: Option<&[u8]>) -> capnp::Result<Execution> {
+    let mut request = issuer.runtime_request();
+    request.get().init_scope().init_wasm().set_any(());
+    let response = request.send().promise.await;
     if let Some(bytes) = image {
         expect_rejection(response, "general execution withheld")?;
-        let mut other = offer.executor_request();
-        other.get().set_wasm(b"other");
+        let mut other = issuer.executor_request();
+        other.get().init_executable().set_bytecode(b"other");
         expect_rejection(other.send().promise.await, "image withheld")?;
-        let mut request = offer.executor_request();
-        request.get().set_wasm(bytes);
+        let mut request = issuer.executor_request();
+        request.get().init_executable().set_bytecode(bytes);
         let executor = request.send().promise.await?.get()?.get_executor()?;
         expect_rejection(
-            executor.bytecode_cid_request().send().promise.await,
+            executor.executable_cid_request().send().promise.await,
             "inactive execution grant",
         )?;
         Ok(Execution::Executor(executor))
@@ -54,6 +56,7 @@ struct Grants {
     stat: Option<stat::Client>,
     service: service::Client,
     execution: Option<Execution>,
+    application: Option<(&'static str, executor::Client)>,
 }
 
 impl membrane::Server for Grants {
@@ -72,7 +75,14 @@ impl membrane::Server for Grants {
             grant.set_runtime(runtime.clone());
         }
         let executor = matches!(self.execution, Some(Execution::Executor(_)));
-        let mut extras = grant.init_extras(1 + u32::from(executor));
+        let mut extras =
+            grant.init_extras(1 + u32::from(executor) + u32::from(self.application.is_some()));
+        if let Some((name, client)) = &self.application {
+            let mut item = extras.reborrow().get(1 + u32::from(executor));
+            item.set_name(*name);
+            item.init_cap()
+                .set_as_capability(client.client.clone().hook);
+        }
         if let Some(Execution::Executor(executor)) = &self.execution {
             let mut export = extras.reborrow().get(1);
             export.set_name("command");
@@ -141,15 +151,11 @@ impl auth_policy::Server for Policy {
             "general" | "images" | "shared" | "pending-general" | "rotated-general"
         );
         if params.has_execution() != (self.stock || grant_execution) {
-            return Err(failed("unexpected execution offer presence"));
+            return Err(failed("unexpected execution issuer presence"));
         }
         // Signal the harness through Alice's existing service, then keep
         // her second authorization in flight until policy exit or epoch retirement.
-        if matches!(
-            self.mode.as_str(),
-            "exit" | "recovery" | "pending-general"
-        ) && key == second
-        {
+        if matches!(self.mode.as_str(), "exit" | "recovery" | "pending-general") && key == second {
             let response = source.service.open_request().send().promise.await?;
             let mut write = response.get()?.get_leaf()?.write_request();
             write.get().set_value(42);
@@ -191,6 +197,21 @@ impl auth_policy::Server for Policy {
         } else {
             None
         };
+        let application = if self.mode == "applications" {
+            let name = if id == alice {
+                "glia.source"
+            } else {
+                "glia.wat"
+            };
+            let client: executor::Client = system::get_extra(&params.get_applications()?, name)?;
+            expect_rejection(
+                client.executable_cid_request().send().promise.await,
+                "inactive execution grant",
+            )?;
+            Some((name, client))
+        } else {
+            None
+        };
         let mut grant = results.get().init_decision().init_granted();
         grant
             .reborrow()
@@ -207,6 +228,7 @@ impl auth_policy::Server for Policy {
             stat,
             service,
             execution,
+            application,
         }));
         Ok(())
     }
@@ -320,6 +342,7 @@ pub(super) async fn run() -> capnp::Result<()> {
             stat: Some(grant.get_stat()?),
             service,
             execution: None,
+            application: None,
         };
         let barrier = pending
             .then(|| system::get_extra(&extras, "barrier"))

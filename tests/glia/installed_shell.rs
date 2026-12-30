@@ -945,6 +945,273 @@ async fn compile_only_profile() -> Result<()> {
     installed_profile(false).await
 }
 
+#[tokio::test]
+#[ignore = "requires isolated Kubo and an unpinned Host with the stock FHS"]
+async fn stock_personal() -> Result<()> {
+    ensure!(
+        option_env!("WW_GLIA_SOURCE_POLICY_SHA256").is_none()
+            && option_env!("WW_GLIA_SHELL_SHA256").is_none()
+            && option_env!("WW_GLIA_PROGRAM_CID").is_none()
+            && option_env!("WW_GLIA_RUN_ACCEPTED").is_none(),
+        "stock personal installation requires an unpinned build"
+    );
+    let development_host = std::env::var_os("WW_GLIA_DEV_HOST").map(std::path::PathBuf::from);
+    let host = development_host
+        .as_deref()
+        .unwrap_or_else(|| Path::new(env!("CARGO_BIN_EXE_ww")));
+    let output = tempfile::tempdir()?;
+    let kubo = Kubo::start().expect("requires WW_TEST_REQUIRE_KUBO=1");
+    let signer = SigningKey::from_bytes(&rand::random());
+    let channel = ww::ipns::canonical_name(
+        libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id(),
+    );
+    let stock = build(
+        &output.path().join("stock"),
+        host,
+        &signer,
+        &channel,
+        Provenance {
+            repository: SOURCE_REPOSITORY.into(),
+            revision: env!("WW_BUILD_GIT_SHA").into(),
+            builder: "glia-personal-package".into(),
+        },
+        Image::Glia,
+        &kubo,
+    )?;
+    let installation = tempfile::tempdir()?;
+    let home = installation.path().canonicalize()?;
+    install(&stock, host, &home, &keyring(&signer), &kubo).await?;
+    let mut running = Running::boot(&home, &kubo, None).await?;
+    running.verify(&kubo, &stock, None).await?;
+    running.check(&home, &["auth", "check"], None).await?;
+    running.check(&home, &["stat"], None).await?;
+    tokio::task::LocalSet::new()
+        .run_until(running.login(&ww::keys::generate()?, LoginStatus::Denied))
+        .await?;
+    let owner = ww::keys::load(
+        home.join(".ww/identity")
+            .to_str()
+            .context("identity path")?,
+    )?;
+    tokio::task::LocalSet::new()
+        .run_until(running.inspect(
+            &owner,
+            LoginStatus::Granted,
+            Some((true, &["glia.shell", "glia.source", "glia.wat"])),
+        ))
+        .await?;
+    fs::write(home.join("copy.wat"), include_bytes!("abi/copy-byte.wat"))?;
+    let port = running.port.to_string();
+    let wat = timeout(
+        BOOT_TIMEOUT,
+        installed_cli(&home)
+            .args([
+                "glia",
+                "compile",
+                "--port",
+                &port,
+                "--from-wat",
+                "copy.wat",
+                "-o",
+                "copy.wasm",
+            ])
+            .output(),
+    )
+    .await??;
+    ensure!(
+        wat.status.success()
+            && wasmparser::Parser::is_component(&fs::read(home.join("copy.wasm"))?),
+        "WAT assembly failed: {wat:?}"
+    );
+    let named = timeout(
+        BOOT_TIMEOUT,
+        installed_cli(&home)
+            .args(["run", "--port", &port, "welcome"])
+            .output(),
+    )
+    .await??;
+    ensure!(
+        named.status.success() && !named.stdout.is_empty(),
+        "named command failed: {named:?}"
+    );
+    exercise_profile(&running, true, true).await?;
+    running.child.kill().await?;
+    selective_policy(&home, &kubo).await?;
+
+    // Overriding one signed tool must not affect login or unrelated roles.
+    let overlay = output.path().canonicalize()?.join("overlay");
+    fs::create_dir_all(overlay.join("bin/glia"))?;
+    let frontend = "bin/glia/frontend.wasm";
+    let mut bytes = fs::read(home.join(".ww/fhs").join(frontend))?;
+    bytes[0] ^= 1;
+    fs::write(overlay.join(frontend), bytes)?;
+    let mut changed = Running::boot(&home, &kubo, Some(&overlay)).await?;
+    changed.check(&home, &["stat"], None).await?;
+    let port = changed.port.to_string();
+    fs::write(
+        home.join("hello.glia"),
+        include_bytes!("../../glia/frontend/tests/fixtures/emission/hello-world.glia"),
+    )?;
+    let denied = timeout(
+        BOOT_TIMEOUT,
+        installed_cli(&home)
+            .args([
+                "glia",
+                "compile",
+                "--port",
+                &port,
+                "hello.glia",
+                "-o",
+                "denied.wasm",
+            ])
+            .output(),
+    )
+    .await??;
+    ensure!(
+        !denied.status.success()
+            && String::from_utf8_lossy(&denied.stderr)
+                .contains("installed application unavailable")
+            && !home.join("denied.wasm").exists(),
+        "substituted frontend: {denied:?}"
+    );
+    let assembled = timeout(
+        BOOT_TIMEOUT,
+        installed_cli(&home)
+            .args([
+                "glia",
+                "compile",
+                "--port",
+                &port,
+                "--from-wat",
+                "copy.wat",
+                "-o",
+                "other.wasm",
+            ])
+            .output(),
+    )
+    .await??;
+    ensure!(
+        assembled.status.success(),
+        "WAT should not need frontend: {assembled:?}"
+    );
+    changed.child.kill().await?;
+
+    fs::create_dir(overlay.join("boot"))?;
+    fs::copy("target/glia/source-policy.wasm", overlay.join(POLICY.0))?;
+    let mut unpaired = Running::boot(&home, &kubo, Some(&overlay)).await?;
+    tokio::task::LocalSet::new()
+        .run_until(unpaired.inspect(&owner, LoginStatus::Granted, Some((false, &[]))))
+        .await?;
+    unpaired.child.kill().await?;
+    Ok(())
+}
+
+async fn selective_policy(home: &Path, kubo: &Kubo) -> Result<()> {
+    let layer = tempfile::tempdir()?;
+    let overlay = layer.path().canonicalize()?;
+    fs::create_dir(overlay.join("boot"))?;
+    fs::create_dir(overlay.join("etc"))?;
+    fs::copy("target/policy-cell/policy.wasm", overlay.join(POLICY.0))?;
+    let alice = ww::keys::generate()?;
+    let bob = ww::keys::generate()?;
+    let mut users = Vec::new();
+    for key in [&alice, &bob] {
+        users.push(hex::encode(
+            authority::UserId::from_public_key(&key.verifying_key())?.to_bytes(),
+        ));
+    }
+    for key in [&alice, &ww::keys::generate()?, &bob, &ww::keys::generate()?] {
+        users.push(hex::encode(key.verifying_key().to_bytes()));
+    }
+    fs::write(overlay.join("etc/users"), users.join(" "))?;
+    fs::write(overlay.join("etc/mode"), "applications")?;
+    let mut running = Running::boot(home, kubo, Some(&overlay)).await?;
+    running
+        .check(home, &["auth", "check"], Some("authentication denied"))
+        .await?;
+    let client = tempfile::tempdir()?;
+    let work = client.path().canonicalize()?;
+    fs::write(
+        work.join("hello.glia"),
+        include_bytes!("../../glia/frontend/tests/fixtures/emission/hello-world.glia"),
+    )?;
+    fs::write(work.join("copy.wat"), include_bytes!("abi/copy-byte.wat"))?;
+    for (key, source) in [(&alice, true), (&bob, false)] {
+        let role = if source { "glia.source" } else { "glia.wat" };
+        tokio::task::LocalSet::new()
+            .run_until(running.inspect(
+                key,
+                LoginStatus::Granted,
+                Some((false, &[role, "service"])),
+            ))
+            .await?;
+        let identity = work.join(".ww/identity");
+        if identity.exists() {
+            fs::remove_file(&identity)?;
+        }
+        ww::keys::save(key, &identity)?;
+        let target = format!("/ip4/127.0.0.1/tcp/{}/p2p/{}", running.port, running.pin);
+        let call = async |args: &[&str]| -> Result<std::process::Output> {
+            Ok(timeout(
+                BOOT_TIMEOUT,
+                installed_cli(home)
+                    .env("HOME", &work)
+                    .current_dir(&work)
+                    .args(args)
+                    .output(),
+            )
+            .await??)
+        };
+        let compiled = call(&[
+            "glia",
+            "compile",
+            "--host",
+            &target,
+            "hello.glia",
+            "-o",
+            "hello.wasm",
+        ])
+        .await?;
+        let assembled = call(&[
+            "glia",
+            "compile",
+            "--host",
+            &target,
+            "--from-wat",
+            "copy.wat",
+            "-o",
+            "copy.wasm",
+        ])
+        .await?;
+        for (result, allowed, label) in
+            [(&compiled, source, "source"), (&assembled, !source, "WAT")]
+        {
+            ensure!(
+                result.status.success() == allowed
+                    && (allowed
+                        || String::from_utf8_lossy(&result.stderr)
+                            .contains(&format!("lacks installed {label} grant"))),
+                "{label} expected allowed={allowed}: {result:?}"
+            );
+        }
+        if source {
+            for path in ["hello.glia", "./hello.wasm"] {
+                let denied = call(&["run", "--host", &target, path]).await?;
+                ensure!(
+                    !denied.status.success()
+                        && String::from_utf8_lossy(&denied.stderr)
+                            .contains("lacks execution authority"),
+                    "execution not denied: {denied:?}"
+                );
+            }
+        }
+    }
+    running.child.kill().await?;
+    Ok(())
+}
+
 async fn installed_profile(allow_execution: bool) -> Result<()> {
     let host = std::env::var_os("WW_GLIA_DEV_HOST").context("provide the matching Host binary")?;
     let host = Path::new(&host);
@@ -961,12 +1228,12 @@ async fn installed_profile(allow_execution: bool) -> Result<()> {
     fs::write(library.join("Broken.glia"), "let value = ")?;
     fs::write(library.join("answer.glia"), "pub let value = 42\n")?;
     let mut running = Running::boot(&home, &kubo, Some(&overlay)).await?;
-    let result = exercise_profile(&running, allow_execution).await;
+    let result = exercise_profile(&running, allow_execution, false).await;
     running.child.kill().await?;
     result
 }
 
-async fn exercise_profile(running: &Running, allow_execution: bool) -> Result<()> {
+async fn exercise_profile(running: &Running, allow_execution: bool, stock: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     // The client has neither a default identity nor an installed FHS.
@@ -1020,6 +1287,19 @@ async fn exercise_profile(running: &Running, allow_execution: bool) -> Result<()
     let artifact = home.join("hello.wasm");
     let bytes = fs::read(&artifact)?;
     ensure!(wasmparser::Parser::is_component(&bytes));
+    if stock {
+        let run = timeout(
+            BOOT_TIMEOUT,
+            cli()
+                .args(["run", "--host", "office", "./hello.wasm"])
+                .output(),
+        )
+        .await??;
+        ensure!(
+            run.status.success() && run.stdout == b"Hello, World!\n",
+            "artifact execution: {run:?}"
+        );
+    }
     if allow_execution {
         fs::remove_file(&artifact)?;
     }
@@ -1046,6 +1326,14 @@ async fn exercise_profile(running: &Running, allow_execution: bool) -> Result<()
         "run: {run:?}"
     );
     ensure!(!home.join("hello.wasm").try_exists()?);
+
+    if stock {
+        let mut command = cli();
+        command.args(["glia", "shell", "--host", "office"]);
+        let mut session = Session::open_command("stock", command, true, 120, false)?;
+        session.phrase("21 * 2", ANSWER)?;
+        return session.close();
+    }
 
     fs::write(
         home.join("probe.glia"),

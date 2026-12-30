@@ -209,10 +209,11 @@ impl system_capnp::http_listener::Server for HttpListenerImpl {
         let registry = self.registry.clone();
         let registration_scope = self.registration_scope.clone();
         Promise::from_future(async move {
+            let executor = crate::execution::listener_target(executor, &guard).await?;
             // PID0 must not return success from initialize until the target component is
             // valid. A failed preflight is an initialization failure, not a
             // transient unavailable route.
-            let cid_response = executor.bytecode_cid_request().send().promise.await?;
+            let cid_response = executor.executable_cid_request().send().promise.await?;
             let bytecode_cid =
                 read_preflight_bytecode_cid(&cid_response).map_err(capnp::Error::failed)?;
             guard.check()?;
@@ -305,7 +306,7 @@ async fn dispatch_loop(
 }
 
 fn read_preflight_bytecode_cid(
-    response: &capnp::capability::Response<system_capnp::executor::bytecode_cid_results::Owned>,
+    response: &capnp::capability::Response<system_capnp::executor::executable_cid_results::Owned>,
 ) -> Result<String, String> {
     let results = response
         .get()
@@ -313,12 +314,11 @@ fn read_preflight_bytecode_cid(
     let reader = results
         .get_cid()
         .map_err(|error| format!("failed to read bytecode CID: {error}"))?;
-    let value = reader
-        .to_str()
-        .map_err(|error| format!("failed to decode bytecode CID: {error}"))?;
-    let cid = value
-        .parse::<cid::Cid>()
-        .map_err(|error| format!("failed to parse bytecode CID: {error}"))?;
+    if reader.len() != 36 || !reader.starts_with(&[1, 0x55, 0x1e, 32]) {
+        return Err("invalid Wasm executable CID".into());
+    }
+    let cid =
+        cid::Cid::try_from(reader).map_err(|error| format!("invalid executable CID: {error}"))?;
     Ok(cid.to_string())
 }
 
@@ -878,18 +878,20 @@ mod tests {
             Promise::err(capnp::Error::failed("stub executor".into()))
         }
 
-        fn bytecode_cid(
+        fn executable_cid(
             self: capnp::capability::Rc<Self>,
-            _params: system_capnp::executor::BytecodeCidParams,
-            mut results: system_capnp::executor::BytecodeCidResults,
+            _params: system_capnp::executor::ExecutableCidParams,
+            mut results: system_capnp::executor::ExecutableCidResults,
         ) -> Promise<(), capnp::Error> {
-            results.get().set_cid(TEST_BYTECODE_CID);
+            results
+                .get()
+                .set_cid(&TEST_BYTECODE_CID.parse::<cid::Cid>().unwrap().to_bytes());
             Promise::ok(())
         }
     }
 
     fn stub_executor() -> system_capnp::executor::Client {
-        capnp_rpc::new_client(StubExecutor)
+        crate::wasm_executor(StubExecutor)
     }
 
     struct RecordingExecutor {
@@ -929,21 +931,23 @@ mod tests {
         ) -> Promise<(), capnp::Error> {
             // This fixture supports only the all-inherit derivations used below.
             let params = pry!(params.get());
-            if params.has_lifetime() || params.has_per_epoch() {
+            if params.has_limits() || params.get_single_use() {
                 return Promise::err(capnp::Error::unimplemented("test limits".into()));
             }
             results
                 .get()
-                .set_executor(capnp_rpc::new_client_from_rc(self));
+                .set_executor(crate::wasm_executor_from_rc(self));
             Promise::ok(())
         }
 
-        fn bytecode_cid(
+        fn executable_cid(
             self: capnp::capability::Rc<Self>,
-            _params: system_capnp::executor::BytecodeCidParams,
-            mut results: system_capnp::executor::BytecodeCidResults,
+            _params: system_capnp::executor::ExecutableCidParams,
+            mut results: system_capnp::executor::ExecutableCidResults,
         ) -> Promise<(), capnp::Error> {
-            results.get().set_cid(TEST_BYTECODE_CID);
+            results
+                .get()
+                .set_cid(&TEST_BYTECODE_CID.parse::<cid::Cid>().unwrap().to_bytes());
             Promise::ok(())
         }
     }
@@ -952,7 +956,7 @@ mod tests {
     enum CidPreflightOutcome {
         RpcFailure,
         UnreadableField,
-        InvalidUtf8,
+        WrongAlgorithm,
         InvalidCid,
     }
 
@@ -966,10 +970,10 @@ mod tests {
 
     #[allow(refining_impl_trait)]
     impl system_capnp::executor::Server for GatedCidExecutor {
-        fn bytecode_cid(
+        fn executable_cid(
             self: capnp::capability::Rc<Self>,
-            _params: system_capnp::executor::BytecodeCidParams,
-            mut results: system_capnp::executor::BytecodeCidResults,
+            _params: system_capnp::executor::ExecutableCidParams,
+            mut results: system_capnp::executor::ExecutableCidResults,
         ) -> impl std::future::Future<Output = Result<(), capnp::Error>> + 'static {
             let gate = self.gate.borrow_mut().take().expect("single CID request");
             let outcome = self.outcome;
@@ -982,19 +986,21 @@ mod tests {
                     }
                     CidPreflightOutcome::UnreadableField => {
                         // Keep the result root readable while placing a capability
-                        // pointer where the CID text pointer belongs.
+                        // pointer where the CID data pointer belongs.
                         let root = results.hook.get()?;
                         let mut malformed =
                             root.get_as::<system_capnp::executor::spawn_results::Builder<'_>>()?;
                         malformed.set_process(capnp_rpc::new_client(UnreadableCidFieldProcess));
                         Ok(())
                     }
-                    CidPreflightOutcome::InvalidUtf8 => {
-                        results.get().set_cid(capnp::text::Reader(&[0xff]));
+                    CidPreflightOutcome::WrongAlgorithm => {
+                        results
+                            .get()
+                            .set_cid(&[vec![1, 0x55, 0x12, 32], vec![0; 32]].concat());
                         Ok(())
                     }
                     CidPreflightOutcome::InvalidCid => {
-                        results.get().set_cid("not-a-cid");
+                        results.get().set_cid(b"not-a-cid");
                         Ok(())
                     }
                 }
@@ -1016,7 +1022,7 @@ mod tests {
         let listener: system_capnp::http_listener::Client =
             capnp_rpc::new_client(HttpListenerImpl::new(guard, registry.clone()));
         let (gate_tx, gate_rx) = oneshot::channel();
-        let executor: system_capnp::executor::Client = capnp_rpc::new_client(GatedCidExecutor {
+        let executor: system_capnp::executor::Client = crate::wasm_executor(GatedCidExecutor {
             outcome,
             gate: RefCell::new(Some(gate_rx)),
         });
@@ -1045,7 +1051,7 @@ mod tests {
             .run_until(async {
                 for outcome in [
                     CidPreflightOutcome::RpcFailure,
-                    CidPreflightOutcome::InvalidUtf8,
+                    CidPreflightOutcome::WrongAlgorithm,
                     CidPreflightOutcome::InvalidCid,
                 ] {
                     assert_failed_cid_preflight_rejects_listen(outcome).await;
@@ -1084,7 +1090,7 @@ mod tests {
             .cloned()
             .expect("pending route");
         let response = capnp::capability::Response::<
-            system_capnp::executor::bytecode_cid_results::Owned,
+            system_capnp::executor::executable_cid_results::Owned,
         >::new(Box::new(UnreadableCidResponse));
 
         let error = read_preflight_bytecode_cid(&response).expect_err("response read must fail");
@@ -1574,7 +1580,7 @@ mod tests {
                     capnp_rpc::new_client(HttpListenerImpl::new(guard, registry.clone()));
                 let observed_membranes = Rc::new(RefCell::new(Vec::new()));
                 let executor: system_capnp::executor::Client =
-                    capnp_rpc::new_client(RecordingExecutor {
+                    crate::wasm_executor(RecordingExecutor {
                         observed_membranes: observed_membranes.clone(),
                     });
 
@@ -1695,7 +1701,7 @@ mod tests {
                                 guard.clone(),
                                 registry.clone(),
                             )),
-                            executor: capnp_rpc::new_client(RecordingExecutor {
+                            executor: crate::wasm_executor(RecordingExecutor {
                                 observed_membranes: calls.clone(),
                             }),
                         });

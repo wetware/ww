@@ -73,112 +73,115 @@ impl system_capnp::stream_listener::Server for StreamListenerImpl {
         }
         let membrane = pry!(params.get_membrane());
 
-        let mut control = self.stream_control.clone();
-        let mut incoming = pry!(control
-            .accept(stream_protocol.clone())
-            .map_err(|e| capnp::Error::failed(format!("failed to register protocol cell: {e}"))));
+        Promise::from_future(async move {
+            let executor = crate::execution::listener_target(executor, &self.guard).await?;
+            let mut control = self.stream_control.clone();
+            let mut incoming = control.accept(stream_protocol.clone()).map_err(|e| {
+                capnp::Error::failed(format!("failed to register protocol cell: {e}"))
+            })?;
 
-        tracing::trace!(protocol = %stream_protocol, "Registered stream subprotocol cell");
+            tracing::trace!(protocol = %stream_protocol, "Registered stream subprotocol cell");
 
-        // Accept loop: for each incoming connection, spawn a cell process.
-        // Watches the epoch guard so we stop accepting when capabilities are revoked.
-        let mut epoch_rx = self.guard.receiver.clone();
-        let issued_seq = self.guard.issued_seq;
-        let guard = self.guard.clone();
-        let budget = self.budget.clone();
-        let completion_grace = self.completion_grace;
-        tokio::task::spawn_local(async move {
-            let cancellation = CancellationToken::new();
-            let _cancel_on_drop = cancellation.clone().drop_guard();
-            let mut supervisors = futures::stream::FuturesUnordered::new();
-            loop {
-                tokio::select! {
-                    biased;
-                    Ok(_) = epoch_rx.wait_for(|epoch| epoch.seq != issued_seq) => break,
-                    completed = supervisors.next(), if !supervisors.is_empty() => {
-                        if let Some(Err(error)) = completed {
-                            tracing::error!(event_code = EventCode::RpcFailed as u16, error = &error as &dyn std::error::Error, "accepted stream supervisor task failed");
-                        }
-                    }
-                    conn = tokio::task::coop::cooperative(incoming.next()) => {
-                        let Some((peer_id, stream)) = conn else {
-                            tracing::warn!(event_code = EventCode::RpcListenerStopped as u16, "Stream subprotocol accept loop ended unexpectedly");
-                            break;
-                        };
-                        let connection_id = crate::observability::next_connection_id();
-                        let _accept_span = tracing::info_span!(
-                            "stream.accept",
-                            connection_id,
-                            peer = %peer_id,
-                            protocol = %stream_protocol,
-                        ).entered();
-                        tracing::debug!("Incoming stream connection");
-                        if let Err(error) = guard.check() {
-                            tracing::debug!(%error, "rejecting stream connection from stale registration");
-                            break;
-                        }
-                        let permit = match budget.try_acquire() {
-                            Ok(permit) => permit,
-                            Err(error) => {
-                                tracing::warn!(
-                                    event_code = EventCode::RpcRejected as u16,
-                                    capacity = error.capacity,
-                                    active = budget.active(),
-                                    "rejecting stream connection: service connection budget exhausted"
-                                );
-                                drop(stream);
-                                continue;
+            // Accept loop: for each incoming connection, spawn a cell process.
+            // Watches the epoch guard so we stop accepting when capabilities are revoked.
+            let mut epoch_rx = self.guard.receiver.clone();
+            let issued_seq = self.guard.issued_seq;
+            let guard = self.guard.clone();
+            let budget = self.budget.clone();
+            let completion_grace = self.completion_grace;
+            tokio::task::spawn_local(async move {
+                let cancellation = CancellationToken::new();
+                let _cancel_on_drop = cancellation.clone().drop_guard();
+                let mut supervisors = futures::stream::FuturesUnordered::new();
+                loop {
+                    tokio::select! {
+                        biased;
+                        Ok(_) = epoch_rx.wait_for(|epoch| epoch.seq != issued_seq) => break,
+                        completed = supervisors.next(), if !supervisors.is_empty() => {
+                            if let Some(Err(error)) = completed {
+                                tracing::error!(event_code = EventCode::RpcFailed as u16, error = &error as &dyn std::error::Error, "accepted stream supervisor task failed");
                             }
-                        };
-                        let executor = executor.clone();
-                        let protocol = protocol_suffix.clone();
-                        let membrane = membrane.clone();
-                        let connection_guard = guard.clone();
-                        let connection_cancellation = cancellation.child_token();
-                        let handle_span = tracing::info_span!(
-                            "stream.handle",
-                            connection_id,
-                            protocol = protocol.as_str(),
-                        );
-                        supervisors.push(tokio::task::spawn_local(async move {
-                            let supervisor = AcceptedConnectionSupervisor {
-                                connection_id,
-                                executor,
-                                membrane,
-                                stream,
-                                protocol,
-                                guard: connection_guard,
-                                completion_grace,
-                                cancellation: connection_cancellation,
-                                permit,
+                        }
+                        conn = tokio::task::coop::cooperative(incoming.next()) => {
+                            let Some((peer_id, stream)) = conn else {
+                                tracing::warn!(event_code = EventCode::RpcListenerStopped as u16, "Stream subprotocol accept loop ended unexpectedly");
+                                break;
                             };
-                            if let Err(e) = supervisor.run().await {
-                                tracing::error!(
-                                    event_code = EventCode::RpcFailed as u16,
-                                    error = &e as &dyn std::error::Error,
-                                    "Stream cell connection error"
-                                );
+                            let connection_id = crate::observability::next_connection_id();
+                            let _accept_span = tracing::info_span!(
+                                "stream.accept",
+                                connection_id,
+                                peer = %peer_id,
+                                protocol = %stream_protocol,
+                            ).entered();
+                            tracing::debug!("Incoming stream connection");
+                            if let Err(error) = guard.check() {
+                                tracing::debug!(%error, "rejecting stream connection from stale registration");
+                                break;
                             }
-                        }.instrument(handle_span.or_current())));
+                            let permit = match budget.try_acquire() {
+                                Ok(permit) => permit,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        event_code = EventCode::RpcRejected as u16,
+                                        capacity = error.capacity,
+                                        active = budget.active(),
+                                        "rejecting stream connection: service connection budget exhausted"
+                                    );
+                                    drop(stream);
+                                    continue;
+                                }
+                            };
+                            let executor = executor.clone();
+                            let protocol = protocol_suffix.clone();
+                            let membrane = membrane.clone();
+                            let connection_guard = guard.clone();
+                            let connection_cancellation = cancellation.child_token();
+                            let handle_span = tracing::info_span!(
+                                "stream.handle",
+                                connection_id,
+                                protocol = protocol.as_str(),
+                            );
+                            supervisors.push(tokio::task::spawn_local(async move {
+                                let supervisor = AcceptedConnectionSupervisor {
+                                    connection_id,
+                                    executor,
+                                    membrane,
+                                    stream,
+                                    protocol,
+                                    guard: connection_guard,
+                                    completion_grace,
+                                    cancellation: connection_cancellation,
+                                    permit,
+                                };
+                                if let Err(e) = supervisor.run().await {
+                                    tracing::error!(
+                                        event_code = EventCode::RpcFailed as u16,
+                                        error = &e as &dyn std::error::Error,
+                                        "Stream cell connection error"
+                                    );
+                                }
+                            }.instrument(handle_span.or_current())));
+                        }
                     }
                 }
-            }
 
-            // Release the protocol and all pending streams before joining active work.
-            drop(incoming);
-            cancellation.cancel();
-            while let Some(result) = supervisors.next().await {
-                if let Err(error) = result {
-                    tracing::error!(
-                        event_code = EventCode::RpcCleanupFailed as u16,
-                        error = &error as &dyn std::error::Error,
-                        "accepted stream supervisor cleanup task failed"
-                    );
+                // Release the protocol and all pending streams before joining active work.
+                drop(incoming);
+                cancellation.cancel();
+                while let Some(result) = supervisors.next().await {
+                    if let Err(error) = result {
+                        tracing::error!(
+                            event_code = EventCode::RpcCleanupFailed as u16,
+                            error = &error as &dyn std::error::Error,
+                            "accepted stream supervisor cleanup task failed"
+                        );
+                    }
                 }
-            }
-        });
+            });
 
-        Promise::ok(())
+            Ok(())
+        })
     }
 }
 
@@ -1478,7 +1481,7 @@ mod tests {
                 let membrane = test_membrane(grafts.clone());
                 let observed_membranes = Rc::new(RefCell::new(Vec::new()));
                 let executor: system_capnp::executor::Client =
-                    capnp_rpc::new_client(RecordingExecutor { observed_membranes });
+                    crate::wasm_executor(RecordingExecutor { observed_membranes });
                 let behaviour = libp2p_stream::Behaviour::new();
                 let listener: system_capnp::stream_listener::Client = capnp_rpc::new_client(
                     StreamListenerImpl::new(behaviour.new_control(), test_guard()),

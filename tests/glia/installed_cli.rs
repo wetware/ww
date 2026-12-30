@@ -293,7 +293,9 @@ async fn boot_admin_with(
     mounts: &[String],
     change: Option<ExpectedChange<'_>>,
 ) -> Result<(Child, String, std::net::SocketAddr)> {
-    let (host, port, addr, root) = boot_host(home, kubo, descriptor, package, mounts).await?;
+    // Only cases checking the CLI default need the fixed port.
+    let requested = (package == Package::Source).then_some(2025);
+    let (host, port, addr, root) = boot_host(home, kubo, descriptor, requested, mounts).await?;
     let client = ipfs::HttpClient::new(kubo.url.clone());
     let mut verified_change = change.is_none();
     for artifact in descriptor.deployment.artifacts() {
@@ -340,20 +342,14 @@ pub(super) async fn boot_host(
     home: &Path,
     kubo: &Kubo,
     descriptor: &Descriptor,
-    package: Package,
+    requested: Option<u16>,
     mounts: &[String],
 ) -> Result<(Child, String, std::net::SocketAddr, cid::Cid)> {
-    // Only the explicit positive test needs the default CLI port. Never
-    // connect to a pre-existing Host if the disposable Host cannot bind.
-    let listen = if package == Package::Source {
-        "/ip4/127.0.0.1/tcp/2025"
-    } else {
-        "/ip4/127.0.0.1/tcp/0"
-    };
+    let listen = format!("/ip4/127.0.0.1/tcp/{}", requested.unwrap_or(0));
     let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let mut host = cli(home)
         .env("IPFS_API", &kubo.url)
-        .args(["boot", "--listen", listen, "--with-http-admin"])
+        .args(["boot", "--listen", &listen, "--with-http-admin"])
         .arg(addr.to_string())
         .args(mounts)
         .spawn()?;
@@ -385,7 +381,9 @@ pub(super) async fn boot_host(
         }
     })
     .await??;
-    ensure!(package != Package::Source || port == "2025");
+    if let Some(expected) = requested {
+        ensure!(port == expected.to_string());
+    }
     let version: Value = http
         .get(format!("http://{addr}/version"))
         .timeout(LIMIT)
@@ -945,9 +943,10 @@ async fn authorized_program() -> Result<()> {
         hex::encode(Sha256::digest(&bytes))
     );
 
-    // Compilation does not publish an executable or confer execution rights.
+    // The independently pinned Executor exists before its block does.
+    // Compilation must neither publish the block nor supply it to that grant.
     let denied = run_source(&home, &[]).await?;
-    preserved(&home, &denied, "session lacks execution authority", &bytes)?;
+    preserved(&home, &denied, "executable retrieval failed", &bytes)?;
 
     // Provision only the separately pinned block in this offline repository.
     let stored = kubo.bytes(&[

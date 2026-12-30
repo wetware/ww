@@ -23,14 +23,17 @@ struct TestExecutor {
 
 #[allow(refining_impl_trait)]
 impl system_capnp::executor::Server for TestExecutor {
-    fn bytecode_cid(
+    fn executable_cid(
         self: Rc<Self>,
-        _params: system_capnp::executor::BytecodeCidParams,
-        mut results: system_capnp::executor::BytecodeCidResults,
+        _params: system_capnp::executor::ExecutableCidParams,
+        mut results: system_capnp::executor::ExecutableCidResults,
     ) -> Promise<(), capnp::Error> {
-        results
-            .get()
-            .set_cid("bafkr4if3s6yv23hd3hgfvftj2g2uwdrqazv53p36p5lqyy7n77d5t5p54a");
+        results.get().set_cid(
+            &"bafkr4if3s6yv23hd3hgfvftj2g2uwdrqazv53p36p5lqyy7n77d5t5p54a"
+                .parse::<cid::Cid>()
+                .unwrap()
+                .to_bytes(),
+        );
         Promise::ok(())
     }
 
@@ -114,7 +117,7 @@ async fn install(
     listen.get().set_membrane(membrane);
     listen
         .get()
-        .set_executor(capnp_rpc::new_client_from_rc(executor.clone()));
+        .set_executor(rpc::wasm_executor_from_rc(executor.clone()));
     listen.send().promise.await.unwrap();
 }
 

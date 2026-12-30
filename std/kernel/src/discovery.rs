@@ -270,7 +270,7 @@ mod tests {
                 let mut loaded = out.reborrow().init_outcome().init_loaded();
                 let mut cid = [0u8; 36];
                 cid[..4].copy_from_slice(&[1, 0x55, 0x1e, 32]);
-                loaded.reborrow().init_bytecode_cid().set_bytes(&cid);
+                loaded.reborrow().set_executable_cid(&cid);
             }
             out.set_executor(self.executor.clone());
             Ok(())

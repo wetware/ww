@@ -243,8 +243,8 @@ async fn exercise(
         let mut load = grant.get_runtime()?.load_request();
         load.get().init_executable().set_bytecode(&wasm);
         let executor = cell::executable::loaded_bytecode(&wasm, load.send().promise.await?.get()?)?;
-        let cid = executor.bytecode_cid_request().send().promise.await?;
-        ensure!(cid.get()?.get_cid()?.to_str()? == ww::kernel::runtime_cid(&wasm).to_string());
+        let cid = executor.executable_cid_request().send().promise.await?;
+        ensure!(cid.get()?.get_cid()? == ww::kernel::runtime_cid(&wasm).to_bytes());
 
         // open checks that Bob receives only the service, without Runtime or other extras.
         let bob = terminal(&mut control, peer).await?;
@@ -502,12 +502,19 @@ async fn rust_pid0_policy_startup_failure_never_ready() -> Result<()> {
         let (exit, _) = wait_for_exit_without_readiness(&client, admin, &mut node).await;
         let logs = node.logs();
         assert_eq!(exit.code(), Some(1), "{case}: {logs}");
-        assert!(
-            logs.contains("PID0 #initialize returned err (code 2)")
-                && logs.contains("failed to activate /boot/auth.wasm")
-                && count_event_code(&logs, 1) == 1,
-            "{case}: {logs}"
-        );
+        assert_eq!(count_event_code(&logs, 1), 1, "{case}: {logs}");
+        if case == "invalid-wasm" {
+            assert!(
+                logs.contains("PID0 startup failed: unpaired boot/auth.wasm"),
+                "{logs}"
+            );
+        } else {
+            assert!(
+                logs.contains("PID0 #initialize returned err (code 2)")
+                    && logs.contains("failed to activate /boot/auth.wasm"),
+                "{case}: {logs}"
+            );
+        }
     }
     Ok(())
 }
@@ -965,7 +972,7 @@ async fn exercise_live_replacement(
         let direct = read(&alice_leaf).await;
         let bob_direct = read(&bob_leaf).await;
         let delegated = read(&delegated_leaf).await;
-        let executor = old_executor.bytecode_cid_request().send().promise.await;
+        let executor = old_executor.executable_cid_request().send().promise.await;
         Ok::<bool, anyhow::Error>(
             session.is_err()
                 && direct.is_err()

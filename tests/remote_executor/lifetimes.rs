@@ -18,7 +18,7 @@ use ww::{ipfs, kernel};
 use super::{client_image, fixture_backend, image, run_host, start_publisher, Endpoint};
 use rpc::observability::EventCode;
 
-const CHILD_CONFIG: &str = "WW_TEST_REMOTE_EXECUTOR_DISCONNECT";
+const CHILD_CONFIG: &str = "WW_TEST_REMOTE_EXECUTOR_CHILD";
 const DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -241,22 +241,34 @@ fn check_graceful(trace: &[(u64, Boundary)]) -> Result<()> {
     Ok(())
 }
 
-async fn disconnect(
-    client: Client,
-    events: &mut mpsc::UnboundedReceiver<(u64, Boundary)>,
-) -> Result<()> {
-    let scratch = tempfile::tempdir()?;
-    let mut child = Command::new(std::env::current_exe()?)
+#[derive(Serialize, Deserialize)]
+enum ChildRun {
+    Graceful(Client),
+    Disconnect(Client),
+}
+
+fn host_b(run: ChildRun, scratch: &Path) -> Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
         .args([
             "--ignored",
             "--exact",
             "lifetimes::distributed_process_ownership",
             "--nocapture",
         ])
-        .env(CHILD_CONFIG, serde_json::to_string(&client)?)
-        .env("TMPDIR", scratch.path())
+        .env(CHILD_CONFIG, serde_json::to_string(&run)?)
+        .env("TMPDIR", scratch)
+        .kill_on_drop(true);
+    Ok(command)
+}
+
+async fn disconnect(
+    client: Client,
+    events: &mut mpsc::UnboundedReceiver<(u64, Boundary)>,
+) -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let mut child = host_b(ChildRun::Disconnect(client), scratch.path())?
         .stdout(Stdio::piped())
-        .kill_on_drop(true)
         .spawn()?;
     let ready = async {
         let mut output =
@@ -325,12 +337,24 @@ async fn disconnect(
 async fn checkpoint() -> Result<()> {
     let backend = fixture_backend()?;
     if let Some(config) = std::env::var_os(CHILD_CONFIG) {
-        let client: Client =
+        let run: ChildRun =
             serde_json::from_str(config.to_str().context("invalid Host B config")?)?;
-        let outcome = client.run(backend, "disconnect").await?;
-        return Err(anyhow!(
-            "disconnect client ended before interruption: {outcome:?}"
-        ));
+        return match run {
+            ChildRun::Graceful(client) => {
+                let outcome = client.run(backend, "lifetimes").await?;
+                ensure!(
+                    outcome == kernel::Outcome::Exited(0),
+                    "Host B failed: {outcome:?}"
+                );
+                Ok(())
+            }
+            ChildRun::Disconnect(client) => {
+                let outcome = client.run(backend, "disconnect").await?;
+                Err(anyhow!(
+                    "disconnect client ended before interruption: {outcome:?}"
+                ))
+            }
+        };
     }
 
     let (send, mut events) = mpsc::unbounded_channel();
@@ -338,7 +362,7 @@ async fn checkpoint() -> Result<()> {
     let _trace = tracing::subscriber::set_default(subscriber);
     let worker = std::fs::read(Path::new("target/remote-executor/lifetime-worker.wasm"))
         .context("run make remote-executor-probes first")?;
-    let cid = kernel::runtime_cid(&worker).to_string();
+    let cid = hex::encode(kernel::runtime_cid(&worker).to_bytes());
     let publisher = image(
         json!({
             "role": "publish",
@@ -361,6 +385,19 @@ async fn checkpoint() -> Result<()> {
         let trace = collect(&mut events, 3).await?;
         check_graceful(&trace)?;
         println!("graceful: Host A observed {trace:?}");
+
+        // Repeat the same assertions with no shared executor or process state.
+        let scratch = tempfile::tempdir()?;
+        let status = host_b(
+            ChildRun::Graceful(Client::new(&endpoint, cid.clone())),
+            scratch.path(),
+        )?
+        .status()
+        .await?;
+        ensure!(status.success(), "Host B subprocess failed: {status}");
+        let trace = collect(&mut events, 3).await?;
+        check_graceful(&trace)?;
+        println!("graceful subprocess: Host A observed {trace:?}");
         disconnect(Client::new(&endpoint, cid), &mut events).await
     }
     .await;

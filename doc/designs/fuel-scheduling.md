@@ -18,12 +18,16 @@ grant.
 | Absent | Finite | Suspend ongoing work until a new epoch opens. |
 | Finite | Finite | Check lifetime exhaustion first. Suspend ongoing work if only epoch authority is depleted. |
 
-`Executor.withLimits` intersects each requested `restrictTo` with the
-receiving Executor's corresponding ceiling. Omission and `inherit` preserve
-that ceiling. A zero epoch restriction fails before the caller receives a
-derived capability. Each successful spawn initializes independent Store
-balances from the effective limits. Derivation alone starts no Cell.
-See [delegating fuel authority](../capabilities.md#delegate-per-cell-fuel-authority).
+The Host intersects each `ResourceLimits.wasm` restriction with the
+corresponding ceiling during issuance and derivation. Both `Runtime.withLimits`
+and `Executor.withLimits` accept `lifetime` and `perInterval`. The scheduler
+uses an engine epoch for each interval. Unused interval fuel expires at renewal.
+Omission and `inherit` preserve a ceiling. A zero lifetime permits no guest
+execution. A zero interval restriction fails before derivation.
+
+Each successful spawn initializes independent Store balances. Derivation
+alone starts no Cell. A single-use grant limits dispatch count independently
+of these balances. See [delegating fuel authority](../capabilities.md#delegate-per-cell-fuel-authority).
 
 An installation consists of a logical grant and additional physical fuel.
 For a grant of 1,337 and a reserve of 1,024, Wasmtime receives 2,361 units.
@@ -33,31 +37,18 @@ settlement, physical spend is the difference between installed and remaining
 fuel. Each finite ledger subtracts that spend, saturating at zero. The
 settled-unit counter includes any measured excess over a logical limit.
 
-### Desired quantum and legacy callers
+### Desired quantum
 
-The default desired quantum is 1,000,000 units. The Store chooses its quantum
-once, before startup. Settling an installation debits consumption. Rearming an
-interval or replacing a grant preserves the chosen quantum.
-
-| Input to `Executor.spawn` | Authority and tuning |
-| --- | --- |
-| Omitted policy or `scheduled` | Inherit both Executor ceilings. The desired quantum is 1,000,000. |
-| `oneshot.totalBudget` | Finite lifetime authority, including when the caller supplies zero or `u64::MAX`. Zero rejects executable instantiation. |
-| `oneshot.maxPerEpoch` | Cumulative allowance for each epoch and upper bound for the desired quantum. Zero selects 10,000,000. Positive values are capped at 10,000,000. |
-| `oneshot.minPerEpoch` | Lower bound for the desired quantum. Zero selects 10,000. The effective lower bound is capped at the effective `maxPerEpoch`, including when that cap is below 10,000. |
-
-Intersect both normalized oneshot limits with the receiving Executor’s ceilings.
-For tuning, a legacy oneshot spawn clamps 1,000,000 to the
-normalized range before the first grant. Previously the first desired quantum
-was always 1,000,000, and the range governed subsequent adjustments. For example,
-a floor of 2,000,000 and an epoch limit of 5,000,000 now select 2,000,000
-for the first and all subsequent grants, subject to remaining authority.
+The Host fixes the desired quantum at 1,000,000 units for RPC launches.
+`Executor.spawn` accepts no scheduling inputs. Settling an installation
+debits consumption. Rearming an interval or replacing a grant preserves
+the chosen quantum. The remaining balances still bound each grant.
 
 Trusted native callers can pass a `FuelScheduler` to
 `Builder::with_fuel_scheduler`. `FuelScheduler::new(x)` fixes the desired
 quantum at `min(x, 10_000_000)` for the entire invocation. A positive quantum
 below 10,000 is valid. A zero quantum fails before guest entry.
-`FuelScheduler::new_oneshot` accepts the same limits as the wire policy.
+`FuelScheduler::new_oneshot` is a native constructor only.
 `FuelEstimator` and `Builder::with_fuel_estimator` are deprecated compatibility
 names. `quantum()` reports the selected quantum. Native callers accessing
 `ComponentRunStates::fuel_estimator` directly must use
@@ -174,7 +165,7 @@ A Store with two unbounded dimensions maps to `scheduled`. Any finite
 dimension maps to `oneshot`, including a finite lifetime of zero.
 `ww_fuel_decisions_by_limits_total{limits,decision}` splits the same decisions
 into 12 series. The `limits` values identify the effective finite ceilings
-after derivation and legacy spawn normalization.
+after issuance and derivation.
 
 | `limits` | Lifetime | Per epoch | Legacy `policy` |
 | --- | --- | --- | --- |

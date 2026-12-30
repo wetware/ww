@@ -138,7 +138,7 @@ and non-empty in every successful result. Capability fields are nullable.
 | `authority` | `auth_capnp::authority` | Construct a policy-bound `Terminal` over an explicit capability. |
 | `identity` | `auth_capnp::identity` | Host-side signing. |
 | `extras` | `List(system_capnp::export)` | Application-defined named capabilities. |
-| `commandPath` | `List(CID)` | Ordered UnixFS directory CIDs in canonical binary form. Defaults to empty. |
+| `commandPath` | `List(CommandDirectory)` | Ordered UnixFS directory CIDs in canonical binary form in `CommandDirectory.bytes`. Defaults to empty. |
 
 The native `authority::command_path` and guest `system::command_path` readers
 accept at most 128 entries. Each entry must be a canonical CIDv0 or CIDv1
@@ -217,32 +217,41 @@ UnixFS mutation, or CID derivation.
 ### Runtime
 
 `system::system_capnp::runtime` and `authority::system_capnp::runtime`
-share the [wire contract](../../capnp/system.capnp). Rebuild Hosts, PID0,
-policies and callers together. The interface ID changed to
-`0x9bdd19be8444b694` because the first parameter changed from a data pointer
-to a struct pointer. Update method allowlists to use the generated ID.
-`Membrane` and `ExecutionOffer.runtime` retain their existing fields.
+share the [wire contract](../../capnp/system.capnp). Rebuild clients and
+services for the [same execution generation](../capabilities.md#execution-generation).
+Use the generated interface IDs in method allowlists.
 
-`Runtime.load(executable: Executable) -> (executor: Executor, outcome: LoadOutcome)`
-grants all three input forms under one method key. Providers must bound retrieval independently
-and use only facilities provisioned for the provider.
+| Method | Signature | Permission |
+|---|---|---|
+| `load @0` | `(executable: Executable) -> (executor: Executor, outcome: LoadOutcome)` | Load a component within the grant's execution and source permissions. |
+| `withLimits @1` | `(limits: ResourceLimits, scope: ExecutionScope) -> (runtime: Runtime)` | Derive a narrower Runtime. Loading alone grants no permission to derive. |
+
+Omitting `scope` inherits the parent scope. In a supplied scope, omitted
+selections and false acquisition flags drop those rights. `wasm.any` retains
+the parent's selection. `wasm.only` accepts 1–128 distinct, authorized
+executable CIDs. An empty effective scope or an unauthorized request fails.
 
 | `Executable` arm | Input |
 |---|---|
 | `bytecode` | Exact component bytes. |
 | `cid` | A raw block or DAG-PB UnixFS object. |
 | `unixfs` | A directory CID and a nonempty relative UTF-8 path. |
+| `container` | Reserved. The Host rejects container loads and acquisition. |
 
-`CID.bytes` carries one canonical binary CID. Preserve CIDv0 and CIDv1
+`CID` is a `Data` alias for one canonical binary CID. Preserve CIDv0 and CIDv1
 without converting between versions. Reject trailing bytes. Split paths
 on `/` and reject empty, dot and parent components and ASCII controls.
 Match names literally. The native `cell::executable::Executable` reader
 limits paths to 16 KiB and 128 components and bytecode to 8 MiB.
 The loader never selects a Host path, resolves IPNS or appends `main.wasm`.
 
-The stock Host supplies its Kubo client to PID0 and to the registered
-execution factory. A provider without a content client rejects retrieval.
-An image-bound grant exposes only the selected Executor.
+Supplied bytes require no acquisition permission. For a locator, the Host
+checks source rights before any provider or cache lookup. `acquireWasm` can
+retain existing rights only. An allowed raw BLAKE3 identity does not authorize
+UnixFS traversal, SHA-256 lookup, or disclosure of directories or missing
+entries. The Host checks the final executable CID before compilation, cache
+publication or handoff. A provider without a Kubo client rejects retrieval.
+
 Each content load acquires Host logical I/O and
 foreground capacity without queuing. The provider verifies blocks on every
 load, including Kubo cache hits. Standalone raw objects support SHA-256 and
@@ -258,7 +267,7 @@ Each grant retains its own Executors, administrative owner and fuel limits.
 
 | `LoadOutcome` arm | Meaning |
 |---|---|
-| `loaded` | The provider sets `executor`. `bytecodeCid` identifies the exact bytes with CIDv1/raw/BLAKE3-256. `sourceFile` identifies the selected raw block or UnixFS file and is absent for supplied bytes. |
+| `loaded` | The provider sets `executor`. `executableCid` identifies the exact bytes with CIDv1/raw/BLAKE3-256. `sourceFile` identifies the selected raw block or UnixFS file and is absent for supplied bytes. |
 | `missing` | A verified directory lacks a requested path component. Only this result permits trying another search directory. |
 | `directory` | The selected immutable directory CID. The caller chooses any entry point. |
 | `invalid` | Uninitialized result. Reject the reply. |
@@ -279,9 +288,15 @@ Use `Process.kill()` to request termination and `Process.wait()` to observe clea
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `spawn` | `(args: List(Text), env: List(Text), membrane: Membrane, fuelPolicy: FuelPolicy, pipeStderr: Bool = false) -> (process: Process, instanceId: CellInstanceId)` | Spawn a new instance with the supplied Membrane and fuel policy. |
-| `bytecodeCid` | `() -> (cid: Text, supportsPipedStderr: Bool)` | Return the canonical CIDv1/raw/BLAKE3-256 identity of this Executor's WASM bytes. This identifies bytecode, not a deployment/image root, execution environment, or Process instance. |
-| `withLimits` | `(lifetime: FuelLimit, perEpoch: FuelLimit) -> (executor: Executor)` | Derive a repeatable capability for the same bytecode, subject to the parent's permitted methods and guards. |
+| `spawn @0` | `(args: List(Text), env: List(Text), membrane: Membrane, pipeStderr: Bool = false) -> (process: Process, instanceId: CellInstanceId)` | Start one Cell using the bound executable and limits. |
+| `executableCid @1` | `() -> (cid: CID)` | Return the binary CIDv1/raw/BLAKE3-256 of the exact Wasm component bytes. |
+| `withLimits @2` | `(limits: ResourceLimits, singleUse: Bool = false) -> (executor: Executor)` | Derive an Executor for the same executable under the existing guards. |
+
+Grant each method separately. A spawn-only borrower needs a preselected
+Executor from an authenticated, generation-specific service. Identity
+inspection cannot establish acquisition, compilation or readiness.
+To request stderr, set `pipeStderr` on spawn. Piped Wasm spawn waits for
+instantiation. Drain stdout and stderr concurrently with stdin and wait.
 
 A successful `spawn` returns the owning `Process` and an independent
 `CellInstanceId`. The ID names one execution through cleanup. Copying the ID
@@ -295,34 +310,37 @@ cancelled handoff publishes no ID. A stale ID must never resolve to a
 replacement Cell, even if the image, owner and deployment are identical.
 
 `CellInstanceId.bytes` contains exactly 32 bytes. The canonical text form is
-`ww:cell:v1:` followed by 64 lowercase hexadecimal digits. Older Executors
-omit `instanceId`. Check for presence before decoding. Absence means the ID
-is unavailable and the returned Process remains usable. Reject a present
-field with invalid bytes. Older callers can ignore the appended field.
+`ww:cell:v1:` followed by 64 lowercase hexadecimal digits. Reject malformed IDs.
 
-Each call to `spawn` starts one Cell with its own Store balances. The
-`scheduled` variant and an omitted policy inherit both Executor ceilings.
-Legacy `oneshot` can further restrict either ceiling.
-The default desired quantum is 1,000,000. For a legacy `oneshot` spawn, the Host
-clamps this value to the normalized `minPerEpoch` and `maxPerEpoch` once.
-Each grant also respects the remaining lifetime and epoch authority.
-See [fuel policy fields and defaults](../designs/fuel-scheduling.md#desired-quantum-and-legacy-callers).
+For both derivation methods, `ResourceLimits.wasm` carries `lifetime` and
+`perInterval` fuel limits per Cell. Omission and `inherit` preserve a ceiling.
+`restrictTo(n)` takes the smaller of the ceiling and `n`. A zero lifetime
+permits preparation but runs no guest code. A zero interval limit is invalid.
+The Host rejects unsupported limits, including a present, empty `native`
+field. Only the Host [schedules fuel](../designs/fuel-scheduling.md#desired-quantum).
 
-For each dimension, omission and `inherit` preserve the receiving ceiling.
-`restrictTo(n)` selects the smaller of the receiving ceiling and `n`.
-Every `UInt64` value is finite. A zero lifetime permits preparation but
-authorizes no guest execution. Ordinary handoff returns a Process whose
-`wait` reports failure after cleanup. Piped-stderr handoff fails initialization.
-A zero per-epoch restriction rejects the derivation.
+`singleUse = true` restricts the derived grant to one dispatch across all
+aliases and descendants. False inherits the existing restriction, including
+spent authority. The Host consumes permission immediately before irreversible
+dispatch. Failure after that point does not restore permission. Callers can
+pipeline a spawn on a derivation. Never retry a failed derivation on the parent.
 
-Clients can pipeline a spawn on the result and retain the Executor for later
-calls. An old server rejects `withLimits`. Propagate the error from the
-derivation and any dependent spawn. Retrying on the parent could start a Cell
-with more authority than the caller requested.
+### Listener targets
+
+Both listeners resolve the target and verify its Host-issued Wasm provenance
+before accepting streams or installing routes. A guarded handback can preserve
+the original target and its method restrictions. An opaque proxy, foreign
+Executor or unresolved generation cannot supply this proof. A compatible
+caller alone does not establish target compatibility.
+
+A stream listener needs only spawn authority on the Executor. The HTTP listener
+also calls `executableCid` during registration. Use a completed `Runtime.load`
+when the application requires preparation before registration.
 
 The HTTP listener removes all guest-supplied `X-Wetware-Cell` response headers
 regardless of case. It adds one `X-Wetware-Cell` header with the Executor
-bytecode CID. It preserves repeated headers such as `Set-Cookie` in guest order.
+executable CID in text form. It preserves repeated headers such as `Set-Cookie`
+in guest order.
 
 The listener reserves one work slot and bounded shared body capacity before
 spawning a WAGI Cell. Each request body has a 16 MiB limit. A declared
@@ -411,9 +429,8 @@ On timeout, cancellation, or transport/executor failure, the supervisor stops
 gateway work, makes a bounded best-effort kill request, and releases its Process
 and outstanding ownership-bearing RPC objects. The connection permit returns
 when gateway-owned connection state ends; it does not certify remote child
-cleanup. Backend teardown proceeds independently. This also works with opaque
-wrapped or remote Executors and does not disconnect a shared executor to stop
-one child.
+cleanup. Backend teardown proceeds independently. A timeout does not
+disconnect a shared Executor to stop one child.
 
 The authoritative registration epoch check runs immediately before
 `Executor.spawn()` dispatch after scheduling, without an intervening yield.

@@ -594,14 +594,12 @@ async fn invoke_named(membrane: Membrane, requested: String) -> Value {
                 let runtime = graft.get_runtime()?;
                 let executor = system::load_bytecode(&runtime, EMPTY_COMPONENT).await?;
                 let bytecode_cid = executor
-                    .bytecode_cid_request()
+                    .executable_cid_request()
                     .send()
                     .promise
                     .await?
                     .get()?
                     .get_cid()?
-                    .to_str()
-                    .map_err(|error| capnp::Error::failed(error.to_string()))?
                     .to_owned();
                 Ok(json!({"executor_obtained": true, "executor_bytecode_cid": bytecode_cid}))
             }
@@ -737,14 +735,12 @@ async fn invoke_named(membrane: Membrane, requested: String) -> Value {
                     .get_as_capability::<capnp::capability::Client>()?;
                 let executor = system_capnp::executor::Client::new(cap.hook);
                 let bytecode_cid = executor
-                    .bytecode_cid_request()
+                    .executable_cid_request()
                     .send()
                     .promise
                     .await?
                     .get()?
                     .get_cid()?
-                    .to_str()
-                    .map_err(|error| capnp::Error::failed(error.to_string()))?
                     .to_owned();
                 Ok(json!({"rpc_reached": true, "executor_bytecode_cid": bytecode_cid}))
             }
@@ -805,14 +801,12 @@ async fn invoke_named(membrane: Membrane, requested: String) -> Value {
                 let runtime: system_capnp::runtime::Client = find_cap(&extras, other)?;
                 let executor = system::load_bytecode(&runtime, EMPTY_COMPONENT).await?;
                 let bytecode_cid = executor
-                    .bytecode_cid_request()
+                    .executable_cid_request()
                     .send()
                     .promise
                     .await?
                     .get()?
                     .get_cid()?
-                    .to_str()
-                    .map_err(|error| capnp::Error::failed(error.to_string()))?
                     .to_owned();
                 Ok(json!({"bytecode_cid": bytecode_cid}))
             }
@@ -871,20 +865,17 @@ async fn run_arbitrary_name() -> Result<(), capnp::Error> {
 async fn run_alias_redelivery() -> Result<(), capnp::Error> {
     system::run(|membrane: Membrane| async move {
         let result: Result<Value, capnp::Error> = async {
-            let deliveries = [
-                read_extras(&membrane).await?,
-                read_extras(&membrane).await?,
-            ];
+            let deliveries = [read_extras(&membrane).await?, read_extras(&membrane).await?];
             let mut observed = Vec::new();
             for (delivery, caps) in deliveries.iter().enumerate() {
                 for name in ["alias-a", "alias-b"] {
                     let runtime: system_capnp::runtime::Client = find_cap(caps, name)?;
                     let executor = system::load_bytecode(&runtime, EMPTY_COMPONENT).await?;
-                    let response = executor.bytecode_cid_request().send().promise.await?;
+                    let response = executor.executable_cid_request().send().promise.await?;
                     observed.push(json!({
                         "delivery": delivery + 1,
                         "name": name,
-                        "bytecode_cid": response.get()?.get_cid()?.to_str().map_err(|error| capnp::Error::failed(error.to_string()))?,
+                        "bytecode_cid": response.get()?.get_cid()?,
                     }));
                 }
             }
@@ -912,10 +903,10 @@ async fn run_attenuated() -> Result<(), capnp::Error> {
             }
             let runtime = graft.get_runtime()?;
             let executor = system::load_bytecode(&runtime, EMPTY_COMPONENT).await?;
-            let bytecode_cid_denied = match executor.bytecode_cid_request().send().promise.await {
+            let bytecode_cid_denied = match executor.executable_cid_request().send().promise.await {
                 Ok(_) => {
                     return Err(capnp::Error::failed(
-                        "recursively attenuated Executor unexpectedly allowed bytecodeCid".into(),
+                        "recursively attenuated Executor unexpectedly allowed executableCid".into(),
                     ))
                 }
                 Err(error) => error,
@@ -950,24 +941,20 @@ async fn run_trusted_lattice() -> Result<(), capnp::Error> {
 
             let selected = system::load_bytecode(&runtime, EMPTY_COMPONENT).await?;
             let selected_bytecode_cid = selected
-                .bytecode_cid_request()
+                .executable_cid_request()
                 .send()
                 .promise
                 .await?
                 .get()?
                 .get_cid()?
-                .to_str()
-                .map_err(|error| capnp::Error::failed(error.to_string()))?
                 .to_owned();
             let bound_bytecode_cid = bound
-                .bytecode_cid_request()
+                .executable_cid_request()
                 .send()
                 .promise
                 .await?
                 .get()?
                 .get_cid()?
-                .to_str()
-                .map_err(|error| capnp::Error::failed(error.to_string()))?
                 .to_owned();
             Ok(json!({
                 "extras": names(&caps),
@@ -1058,14 +1045,12 @@ async fn run_late_delegation() -> Result<(), capnp::Error> {
             let delegated = system_capnp::runtime::Client::new(delegated.hook);
             let executor = system::load_bytecode(&delegated, EMPTY_COMPONENT).await?;
             let bytecode_cid = executor
-                .bytecode_cid_request()
+                .executable_cid_request()
                 .send()
                 .promise
                 .await?
                 .get()?
                 .get_cid()?
-                .to_str()
-                .map_err(|error| capnp::Error::failed(error.to_string()))?
                 .to_owned();
             let after_names = names(&read_extras(&membrane).await?);
             Ok(json!({
