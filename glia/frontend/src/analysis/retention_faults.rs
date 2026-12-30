@@ -258,6 +258,19 @@ fn sweep_with(label: &str, cases: &[(&str, bool, bool)], selection: Selection<'_
 fn map_literal_faults_and_exact_retry() {
     let cases = [
         (
+            "let store k v !pure = {k: v}
+             let main () = let _ = store (1, true) id in ()",
+            false,
+            false,
+        ),
+        (
+            "let writer x = let _ = perform emit 7 in x
+             let calc x !pure = let _ = {x: 1, writer 2: 3} in ()
+             let main () = let _ = calc 1 in ()",
+            true,
+            true,
+        ),
+        (
             "let calc x !pure = let _ = {\"a\": x, \"b\": 1} in ()
              let main () = let _ = calc 7 in ()",
             true,

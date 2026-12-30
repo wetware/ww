@@ -54,8 +54,7 @@ pub(crate) struct Group {
 
 #[derive(Debug)]
 pub(crate) struct MapField {
-    pub key: Span,
-    pub text: String,
+    pub key: ExprId,
     pub value: ExprId,
 }
 

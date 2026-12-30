@@ -199,7 +199,9 @@ every initializer in source order and checks imported modules for effects,
 including effects in private declarations.
 
 `pub type` exposes the type and its constructors. `pub type opaque` exposes
-the type alone. A public value or function cannot expose a private type in
+the type alone. `pub type opaque(eq)` additionally exposes the
+[derived equality and key requirements](source-analysis.md#branching).
+A public value or function cannot expose a private type in
 its inferred signature. Compiler-supplied bootstrap declarations have no
 ordinary module source. The checker uses their selected identities only
 when no source module owns the namespace.

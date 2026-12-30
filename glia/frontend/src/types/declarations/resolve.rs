@@ -8,7 +8,13 @@ use TypeTemplateKind as K;
 
 // Maps are indexes only. All traversal and diagnostics follow source order.
 type Index<'a> = HashMap<&'a str, usize>;
-type External<'a> = HashMap<DeclarationId, &'a EqualitySummary>;
+type External<'a> = HashMap<DeclarationId, ExternalInfo<'a>>;
+
+#[derive(Clone, Copy)]
+struct ExternalInfo<'a> {
+    equality: &'a EqualitySummary,
+    keys: &'a [u32],
+}
 
 fn text(tx: &mut Transaction<'_>, input: &str) -> Result<String, Error> {
     tx.charge(input.len())?;
@@ -67,6 +73,9 @@ impl TypeDeclaration {
             }
         }
 
+        // Without a map or an external key constraint the least fixed point
+        // is empty, including for mutually recursive local declarations.
+        let mut has_keys = false;
         let mut external = External::new();
         let mut group = Vec::new();
         for (i, item) in syntax.iter().enumerate() {
@@ -108,15 +117,19 @@ impl TypeDeclaration {
                             if qualified && target.visibility == TypeVisibility::Private {
                                 return Err(Failure::Unresolved(site));
                             }
+                            has_keys |= !target.key_parameters.is_empty();
                             external
                                 .try_reserve(1)
                                 .map_err(|_| Resource(Error::Allocation))?;
                             external.insert(
                                 target.id,
-                                if qualified {
-                                    &target.public_equality
-                                } else {
-                                    &target.equality
+                                ExternalInfo {
+                                    equality: if qualified {
+                                        &target.public_equality
+                                    } else {
+                                        &target.equality
+                                    },
+                                    keys: &target.key_parameters,
                                 },
                             );
                             (K::Nominal(target.id), target.arity(), target.visibility)
@@ -124,6 +137,7 @@ impl TypeDeclaration {
                             let (kind, arity) = builtin(key)
                                 .filter(|_| name.module.is_none())
                                 .ok_or_else(|| Failure::Unresolved(site.clone()))?;
+                            has_keys |= kind == K::Map;
                             (kind, arity, TypeVisibility::Public)
                         };
                         if arity != expected
@@ -161,13 +175,32 @@ impl TypeDeclaration {
                     constructors,
                     equality: EqualitySummary::comparable(),
                     public_equality: EqualitySummary::comparable(),
+                    key_parameters: Vec::new(),
                 },
             )
             .map_err(Resource)?;
         }
         let users = regular(tx, source, &group)?;
-        summarize(tx, &mut group, &users, &external, false).map_err(Resource)?;
-        summarize(tx, &mut group, &users, &external, true).map_err(Resource)?;
+        summarize(tx, &mut group, &users, &external, None).map_err(Resource)?;
+        // An opt-in exports the defining summary, including requirements
+        // reached through private fields. External types already contributed
+        // only the rights their defining modules exported.
+        for (item, decl) in syntax.iter().zip(&mut group) {
+            if let Some(span) = &item.opaque_equality {
+                if !decl.equality.comparable {
+                    return Err(Failure::Unsupported(origin(span)));
+                }
+                tx.charge(decl.equality.parameters.len())
+                    .map_err(Resource)?;
+                for &parameter in &decl.equality.parameters {
+                    push(&mut decl.public_equality.parameters, parameter).map_err(Resource)?;
+                }
+            }
+        }
+        summarize(tx, &mut group, &users, &external, Some(syntax)).map_err(Resource)?;
+        if has_keys {
+            summarize_keys(tx, source, &mut group, &users, &external)?;
+        }
         Ok(group)
     }
 }
@@ -185,7 +218,7 @@ fn builtin(name: &str) -> Option<(K, usize)> {
         "Byte" | "byte" | "u8" => (K::Integer(IntegerKind::U8), 0),
         "list" => (K::List, 1),
         "option" => (K::Option, 1),
-        "map" => (K::Map, 1),
+        "map" => (K::Map, 2),
         _ => return None,
     })
 }
@@ -237,6 +270,7 @@ fn template(
             Node {
                 span: part.span.clone(),
                 kind,
+                key_parameter: false,
                 arguments,
             },
         )
@@ -361,8 +395,9 @@ fn summarize(
     group: &mut [TypeDeclaration],
     users: &[Vec<usize>],
     external: &External<'_>,
-    public: bool,
+    exports: Option<&[TypeSyntax]>,
 ) -> Result<(), Error> {
+    let public = exports.is_some();
     let mut pending = Vec::new();
     let mut queued = filled::<bool>(group.len())?;
     for (i, flag) in queued.iter_mut().enumerate() {
@@ -370,6 +405,10 @@ fn summarize(
         *flag = true;
     }
     while let Some(i) = pending.pop() {
+        // Opted-in opaque summaries were finalized by the defining pass.
+        if exports.is_some_and(|syntax| syntax[i].opaque_equality.is_some()) {
+            continue;
+        }
         queued[i] = false;
         let item = &group[i];
         tx.charge(1 + item.arity() + item.constructors.len())?;
@@ -378,7 +417,7 @@ fn summarize(
         } else {
             requirements(tx, item, |id| {
                 if !id.same_group(item.id) {
-                    return external[&id];
+                    return external[&id].equality;
                 }
                 let target = &group[id.ordinal as usize];
                 if public {
@@ -442,6 +481,140 @@ fn requirements<'a>(
     for (i, required) in required.into_iter().enumerate() {
         if required {
             push(&mut result.parameters, i as u32)?;
+        }
+    }
+    Ok(result)
+}
+
+// Key constraints grow monotonically from map keys and constrained nominal
+// arguments. Revisit only users of changed local declarations.
+fn summarize_keys(
+    tx: &mut Transaction<'_>,
+    source: u32,
+    group: &mut [TypeDeclaration],
+    users: &[Vec<usize>],
+    external: &External<'_>,
+) -> Result<(), Failure> {
+    // Propagation can reveal an earlier error after a later declaration.
+    let mut invalid = None;
+    let mut pending = Vec::new();
+    let mut queued = filled::<bool>(group.len()).map_err(Resource)?;
+    for (i, flag) in queued.iter_mut().enumerate() {
+        push(&mut pending, i).map_err(Resource)?;
+        *flag = true;
+    }
+    while let Some(i) = pending.pop() {
+        queued[i] = false;
+        tx.charge(1 + group[i].arity() + group[i].constructors.len())
+            .map_err(Resource)?;
+        let item = &group[i];
+        let next = key_requirements(tx, &mut invalid, item, |id| {
+            if !id.same_group(item.id) {
+                let info = external[&id];
+                (info.equality, info.keys)
+            } else {
+                let target = &group[id.ordinal as usize];
+                (&target.equality, target.key_parameters.as_slice())
+            }
+        })?;
+        if group[i].key_parameters != next {
+            group[i].key_parameters = next;
+            tx.charge(users[i].len()).map_err(Resource)?;
+            for &j in &users[i] {
+                if !queued[j] {
+                    push(&mut pending, j).map_err(Resource)?;
+                    queued[j] = true;
+                }
+            }
+        }
+    }
+    if let Some(span) = invalid {
+        return Err(Failure::Unsupported(Origin { source, span }));
+    }
+    // A caller can substitute an individual payload template without
+    // instantiating the whole family. Preserve its parameter constraints,
+    // including ones inherited through a nested nominal application.
+    for item in group {
+        if item.key_parameters.is_empty() {
+            continue;
+        }
+        tx.charge(item.arity() + item.constructors.len())
+            .map_err(Resource)?;
+        let mut keyed = filled::<bool>(item.arity()).map_err(Resource)?;
+        for &position in &item.key_parameters {
+            keyed[position as usize] = true;
+        }
+        for ctor in &mut item.constructors {
+            if let Some(field) = &mut ctor.payload {
+                tx.charge(field.nodes.len()).map_err(Resource)?;
+                for node in &mut field.nodes {
+                    if let K::Variable(position) = node.kind {
+                        node.key_parameter = keyed[position as usize];
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn key_requirements<'a>(
+    tx: &mut Transaction<'_>,
+    invalid: &mut Option<Span>,
+    item: &TypeDeclaration,
+    summary: impl Fn(DeclarationId) -> (&'a EqualitySummary, &'a [u32]),
+) -> Result<Vec<u32>, Failure> {
+    let mut required = filled::<bool>(item.arity()).map_err(Resource)?;
+    for field in fields(item) {
+        // Templates are in postorder. A reverse pass sees every parent
+        // before its children, including nested keys with shared requirements.
+        tx.charge(field.nodes.len()).map_err(Resource)?;
+        let mut keyed = filled::<bool>(field.nodes.len()).map_err(Resource)?;
+        for (index, node) in field.nodes.iter().enumerate().rev() {
+            tx.charge(node.arguments.len()).map_err(Resource)?;
+            let needs_key = keyed[index];
+            match node.kind {
+                K::Variable(position) => required[position as usize] |= needs_key,
+                K::Nominal(id) => {
+                    let (equality, keys) = summary(id);
+                    for &position in keys {
+                        keyed[node.arguments[position as usize]] = true;
+                    }
+                    if needs_key {
+                        if !equality.comparable {
+                            if invalid
+                                .as_ref()
+                                .is_none_or(|first| node.span.start < first.start)
+                            {
+                                *invalid = Some(node.span.clone());
+                            }
+                            continue;
+                        }
+                        tx.charge(equality.parameters.len()).map_err(Resource)?;
+                        for &position in &equality.parameters {
+                            keyed[node.arguments[position as usize]] = true;
+                        }
+                    }
+                }
+                K::Map => {
+                    keyed[node.arguments[0]] = true;
+                    keyed[node.arguments[1]] |= needs_key;
+                }
+                K::Option | K::List | K::Pair | K::Tuple => {
+                    if needs_key {
+                        for &child in &node.arguments {
+                            keyed[child] = true;
+                        }
+                    }
+                }
+                K::Unit | K::Bool | K::Integer(_) | K::String | K::Bytes => {}
+            }
+        }
+    }
+    let mut result = Vec::new();
+    for (position, needed) in required.into_iter().enumerate() {
+        if needed {
+            push(&mut result, position as u32).map_err(Resource)?;
         }
     }
     Ok(result)

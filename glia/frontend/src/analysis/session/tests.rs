@@ -556,25 +556,28 @@ fn map_literal_phrases_preserve_exact_keys_and_rollback() {
                 };
                 let view = v.map(expr).unwrap();
                 assert_eq!(view.len(), entries.len());
-                assert_eq!(view.get(0).unwrap().key_text.as_bytes(), &[0xc3, 0xa9]);
                 assert_eq!(
-                    view.get(1).unwrap().key_text.as_bytes(),
+                    view.get(0).unwrap().key_text.unwrap().as_bytes(),
+                    &[0xc3, 0xa9]
+                );
+                assert_eq!(
+                    view.get(1).unwrap().key_text.unwrap().as_bytes(),
                     &[0x65, 0xcc, 0x81]
                 );
                 assert!(view.get(2).is_none());
                 let items: Vec<_> = view.collect();
                 assert_eq!(items.len(), entries.len());
-                assert_eq!(items[0].key_text.as_bytes(), &[0xc3, 0xa9]);
-                assert_eq!(items[1].key_text.as_bytes(), &[0x65, 0xcc, 0x81]);
+                assert_eq!(items[0].key_text.unwrap().as_bytes(), &[0xc3, 0xa9]);
+                assert_eq!(items[1].key_text.unwrap().as_bytes(), &[0x65, 0xcc, 0x81]);
                 assert!(matches!(
                     v.graph.resolve(v.judgment.ty, w)?.1,
-                    Shape::Map(_)
+                    Shape::Map(..)
                 ));
                 Ok::<_, Error>(())
             })
             .unwrap();
         drop(prepared.begin_evaluation());
-        assert!(matches!(submit(&mut s, source).unwrap().1, Shape::Map(_)));
+        assert!(matches!(submit(&mut s, source).unwrap().1, Shape::Map(..)));
         let next = s.revision.unwrap() + 1;
         assert_eq!(
             submit(&mut s, "{\"a\": 1, \"b\": \"x\"}"),
@@ -589,7 +592,7 @@ fn map_literal_phrases_preserve_exact_keys_and_rollback() {
         );
         assert!(matches!(
             submit(&mut s, "{\"a\": 1}").unwrap().1,
-            Shape::Map(_)
+            Shape::Map(..)
         ));
     }
 }

@@ -55,23 +55,23 @@ impl PinnedKind {
                 arrow(tx, step, empty, seed)
             }
             Self::MapGet => {
+                let k = tx.fresh_key()?;
                 let v = tx.alloc(Shape::Variable)?;
-                let string = tx.alloc(Shape::String)?;
-                let map = tx.alloc(Shape::Map(v))?;
+                let map = tx.alloc_validated(Shape::Map(k, v))?;
                 let option = tx.alloc(Shape::Option(v))?;
                 let lookup = arrow(tx, map, empty, option)?;
-                arrow(tx, string, empty, lookup)
+                arrow(tx, k, empty, lookup)
             }
             Self::MapUpdate => {
+                let k = tx.fresh_key()?;
                 let v = tx.alloc(Shape::Variable)?;
                 let effects = tx.unknown()?;
-                let string = tx.alloc(Shape::String)?;
                 let option = tx.alloc(Shape::Option(v))?;
                 let callback = arrow(tx, option, effects, option)?;
-                let map = tx.alloc(Shape::Map(v))?;
+                let map = tx.alloc_validated(Shape::Map(k, v))?;
                 let apply = arrow(tx, map, effects, map)?;
                 let with_callback = arrow(tx, callback, empty, apply)?;
-                arrow(tx, string, empty, with_callback)
+                arrow(tx, k, empty, with_callback)
             }
         }
     }

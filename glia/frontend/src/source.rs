@@ -956,7 +956,11 @@ fn collect_expr(expr: crate::Expr<'_>, record: &mut impl FnMut(&crate::Name)) {
                 stack.extend(stages.iter().map(|(_, stage)| stage));
             }
             crate::Expression::Map(entries) => {
-                stack.extend(entries.iter().map(|entry| entry.value));
+                stack.extend(
+                    entries
+                        .iter()
+                        .flat_map(|entry| [entry.key_expr, entry.value]),
+                );
             }
             crate::Expression::List(arguments, spread) => {
                 stack.extend(arguments.iter());

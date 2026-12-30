@@ -333,7 +333,7 @@ enum Detail {
     Atom,
     NonexpansiveProduct,
     NonexpansiveConstructor,
-    /// Ordered map construction. Values evaluate in source order.
+    /// Ordered map construction. Keys and values evaluate in source order.
     Map {
         start: usize,
         nonexpansive: bool,
@@ -379,7 +379,8 @@ struct Tables {
     parameters: Vec<ParameterFact>,
     stages: Vec<Application>,
     // Ordered cumulative joins for flat infix chains, list literals and map
-    // literal values. Subranges are reserved before descending into children.
+    // literal keys and values. Subranges are reserved before descending into
+    // children.
     join_indices: Vec<u32>,
     // One index into Application stages per forward stage, grouped by expression.
     pipes: Vec<u32>,
@@ -403,10 +404,12 @@ impl Tables {
             return None;
         };
         let count = entries.len();
-        let indices = if count <= 1 {
+        let indices = if count == 0 {
             &[][..]
         } else {
-            self.join_indices.get(start..start + count - 1)?
+            let len = count.checked_mul(2)?.checked_sub(1)?;
+            let end = start.checked_add(len)?;
+            self.join_indices.get(start..end)?
         };
         Some(MapItems {
             entries,
@@ -459,10 +462,14 @@ impl Tables {
     }
 }
 
-/// One string-key entry in source order with its static evaluation prefix.
+/// One map entry in source order with its static evaluation prefixes.
 pub struct MapItem<'a> {
     pub key: Span,
-    pub key_text: &'a str,
+    pub key_text: Option<&'a str>,
+    pub key_expr: Expr<'a>,
+    pub key_judgment: Judgment,
+    pub key_effect: JoinOperand,
+    pub key_prefix: JoinOperand,
     pub value: Expr<'a>,
     pub judgment: Judgment,
     pub effect: JoinOperand,
@@ -492,19 +499,28 @@ impl<'a> MapItems<'a> {
     /// Constant-time access by absolute entry index, independent of iteration.
     pub fn get(&self, index: usize) -> Option<MapItem<'a>> {
         let entry = self.entries.get(index)?;
-        let field = self.facts.get(entry.value.index())?.as_ref()?;
-        let prefix = if index == 0 {
-            field.effect
+        let key = self.facts.get(entry.key_expr.index())?.as_ref()?;
+        let value = self.facts.get(entry.value.index())?.as_ref()?;
+        let key_prefix = if index == 0 {
+            key.effect
         } else {
-            let slot = *self.indices.get(index - 1)? as usize;
+            let slot = *self.indices.get(index.checked_mul(2)?.checked_sub(1)?)? as usize;
+            self.joins.get(slot)?.result
+        };
+        let prefix = {
+            let slot = *self.indices.get(index.checked_mul(2)?)? as usize;
             self.joins.get(slot)?.result
         };
         Some(MapItem {
             key: entry.key,
             key_text: entry.key_text,
+            key_expr: entry.key_expr,
+            key_judgment: key.judgment,
+            key_effect: key.effect,
+            key_prefix,
             value: entry.value,
-            judgment: field.judgment,
-            effect: field.effect,
+            judgment: value.judgment,
+            effect: value.effect,
             prefix,
         })
     }
@@ -560,14 +576,23 @@ pub(crate) fn linked_declaration<'a>(
     id: crate::types::DeclarationId,
     work: &mut u32,
 ) -> Result<Option<&'a crate::types::TypeDeclaration>, Error> {
+    Ok(linked_type(links, id, work)?
+        .filter(|decl| decl.visibility == crate::types::TypeVisibility::Public))
+}
+
+// Keep the unfiltered lookup private. A client may use an opaque type's
+// derived summary without gaining access to its layout or constructors.
+fn linked_type<'a>(
+    links: &'a [modules::LinkedModule],
+    id: crate::types::DeclarationId,
+    work: &mut u32,
+) -> Result<Option<&'a crate::types::TypeDeclaration>, Error> {
     for link in links {
         crate::types::charge(work, 1)?;
         for group in link.types.groups() {
             crate::types::charge(work, 1)?;
             if let Some(decl) = group.get(id.ordinal() as usize).filter(|d| d.id == id) {
-                return Ok(
-                    (decl.visibility == crate::types::TypeVisibility::Public).then_some(decl)
-                );
+                return Ok(Some(decl));
             }
         }
     }
@@ -760,7 +785,8 @@ impl<'s> Analysis<'s> {
         self.fact(expr).map(|fact| fact.effect)
     }
 
-    /// Ordered string-key entries without allocation, including key bytes.
+    /// Ordered map entries without allocation, including optional literal key
+    /// bytes and ordered key/value prefixes.
     pub fn map<'a>(&'a self, expr: Expr<'a>) -> Option<MapItems<'a>> {
         self.tables.map(expr, self.fact(expr)?, self.graph.joins())
     }

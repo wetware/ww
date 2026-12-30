@@ -28,18 +28,26 @@ fn map_observation_is_ordered_allocation_free_and_ir_unsupported() {
             let mut prefix = None;
             for _ in 0..entries.len() {
                 let item = items.next().unwrap();
-                assert_eq!(item.judgment, a.fact(item.value).unwrap().judgment);
-                assert_eq!(item.effect, a.effect(item.value).unwrap());
+                assert_eq!(item.key_judgment, a.fact(item.key_expr).unwrap().judgment);
+                assert_eq!(item.key_effect, a.effect(item.key_expr).unwrap());
                 if let Some(previous) = prefix {
-                    let JoinSource::Join { index, .. } = item.prefix.source() else {
+                    let JoinSource::Join { index, .. } = item.key_prefix.source() else {
                         panic!()
                     };
                     let join = &a.graph().joins()[index as usize];
                     assert_eq!(join.left, previous);
-                    assert_eq!(join.right, item.effect);
+                    assert_eq!(join.right, item.key_effect);
                 } else {
-                    assert_eq!(item.prefix, item.effect);
+                    assert_eq!(item.key_prefix, item.key_effect);
                 }
+                assert_eq!(item.judgment, a.fact(item.value).unwrap().judgment);
+                assert_eq!(item.effect, a.effect(item.value).unwrap());
+                let JoinSource::Join { index, .. } = item.prefix.source() else {
+                    panic!()
+                };
+                let join = &a.graph().joins()[index as usize];
+                assert_eq!(join.left, item.key_prefix);
+                assert_eq!(join.right, item.effect);
                 prefix = Some(item.prefix);
             }
             assert!(items.next().is_none());
@@ -61,7 +69,7 @@ fn map_observation_is_ordered_allocation_free_and_ir_unsupported() {
             Err(ir::Failure::Unsupported(origin)) if origin.span == map.span()
         ));
         let fact = a.fact(map).unwrap();
-        let Shape::Map(_) = a.graph().resolve(fact.judgment.ty, &mut 100).unwrap().1 else {
+        let Shape::Map(..) = a.graph().resolve(fact.judgment.ty, &mut 100).unwrap().1 else {
             panic!()
         };
     }
@@ -97,8 +105,9 @@ fn map_views_support_indexed_access_and_exact_remaining_length() {
                 let entry = entries.get(index).unwrap();
                 let item = items.get(index).unwrap();
                 assert_eq!(entry.key, item.key);
-                assert_eq!(entry.key_text, text);
-                assert_eq!(item.key_text, text);
+                assert_eq!(item.key, item.key_expr.span());
+                assert_eq!(entry.key_text, Some(text));
+                assert_eq!(item.key_text, Some(text));
                 assert_eq!(entry.value.span(), item.value.span());
                 assert_eq!(a.fact(item.value).unwrap().judgment, item.judgment);
                 assert_eq!(a.effect(item.value), Some(item.effect));
@@ -106,7 +115,7 @@ fn map_views_support_indexed_access_and_exact_remaining_length() {
             let mut remaining = expected.len();
             while let Some(item) = items.next() {
                 let index = expected.len() - remaining;
-                assert_eq!(item.key_text, expected[index]);
+                assert_eq!(item.key_text, Some(expected[index]));
                 remaining -= 1;
                 assert_eq!(items.len(), remaining);
             }
@@ -115,12 +124,12 @@ fn map_views_support_indexed_access_and_exact_remaining_length() {
             assert!(items.next().is_none());
             assert!(items.next_back().is_none());
             for (index, &text) in expected.iter().enumerate() {
-                assert_eq!(items.get(index).unwrap().key_text, text);
+                assert_eq!(items.get(index).unwrap().key_text, Some(text));
             }
             let mut backward = a.map(expr).unwrap();
             for (offset, &text) in expected.iter().rev().enumerate() {
                 let item = backward.next_back().unwrap();
-                assert_eq!(item.key_text, text);
+                assert_eq!(item.key_text, Some(text));
                 assert_eq!(backward.len(), expected.len() - 1 - offset);
             }
             assert!(backward.next_back().is_none());
@@ -135,6 +144,7 @@ fn map_views_support_indexed_access_and_exact_remaining_length() {
 fn map_literals_return_unsupported_at_their_full_brace_span_everywhere() {
     for source in [
         "let main () = let _ = {} in ()",
+        "let main () = let _ = {(1, true): 2} in ()",
         "let main () = let _ = {\"a\": 1, \"b\": 2} in ()",
         "let unused = {\"a\": 1} let main () = ()",
         "let unused () = {} let main () = ()",
@@ -175,21 +185,84 @@ fn map_observation_retains_repeated_keys_and_equal_row_joins() {
         assert_eq!(view.len(), 2);
         let first = view.get(0).unwrap();
         let second = view.get(1).unwrap();
-        assert_eq!((first.key_text, second.key_text), ("a", "a"));
+        assert_eq!((first.key_text, second.key_text), (Some("a"), Some("a")));
         assert_ne!(first.key.start, second.key.start);
         assert_eq!(&source[first.key.clone()], "\"a\"");
         assert_eq!(&source[second.key.clone()], "\"a\"");
         assert_eq!(first.effect.row(), second.effect.row());
+        let JoinSource::Join { index, .. } = second.key_prefix.source() else {
+            panic!()
+        };
+        let key_join = &a.graph().joins()[index as usize];
+        assert_eq!(key_join.left, first.prefix);
+        assert_eq!(key_join.right, second.key_effect);
         let JoinSource::Join { index, .. } = second.prefix.source() else {
             panic!()
         };
         let join = &a.graph().joins()[index as usize];
-        assert_eq!(join.left, first.effect);
+        assert_eq!(join.left, second.key_prefix);
         assert_eq!(join.right, second.effect);
         assert_eq!(join.origin.span, map.span());
         assert_eq!(second.prefix, fact.effect);
         let entries: Vec<_> = a.map(map).unwrap().collect();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[1].prefix, fact.effect);
+    }
+}
+
+#[test]
+fn shell_plan_rejects_generic_maps_before_publication() {
+    use crate::ir::specialize::phrase;
+    use session::{Rejected, Session};
+
+    let mut session = Session::<()>::default();
+    for (revision, text) in (17..).zip(["{}", "{1: true}", "{(1, true): 2}"]) {
+        let parsed = crate::parse_phrase(text).unwrap();
+        let mut budget = 100_000;
+        let result = session.prepare(&parsed, revision, &mut budget, |checked, work| {
+            phrase::plan_algebraic(checked, work, phrase::Limits::default())
+        });
+        assert!(matches!(
+            result,
+            Err(Rejected::Admission(phrase::Rejection::Submission(
+                phrase::Failure::Unsupported(Origin { source, span })
+            ))) if source == revision && span == (0..text.len())
+        ));
+    }
+}
+
+#[test]
+fn deferred_key_rejection_points_to_the_refining_operand() {
+    for expression in [
+        "if true then need else call",
+        "[need, call]",
+        "match true { case true -> need case false -> call }",
+    ] {
+        let source = format!(
+            "let need k = let _ = {{k: 1}} in ()
+             let call f = f ()
+             let main () = let _ = {expression} in ()"
+        );
+        for planner in [Planning::Guarded, Planning::Full] {
+            let error = analyze_with_planning(&source, 1, &mut (1 << 21), planner).err();
+            let Some(Failure::Unsupported(site)) = error else {
+                panic!("{expression}: {error:?}");
+            };
+            assert_eq!(&source[site.span], "call", "{expression}");
+        }
+    }
+}
+
+#[test]
+fn comparing_maps_attributes_ineligible_values_to_the_operator_in_either_order() {
+    for expression in ["{} == {1: id}", "{1: id} == {}"] {
+        let source = format!("let id x = x let main () = let _ = {expression} in ()");
+        for planner in [Planning::Guarded, Planning::Full] {
+            let error = analyze_with_planning(&source, 1, &mut (1 << 21), planner).err();
+            let Some(Failure::Unsupported(site)) = error else {
+                panic!("{expression}: {error:?}");
+            };
+            assert_eq!(&source[site.span], "==");
+        }
     }
 }
