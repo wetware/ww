@@ -94,6 +94,9 @@ jobs:
     - name: cargo fmt --all -- --check
       run: |
         cargo fmt --all -- --check
+        cargo fmt --manifest-path crates/native-supervisor/runtime/Cargo.toml -- --check
+        cargo fmt --manifest-path crates/native-macos/guest/Cargo.toml -- --check
+        cargo fmt --manifest-path crates/native-macos/assets/Cargo.toml -- --check
         cargo fmt --manifest-path std/kernel/Cargo.toml -- --check
         cargo fmt --manifest-path std/discovery/Cargo.toml -- --check
         cargo fmt --manifest-path tests/fixtures/native-p3/Cargo.toml -- --check
@@ -559,6 +562,9 @@ jobs:
         python3 tests/test_owner_policy.py
         cargo test --locked -p ww --bin ww auth_cmd::
         cargo test --locked -p ww --bin ww run_cmd::
+        cargo test --locked -p ww --features native-cells --lib -- native:: launcher::issuance::
+        cargo test --locked -p ww --features native-cells --bin ww run_cmd::
+        cargo test --locked -p native-oci --features registry
 
     - name: Test Composer whiteout admission and retention
       id: p3_composer

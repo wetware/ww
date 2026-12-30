@@ -1,0 +1,100 @@
+"""Negative controls. No launcher, driver or guest needed."""
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from audit import correlate
+from diagnostics import observe
+from guard import guard
+from run import stage
+
+
+class Evidence(unittest.TestCase):
+    def setUp(self):
+        self.instance = "ba" * 32
+        self.snapshot = {"events_local": "oom_kill 0", "peak": 300}
+        self.trace = dict(
+            wall_ms=1000,
+            exit=dict(at_us=1000010, raw=9, signal=9, code=None),
+            admission=self.snapshot.copy(),
+            selected="deadline",
+            deadline_fired_us=1000000,
+            selected_us=1000000,
+            first_kill=dict(trigger="deadline", at_us=1000001, result=dict(ok=True)),
+            after_reap=None,
+        )
+
+    def console(self):
+        data = dict(
+            instance=self.instance,
+            version=1,
+            pid=35,
+            trace=self.trace,
+            before_delete=self.snapshot,
+            before_delete_us=1000020,
+        )
+        return b"ww-exit " + json.dumps(data).encode() + b"\r\n"
+
+    def test_deadline_and_local_counters(self):
+        self.snapshot["events_local"] = "oom_kill 1"
+        record = observe(self.console(), self.instance, 137, 1000)
+        self.assertEqual(record["local_oom_kill_delta"], 1)
+        self.assertEqual(record["first_request"], "deadline")
+        self.trace.update(deadline_fired_us=999999, selected_us=999999)
+        with self.assertRaisesRegex(ValueError, "early deadline"):
+            observe(self.console(), self.instance, 137, 1000)
+
+    def test_reject_ambiguous_evidence(self):
+        good = self.console()
+        for bad in (
+            b"",
+            good + good,
+            b"x" + good,
+            good[:-6],
+            good.replace(self.instance.encode(), b"a" * 64),
+            good.replace(b'"raw": 9', b'"raw": 0'),
+            good.replace(b'"pid": 35', b'"pid": 35, "pid": 35'),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                observe(bad, self.instance, 137, 1000)
+
+    def test_denial_requires_no_dispatch_or_activity(self):
+        host = """Host revision=abc
+Host reservation case=Withheld Events { dispatches: 0, refusals: 0, waits: 0, exit: None, closed: true }
+test native_cell_linux_supervisor ... ok
+test result: ok. 1 passed; 0 failed"""
+        census = b"ww-observe processes=0 cgroups=0 mounts=0 state=0\n"
+        self.assertIsNone(correlate("withheld", host, census, "abc"))
+        for h, c in [
+            (host.replace("dispatches: 0", "dispatches: 1"), census),
+            (host, census + self.console()),
+            (host, b""),
+            (host, census.replace(b"state=0", b"state=1") + census),
+        ]:
+            with self.assertRaises(ValueError):
+                correlate("withheld", h, c, "abc")
+
+    def test_staging_bounds(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = Path(root) / "input"
+            src.write_bytes(b"abc")
+            for n in (2, 3, 4):
+                with self.assertRaises(ValueError):
+                    stage(src, Path(root) / str(n), n, "0" * 64)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin process footprint")
+    def test_guard_interrupts_stalled_worker(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "trial"
+            with self.assertRaisesRegex(ValueError, "quarantine"):
+                guard(
+                    folder,
+                    [sys.executable, "-c", "import time; time.sleep(5)"],
+                    outer=0.2,
+                )
+            result = json.loads((folder / "guard.json").read_text())
+            self.assertEqual(result["stop_reason"], "wall")
+            self.assertNotEqual(result["worker_exit"], 0)
