@@ -1,13 +1,17 @@
 //! Check a source revision once. Syntax and immutable facts live as long as
 //! the result. Solver scratch and tentative refinements never escape.
+use crate::numeric::IntegerKind;
+use crate::parser::parse_file_for_check as parse_file;
 use crate::source::{scheme_matches, span_in_bounds, ModuleIdentity, SourceRef, SourceTable};
 use crate::types::{
     BindingId, Conflict, Constructor, Error, Graph, InstanceId, JoinOperand, Judgment, Origin,
     Planning, Row, SchemeStats,
 };
-use crate::{parse_file, DiagnosticKind, Expr, Expression, File, Span};
+use crate::{DiagnosticKind, Expr, Expression, File, Span};
 
 mod arithmetic;
+mod overflow;
+pub use overflow::IntegerOverflow;
 #[cfg(test)]
 mod branching_tests;
 mod check;
@@ -75,6 +79,14 @@ pub enum Failure {
         site: Origin,
         actual: Constructor,
     },
+    IntegerRange {
+        site: Origin,
+        kind: IntegerKind,
+    },
+    UnsignedNegation {
+        site: Origin,
+        kind: IntegerKind,
+    },
     Unsupported(Origin),
     Mismatch {
         site: Origin,
@@ -107,6 +119,8 @@ enum Problem {
     Entry,
     DuplicateOperation(Origin),
     UnsupportedType(Origin),
+    IntegerRange(IntegerKind),
+    UnsignedNegation(IntegerKind),
     Unresolved,
     NonExhaustive,
     RefutablePattern,
@@ -127,6 +141,8 @@ impl Problem {
         match self {
             Self::DuplicateOperation(origin) => Failure::DuplicateOperation(origin),
             Self::UnsupportedType(origin) => Failure::Unsupported(origin),
+            Self::IntegerRange(kind) => Failure::IntegerRange { site, kind },
+            Self::UnsignedNegation(kind) => Failure::UnsignedNegation { site, kind },
             Self::Entry => Failure::Entry(site),
             Self::Unresolved => Failure::Unresolved(site),
             Self::NonExhaustive => Failure::NonExhaustive(site),
@@ -950,12 +966,12 @@ pub fn analyze_with_projections<'s>(
     )
 }
 
-/// Select up to five original ordinary bootstrap declarations plus six I32
-/// bit declarations independently of operations. No declarations are
-/// implicit. I32 bit declarations are pure: the five binary operations are
-/// curried i32 -> i32 -> i32, with the count first for shifts, and
-/// I32::popcount is i32 -> i32. Duplicate kinds, duplicate sites and
-/// reversed spans return Failure::InvalidHandle.
+/// Select up to five original bootstrap declarations and six pure bit
+/// declarations each for `I32` and `U32`. No declarations are implicit.
+/// For word type `T`, binary bit operations take two words and return a word.
+/// Shifts take an `i32` count first and then a word. Population count returns
+/// `i32`. Duplicate kinds, duplicate sites and reversed spans return
+/// `Failure::InvalidHandle`.
 pub fn analyze_with_ordinary<'s>(
     source: &'s str,
     revision: u32,
