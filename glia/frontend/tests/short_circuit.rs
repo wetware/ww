@@ -54,7 +54,7 @@ fn labels(a: &Analysis<'_>, row: glia_frontend::types::Row) -> Vec<(String, Opti
                 labels.extend(set.map(|l| (l.name().to_string(), l.argument().map(str::to_string))))
             }
             RowExpr::Union(left, right, _) => pending.extend([right, left]),
-            RowExpr::Unknown => panic!("expected a closed row"),
+            RowExpr::Unknown | RowExpr::Difference(..) => panic!("expected a closed row"),
         }
     }
     labels.sort_unstable();

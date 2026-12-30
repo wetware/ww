@@ -431,7 +431,7 @@ impl<'p, 'w> Planner<'p, 'w> {
     fn row_is_empty(&mut self, row: Row, span: &Span) -> Result<bool> {
         match self.program.graph.inspect(row, self.budget.work) {
             Ok(RowExpr::Fixed(mut labels, _)) => Ok(labels.next().is_none()),
-            Ok(RowExpr::Unknown) | Ok(RowExpr::Union(..)) => Ok(false),
+            Ok(RowExpr::Unknown | RowExpr::Difference(..) | RowExpr::Union(..)) => Ok(false),
             Err(error) => Err(self.graph_failure(error, span)),
         }
     }

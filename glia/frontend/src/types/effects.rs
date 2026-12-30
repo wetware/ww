@@ -1,4 +1,4 @@
-//! Positive set equations. Keep the expressions and equalities, never the
+//! Set equations with fixed exclusions. Keep the expressions and equalities, never the
 //! scratch assignment used to establish consistency.
 use super::{push, Error, Graph, ReplayEvidence, Row, RowEquality, Transaction};
 use crate::{Operation, Span};
@@ -55,7 +55,8 @@ impl Label {
 }
 
 /// A proof of absence in preorder. Equality and AbsentResult have one
-/// premise, BothAbsent has two, and Fixed is a leaf.
+/// premise, BothAbsent has two, and Fixed and Discharge are leaves.
+/// Forwarded has one premise across an unhandled label.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conflict {
     pub label: Label,
@@ -98,6 +99,8 @@ pub struct Step {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
+    Discharge,
+    Forwarded,
     Fixed,
     Equality,
     AbsentResult,
@@ -124,6 +127,15 @@ impl EffectRow {
         }
     }
 
+    // Unlike the union-only optimization classifiers, dependency walks
+    // must follow the protected computation through a difference.
+    pub(super) fn dependencies(&self) -> Option<[usize; 2]> {
+        match self.kind {
+            Kind::Difference(input, handled, _) => Some([input as usize, handled as usize]),
+            _ => self.operands(),
+        }
+    }
+
     pub(super) fn derived(&self) -> bool {
         matches!(self.kind, Kind::Union(_, _, _, true))
     }
@@ -137,7 +149,7 @@ impl EffectRow {
     }
 
     pub(super) fn references(&self, row: Row) -> bool {
-        matches!(self.kind, Kind::Union(a, b, ..) if row.index == a || row.index == b)
+        matches!(self.kind, Kind::Union(a, b, ..) | Kind::Difference(a,b,_) if row.index == a || row.index == b)
     }
 
     pub(super) fn handle(&self, index: usize) -> Row {
@@ -149,6 +161,7 @@ impl EffectRow {
 }
 
 enum Kind {
+    Difference(u32, u32, Origin),
     Unknown,
     Fixed(u32, Origin),
     Union(u32, u32, Origin, bool),
@@ -156,6 +169,8 @@ enum Kind {
 
 /// One layer of a retained expression, independent of any satisfying assignment.
 pub enum RowExpr<'a> {
+    /// Protected evaluation minus a fixed set of handled labels.
+    Difference(Row, Row, &'a Origin),
     Unknown,
     Fixed(Labels<'a>, &'a Origin),
     Union(Row, Row, &'a Origin),
@@ -229,6 +244,7 @@ impl Graph {
         let operand = |index: u32| rows[index as usize].handle(index as usize);
         match &rows[id.index as usize].kind {
             Kind::Unknown => RowExpr::Unknown,
+            Kind::Difference(a, b, site) => RowExpr::Difference(operand(*a), operand(*b), site),
             Kind::Fixed(set, origin) => RowExpr::Fixed(
                 Labels {
                     vocabulary: &self.labels,
@@ -365,6 +381,24 @@ impl Transaction<'_> {
         })
     }
 
+    /// Discharge only the protected evaluation. Join the handler arms and
+    /// any effects from outside the handler separately. Keep the relation
+    /// symbolic so later instantiation can introduce new labels.
+    pub fn discharge(
+        &mut self,
+        input: Row,
+        handled: Row,
+        origin: impl Into<Origin>,
+    ) -> Result<Row, Error> {
+        self.attempt(|tx| {
+            tx.row(input)?;
+            if !tx.row(handled)?.fixed() {
+                return Err(Error::InvalidHandle);
+            }
+            tx.add_row(Kind::Difference(input.index, handled.index, origin.into()))
+        })
+    }
+
     pub fn equal(&mut self, left: Row, right: Row, origin: impl Into<Origin>) -> Result<(), Error> {
         self.attempt(|tx| tx.record_equality(left, right, origin.into(), false))
     }
@@ -443,6 +477,8 @@ pub(crate) fn charge(work: &mut u32, units: usize) -> Result<(), Error> {
 
 #[derive(Clone, Copy)]
 enum Cause {
+    Discharge,
+    Forwarded(u32),
     Fixed,
     Equality(u32),
     AbsentResult(u32),
@@ -482,6 +518,7 @@ struct State {
 
 #[derive(Clone, Copy)]
 enum Watch {
+    Difference(u32),
     Equality(u32),
     Union(u32),
 }
@@ -505,7 +542,7 @@ impl<'a> Solver<'a> {
     fn new(graph: &'a Graph, work: &'a mut u32) -> Result<Self, Error> {
         let n = graph.rows.len();
         // Prepay initialization, adjacency construction and both mandatory
-        // evidence reservations. Each union or equality has two watched operands.
+        // evidence reservations. Each binary expression or equality has two watched operands.
         charge(work, n + graph.constraints.len() + 2)?;
         let mut solver = Self {
             graph,
@@ -530,7 +567,7 @@ impl<'a> Solver<'a> {
             .state
             .try_reserve_exact(n)
             .map_err(|_| Error::Allocation)?;
-        // At most n unions. Reserve once so an old edge buffer cannot
+        // At most n binary expressions. Reserve once so an old edge buffer cannot
         // overlap the full adjacency at the high-water mark.
         solver
             .links
@@ -548,6 +585,8 @@ impl<'a> Solver<'a> {
         for (i, row) in graph.rows.iter().enumerate() {
             if let Kind::Union(a, b, ..) = row.kind {
                 solver.watch(a, b, Watch::Union(i as u32))?;
+            } else if let Kind::Difference(input, ..) = row.kind {
+                solver.watch(input, i as u32, Watch::Difference(i as u32))?;
             }
         }
         for (i, eq) in graph.constraints.iter().enumerate() {
@@ -587,10 +626,20 @@ impl<'a> Solver<'a> {
         charge(self.work, self.state.len())?;
         for (i, row) in self.graph.rows.iter().enumerate() {
             self.state[i].absent = None;
-            if let Kind::Fixed(set, _) = row.kind {
-                if set & bit == 0 {
-                    self.exclude(i as u32, Cause::Fixed, Causes::default());
+            match row.kind {
+                Kind::Fixed(set, _) if set & bit == 0 => {
+                    self.exclude(i as u32, Cause::Fixed, Causes::default())
                 }
+                Kind::Difference(_, handled, _) => {
+                    charge(self.work, 1)?;
+                    let mask = self.graph.rows[handled as usize]
+                        .constant()
+                        .expect("fixed handled row");
+                    if mask & bit != 0 {
+                        self.exclude(i as u32, Cause::Discharge, Causes::default());
+                    }
+                }
+                _ => {}
             }
         }
         // LIFO drains the earliest pin first after newest-first insertion. See watch.
@@ -631,6 +680,21 @@ impl<'a> Solver<'a> {
                             },
                         };
                         self.exclude(other, Cause::Equality(id), causes.combine(edge));
+                    }
+                    Watch::Difference(id) => {
+                        // Handled labels are absent from the result regardless
+                        // of input. All other labels obey equality both ways.
+                        let Kind::Difference(input, handled, _) = self.graph.rows[id as usize].kind
+                        else {
+                            unreachable!()
+                        };
+                        let mask = self.graph.rows[handled as usize]
+                            .constant()
+                            .expect("fixed handled row");
+                        if mask & bit == 0 {
+                            let other = if i == id { input } else { id };
+                            self.exclude(other, Cause::Forwarded(id), causes);
+                        }
                     }
                     Watch::Union(id) => {
                         let Kind::Union(a, b, ..) = self.graph.rows[id as usize].kind else {
@@ -710,6 +774,20 @@ impl<'a> Solver<'a> {
                     multiple: causes.pin & Causes::MULTIPLE != 0,
                 });
             let (reason, origin, derived) = match self.state[i as usize].absent.unwrap() {
+                Cause::Discharge => {
+                    let Kind::Difference(_, _, site) = &self.graph.rows[i as usize].kind else {
+                        unreachable!()
+                    };
+                    (Reason::Discharge, site, false)
+                }
+                Cause::Forwarded(id) => {
+                    let Kind::Difference(input, _, site) = &self.graph.rows[id as usize].kind
+                    else {
+                        unreachable!()
+                    };
+                    visit(if i == id { *input } else { id });
+                    (Reason::Forwarded, site, false)
+                }
                 Cause::Fixed => {
                     let Kind::Fixed(_, origin) = &self.graph.rows[i as usize].kind else {
                         unreachable!()
@@ -795,7 +873,7 @@ impl Transaction<'_> {
         let mut rows = Vec::new();
         rows.try_reserve_exact(count)
             .map_err(|_| Error::Allocation)?;
-        rows.resize(count, (None, 0usize));
+        rows.resize(count, (None, 0usize, 0u32));
         let is_input = self.recursive_inputs(outer_types, first_equality, parameters)?;
         for &(latent, body, _) in equations {
             // Unifying an unconstrained parameter with a partial application
@@ -817,7 +895,7 @@ impl Transaction<'_> {
                     }
                     let index = base as usize + i;
                     let node = &self.graph.rows[index];
-                    if let Some(children) = node.operands() {
+                    if let Some(children) = node.dependencies() {
                         if children.iter().any(|&child| {
                             child >= base as usize && rows[child - base as usize].0.is_some()
                         }) {
@@ -848,32 +926,54 @@ impl Transaction<'_> {
         let mut pending = Vec::new();
         for (index, (latent, body, site)) in equations.iter().enumerate() {
             let mut result = empty;
-            push(&mut pending, *body)?;
-            while let Some(row) = pending.pop() {
+            push(&mut pending, (*body, 0u32))?;
+            while let Some((row, mut mask)) = pending.pop() {
                 self.charge(1)?;
                 if row == empty {
                     continue;
                 }
                 if let Some(offset) = row.index.checked_sub(base) {
-                    let (replacement, visit) = &mut rows[offset as usize];
+                    // A leaf contributes on every path that does not mask it.
+                    // Intersect masks at joins. Each revisit must expose at
+                    // least one more bit, so even cycles cost at most 33 visits.
+                    let (replacement, visit, previous) = &mut rows[offset as usize];
                     if *visit == index + 1 {
-                        continue;
+                        mask &= *previous;
+                        if mask == *previous {
+                            continue;
+                        }
                     }
+                    *previous = mask;
                     *visit = index + 1;
                     if let Some(target) = replacement.filter(|&target| target != row) {
-                        push(&mut pending, target)?;
+                        push(&mut pending, (target, mask))?;
                         continue;
                     }
                     if *replacement == Some(row) && self.row(row)?.unknown() {
                         continue;
                     }
-                    if let RowExpr::Union(a, b, _) = self.inspect(row)? {
-                        push(&mut pending, b)?;
-                        push(&mut pending, a)?;
-                        continue;
+                    match self.inspect(row)? {
+                        RowExpr::Union(a, b, _) => {
+                            push(&mut pending, (b, mask))?;
+                            push(&mut pending, (a, mask))?;
+                            continue;
+                        }
+                        RowExpr::Difference(input, handled, _) => {
+                            self.step()?;
+                            let bits = self.row(handled)?.constant().ok_or(Error::InvalidHandle)?;
+                            push(&mut pending, (input, mask | bits))?;
+                            continue;
+                        }
+                        _ => {}
                     }
                 }
                 if !self.row_is_empty(row) {
+                    let row = if mask == 0 {
+                        row
+                    } else {
+                        let handled = self.add_row(Kind::Fixed(mask, site.clone()))?;
+                        self.discharge(row, handled, site.clone())?
+                    };
                     result = if result == empty {
                         row
                     } else {

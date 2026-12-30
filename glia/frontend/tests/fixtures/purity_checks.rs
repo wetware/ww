@@ -83,7 +83,7 @@ fn effects(g: &Graph, row: Row, work: &mut u32, expected: &[&str]) {
         match g.inspect(row, work).unwrap() {
             RowExpr::Fixed(set, _) => labels.extend(set.map(|l| l.name())),
             RowExpr::Union(left, right, _) => stack.extend([right, left]),
-            RowExpr::Unknown => panic!("expected a closed expression"),
+            RowExpr::Unknown | RowExpr::Difference(..) => panic!("expected a closed expression"),
         }
     }
     assert_eq!(labels, expected);

@@ -79,7 +79,9 @@ fn arithmetic_keeps_argument_effects_separate_from_returned_function_effects() {
                             }
                         }
                         RowExpr::Union(left, right, _) => pending.extend([left, right]),
-                        RowExpr::Unknown => panic!("expected closed rows"),
+                        RowExpr::Unknown | RowExpr::Difference(..) => {
+                            panic!("expected closed rows")
+                        }
                     }
                 }
                 input

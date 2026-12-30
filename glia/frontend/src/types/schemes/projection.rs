@@ -279,6 +279,7 @@ impl Transaction<'_> {
         for i in plan.rows.clone() {
             let r = self.graph.schemes.rows[i];
             match self.inspect(r)? {
+                RowExpr::Difference(..) => return Ok(false),
                 RowExpr::Unknown => hidden |= !keep(r),
                 RowExpr::Union(a, b, _) => {
                     if block.edge(self.graph, visits, [r, a, b], 0).is_none() {

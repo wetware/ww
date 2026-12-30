@@ -370,7 +370,7 @@ impl SchemeTraversal {
                     }
                 }
                 RowExpr::Fixed(..) => {}
-                RowExpr::Union(left, right, _) => {
+                RowExpr::Union(left, right, _) | RowExpr::Difference(left, right, _) => {
                     push(&mut self.rows, left)?;
                     push(&mut self.rows, right)?;
                 }
@@ -692,7 +692,12 @@ impl Transaction<'_> {
         if !local && self.planning == Planning::Guarded {
             self.stats.fallback_work += before - self.remaining();
         }
-        let (mut plan, rows) = result?;
+        let (mut plan, rows, has_difference) = result?;
+        // The reduction proofs assume positive unions. Replay differences
+        // verbatim until each classifier can prove preservation.
+        if has_difference {
+            return Ok(plan);
+        }
         if self.graph.replay != ReplayPolicy::Full
             && !plan.equalities.is_empty()
             && !plan.rows.is_empty()
@@ -729,7 +734,7 @@ impl Transaction<'_> {
         start: &Declaration,
         rhs: Judgment,
         local: bool,
-    ) -> Result<(Plan, Visits), Error> {
+    ) -> Result<(Plan, Visits, bool), Error> {
         let type_base = if local { start.types } else { 0 };
         let row_base = if local { start.rows } else { 0 };
         let mut types = Visits {
@@ -761,7 +766,7 @@ impl Transaction<'_> {
                 rows.mark(endpoint.index, Visit::Local);
             }
         }
-        self.operands(start.rows, &mut rows, Visit::Local)?;
+        let has_difference = self.operands(start.rows, &mut rows, Visit::Local)?;
         let plan = Plan {
             nested: start.uses as u32..self.graph.schemes.uses.len() as u32,
             omit: Omissions::default(),
@@ -773,7 +778,7 @@ impl Transaction<'_> {
             local_types: start.types..self.graph.nodes.len(),
             local_rows: start.rows..self.graph.rows.len(),
         };
-        Ok((plan, rows))
+        Ok((plan, rows, has_difference))
     }
 
     // The unifier rejects cycles before returning. Finish each distinct
@@ -859,7 +864,8 @@ impl Transaction<'_> {
 
     // Unions point strictly backwards. Descending order discovers the
     // complete closure. Reversing the local list gives a replay order.
-    fn operands(&mut self, first: usize, rows: &mut Visits, mode: Visit) -> Result<(), Error> {
+    fn operands(&mut self, first: usize, rows: &mut Visits, mode: Visit) -> Result<bool, Error> {
+        let mut has_difference = false;
         for index in (first..self.graph.rows.len()).rev() {
             self.step()?;
             self.stats.planning += 1;
@@ -869,6 +875,11 @@ impl Transaction<'_> {
             let row = self.graph.rows[index].handle(index);
             match self.inspect(row)? {
                 RowExpr::Fixed(..) => continue,
+                RowExpr::Difference(input, handled, _) => {
+                    has_difference = true;
+                    rows.mark(input.index, mode);
+                    rows.mark(handled.index, mode);
+                }
                 RowExpr::Union(a, b, _) => {
                     for operand in [a, b] {
                         rows.mark(operand.index, mode);
@@ -884,7 +895,7 @@ impl Transaction<'_> {
                 push(plan, row)?;
             }
         }
-        Ok(())
+        Ok(has_difference)
     }
 
     pub(crate) fn instance_binding(&self, id: InstanceId) -> Result<BindingId, Error> {
@@ -980,6 +991,14 @@ impl Transaction<'_> {
             let row = self.graph.schemes.rows[index];
             let fresh = match self.inspect(row)? {
                 RowExpr::Unknown => self.unknown()?,
+                RowExpr::Difference(input, handled, site) => {
+                    let site = site.clone();
+                    self.discharge(
+                        mapped(&rows, plan.local_rows.start, input.index, input),
+                        handled,
+                        site,
+                    )?
+                }
                 RowExpr::Union(a, b, origin) => {
                     let origin = origin.clone();
                     if plan.reduction == Reduction::Endpoint {
@@ -1314,7 +1333,7 @@ fn precopy_row(
     tx.charge(1)?;
     match source.row_expression(row)? {
         RowExpr::Unknown | RowExpr::Fixed(..) => {}
-        RowExpr::Union(left, right, _) => {
+        RowExpr::Union(left, right, _) | RowExpr::Difference(left, right, _) => {
             precopy_row(tx, source, shared, local_rows, left, depth + 1)?;
             precopy_row(tx, source, shared, local_rows, right, depth + 1)?;
         }
@@ -1397,6 +1416,11 @@ fn import_shared_row(
         RowExpr::Fixed(labels, origin) => {
             let origin = shared.origin(origin);
             tx.concrete(labels.map(|label| (label.name(), label.argument())), origin)?
+        }
+        RowExpr::Difference(input, handled, site) => {
+            let input = import_shared_row(tx, source, shared, input, depth + 1)?;
+            let handled = import_shared_row(tx, source, shared, handled, depth + 1)?;
+            tx.discharge(input, handled, shared.origin(site))?
         }
         RowExpr::Union(left, right, origin) => {
             let origin = shared.origin(origin);
@@ -1572,6 +1596,12 @@ fn import_local_row(
             let origin = shared.origin(origin);
             tx.concrete(labels.map(|label| (label.name(), label.argument())), origin)?
         }
+        RowExpr::Difference(input, handled, site) => {
+            let input = import_local_row(tx, source, shared, local, local_rows, input, depth + 1)?;
+            let handled =
+                import_local_row(tx, source, shared, local, local_rows, handled, depth + 1)?;
+            tx.discharge(input, handled, shared.origin(site))?
+        }
         RowExpr::Union(left, right, origin) => {
             let origin = shared.origin(origin);
             let left = import_local_row(tx, source, shared, local, local_rows, left, depth + 1)?;
@@ -1685,6 +1715,20 @@ impl Transaction<'_> {
             included.resize(constraint_count, false);
             loop {
                 tx.charge(constraint_count.saturating_mul(metas.len().max(1)))?;
+                // An equality can restrict a shared variable through an
+                // expression that the exported type never names. Reuse the
+                // precopy scratch in allocation order (operands precede uses).
+                // Fixed sets cannot transmit constraints to other expressions.
+                if constraint_count != 0 {
+                    tx.charge(row_count)?;
+                    for (i, row) in source.rows.iter().enumerate() {
+                        shared.seen_rows[i] = !row.fixed()
+                            && (shared.rows[i].is_some()
+                                || row.dependencies().is_some_and(|[a, b]| {
+                                    shared.seen_rows[a] || shared.seen_rows[b]
+                                }));
+                    }
+                }
                 let mut changed = false;
                 for (index, already) in included.iter_mut().enumerate() {
                     if *already {
@@ -1701,7 +1745,11 @@ impl Transaction<'_> {
                     }
                     let left_mapped = shared.get_row(equality.left).is_some();
                     let right_mapped = shared.get_row(equality.right).is_some();
-                    if !left_mapped && !right_mapped {
+                    if !left_mapped
+                        && !right_mapped
+                        && !shared.seen_rows[equality.left.index as usize]
+                        && !shared.seen_rows[equality.right.index as usize]
+                    {
                         continue;
                     }
                     if !left_mapped {

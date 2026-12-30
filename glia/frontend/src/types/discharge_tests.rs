@@ -1,0 +1,379 @@
+use super::*;
+
+// Synthetic keys exercise both parts of a label, independently of name resolution.
+const LABELS: [(&str, Option<&str>); 5] = [
+    ("break", Some("a")),
+    ("break", Some("b")),
+    ("write", None),
+    ("suspend", None),
+    ("found", None),
+];
+const BREAK_A: usize = 1;
+const BREAK_B: usize = 2;
+const FOUND: usize = 16;
+
+fn fixed(tx: &mut Transaction<'_>, set: usize) -> Result<Row, Error> {
+    tx.concrete(
+        LABELS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| set & (1 << i) != 0)
+            .map(|(_, label)| *label),
+        0..1,
+    )
+}
+
+// Exhaust both sides. Checking just the expected output misses relations
+// that also admit extra effects. Only logical conflicts count as rejection.
+fn check_relation(
+    graph: &mut Graph,
+    input: Row,
+    output: Row,
+    accepts: impl Fn(usize, usize) -> bool,
+) -> Result<(), Error> {
+    let mut work = 10_000_000;
+    for x in 0..1 << LABELS.len() {
+        for y in 0..1 << LABELS.len() {
+            let mut tx = graph.begin(&mut work)?;
+            let given = fixed(&mut tx, x)?;
+            let candidate = fixed(&mut tx, y)?;
+            tx.equal(input, given, 1..2)?;
+            tx.equal(output, candidate, 2..3)?;
+            let accepted = match tx.probe() {
+                Ok(()) => true,
+                Err(Error::Conflict(_)) => false,
+                Err(error) => return Err(error),
+            };
+            assert_eq!(accepted, accepts(x, y), "input={x:05b} output={y:05b}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_discharge_preserves_late_labels_and_survives_failed_refinement() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = 10_000;
+    let mut tx = graph.begin(&mut work)?;
+    let input = tx.unknown()?;
+    let empty = fixed(&mut tx, 0)?;
+    let identity = tx.discharge(input, empty, 0..1)?;
+    let inner = fixed(&mut tx, BREAK_A)?;
+    let outer = fixed(&mut tx, FOUND)?;
+    let residual = tx.discharge(input, inner, 1..2)?;
+    let output = tx.discharge(residual, outer, 2..3)?;
+    tx.commit()?;
+
+    // Only the two handled labels existed at commit.
+    check_relation(&mut graph, input, identity, |x, y| y == x)?;
+    check_relation(&mut graph, input, output, |x, y| {
+        y == (x & !(BREAK_A | FOUND))
+    })?;
+    let mut tx = graph.begin(&mut work)?;
+    let other = fixed(&mut tx, BREAK_B)?;
+    tx.equal(input, other, 3..4)?;
+    tx.pure(output, 4..5)?;
+    let Err(Error::Conflict(proof)) = tx.commit() else {
+        panic!("unhandled break must violate purity")
+    };
+    assert_eq!(proof.label.argument(), Some("b"));
+    assert_eq!(proof.pin().unwrap().origin, (4..5).into());
+
+    let mut tx = graph.begin(&mut work)?;
+    tx.equal(input, inner, 5..6)?;
+    tx.pure(output, 6..7)?;
+    tx.commit()
+}
+
+#[test]
+fn arm_can_raise_the_same_effect_for_an_outer_handler() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = 10_000;
+    let mut tx = graph.begin(&mut work)?;
+    let input = tx.unknown()?;
+    let handled = fixed(&mut tx, BREAK_A)?;
+    let body = tx.discharge(input, handled, 1..2)?;
+    let arm = fixed(&mut tx, BREAK_A | FOUND)?;
+    let joined = tx.union(body, arm, 2..3)?;
+    let outer = tx.discharge(joined, handled, 3..4)?;
+    tx.commit()?;
+    check_relation(&mut graph, input, joined, |x, y| y == (x | BREAK_A | FOUND))?;
+    check_relation(&mut graph, input, outer, |x, y| {
+        y == ((x & !BREAK_A) | FOUND)
+    })
+}
+
+#[test]
+fn union_equation_alone_allows_a_spurious_handled_effect() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = 10_000;
+    let mut tx = graph.begin(&mut work)?;
+    let empty = fixed(&mut tx, 0)?;
+    let handled = fixed(&mut tx, BREAK_A)?;
+    let loose = tx.unknown()?;
+    let left = tx.union(loose, handled, 1..2)?;
+    let right = tx.union(empty, handled, 1..2)?;
+    tx.equal(left, right, 2..3)?;
+    tx.equal(loose, handled, 3..4)?;
+    let exact = tx.discharge(empty, handled, 4..5)?;
+    tx.commit()?;
+
+    let mut tx = graph.begin(&mut work)?;
+    tx.equal(exact, handled, 5..6)?;
+    assert!(matches!(tx.commit(), Err(Error::Conflict(_))));
+    Ok(())
+}
+
+#[test]
+fn handled_row_must_be_fixed_and_valid_in_this_graph() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = 10_000;
+    let mut tx = graph.begin(&mut work)?;
+    let stale = fixed(&mut tx, BREAK_A)?;
+    drop(tx);
+    let mut tx = graph.begin(&mut work)?;
+    let valid = fixed(&mut tx, BREAK_A)?;
+    let open = tx.unknown()?;
+    tx.commit()?;
+    for (input, handled) in [(open, open), (open, stale), (stale, valid)] {
+        let mut tx = graph.begin(&mut work)?;
+        assert_eq!(
+            tx.discharge(input, handled, 1..2),
+            Err(Error::InvalidHandle)
+        );
+        assert_eq!(tx.commit(), Err(Error::InvalidHandle));
+    }
+    Ok(())
+}
+
+const HANDLER: Origin = Origin {
+    source: 7,
+    span: 2..3,
+};
+const IMPORT: Origin = Origin {
+    source: 9,
+    span: 8..9,
+};
+
+fn wrapper(tx: &mut Transaction<'_>, kind: Initializer) -> Result<BindingId, Error> {
+    let start = tx.declaration()?;
+    let unit = tx.alloc(Shape::Unit)?;
+    let input = tx.unknown()?;
+    let handled = fixed(tx, BREAK_A | FOUND)?;
+    let residual = tx.discharge(input, handled, HANDLER)?;
+    let output = tx.unknown()?;
+    tx.equal(output, residual, 3..4)?;
+    let callback = tx.alloc(Shape::Arrow {
+        argument: unit,
+        latent: input,
+        result: unit,
+    })?;
+    let ty = tx.alloc(Shape::Arrow {
+        argument: callback,
+        latent: output,
+        result: unit,
+    })?;
+    let evaluation = fixed(tx, 0)?;
+    let binding = tx.freeze(start, kind, Judgment { ty, evaluation }, 3..4)?;
+    tx.alias(binding, 4..5)
+}
+
+fn instantiate(tx: &mut Transaction<'_>, alias: BindingId) -> Result<(Row, Row), Error> {
+    let instance = tx.instantiate(alias, 5..6)?;
+    let Shape::Arrow {
+        argument,
+        latent: output,
+        ..
+    } = tx.resolve(instance.ty)?.1
+    else {
+        unreachable!()
+    };
+    let Shape::Arrow { latent: input, .. } = tx.resolve(argument)?.1 else {
+        unreachable!()
+    };
+    Ok((input, output))
+}
+
+#[test]
+fn aliases_preserve_discharge_across_replay_and_import() -> Result<(), Error> {
+    for make_graph in [Graph::reference, Graph::default] {
+        for kind in [Initializer::Function, Initializer::Other] {
+            let mut source = make_graph();
+            let mut work = 100_000;
+            let mut tx = source.begin(&mut work)?;
+            let alias = wrapper(&mut tx, kind)?;
+            tx.commit()?;
+            for session in [Some(false), Some(true), None] {
+                let mut dest = make_graph();
+                let (graph, binding) = if let Some(session) = session {
+                    let mut tx = dest.begin(&mut work)?;
+                    // Occupy the producer's first slot with an unhandled key.
+                    fixed(&mut tx, BREAK_B)?;
+                    let id = tx.import_schemes(&source, &[(alias, Some(IMPORT))], session)?[0];
+                    tx.commit()?;
+                    (&mut dest, id)
+                } else {
+                    (&mut source, alias)
+                };
+                let mut tx = graph.begin(&mut work)?;
+                let (input, output) = instantiate(&mut tx, binding)?;
+                let (other_input, other_output) = instantiate(&mut tx, binding)?;
+                if kind == Initializer::Function {
+                    let other = fixed(&mut tx, BREAK_B)?;
+                    tx.equal(other_input, other, 6..7)?;
+                    tx.equal(other_output, other, 6..7)?;
+                } else {
+                    assert_eq!((input, output), (other_input, other_output));
+                }
+                tx.commit()?;
+                check_relation(graph, input, output, |x, y| y == (x & !(BREAK_A | FOUND)))?;
+
+                let mut tx = graph.begin(&mut work)?;
+                let forbidden = fixed(&mut tx, BREAK_A)?;
+                tx.equal(output, forbidden, 7..8)?;
+                let Err(Error::Conflict(proof)) = tx.commit() else {
+                    panic!("handled effect reappeared in output")
+                };
+                let step = proof
+                    .absence
+                    .iter()
+                    .find(|step| step.reason == Reason::Discharge)
+                    .unwrap();
+                assert_eq!(
+                    step.origin,
+                    if session == Some(true) {
+                        IMPORT
+                    } else {
+                        HANDLER
+                    }
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn recursive_discharge_takes_the_least_solution() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = 100_000;
+    let mut tx = graph.begin(&mut work)?;
+    let empty = fixed(&mut tx, 0)?;
+    let latent = tx.unknown()?;
+    let handled = fixed(&mut tx, BREAK_A)?;
+    let body = tx.discharge(latent, handled, 1..2)?;
+    tx.recursive_effects(
+        &[(latent, body, (2..3).into())],
+        0,
+        0,
+        std::iter::empty(),
+        empty,
+    )?;
+    tx.commit()?;
+    let mut tx = graph.begin(&mut work)?;
+    let unrelated = fixed(&mut tx, BREAK_B)?;
+    tx.equal(latent, unrelated, 3..4)?;
+    assert!(matches!(tx.commit(), Err(Error::Conflict(_))));
+    Ok(())
+}
+
+#[test]
+fn import_keeps_a_constraint_on_a_captured_callbacks_residual() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = 100_000;
+    let mut tx = graph.begin(&mut work)?;
+    let input = tx.unknown()?;
+    let handled = fixed(&mut tx, BREAK_A)?;
+    let residual = tx.discharge(input, handled, 1..2)?;
+    let empty = fixed(&mut tx, 0)?;
+    let joined = tx.union(residual, empty, 1..2)?;
+    tx.pure(joined, 2..3)?;
+    let start = tx.declaration()?;
+    let unit = tx.alloc(Shape::Unit)?;
+    let latent = tx.unknown()?;
+    tx.equal(latent, input, 2..3)?;
+    let ty = tx.alloc(Shape::Arrow {
+        argument: unit,
+        latent,
+        result: unit,
+    })?;
+    let evaluation = fixed(&mut tx, 0)?;
+    let id = tx.freeze(
+        start,
+        Initializer::Function,
+        Judgment { ty, evaluation },
+        0..1,
+    )?;
+    tx.commit()?;
+    let mut traversal = SchemeTraversal::new(&graph, &mut work)?;
+    assert!(!traversal.invalid_export(&graph, id, &mut work, |_, _| Ok(true))?);
+
+    let mut dest = Graph::default();
+    let mut tx = dest.begin(&mut work)?;
+    let imported = tx.import_schemes(&graph, &[(id, Some(IMPORT))], true)?[0];
+    let instance = tx.instantiate(imported, 3..4)?;
+    let Shape::Arrow { latent, .. } = tx.resolve(instance.ty)?.1 else {
+        unreachable!()
+    };
+    tx.commit()?;
+    let mut tx = dest.begin(&mut work)?;
+    let unrelated = fixed(&mut tx, BREAK_B)?;
+    tx.equal(latent, unrelated, 4..5)?;
+    assert!(matches!(tx.commit(), Err(Error::Conflict(_))));
+    let mut tx = dest.begin(&mut work)?;
+    let handled = fixed(&mut tx, BREAK_A)?;
+    tx.equal(latent, handled, 5..6)?;
+    tx.commit()
+}
+
+#[test]
+fn recursion_preserves_an_open_callback_across_differently_masked_paths() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = 100_000;
+    let mut tx = graph.begin(&mut work)?;
+    let empty = fixed(&mut tx, 0)?;
+    let latent = tx.unknown()?;
+    let callback = tx.unknown()?;
+    let recursive = tx.union(latent, callback, 0..1)?;
+    let a = fixed(&mut tx, BREAK_A | FOUND)?;
+    let b = fixed(&mut tx, BREAK_B | FOUND)?;
+    let first = tx.discharge(recursive, a, 1..2)?;
+    let second = tx.discharge(recursive, b, 2..3)?;
+    let body = tx.union(first, second, 3..4)?;
+    tx.recursive_effects(
+        &[(latent, body, (4..5).into())],
+        0,
+        0,
+        std::iter::empty(),
+        empty,
+    )?;
+    tx.commit()?;
+    check_relation(&mut graph, callback, latent, |x, y| y == x & !FOUND)
+}
+
+#[test]
+fn exhausted_solve_rolls_back_before_exact_retry() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = 1000;
+    let mut tx = graph.begin(&mut work)?;
+    let input = tx.unknown()?;
+    let handled = fixed(&mut tx, BREAK_A)?;
+    let output = tx.discharge(input, handled, 0..1)?;
+    tx.commit()?;
+    let mut check = |budget: &mut u32| {
+        let mut tx = graph.begin(budget)?;
+        let given = fixed(&mut tx, BREAK_A | BREAK_B)?;
+        let expected = fixed(&mut tx, BREAK_B)?;
+        tx.equal(input, given, 1..2)?;
+        tx.equal(output, expected, 2..3)?;
+        tx.probe()
+    };
+    let before = work;
+    check(&mut work)?;
+    let cost = before - work;
+    assert_eq!(check(&mut (cost - 1)), Err(Error::WorkLimit));
+    let mut retry = cost;
+    check(&mut retry)?;
+    assert_eq!(retry, 0);
+    Ok(())
+}

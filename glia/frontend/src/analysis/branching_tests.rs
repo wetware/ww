@@ -246,7 +246,7 @@ fn condition_comparison_and_arms_keep_ordered_occurrences() {
             match a.graph().inspect(row, &mut 1000).unwrap() {
                 RowExpr::Fixed(set, _) => labels.extend(set.map(|l| (l.name(), l.argument()))),
                 RowExpr::Union(l, r, _) => rows.extend([r, l]),
-                RowExpr::Unknown => panic!(),
+                RowExpr::Unknown | RowExpr::Difference(..) => panic!(),
             }
         }
         assert_eq!(&labels[..2], &[("input", None), ("suspend", None)]);
