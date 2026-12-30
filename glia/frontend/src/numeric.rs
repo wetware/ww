@@ -1,11 +1,9 @@
-//! Closed, compiler-owned numeric kind and integer primitives.
-//!
-//! These types carry numeric identities without floating-point values or
-//! allocation. `F32` and `F64` identify kinds only; no float equality semantics
-//! exist.
+//! Closed, compiler-owned fixed-width numeric primitives.
 
 mod arithmetic;
+mod float;
 pub use arithmetic::{ArithmeticError, ArithmeticOp, OverflowMode};
+pub use float::{Float, FloatOp};
 
 /// Compiler-owned numeric kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -14,9 +12,9 @@ pub enum NumericKind {
     Byte,
     /// Fixed-width integer kind.
     Integer(IntegerKind),
-    /// 32-bit floating-point kind tag. No float payload or equality is defined.
+    /// IEEE 754 binary32.
     F32,
-    /// 64-bit floating-point kind tag. No float payload or equality is defined.
+    /// IEEE 754 binary64.
     F64,
 }
 

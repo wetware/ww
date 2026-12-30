@@ -42,6 +42,7 @@ fn from_magnitude_builds_exact_values_and_rejects_out_of_range() {
         (U32K, true, 0, None),
         (U32K, true, 7, None),
         (I64K, true, 1 << 63, Some(I64(i64::MIN))),
+        (I64K, true, (1 << 63) + 1, None),
         (I64K, false, (1 << 63) - 1, Some(I64(i64::MAX))),
         (I64K, false, 1 << 63, None),
         (U64K, false, u64::MAX, Some(U64(u64::MAX))),
@@ -97,10 +98,15 @@ fn division_and_remainder_truncate_and_guard_zero_and_min() {
         (Div, I32(1), I32(0), ZERO, ZERO),
         (Rem, I32(1), I32(0), ZERO, ZERO),
         (Div, U32(5), U32(0), ZERO, ZERO),
+        (Rem, U32(5), U32(0), ZERO, ZERO),
         (Div, I64(1), I64(0), ZERO, ZERO),
+        (Rem, I64(1), I64(0), ZERO, ZERO),
+        (Div, U64(1), U64(0), ZERO, ZERO),
         (Rem, U64(1), U64(0), ZERO, ZERO),
         // Unsigned division truncates.
         (Div, U32(7), U32(2), Ok(U32(3)), Ok(U32(3))),
+        (Div, U32(u32::MAX), U32(1 << 31), Ok(U32(1)), Ok(U32(1))),
+        (Div, U64(u64::MAX), U64(1 << 63), Ok(U64(1)), Ok(U64(1))),
         (Rem, U64(7), U64(2), Ok(U64(1)), Ok(U64(1))),
     ]);
 }

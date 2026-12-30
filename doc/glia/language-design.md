@@ -123,10 +123,13 @@ answer. These are service semantics under [#873](https://github.com/wetware/ww/i
   `-1073741824`. Reject `2147483648 - 1` at the first literal in that type.
   Preserve bootstrap conversion behavior. For example, `Byte::of_i32`
   returns an option.
-- Typed signed i32 addition, subtraction, multiplication and negation wrap.
-  Division truncates toward zero. The minimum integer divided by −1 wraps
-  to itself. Zero divisors cause typed failure. Checked operations surface
-  overflow explicitly.
+- Use fixed-width `i32`, `u32`, `i64` and `u64`. Keep `Byte` distinct.
+  Integer addition, subtraction, multiplication and signed negation wrap
+  at the selected width. Division truncates toward zero. The minimum signed
+  integer divided by −1 wraps to itself with remainder zero. Integer division
+  and remainder by zero cause typed failure. Checked operations report
+  overflow. Warn about statically detectable accidental overflow without
+  changing the result or warning on explicit wrapping operations.
 - Check structural equality eligibility statically. Reject unsupported
   comparisons, including functions and capabilities nested in products.
 - Text is valid UTF-8. Bytes cover all octets. Normalize identifiers to NFC
@@ -149,6 +152,29 @@ answer. These are service semantics under [#873](https://github.com/wetware/ww/i
   session. The [session contract](frontend-contract.md) distinguishes check
   rejection from evaluation failure.
 
+### Floating-point numbers
+
+Use IEEE 754 binary32 for `f32` and binary64 for `f64`. Default an
+unconstrained floating-point literal to `f64`. Evaluate each operation at
+its selected width, including during constant folding. Preserve signed
+zeros, signed infinities and NaN results. Ordinary floating-point division
+has no typed failure. For example, `1.0 / -0.0` yields negative infinity
+and `0.0 / 0.0` yields NaN. Provide explicit checked arithmetic and the
+predicates `is_nan`, `is_finite` and `is_infinite`.
+
+Canonicalize NaN results of arithmetic deterministically across execution
+targets. Preserve supplied bits on copy, storage and retrieval. Structural
+equality treats all NaNs of the same type as equal and both zeros as equal.
+Explicit IEEE equality compares every NaN unequal to itself and both zeros
+equal. Apply structural equality recursively in eligible aggregates.
+
+Both floating-point types qualify for structural hashing and map keys.
+Within each type, use one hash input for all NaNs and one for both zeros.
+Keep normalization local to comparison and hashing. A map constructed with
+`-0.0` as its sole key accepts a lookup by `0.0` and enumerates `-0.0`.
+An equal map constructed with `0.0` enumerates `0.0`. Taking reciprocals
+of those keys distinguishes the maps' stored representations.
+
 ### Persistent collections
 
 A resident map supports pure lookup. Use explicit authority for fallible
@@ -157,7 +183,8 @@ boundary](README.md#maps-and-lifetime). Traversing the resident structure
 requires no resolver. A callback can have its own effects.
 
 For a given key domain and compatibility profile, identical key sets yield
-the same traversal sequence on every supported host. Insertion, deletion,
+the same traversal sequence of structural equivalence classes on every
+supported host. Enumeration returns the stored representatives. Insertion, deletion,
 reinsertion, replacement, associated values and physical layout cannot
 affect that sequence. Changing observable order is a compatibility decision.
 Request a particular sort explicitly. Canonical durable encoding is independent
@@ -207,8 +234,9 @@ outside R3. See the [software distribution exploration](../explorations/software
 for open questions about these and other ways to publish software.
 
 Provide immutable persistent lists and resident maps. The R3 resident
-`Map` supports string keys. Additional key domains, including `i32`,
-require qualification. The
+`Map` supports string keys. Admit `f32` and `f64` keys once their structural
+equality and hashing implementations pass qualification. Additional key
+domains, including `i32`, require qualification. The
 [inventory](https://github.com/wetware/ww/issues/1101) owns public names,
 key domains and profile availability. Share unchanged structure and keep
 earlier versions usable across edits. A stored closure

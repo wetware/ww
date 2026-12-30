@@ -218,6 +218,34 @@ Before choosing production parameters, qualify the following under
   acknowledgement and cleanup independently. Keep private construction
   from mutating published roots or replaying effects.
 
+## Fixed-width numbers, December 30, 2026
+
+R3 uses a closed primitive family of `Byte`, `i32`, `u32`, `i64`, `u64`,
+`f32` and `f64`. The defaults are `i32` for integers and `f64` for
+floating-point literals. Preserve typed conversions and integer wrapping
+with explicit checked alternatives. Keep resident lengths and indices
+at `i32` and report capacity exhaustion before growth can wrap. The
+structural hash width remains open. Fixed-point decimal arithmetic belongs
+in a future standard library.
+
+The [floating-point rules](language-design.md#floating-point-numbers)
+separate IEEE arithmetic and explicit IEEE equality from structural
+equality. IEEE equality alone would make lookup fail for a NaN key even
+when the caller supplied the same key. Structural equality groups same-type
+NaNs and equates both zeros. Normalize the corresponding hash inputs
+recursively. Qualify equality and hashing together before admitting float
+keys. Do not normalize the stored key or change its sign during enumeration.
+
+Structural equality does not imply representation-level substitutability.
+For example, substituting one zero for the other changes the sign of its
+reciprocal. Any future transparent computation cache must account for such
+observations. R3 adds no memoization machinery.
+
+Require the compiler, commands and persistent shell to agree on rounding,
+signed zeros, infinities and canonical arithmetic NaNs. Exercise NaN payloads,
+classification, checked arithmetic, retained values and key enumeration in
+conformance tests. Keep the command ABI at v2.
+
 ## Later decisions
 
 #871 owns the policy for evaluation failure after successful checking. The [session contract](frontend-contract.md) records the recommendation for review. #866/#870 own the public names of checked arithmetic operations and their failure alternatives. #873 owns handler and cancellation details beyond the specified cases, including duplicate-resume diagnostics.
