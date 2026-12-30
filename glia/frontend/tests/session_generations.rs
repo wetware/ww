@@ -389,6 +389,7 @@ fn map_key_requirements_survive_import_aliases_and_publication() {
     for text in [
         "store id true",
         "store saved 1",
+        "{Data::internal 1: true}",
         "{saved: 1}",
         "{(1, saved): 1}",
     ] {

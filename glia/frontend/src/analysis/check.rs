@@ -1745,7 +1745,18 @@ impl<'f> Checker<'_, 'f, '_> {
         let fact = self.fact(part);
         *self.span = part.span();
         if slot == 0 {
-            self.tx.require_key(fact.judgment.ty)?;
+            // A nested literal already checked its own keys in this scope.
+            // Rechecking them at every outer level makes a chain quadratic.
+            // An imported map may have been built under different visibility.
+            let required = if matches!(fact.detail, Detail::Map { .. }) {
+                let (_, Shape::Map(_, value)) = self.tx.resolve(fact.judgment.ty)? else {
+                    return Err(Error::InvalidHandle.into());
+                };
+                value
+            } else {
+                fact.judgment.ty
+            };
+            self.tx.require_key(required)?;
         } else if index > 0 {
             let initial = if key { first.key_expr } else { first.value };
             let ty = self.fact(initial).judgment.ty;

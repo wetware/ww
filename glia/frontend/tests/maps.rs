@@ -465,3 +465,21 @@ fn byte_u8_keys_in_both_directions() {
         );
     }
 }
+
+#[test]
+fn deeply_nested_literal_keys_check_each_level_once() {
+    let source = format!(
+        "let main () = let _ = {}1{} in ()",
+        "{".repeat(2048),
+        ":1}".repeat(2048)
+    );
+    for planner in PLANNERS {
+        let mut work = 1 << 17;
+        analyze_with_planning(&source, 17, &mut work, planner).unwrap();
+        let mut short = (1 << 17) - work - 1;
+        assert!(matches!(
+            analyze_with_planning(&source, 17, &mut short, planner),
+            Err(Failure::Resource(glia_frontend::types::Error::WorkLimit))
+        ));
+    }
+}

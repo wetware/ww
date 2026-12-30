@@ -151,6 +151,8 @@ fn ineligible_keys_are_rejected_after_instantiation_and_partial_application() {
             "Map::get (1, id) {}",
             "Map::get [id] {}",
             "Map::get {1: id} {}",
+            "{{1: id}: true}",
+            "{{}: 1, {1: id}: 2}",
             "Map::update id",
             "Map::get (More (id, End)) {}",
             "store id",
