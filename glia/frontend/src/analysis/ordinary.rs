@@ -7,6 +7,9 @@ use super::{Analysis, Binding, IntegerFunction, Problem, Tables};
 use crate::numeric::{BitOp, IntegerKind};
 use crate::types::{BindingId, Error, Initializer, Judgment, Origin, Row, Shape, Transaction, Ty};
 
+// The caller selects a bounded subset of the available declarations.
+pub(super) const MAX_ORDINARY: usize = 17;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProjectionField {
     First,
@@ -259,7 +262,16 @@ impl Tables {
         }
         // Compare each module name once, including on misses. The Pair path
         // keeps the original module check followed by one check per member.
-        for namespace in ["Pair", "Byte", "Option", "I32", "U32", "I64", "U64", "U8"] {
+        // Preserve the work of unselected List and Map calls. Only matching
+        // width-specific namespaces need an additional registry lookup.
+        let extra = match module {
+            "I64" | "U64" | "U8" if !ordinary.is_empty() => Some(module),
+            _ => None,
+        };
+        for namespace in ["Pair", "Byte", "Option", "I32", "U32"]
+            .into_iter()
+            .chain(extra)
+        {
             tx.charge(1)?;
             if namespace.len() != module.len() {
                 continue;
@@ -347,7 +359,7 @@ impl Selection<'_> {
             });
         }
         tx.charge(1)?;
-        if len > 17 || (matches!(self, Self::Projections(_)) && len > 2) {
+        if len > MAX_ORDINARY || (matches!(self, Self::Projections(_)) && len > 2) {
             return Err(Error::InvalidHandle);
         }
         // Prepay validation, every pair comparison and all registry slots

@@ -1221,6 +1221,7 @@ fn validate_scheme_spelling(
 fn validate_source_selection(
     sources: &SourceTable,
     selection: SourceSelection<'_>,
+    work: &mut u32,
 ) -> Result<(), Failure> {
     match selection {
         SourceSelection::Empty => Ok(()),
@@ -1233,6 +1234,10 @@ fn validate_source_selection(
             Ok(())
         }
         SourceSelection::Ordinary(items) => {
+            if items.len() > ordinary::MAX_ORDINARY {
+                return Err(Failure::InvalidHandle);
+            }
+            crate::types::charge(work, items.len()).map_err(Failure::Resource)?;
             for declaration in items {
                 let (namespace, member) = declaration.kind.name();
                 validate_scheme_spelling(sources, &declaration.origin, namespace, member)?;
@@ -1371,7 +1376,7 @@ pub fn analyze_sources_with_contracts<'s>(
 ) -> Result<Analysis<'s>, Failure> {
     let command_source = sources.text(config.command).ok_or(Failure::InvalidHandle)?;
     let prelude = source_prelude(sources, config.prelude, contracts)?;
-    validate_source_selection(sources, config.selection)?;
+    validate_source_selection(sources, config.selection, work)?;
     let analysis = run_with_links(
         command_source,
         config.revision,
@@ -1411,7 +1416,7 @@ pub fn analyze_sources_with_modules_with_contracts<'s>(
 ) -> Result<Analysis<'s>, Failure> {
     let command_source = sources.text(config.command).ok_or(Failure::InvalidHandle)?;
     let prelude = source_prelude(sources, config.prelude, contracts)?;
-    validate_source_selection(sources, config.selection)?;
+    validate_source_selection(sources, config.selection, work)?;
     let links = modules::build_link_specs(sources, imports, true, work)?;
     let analysis = run_with_links(
         command_source,

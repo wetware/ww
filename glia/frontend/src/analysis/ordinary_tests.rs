@@ -1003,3 +1003,31 @@ fn conversion_registry_fits_existing_limit_and_charges_exact_work() {
         );
     }
 }
+
+#[test]
+fn validate_selected_ordinary_count_and_work_before_spelling() {
+    let mut table = SourceTable::new(crate::lookup::MODULE_LIMITS);
+    let name = "I32::from_u8";
+    let entry = OrdinaryDeclaration {
+        kind: OrdinaryKind::Integer(
+            crate::numeric::IntegerKind::I32,
+            IntegerFunction::From(crate::numeric::IntegerKind::U8),
+        ),
+        origin: Origin {
+            source: table.push_auxiliary(name).unwrap(),
+            span: 0..name.len(),
+        },
+    };
+    let items = vec![entry; ordinary::MAX_ORDINARY + 1];
+    let validate = |n, work: &mut u32| {
+        validate_source_selection(&table, SourceSelection::Ordinary(&items[..n]), work)
+    };
+    assert_eq!(validate(items.len(), &mut 0), Err(Failure::InvalidHandle));
+    assert_eq!(
+        validate(1, &mut 0),
+        Err(Failure::Resource(Error::WorkLimit))
+    );
+    let mut work = 1;
+    validate(1, &mut work).unwrap();
+    assert_eq!(work, 0);
+}
