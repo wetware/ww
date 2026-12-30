@@ -153,3 +153,148 @@ async fn fuel_publication_failed_p3_instantiation_flushes_committed_settlements(
         assert_eq!(terminal.scheduled.grant, 2);
     }
 }
+
+#[tokio::test]
+async fn abandoned_borrowed_driver_destroys_store_before_guest_publication() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const PENDING_PUBLISH: &str = r#"
+        (component
+          (import "wasi:clocks/monotonic-clock@0.3.0" (instance $clock
+            (export "now" (func (result u64)))
+            (export "wait-for" (func async (param "how-long" u64)))))
+          (import "publish" (func $publish))
+          (import "ready" (func $ready))
+          (core func $now (canon lower (func $clock "now")))
+          (core func $wait (canon lower (func $clock "wait-for")))
+          (core func $publish (canon lower (func $publish)))
+          (core func $ready (canon lower (func $ready)))
+          (core func $done (canon task.return (result (result))))
+          (core module $guest
+            (import "" "now" (func $now (result i64)))
+            (import "" "wait" (func $wait (param i64)))
+            (import "" "publish" (func $publish))
+            (import "" "ready" (func $ready))
+            (import "" "done" (func $done (param i32)))
+            (func $run (export "run")
+              call $now drop
+              call $ready
+              i64.const 60000000000 call $wait
+              call $publish
+              i32.const 0 call $done))
+          (core instance $instance (instantiate $guest
+            (with "" (instance
+              (export "now" (func $now))
+              (export "wait" (func $wait))
+              (export "publish" (func $publish))
+              (export "ready" (func $ready))
+              (export "done" (func $done))))))
+          (func $run async (result (result))
+            (canon lift (core func $instance "run") async))
+          (instance (export (interface "wasi:cli/run@0.3.0"))
+            (export "run" (func $run))))
+    "#;
+    let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
+    let engine = runtime.engine();
+    let published = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicBool::new(false));
+    let observer = FuelObserver::default();
+    let mut proc = fuel_metrics_process(
+        runtime,
+        FuelScheduler::new_oneshot(10_000, 10_000, 0),
+        P3_NOOP_COMMAND,
+        observer.clone(),
+    )
+    .await;
+    let mut linker = production_linker(&engine, false).unwrap();
+    let flag = Arc::clone(&published);
+    linker
+        .root()
+        .func_wrap(
+            "publish",
+            move |_: StoreContextMut<ComponentRunStates>, (): ()| -> wasmtime::Result<()> {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let ready_flag = Arc::clone(&ready);
+    linker
+        .root()
+        .func_wrap(
+            "ready",
+            move |_: StoreContextMut<ComponentRunStates>, (): ()| -> wasmtime::Result<()> {
+                ready_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let component = Component::new(&engine, PENDING_PUBLISH).unwrap();
+    proc.pre =
+        Some(WasiCliCommandPre::new(linker.instantiate_pre(&component).unwrap()).unwrap());
+    {
+        let mut run = std::pin::pin!(proc.run_borrowed());
+        assert!(fuel_metrics_poll(run.as_mut()).is_pending());
+    }
+    assert!(ready.load(Ordering::SeqCst), "guest must reach its wait");
+    assert!(observer.updates().is_empty());
+    assert!(proc.store.is_none(), "abandoned Proc must drop its Store");
+    assert!(proc.fuel_inspector().is_err());
+    assert!(!published.load(Ordering::SeqCst));
+    assert!(matches!(
+        proc.terminal_fuel(),
+        Some(TerminalFuel::LowerBound(_))
+    ));
+    assert_proc_already_admitted(&mut proc);
+    drop(proc);
+    assert!(!published.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn abandon_cleanup_closes_before_store_drop_on_cancel_and_panic() {
+    use futures::FutureExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for panic_case in [false, true] {
+        let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
+        let command = if panic_case {
+            P3_NOOP_COMMAND
+        } else {
+            P3_PENDING_PUBLICATION_COMMAND
+        };
+        let mut proc = fuel_metrics_process(
+            runtime,
+            FuelScheduler::new_oneshot(100_000, 100_000, 0),
+            command,
+            FuelObserver::default(),
+        )
+        .await;
+        let polls = proc.store.data().process_polls.clone();
+        let weak = Arc::downgrade(&polls);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let during = Arc::new(AtomicUsize::new(0));
+        let hook_calls = Arc::clone(&calls);
+        let hook_during = Arc::clone(&during);
+        let hook_weak = weak.clone();
+        proc.set_abandon_cleanup(move || {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+            hook_during.store(hook_weak.strong_count(), Ordering::SeqCst);
+        });
+        if panic_case {
+            let run =
+                proc.run_status_borrowed(|| panic!("injected owner initialization panic"));
+            assert!(std::panic::AssertUnwindSafe(run).catch_unwind().await.is_err());
+        } else {
+            {
+                let mut run = std::pin::pin!(proc.run_borrowed());
+                assert!(fuel_metrics_poll(run.as_mut()).is_pending());
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            weak.strong_count(),
+            during.load(Ordering::SeqCst) - 1,
+            "Store must drop only after abandon cleanup"
+        );
+        assert!(proc.store.is_none());
+        assert!(proc.fuel_inspector().is_err());
+    }
+}

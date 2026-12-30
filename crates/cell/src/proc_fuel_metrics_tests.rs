@@ -632,7 +632,7 @@ async fn cancellation_at_the_engine_refill_yield_precedes_the_refill_callback() 
             evidence,
             Some(TerminalFuel::LowerBound(spent)) if spent >= YIELD_INTERVAL
         ));
-        assert!(proc.store.data().fuel_scheduler.live_slice.is_none());
+        assert!(proc.store.is_none());
         let after = metrics.snapshot();
         assert_eq!(after.oneshot, before.oneshot);
         assert_eq!(after.oneshot_settled_units, 0);
@@ -701,7 +701,7 @@ async fn initialization_unwind_retires_the_grant_without_entering_the_command() 
     let run = proc.run_status_borrowed(|| panic!("unwind during initialization notification"));
     assert!(std::panic::AssertUnwindSafe(run).catch_unwind().await.is_err());
     assert_eq!(proc.terminal_fuel(), Some(TerminalFuel::LowerBound(0)));
-    assert!(proc.store.data().fuel_scheduler.live_slice.is_none());
+    assert!(proc.store.is_none());
     assert_proc_already_admitted(&mut proc);
     let terminal = metrics.snapshot();
     assert_eq!(terminal.scheduled.grant, 1);

@@ -638,10 +638,14 @@ impl Generation {
             constructed = builder.build() => constructed,
         };
         let execution = match construction {
-            Ok(proc) => KernelExecution {
-                proc,
-                effects_close: effects.close_handle(),
-            },
+            Ok(mut proc) => {
+                let abandon_effects = effects.close_handle();
+                proc.set_abandon_cleanup(move || abandon_effects.close());
+                KernelExecution {
+                    proc,
+                    effects_close: effects.close_handle(),
+                }
+            }
             Err(error) => {
                 filesystem_completion.wait().await.map_err(|cleanup_error| {
                     anyhow::anyhow!(
