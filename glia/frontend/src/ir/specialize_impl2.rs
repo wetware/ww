@@ -885,6 +885,20 @@ impl<'p, 'w> Planner<'p, 'w> {
                 )?;
                 self.schedule(tasks, Task::Eval(arg, false))
             }
+            OrdinaryKind::Range(op) => {
+                let (input, indexed, output) = op.layout();
+                if stages.len() != 1 + usize::from(indexed) {
+                    return Err(self.unsupported(span));
+                }
+                self.verify_kind(node.judgment.ty, output, &draft.subst, span)?;
+                self.schedule(tasks, Task::Emit(Action::Range(op)))?;
+                for (i, stage) in stages.iter().enumerate().rev() {
+                    let expected = if i == 0 { input } else { ValueKind::Scalar(Scalar::I32) };
+                    self.verify_kind(program.node(stage.argument).judgment.ty, expected, &draft.subst, span)?;
+                    self.schedule(tasks, Task::Eval(stage.argument, false))?;
+                }
+                Ok(())
+            }
             OrdinaryKind::ByteOfI32 => {
                 if stages.len() != 1 {
                     return Err(self.unsupported(span));

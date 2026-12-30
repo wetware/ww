@@ -8,6 +8,8 @@ mod compiler;
 mod core_commands;
 #[path = "glia/pipes.rs"]
 mod pipes;
+#[path = "../glia/frontend-cell/src/prelude.rs"]
+mod prelude;
 #[path = "glia/shell_heap.rs"]
 mod shell_heap;
 mod support;

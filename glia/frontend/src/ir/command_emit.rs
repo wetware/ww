@@ -302,6 +302,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 ctx.push_stack(*result)?;
                 Ok(())
             }
+            Action::Range(op) => self.emit_range(ctx, *op),
             Action::Byte(action) => self.emit_byte_action(ctx, *action),
             Action::OptionFold {
                 target,

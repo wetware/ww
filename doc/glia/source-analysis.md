@@ -831,10 +831,25 @@ An unexplained gap, stale ID or origin mismatch yields
 [frontend source tests](../../glia/frontend/tests/source_ordinary.rs) and
 [focused IR tests](../../glia/frontend/src/ir/tests.rs) cover these
 boundaries. The [command profile](../../glia/frontend-cell/src/prelude.rs)
-selects `IO::read_byte`, `IO::write_byte`, `IO::write_string`, `Byte::of_i32`, `Byte::to_i32`
-and `Option::fold` via `analyze_with_ordinary` with its explicit contracts;
-other checker callers keep their own selections. The provider uses
-`Analysis::ordinary` for all five kinds.
+selects `IO::read_byte`, `IO::write_byte` and `IO::write_string` with explicit
+operation contracts. The original `Byte::of_i32`, `Byte::to_i32` and
+`Option::fold` declarations retain their revision 3 sites. Revision 5 adds
+the following pure operations. FHS compilation assigns the combined
+inventory its own source slot. A source module owns its namespace and
+takes precedence over the predeclared operations.
+
+| Function | Type | Result |
+| --- | --- | --- |
+| `String::bytes` | `string -> bytes` | Original UTF-8 bytes without normalization or copying |
+| `String::len` | `string -> i32` | Number of bytes |
+| `Bytes::len` | `bytes -> i32` | Number of bytes |
+| `String::get` | `string -> i32 -> Option Byte` | Byte at the zero-based offset, including continuation bytes |
+| `Bytes::get` | `bytes -> i32 -> Option Byte` | Byte at the zero-based offset |
+| `String::rune_count` | `string -> i32` | Number of Unicode scalar values |
+| `Bytes::is_utf8` | `bytes -> bool` | Whether the entire range is valid UTF-8 |
+
+Both `get` functions return `None` for negative offsets and offsets at or
+beyond the byte length. Other checker callers keep their own selections.
 
 ### Byte command and ordinary lowering
 

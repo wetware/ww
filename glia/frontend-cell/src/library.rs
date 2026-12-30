@@ -78,6 +78,7 @@ mod tests {
         for source in [
             "let main () = ()",
             "let main () = let _ = Byte::of_i32 65 in ()",
+            include_str!("../../frontend/tests/fixtures/emission/byte-access.glia"),
             ECHO,
         ] {
             let mut work = WORK;

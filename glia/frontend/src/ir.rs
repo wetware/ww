@@ -3,7 +3,7 @@
 #[allow(unused_imports)]
 use crate::analysis::{
     Application, ArithmeticOperator, CollectionCall, OperationDeclaration, OperationKind,
-    OperationUse, OrdinaryDeclaration, OrdinaryKind, PinnedKind, Prelude,
+    OperationUse, OrdinaryDeclaration, OrdinaryKind, PinnedKind, Prelude, RangeOp,
 };
 use crate::types::{BindingId, Graph, Instance, Join, JoinOperand, Judgment, Origin};
 use crate::{Comparison, ShortCircuitOperator, Span};
@@ -17,11 +17,13 @@ pub(crate) fn library_operations_source() -> &'static str {
     sites::OPERATIONS.source
 }
 
+pub(crate) use sites::SITE_COUNT;
+
 pub(crate) fn library_ordinary_source() -> &'static str {
     sites::ORDINARY_SOURCE
 }
 
-pub(crate) fn library_declarations_at(source: u32) -> [OrdinaryDeclaration; 3] {
+pub(crate) fn library_declarations_at(source: u32) -> [OrdinaryDeclaration; sites::SITE_COUNT] {
     sites::declarations_at(source)
 }
 

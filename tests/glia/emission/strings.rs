@@ -92,6 +92,7 @@ async fn case(p: &Pipeline<'_>, source: &str, expected: &[&[u8]]) -> Vec<u8> {
 
 pub(super) async fn test(p: &Pipeline<'_>) {
     use Inject::*;
+    case(p, fixture!("emission/byte-access"), &[b"ok"]).await;
     case(p, HELLO, &[b"Hello, World!\n"]).await;
     case(p, r#"let main () = perform IO::write_string """#, &[b""]).await;
     case(
