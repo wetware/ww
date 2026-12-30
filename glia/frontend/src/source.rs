@@ -982,6 +982,7 @@ fn collect_expr(expr: crate::Expr<'_>, record: &mut impl FnMut(&crate::Name)) {
             | crate::Expression::Magnitude { .. }
             | crate::Expression::Bool(_)
             | crate::Expression::String(_)
+            | crate::Expression::Bytes(_)
             | crate::Expression::Unit => {}
         }
     }

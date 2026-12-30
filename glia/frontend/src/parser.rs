@@ -27,6 +27,7 @@ enum Token<'a> {
     Variable(&'a str),
     Integer,
     Text,
+    Bytes,
     Compare(crate::Comparison),
     Symbol(&'a str),
 }
@@ -301,9 +302,13 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
             Token::Integer
         } else if !prelude && token.value.starts_with('"') {
             Token::Text
+        } else if !prelude && token.byte_literal() {
+            Token::Bytes
         } else if !prelude && token.value == "'" {
             let var = lexer::next(source, offset);
-            if var.span.start != offset || !var.value.starts_with(|c: char| c.is_ascii_lowercase())
+            if var.span.start != offset
+                || var.byte_literal()
+                || !var.value.starts_with(|c: char| c.is_ascii_lowercase())
             {
                 return Some(Err(Failure::Syntax(
                     token.span,
@@ -354,6 +359,7 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
                 | Token::Constructor(_)
                 | Token::Integer
                 | Token::Text
+                | Token::Bytes
                 | Token::Symbol(")" | "]" | "}" | "true" | "false" | "None" | "Some")
         );
         Some(Ok((token.span.start, kind, offset)))
@@ -600,6 +606,58 @@ fn decoded_string(source: &str, span: Span) -> Result<String, Failure> {
             },
             '\n' | '\r' => return Err(Failure::Syntax(start..start + 1, "an escaped line break")),
             c => c,
+        });
+    }
+    Err(Failure::UnclosedString(span.end))
+}
+
+fn bytes_literal(source: &str, span: Span, arena: &mut Arena) -> Result<ExprId, Failure> {
+    let mut value = Vec::new();
+    value
+        .try_reserve_exact(span.len() - 2)
+        .map_err(|_| Failure::Allocation(span.start))?;
+    let mut chars = source[span.clone()].char_indices().skip(2);
+    while let Some((i, ch)) = chars.next() {
+        let start = span.start + i;
+        value.push(match ch {
+            '"' => return arena.push(span, Node::Bytes(value)),
+            '\\' => match chars.next() {
+                Some((_, 'n')) => b'\n',
+                Some((_, 'r')) => b'\r',
+                Some((_, 't')) => b'\t',
+                Some((_, c @ ('"' | '\\'))) => c as u8,
+                Some((_, 'x')) => {
+                    let mut byte = 0;
+                    for _ in 0..2 {
+                        let Some((j, c)) = chars.next() else {
+                            return Err(Failure::UnclosedString(span.end));
+                        };
+                        let digit = c.to_digit(16).ok_or_else(|| {
+                            Failure::Syntax(
+                                start..span.start + j + c.len_utf8(),
+                                r"two hexadecimal digits after \x",
+                            )
+                        })?;
+                        byte = byte * 16 + digit as u8;
+                    }
+                    byte
+                }
+                Some((_, c)) => {
+                    return Err(Failure::Syntax(
+                        start..start + 1 + c.len_utf8(),
+                        r#"a byte escape (\\, \", \n, \r, \t or \xHH)"#,
+                    ))
+                }
+                None => return Err(Failure::UnclosedString(span.end)),
+            },
+            '\n' | '\r' => return Err(Failure::Syntax(start..start + 1, "an escaped line break")),
+            c if c.is_ascii() => c as u8,
+            c => {
+                return Err(Failure::Syntax(
+                    start..start + c.len_utf8(),
+                    r"ASCII or an explicit \xHH byte escape",
+                ))
+            }
         });
     }
     Err(Failure::UnclosedString(span.end))
