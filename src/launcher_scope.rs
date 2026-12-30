@@ -1,5 +1,8 @@
-//! Internal execution rights. Container issuance stays withheld in the Wasm cutover.
+//! Internal execution rights. Only explicitly configured backends are eligible.
+//! Only the Host supplies traversal roots and prepared native profiles.
 use super::issuance::Scope;
+#[cfg(native_cells)]
+use crate::native::{Allocation, Limits, Restrictions};
 use cell::proc::FuelLimits;
 use cid::Cid;
 
@@ -104,25 +107,49 @@ pub(super) enum Selection<'a, T> {
 pub(super) struct Request<'a> {
     pub wasm: Selection<'a, Cid>,
     pub acquire_wasm: bool,
+    #[cfg(native_cells)]
+    pub native: Selection<'a, (Cid, &'a str)>,
+    #[cfg(native_cells)]
+    pub acquire_native: bool,
 }
 
 #[derive(Default)]
 pub(super) struct RestrictionsByBackend {
     pub wasm: Option<FuelLimits>,
+    #[cfg(native_cells)]
+    pub native: Option<Restrictions>,
 }
 
 #[derive(Clone)]
 pub(super) struct Rights {
     pub wasm: WasmAccess,
     pub fuel: FuelLimits,
+    #[cfg(native_cells)]
+    pub native: Option<(Allocation, Limits)>,
 }
 
 impl Rights {
     pub fn template(&self) -> Option<Request<'static>> {
         let wasm = !matches!(self.wasm.images, Scope::Disabled);
-        wasm.then_some(Request {
-            wasm: Selection::Any,
-            acquire_wasm: self.wasm.acquire,
+        #[cfg(native_cells)]
+        let available = wasm || self.native.is_some();
+        #[cfg(not(native_cells))]
+        let available = wasm;
+        available.then_some(Request {
+            wasm: if wasm {
+                Selection::Any
+            } else {
+                Selection::None
+            },
+            acquire_wasm: wasm && self.wasm.acquire,
+            #[cfg(native_cells)]
+            native: if self.native.is_some() {
+                Selection::Any
+            } else {
+                Selection::None
+            },
+            #[cfg(native_cells)]
+            acquire_native: false,
         })
     }
 
@@ -134,6 +161,10 @@ impl Rights {
         let mut next = self.clone();
         if let Some(request) = scope {
             next.wasm.images = self.wasm.images.narrow(request.wasm)?;
+            #[cfg(native_cells)]
+            if request.acquire_native {
+                return Err(denied());
+            }
             if request.acquire_wasm
                 && (!self.wasm.acquire || matches!(request.wasm, Selection::None))
             {
@@ -147,6 +178,19 @@ impl Rights {
                 // A finite executable list does not imply unrestricted traversal.
                 next.wasm.traversal = Scope::Disabled;
             }
+            #[cfg(native_cells)]
+            {
+                next.native = match request.native {
+                    Selection::None => None,
+                    Selection::Any if self.native.is_some() => self.native.clone(),
+                    // One provisioned profile per grant in the trial. A second
+                    // selector is either a duplicate or outside that grant.
+                    Selection::Only([(manifest, platform)]) => {
+                        Some(self.prepared(*manifest, platform)?)
+                    }
+                    _ => return Err(denied()),
+                };
+            }
         }
         if next.template().is_none() {
             return Err(denied());
@@ -157,19 +201,59 @@ impl Rights {
             }
             next.fuel = next.fuel.intersect(fuel);
         }
+        #[cfg(native_cells)]
+        if let Some(restrictions) = limits.native {
+            let (_, ceiling) = next.native.as_mut().ok_or_else(denied)?;
+            *ceiling = ceiling.restrict(restrictions)?;
+        }
         Ok(next)
+    }
+
+    // The profile is host-owned. A manifest and platform can select this
+    // grant's profile but cannot replace its mode, archive or adapter pins.
+    #[cfg(native_cells)]
+    pub fn prepared(&self, manifest: Cid, platform: &str) -> capnp::Result<(Allocation, Limits)> {
+        let (profile, limits) = self.native.as_ref().ok_or_else(denied)?;
+        check_profile(profile, manifest, platform)?;
+        Ok((profile.clone(), *limits))
     }
 }
 
+#[cfg(native_cells)]
+pub(super) fn check_profile(
+    profile: &Allocation,
+    manifest: Cid,
+    platform: &str,
+) -> capnp::Result<()> {
+    if platform != "linux/arm64" || manifest != profile.identity()? {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+#[cfg(native_cells)]
+pub(super) fn read_container(
+    image: crate::system_capnp::container_image::Reader<'_>,
+) -> capnp::Result<(Cid, &'static str)> {
+    let image = native_oci::ContainerImage::from_wire(
+        image.get_manifest()?,
+        image.get_platform()?.to_str()?,
+    )
+    .map_err(|_| denied())?;
+    Ok((image.manifest(), image.platform()))
+}
+
 /// Keep explicit requests as a sequence until subset and duplicate checks.
-enum WasmRequest {
+enum BackendRequest<T> {
     None,
     Any,
-    Only(Vec<Cid>),
+    Only(Vec<T>),
 }
 
 pub(super) struct WireScope {
-    wasm: WasmRequest,
+    wasm: BackendRequest<Cid>,
+    #[cfg(native_cells)]
+    native: BackendRequest<(Cid, &'static str)>,
     pub acquire: bool,
 }
 
@@ -177,15 +261,28 @@ impl WireScope {
     pub fn request(&self) -> Request<'_> {
         Request {
             wasm: match &self.wasm {
-                WasmRequest::None => Selection::None,
-                WasmRequest::Any => Selection::Any,
-                WasmRequest::Only(ids) => Selection::Only(ids),
+                BackendRequest::None => Selection::None,
+                BackendRequest::Any => Selection::Any,
+                BackendRequest::Only(ids) => Selection::Only(ids),
             },
             acquire_wasm: self.acquire,
+            #[cfg(native_cells)]
+            native: match &self.native {
+                BackendRequest::None => Selection::None,
+                BackendRequest::Any => Selection::Any,
+                BackendRequest::Only(ids) => Selection::Only(ids),
+            },
+            #[cfg(native_cells)]
+            acquire_native: false,
         }
     }
 
     pub fn images(&self) -> capnp::Result<Scope> {
+        // The stock registrar has no prepared allocation.
+        #[cfg(native_cells)]
+        if !matches!(self.native, BackendRequest::None) {
+            return Err(denied());
+        }
         Scope::General.narrow(self.request().wasm)
     }
 }
@@ -194,19 +291,35 @@ pub(super) fn read_scope(
     wire: crate::system_capnp::execution_scope::Reader<'_>,
 ) -> capnp::Result<WireScope> {
     use crate::system_capnp::{container_selection, wasm_selection};
-    if wire.get_acquire_containers()
-        || !matches!(
-            wire.get_containers()?.which()?,
-            container_selection::None(())
-        )
-    {
+    if wire.get_acquire_containers() {
+        return Err(denied());
+    }
+    #[cfg(not(native_cells))]
+    if !matches!(
+        wire.get_containers()?.which()?,
+        container_selection::None(())
+    ) {
         return Err(capnp::Error::failed("container execution withheld".into()));
     }
+    #[cfg(native_cells)]
+    let native = match wire.get_containers()?.which()? {
+        container_selection::None(()) => BackendRequest::None,
+        container_selection::Any(()) => BackendRequest::Any,
+        container_selection::Only(images) => {
+            let images = images?;
+            // A grant has exactly one prepared profile. A longer list
+            // necessarily duplicates a selection or exceeds the ceiling.
+            if images.len() != 1 {
+                return Err(denied());
+            }
+            BackendRequest::Only(vec![read_container(images.get(0))?])
+        }
+    };
     let acquire = wire.get_acquire_wasm();
     let wasm = match wire.get_wasm()?.which()? {
         wasm_selection::None(()) if acquire => return Err(denied()),
-        wasm_selection::None(()) => WasmRequest::None,
-        wasm_selection::Any(()) => WasmRequest::Any,
+        wasm_selection::None(()) => BackendRequest::None,
+        wasm_selection::Any(()) => BackendRequest::Any,
         wasm_selection::Only(ids) => {
             let ids = ids?;
             if !(1..=128).contains(&ids.len()) {
@@ -225,17 +338,30 @@ pub(super) fn read_scope(
                 }
                 selected.push(cid);
             }
-            WasmRequest::Only(selected)
+            BackendRequest::Only(selected)
         }
     };
-    Ok(WireScope { wasm, acquire })
+    Ok(WireScope {
+        wasm,
+        acquire,
+        #[cfg(native_cells)]
+        native,
+    })
 }
 
 pub(super) fn restrictions(
     wire: crate::system_capnp::resource_limits::Reader<'_>,
 ) -> capnp::Result<RestrictionsByBackend> {
+    #[cfg(not(native_cells))]
     let limits = super::read_limits(wire)?;
+    #[cfg(native_cells)]
+    let limits = super::read_wasm_limits(wire)?;
     Ok(RestrictionsByBackend {
         wasm: wire.has_wasm().then_some(limits),
+        #[cfg(native_cells)]
+        native: wire
+            .has_native()
+            .then(|| Restrictions::read(wire))
+            .transpose()?,
     })
 }

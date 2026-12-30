@@ -58,8 +58,29 @@ struct Calls {
     retired: Cell<bool>,
 }
 
+#[cfg(native_cells)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Container {
+    Direct,
+    Runtime,
+    Refused,
+    WrongOutcome,
+    WrongExecutor,
+    WasmSource,
+}
+
+#[cfg(native_cells)]
+fn manifest(seed: u8) -> Cid {
+    Cid::new_v1(
+        0x55,
+        cid::multihash::Multihash::wrap(0x12, &[seed; 32]).unwrap(),
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Case {
+    #[cfg(native_cells)]
+    Container(Container),
     LocalRuntime,
     LocalImage,
     LocalImageMismatch,
@@ -90,6 +111,10 @@ impl Case {
     }
 
     fn has_runtime(self) -> bool {
+        #[cfg(native_cells)]
+        if let Case::Container(case) = self {
+            return case != Container::Direct;
+        }
         matches!(
             self,
             Self::LocalRuntime
@@ -115,6 +140,8 @@ impl Case {
             return path.to_str().unwrap().to_owned();
         }
         match self {
+            #[cfg(native_cells)]
+            Self::Container(_) => format!("registry.test/ns/image@sha256:{}", "07".repeat(32)),
             Self::CidRuntime => directory(9).to_string(),
             Self::UnixfsRuntime
             | Self::MissingUnixfs
@@ -169,6 +196,37 @@ impl runtime::Server for RuntimeProbe {
         params: runtime::LoadParams,
         mut results: runtime::LoadResults,
     ) -> capnp::Result<()> {
+        #[cfg(native_cells)]
+        if let Case::Container(case) = self.case {
+            self.calls.loads.set(self.calls.loads.get() + 1);
+            let ww::system_capnp::executable::Container(image) =
+                params.get()?.get_executable()?.which()?
+            else {
+                panic!("expected container");
+            };
+            let image = image?;
+            assert_eq!(image.get_manifest()?, manifest(7).to_bytes());
+            assert_eq!(image.get_platform()?.to_str()?, "linux/arm64");
+            if case == Container::Refused {
+                return Err(capnp::Error::failed("container withheld".into()));
+            }
+            let reported = if case == Container::WrongExecutor {
+                manifest(8)
+            } else {
+                manifest(7)
+            };
+            loaded(
+                &mut results,
+                if case == Container::WrongOutcome {
+                    manifest(8)
+                } else {
+                    manifest(7)
+                },
+                (case == Container::WasmSource).then(bytecode),
+                make_executor(reported, self.calls.clone(), self.peer),
+            );
+            return Ok(());
+        }
         let input = LoadInput::from_params(params)?;
         self.calls.loads.set(self.calls.loads.get() + 1);
         self.calls.inputs.borrow_mut().push(input.clone());
@@ -330,18 +388,23 @@ impl executor::Server for FakeExecutor {
             args.push(arg?.to_str()?.to_owned());
         }
         *calls.args.borrow_mut() = args;
-        let child = request
-            .get_membrane()?
-            .graft_request()
-            .send()
-            .promise
-            .await?;
-        let child = child.get()?;
-        assert_eq!(child.get_peer_id()?, self.peer.to_bytes());
-        assert!(!child.has_runtime() && !child.has_identity() && !child.has_authority());
-        assert!(!child.has_network() && !child.has_routing() && !child.has_stat());
-        assert!(child.get_extras()?.is_empty());
-        assert!(authority::command_path(child)?.is_empty());
+        if cell::routing_key::is_canonical(&self.reported) {
+            let child = request
+                .get_membrane()?
+                .graft_request()
+                .send()
+                .promise
+                .await?;
+            let child = child.get()?;
+            assert_eq!(child.get_peer_id()?, self.peer.to_bytes());
+            assert!(!child.has_runtime() && !child.has_identity() && !child.has_authority());
+            assert!(!child.has_network() && !child.has_routing() && !child.has_stat());
+            assert!(child.get_extras()?.is_empty());
+            assert!(authority::command_path(child)?.is_empty());
+        } else {
+            assert!(!request.has_membrane());
+            assert!(request.get_env()?.is_empty());
+        }
         results
             .get()
             .set_process(capnp_rpc::new_client(FakeProcess {
@@ -497,7 +560,19 @@ impl Case {
         let (epochs, _) = watch::channel(Epoch::zero());
         let tmp = tempfile::tempdir().unwrap();
         let source = self.source(tmp.path());
-        let expected_args = vec![source.clone(), "--flag".into(), "two words".into()];
+        let (container, expected_args) = (
+            false,
+            vec![source.clone(), "--flag".into(), "two words".into()],
+        );
+        #[cfg(native_cells)]
+        let (container, expected_args) = match self {
+            Case::Container(Container::Direct) => (true, vec![source.clone()]),
+            Case::Container(_) => (
+                true,
+                vec![source.clone(), "/bin/echo".into(), "two words".into()],
+            ),
+            _ => (container, expected_args),
+        };
         let runtime = self.has_runtime().then(|| {
             capnp_rpc::new_client(RuntimeProbe {
                 case: self,
@@ -508,6 +583,13 @@ impl Case {
         });
         let mut extras = Vec::new();
         match self {
+            #[cfg(native_cells)]
+            Case::Container(Container::Direct) => {
+                extras.push((
+                    COMMAND_EXECUTOR.into(),
+                    Some(make_executor(manifest(7), calls.clone(), pin)),
+                ));
+            }
             Case::LocalImage => {
                 let reported = cell::routing_key::derive(&local_bytes());
                 extras.push((
@@ -555,7 +637,7 @@ impl Case {
             epochs.subscribe(),
         );
         let command = RunArgs {
-            container: false,
+            container,
             host: crate::auth_cmd::LocalHost::default(),
             argv: expected_args.clone(),
         };
@@ -581,9 +663,10 @@ impl Case {
                                 stdin: &mut input,
                                 stdout: &mut stdout,
                                 stderr: &mut stderr,
-                                terminal: false,
+                                terminal: container,
                             };
-                            super::run(session, command, io).await
+                            let manifest = command.container_manifest()?;
+                            super::run(session, command, manifest, io).await
                         };
                         Ok((result, stdout, stderr))
                     },
@@ -597,6 +680,26 @@ impl Case {
             })
             .await;
         match self {
+            #[cfg(native_cells)]
+            Case::Container(case) => {
+                assert_eq!(calls.loads.get(), usize::from(case != Container::Direct));
+                if matches!(case, Container::Direct | Container::Runtime) {
+                    assert_eq!(result.unwrap(), ExitCode::from(7));
+                    assert_eq!(calls.inspections.get(), 1);
+                    assert_eq!(calls.spawns.get(), 1);
+                    assert_eq!(calls.args.borrow().as_slice(), &expected_args[1..]);
+                    assert_eq!(calls.stdin.borrow().as_slice(), b"hello input");
+                    assert_eq!(stdout, b"out");
+                    assert_eq!(stderr, b"err");
+                } else {
+                    assert!(result.is_err());
+                    assert_eq!(
+                        calls.inspections.get(),
+                        usize::from(case == Container::WrongExecutor)
+                    );
+                    assert_eq!(calls.spawns.get(), 0);
+                }
+            }
             Case::LocalRuntime | Case::LocalImage => {
                 assert_eq!(result.unwrap(), ExitCode::from(7), "{self:?}");
                 assert_eq!(calls.spawns.get(), 1, "{self:?}");
@@ -790,6 +893,23 @@ async fn explicit_operands_fail_closed_on_denial_malformed_and_retirement() {
         Case::RetireImage,
     ] {
         timeout(SETUP_TIMEOUT, case.run())
+            .await
+            .unwrap_or_else(|_| panic!("timeout: {case:?}"));
+    }
+}
+
+#[cfg(native_cells)]
+#[tokio::test]
+async fn container_requires_exact_manifest_and_never_falls_back() {
+    for case in [
+        Container::Direct,
+        Container::Runtime,
+        Container::WrongOutcome,
+        Container::WrongExecutor,
+        Container::WasmSource,
+        Container::Refused,
+    ] {
+        timeout(SETUP_TIMEOUT, Case::Container(case).run())
             .await
             .unwrap_or_else(|_| panic!("timeout: {case:?}"));
     }

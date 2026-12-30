@@ -1,0 +1,54 @@
+[package]
+name = "native-supervisor-runtime"
+version = "0.1.0"
+license = "Apache-2.0"
+edition = "2021"
+publish = false
+autobins = false
+
+[lib]
+name = "native_runtime"
+
+[[bin]]
+name = "ww-native-supervisor"
+path = "src/main.rs"
+
+[[bin]]
+name = "native-cell"
+path = "src/adapter.rs"
+
+[[test]]
+name = "process"
+path = "tests/process.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow = { version = "1" }
+tar = { version = "=0.4.46", default-features = false }
+libc = "0.2"
+capnp = { version = "0.25.3" }
+capnp-rpc = { version = "0.25" }
+hex = { version = "0.4" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }
+sha2 = { version = "0.11" }
+tokio = { version = "1.54.1", features = ["rt", "net", "io-util", "time", "sync", "signal", "macros"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+libcontainer = { git = "https://github.com/youki-dev/youki.git", rev = "75e71b2c7e2901e8987dc63db6c075f51c13d373", default-features = false, features = ["v2", "libseccomp"] }
+
+[build-dependencies]
+capnpc = { version = "0.25.3" }
+
+[dev-dependencies]
+native-supervisor = { path = ".." }
+
+[workspace]
+resolver = "2"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = "symbols"
+
+[patch.crates-io]
+capnp = { git = "https://github.com/wetware/capnproto-rust", rev = "25261268e254b2d45283233e7feebe79389a1509" }
+capnp-rpc = { git = "https://github.com/wetware/capnproto-rust", rev = "25261268e254b2d45283233e7feebe79389a1509" }

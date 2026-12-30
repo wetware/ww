@@ -1,0 +1,14 @@
+let count old =
+  match old {
+    case None -> let _ = perform IO::write_string "new" in Some 1
+    case Some n -> let _ = perform IO::write_string "old" in Some (n + 1)
+  }
+let once state k v =
+  let _ = perform IO::write_string (if v == 1 then "one" else "two") in
+  (false, state + 1)
+let main () =
+  let a = Map::update 1 count (Map::start ()) in
+  let b = Map::update 33 count a in
+  let c = Map::update 1 count b in
+  let _ = Map::visit once 0 a in
+  let _ = Map::visit once 0 c in ()

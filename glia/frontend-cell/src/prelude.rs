@@ -3,7 +3,7 @@
 use glia_frontend::{
     analysis::{
         analyze_with_ordinary, Analysis, Failure, OperationDeclaration, OperationKind,
-        OrdinaryDeclaration, OrdinaryKind, Prelude, Retention,
+        OrdinaryDeclaration, OrdinaryKind, Prelude, RangeOp, Retention,
     },
     types::{Origin, Planning},
 };
@@ -17,7 +17,7 @@ pub(super) const ORDINARY_SOURCE: &str = sites::ORDINARY_SOURCE;
 #[allow(dead_code)]
 pub(super) const OPERATIONS: Prelude<'static> = sites::OPERATIONS;
 #[allow(dead_code)]
-pub(super) fn ordinary_declarations(source: u32) -> [OrdinaryDeclaration; 3] {
+pub(super) fn ordinary_declarations(source: u32) -> [OrdinaryDeclaration; sites::SITE_COUNT] {
     sites::declarations_at(source)
 }
 
@@ -40,6 +40,7 @@ pub(super) fn analyze<'s>(
         sites::BYTE_OPERATIONS.revision,
         OPERATIONS.revision,
         ORDINARY_REVISION,
+        sites::RANGE_REVISION,
     ]
     .contains(&revision)
     {

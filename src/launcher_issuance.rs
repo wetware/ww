@@ -1,6 +1,8 @@
 //! Host issuance for a single registered policy generation.
 //! No launcher, policy or guest can activate a grant through RPC.
 use super::*;
+#[cfg(native_cells)]
+use crate::native::Allocation;
 use crate::registration_capnp::execution_ceiling;
 use authority::{ExecutionAttempt, ExecutionIssuer, PendingExecution};
 use cid::Cid;
@@ -133,6 +135,10 @@ pub struct ExecutionFactory(Rc<Resources>);
 
 #[derive(Clone)]
 struct Resources {
+    #[cfg(native_cells)]
+    native: Option<Allocation>,
+    #[cfg(native_cells)]
+    native_direct: Option<Allocation>,
     applications: Option<Arc<Applications>>,
     content_client: Option<ipfs::HttpClient>,
     wasm_debug: bool,
@@ -151,6 +157,20 @@ pub type Applications = dyn Fn(&LoginIssuer, ed25519_dalek::VerifyingKey) -> Vec
     + Sync;
 
 impl ExecutionFactory {
+    /// Explicit operator opt-in, independent of the Wasm ceiling.
+    #[cfg(native_cells)]
+    pub fn with_native_direct(mut self, allocation: Allocation) -> Self {
+        Rc::make_mut(&mut self.0).native_direct = Some(allocation);
+        self
+    }
+
+    /// Permit policy to issue a Runtime restricted to this prepared allocation.
+    #[cfg(native_cells)]
+    pub fn with_native_runtime(mut self, allocation: Allocation) -> Self {
+        Rc::make_mut(&mut self.0).native = Some(allocation);
+        self
+    }
+
     pub fn with_applications(mut self, applications: Option<Arc<Applications>>) -> Self {
         Rc::make_mut(&mut self.0).applications = applications;
         self
@@ -175,6 +195,10 @@ impl ExecutionFactory {
         ceiling: ExecutionCeiling,
     ) -> Self {
         Self(Rc::new(Resources {
+            #[cfg(native_cells)]
+            native: None,
+            #[cfg(native_cells)]
+            native_direct: None,
             applications: None,
             content_client: None,
             wasm_debug,
@@ -191,7 +215,8 @@ impl ExecutionFactory {
 }
 
 impl Resources {
-    // Direct image grants do not imply Runtime authority.
+    // Existing images registrations authorize direct issuance only. An
+    // allocation is a separate operator opt-in, never implied by General.
     fn rights(&self) -> scope::Rights {
         scope::Rights {
             wasm: scope::WasmAccess::new(
@@ -199,6 +224,11 @@ impl Resources {
                 self.content_client.is_some() && self.ceiling.acquire_runtime,
             ),
             fuel: self.ceiling.limits,
+            #[cfg(native_cells)]
+            native: self.native.clone().map(|profile| {
+                let limits = profile.limits();
+                (profile, limits)
+            }),
         }
     }
 
@@ -247,7 +277,10 @@ impl ExecutionFactory {
         verified: Option<ed25519_dalek::VerifyingKey>,
     ) -> capnp::Result<ExecutionAttempt> {
         self.0.guard.check()?;
-        if self.0.ceiling.is_disabled() {
+        let enabled = !self.0.ceiling.is_disabled();
+        #[cfg(native_cells)]
+        let enabled = enabled || self.0.native.is_some() || self.0.native_direct.is_some();
+        if !enabled {
             return Err(capnp::Error::failed("execution disabled".into()));
         }
         let mut applications = Vec::new();
@@ -266,11 +299,13 @@ impl ExecutionFactory {
             capnp_rpc::new_client(issuer)
         });
         attempt.applications = applications;
-        attempt.wasm_runtime = self
-            .0
-            .rights()
-            .template()
-            .map(|request| request.acquire_wasm);
+        let rights = self.0.rights();
+        attempt.wasm_runtime =
+            (!matches!(rights.wasm.images, Scope::Disabled)).then_some(rights.wasm.acquire);
+        #[cfg(native_cells)]
+        {
+            attempt.container_runtime = rights.native.is_some();
+        }
         Ok(attempt)
     }
 }
@@ -362,7 +397,11 @@ impl LoginIssuer {
             wasm: scope::Selection::Any,
             ..Default::default()
         };
-        let limits = scope::RestrictionsByBackend { wasm: Some(limits) };
+        let limits = scope::RestrictionsByBackend {
+            wasm: Some(limits),
+            #[cfg(native_cells)]
+            native: None,
+        };
         Ok(capnp_rpc::new_client(self.stage_runtime(&request, limits)?))
     }
 
@@ -482,7 +521,7 @@ impl execution_issuer::Server for LoginIssuer {
     ) -> capnp::Result<()> {
         self.resources.guard.check()?;
         self.check_capacity(0)?;
-        if matches!(self.resources.ceiling.runtime, Scope::Disabled) {
+        if self.resources.rights().template().is_none() {
             return Err(capnp::Error::failed("general execution withheld".into()));
         }
         let params = params.get()?;
@@ -501,6 +540,34 @@ impl execution_issuer::Server for LoginIssuer {
         self.resources.guard.check()?;
         let params = params.get()?;
         self.check_capacity(0)?;
+        // Never translate a general Wasm grant into a container selection.
+        #[cfg(native_cells)]
+        if let Some(profile) = &self.resources.native_direct {
+            if let system_capnp::executable::Container(image) = params.get_executable()?.which()? {
+                if params.get_acquire() {
+                    return Err(capnp::Error::failed(
+                        "container acquisition withheld".into(),
+                    ));
+                }
+                let (cid, platform) = scope::read_container(image?)?;
+                let profile = profile.clone();
+                let ceiling = profile.limits();
+                scope::check_profile(&profile, cid, platform)?;
+                let charge = cid.to_bytes().len();
+                let limits = ceiling.intersect(params.get_limits()?)?;
+                self.check_capacity(charge)?;
+                let single_use = params.get_single_use();
+                let guard = self.resources.guard.clone();
+                let registry = self.resources.registry.clone();
+                let _current = current_epoch(&self.resources.guard)?;
+                let grant = self.stage(charge, move |owner| {
+                    crate::native::Grant::new(profile, limits, guard, owner, registry)
+                        .with_single_use(single_use)
+                })?;
+                results.get().set_executor(capnp_rpc::new_client(grant));
+                return Ok(());
+            }
+        }
         let limits = read_limits(params.get_limits()?)?;
         let input = cell::executable::Executable::read(params.get_executable()?)
             .map_err(|error| capnp::Error::failed(error.to_string()))?;

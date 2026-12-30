@@ -1,0 +1,1 @@
+- Add an on-demand Apple silicon launcher and guest boot path for the shared Linux supervisor. No guest assets are installed.

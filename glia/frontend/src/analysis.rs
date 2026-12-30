@@ -55,7 +55,8 @@ pub use modules::{
 };
 pub use operations::{OperationDeclaration, OperationId, OperationKind, OperationUse, Prelude};
 pub use ordinary::{
-    Ordinary, OrdinaryDeclaration, OrdinaryKind, Projection, ProjectionDeclaration, ProjectionField,
+    Ordinary, OrdinaryDeclaration, OrdinaryKind, Projection, ProjectionDeclaration,
+    ProjectionField, RangeOp,
 };
 pub use ordinary_integer::IntegerFunction;
 pub use pinned::{Pinned, PinnedDeclaration, PinnedKind};
@@ -968,16 +969,13 @@ pub fn analyze_with_projections<'s>(
     )
 }
 
-/// Select up to five original bootstrap declarations, six pure bit
-/// declarations each for `I32` and `U32`, and caller-chosen lossless
-/// conversion or explicit wrapping conversion declarations within the same
-/// 17-entry bound. No declarations are implicit. For word type `T`, binary
-/// bit operations take two words and return a word. Shifts take an `i32`
-/// count first and then a word. Population count returns `i32`. Conversion
-/// declarations are pure `from_*` or `wrapping_from_*` functions between
-/// distinct integer kinds; non-lossless `from_*` declarations are rejected,
-/// and `u8` uses the `U8` module. Duplicate kinds, duplicate sites and
-/// reversed spans return `Failure::InvalidHandle`.
+/// Select up to 17 bootstrap, range, bit or integer conversion declarations.
+/// No declarations are implicit. Binary bit operations take two words of one
+/// kind. Shifts take an `i32` count first. Population count returns `i32`.
+/// Conversions require distinct integer kinds. Only lossless `from_*` and
+/// explicit `wrapping_from_*` declarations are pure. The module for `u8` is
+/// `U8`. Duplicate kinds, duplicate sites and reversed spans return
+/// `Failure::InvalidHandle`.
 pub fn analyze_with_ordinary<'s>(
     source: &'s str,
     revision: u32,

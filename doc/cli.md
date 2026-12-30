@@ -195,9 +195,19 @@ Use a CLI and Host from the [same execution generation](capabilities.md#executio
 The client requires `/ww/0.3.0/terminal`. Rebuild the FHS and policy with
 the Host. There is no protocol fallback.
 
-`ww run --container` is reserved. The CLI rejects container execution
-before source selection and does not retry through Wasm. After SOURCE,
-`--container` is an ordinary argument to the Cell.
+On Linux and macOS, clients built with `native-cells` can select an
+[authorized prepared image](native-cells.md). Use the exact lowercase
+SHA-256 digest of the selected `linux/arm64` manifest. For example, with
+the prepared Alpine grant and its fixed command, run
+
+```sh
+ww run --container docker.io/library/alpine@sha256:e233f2058b0628266762f745a2c17e623b418e0090f47d223909d1f9a7d4367e
+```
+
+The CLI verifies the manifest CID. Repository text grants no authority.
+The CLI never pulls, follows a tag or retries a denial through Wasm.
+After SOURCE, `--container` is an ordinary argument to the Cell.
+Stock Host registration withholds container execution.
 
 All ordinary `ww run` operands authenticate to the selected Host's
 [user Terminal](capabilities.md#user-terminal-login). Without `--host` the

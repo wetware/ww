@@ -1,0 +1,12 @@
+let widen v = Option::fold (0 - 1) (func x -> Byte::to_i32 x) v
+let main () =
+  let s = "éλ😀" in
+  let b = String::bytes s in
+  if String::len s == 9 && Bytes::len b == 9 && String::rune_count s == 4
+    && Bytes::is_utf8 b && Bytes::is_utf8 b"" && Bytes::is_utf8 b"\x00\xF4\x8F\xBF\xBF"
+    && Bytes::is_utf8 b"\xED\xA0\x80" == false
+    && widen (Bytes::get b"\xFF" 0) == 255
+    && widen (String::get s 2) == 129
+    && widen (Bytes::get b (0 - 1)) == (0 - 1)
+    && widen (Bytes::get b 9) == (0 - 1)
+  then perform IO::write_string "ok" else ()

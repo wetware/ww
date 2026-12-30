@@ -94,8 +94,9 @@ over Identity, Finder without Announcer when observation is sufficient, and a
 capability protocol over bearer tokens in args/env.
 
 Rebuild execution-aware components for the [same execution generation](capabilities.md#execution-generation).
-Keep source access separate from permission to execute. The Host issues
-Wasm grants only. [Listener targets](api/wasm-guest.md#listener-targets)
+Keep source access separate from permission to execute. Stock registration issues
+Wasm grants only. [Prepared Native Cells](native-cells.md) require explicit
+operator and policy authorization. [Listener targets](api/wasm-guest.md#listener-targets)
 must resolve to trusted Host-issued Executors. Preserve per-capability
 method guards through delegation and handback.
 

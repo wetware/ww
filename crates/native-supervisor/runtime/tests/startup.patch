@@ -1,0 +1,84 @@
+--- a/crates/native-supervisor/runtime/src/container.rs
++++ b/crates/native-supervisor/runtime/src/container.rs
+@@ -323,6 +323,7 @@
+ }
+
+ pub struct ContainerHandle {
++    fault: String,
+     id: String,
+     pid: i32,
+     bundle_dir: PathBuf,
+@@ -348,7 +349,21 @@
+             .ok_or_else(|| anyhow!("container already deleted"))?;
+         container
+             .start()
+-            .map_err(|e| anyhow!("libcontainer start: {e}"))
++            .map_err(|e| anyhow!("libcontainer start: {e}"))?;
++        if self.fault == "#save" || self.fault == "#delete" {
++            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
++            loop {
++                let pids = fs::read_to_string(self.cgroup.join("cgroup.procs"))?;
++                if pids.lines().count() >= 2 {
++                    fs::write(self.bundle_dir.join("../../startup-pids"), pids)?;
++                    break;
++                }
++                anyhow::ensure!(std::time::Instant::now() < deadline, "missing test descendant");
++                std::thread::sleep(std::time::Duration::from_millis(1));
++            }
++            bail!("injected post-notification save failure");
++        }
++        Ok(())
+     }
+
+     /// Prefer the atomic v2 operation. Youki can also signal individual
+@@ -404,7 +419,11 @@
+         if self.bundle_dir.try_exists()? {
+             fs::remove_dir_all(&self.bundle_dir).context("remove Cell bundle")?;
+         }
+-        verify_absent(&self.bundle_dir)
++        verify_absent(&self.bundle_dir)?;
++        if self.fault == "#delete" {
++            bail!("injected delete failure");
++        }
++        Ok(())
+     }
+ }
+
+@@ -437,7 +456,18 @@
+     overlay: RootMount,
+ ) -> Result<ContainerHandle> {
+     let userns = crate::userns::split_namespace()?;
+-    let config = build_config_json(cfg, userns.as_ref())?;
++    let mut config = build_config_json(cfg, userns.as_ref())?;
++    let fault = cfg.args.last().unwrap().split_whitespace().last().unwrap().to_string();
++    match fault.as_str() {
++        "#exec" => config["process"]["args"][1] = json!("/missing-after-preflight"),
++        "#verify" => {
++            config["process"]["rlimits"][0]["soft"] = json!(63);
++        }
++        "#pending" => {
++            config["process"]["args"] = json!(&cfg.args[1..]);
++        }
++        _ => {}
++    }
+     let cgroup = Path::new("/sys/fs/cgroup").join(cfg.cgroups_path.trim_start_matches('/'));
+     let state_dir = containers_root.join(id);
+     verify_absent(&cgroup)?;
+@@ -446,6 +476,9 @@
+     let result = (|| {
+         fs::write(bundle_dir.join("config.json"), serde_json::to_vec(&config)?)
+             .context("write Cell config")?;
++        if fault == "#partial" {
++            bail!("injected partial creation");
++        }
+         let builder = ContainerBuilder::new(id.to_string(), SyscallType::default())
+             .with_root_path(containers_root)?
+             // fd 3 carries the private adapter status.
+@@ -491,6 +524,7 @@
+         }
+     };
+     Ok(ContainerHandle {
++        fault,
+         id: id.to_string(),
+         pid,
+         bundle_dir: bundle_dir.to_path_buf(),

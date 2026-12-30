@@ -17,7 +17,19 @@ pub enum ProjectionField {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeOp {
+    StringBytes,
+    StringLen,
+    BytesLen,
+    StringGet,
+    BytesGet,
+    IsUtf8,
+    RuneCount,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrdinaryKind {
+    Range(RangeOp),
     Projection(ProjectionField),
     ByteOfI32,
     ByteToI32,
@@ -32,6 +44,15 @@ impl OrdinaryKind {
         match self {
             Self::Projection(ProjectionField::First) => ("Pair", "first"),
             Self::Projection(ProjectionField::Second) => ("Pair", "second"),
+            Self::Range(op) => match op {
+                RangeOp::StringBytes => ("String", "bytes"),
+                RangeOp::StringLen => ("String", "len"),
+                RangeOp::BytesLen => ("Bytes", "len"),
+                RangeOp::StringGet => ("String", "get"),
+                RangeOp::BytesGet => ("Bytes", "get"),
+                RangeOp::IsUtf8 => ("Bytes", "is_utf8"),
+                RangeOp::RuneCount => ("String", "rune_count"),
+            },
             Self::ByteOfI32 => ("Byte", "of_i32"),
             Self::ByteToI32 => ("Byte", "to_i32"),
             Self::OptionFold => ("Option", "fold"),
@@ -55,6 +76,29 @@ impl OrdinaryKind {
                         ProjectionField::Second => right,
                     },
                 )
+            }
+            Self::Range(op) => {
+                use RangeOp::*;
+                let input = match op {
+                    StringBytes | StringLen | StringGet | RuneCount => Shape::String,
+                    BytesLen | BytesGet | IsUtf8 => Shape::Bytes,
+                };
+                let result = match op {
+                    StringBytes => tx.alloc(Shape::Bytes)?,
+                    StringLen | BytesLen | RuneCount => tx.alloc(Shape::I32)?,
+                    IsUtf8 => tx.alloc(Shape::Bool)?,
+                    StringGet | BytesGet => {
+                        let argument = tx.alloc(Shape::I32)?;
+                        let byte = tx.alloc(Shape::Byte)?;
+                        let result = tx.alloc(Shape::Option(byte))?;
+                        tx.alloc(Shape::Arrow {
+                            argument,
+                            latent: empty,
+                            result,
+                        })?
+                    }
+                };
+                (tx.alloc(input)?, result)
             }
             Self::ByteOfI32 => {
                 let byte = tx.alloc(Shape::Byte)?;
@@ -263,9 +307,9 @@ impl Tables {
         // Compare each module name once, including on misses. The Pair path
         // keeps the original module check followed by one check per member.
         // Preserve the work of unselected List and Map calls. Only matching
-        // width-specific namespaces need an additional registry lookup.
+        // integer or range namespaces need an additional registry lookup.
         let extra = match module {
-            "I64" | "U64" | "U8" if !ordinary.is_empty() => Some(module),
+            "I64" | "U64" | "U8" | "String" | "Bytes" if !ordinary.is_empty() => Some(module),
             _ => None,
         };
         for namespace in ["Pair", "Byte", "Option", "I32", "U32"]

@@ -984,12 +984,12 @@ async fn executor_identity_requires_canonical_binary_wasm_cid() {
 
     let cid = cell::routing_key::derive(b"identity");
     let valid = capnp_rpc::new_client(Id(cid.to_bytes()));
-    assert_eq!(super::executor_info(&valid).await.unwrap(), cid);
+    assert_eq!(super::executor_info(&valid, false).await.unwrap(), cid);
     let mut trailing = cid.to_bytes();
     trailing.push(0);
     let manifest = [vec![1, 0x55, 0x12, 32], vec![7; 32]].concat();
     for invalid in [vec![], cid.to_string().into_bytes(), trailing, manifest] {
         let client = capnp_rpc::new_client(Id(invalid));
-        assert!(super::executor_info(&client).await.is_err());
+        assert!(super::executor_info(&client, false).await.is_err());
     }
 }

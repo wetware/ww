@@ -1,6 +1,8 @@
 [workspace]
 members = [
     ".",
+    "crates/native-oci",
+    "crates/native-supervisor",
     "crates/atom",
     "crates/cache",
     "crates/cell",
@@ -36,6 +38,9 @@ members = [
     "examples/discovery",
 ]
 exclude = [
+    "crates/native-supervisor/runtime", # Standalone ARM64 Linux build
+    "crates/native-macos/guest",
+    "crates/native-macos/assets",
     "std/kernel",        # Default native WASI P3 pid0 guest
     "examples/echo",     # Native WASI P3 guest, not a host crate
     "examples/counter",  # Native WASI P3 guest, not a host crate
@@ -85,6 +90,15 @@ name = "ww"
 version = "0.2.1"
 edition = "2021"
 default-run = "ww"
+
+[features]
+native-cells = ["dep:native-supervisor", "dep:native-oci"]
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+native-oci = { path = "crates/native-oci", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+native-supervisor = { path = "crates/native-supervisor", optional = true }
 
 [dependencies]
 # Dependencies needed for both host and guest
@@ -151,6 +165,7 @@ glia-diagnostic = { path = "glia/diagnostic" }
 glia-frontend = { path = "glia/frontend" }
 release = { path = "crates/release", features = ["package"] }
 authority = { package = "wetware-authority", path = "crates/authority", features = ["test-support"] }
+ring = "0.17"
 rcgen = { version = "0.13", default-features = false, features = ["ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 ipfs = { path = "crates/ipfs", features = ["test-support"] }

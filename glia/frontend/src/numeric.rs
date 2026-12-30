@@ -1,10 +1,12 @@
 //! Closed, compiler-owned fixed-width numeric primitives.
 
 mod arithmetic;
+mod conversion;
 mod decimal;
 mod float;
 mod utility;
 pub use arithmetic::{ArithmeticError, ArithmeticOp, OverflowMode};
+pub use conversion::FloatKind;
 pub use float::{Float, FloatOp};
 
 /// Recoverable numeric failures. Malformed compiler operands are separate.

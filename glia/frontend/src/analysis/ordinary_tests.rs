@@ -1031,3 +1031,48 @@ fn validate_selected_ordinary_count_and_work_before_spelling() {
     validate(1, &mut work).unwrap();
     assert_eq!(work, 0);
 }
+
+#[test]
+fn byte_ranges_and_conversions_share_the_selected_registry() {
+    use crate::numeric::IntegerKind::{I32, U64, U8};
+    let entries = [
+        OrdinaryKind::Range(ordinary::RangeOp::StringBytes),
+        OrdinaryKind::Range(ordinary::RangeOp::BytesGet),
+        OrdinaryKind::OptionFold,
+        OrdinaryKind::Integer(I32, IntegerFunction::From(U8)),
+        OrdinaryKind::Integer(U64, IntegerFunction::From(U8)),
+        OrdinaryKind::Integer(U8, IntegerFunction::WrappingFrom(I32)),
+    ];
+    let declarations: Vec<_> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| {
+            let start = i * 32;
+            let (module, member) = kind.name();
+            OrdinaryDeclaration {
+                kind,
+                origin: Origin {
+                    source: 2,
+                    span: start..start + module.len() + 2 + member.len(),
+                },
+            }
+        })
+        .collect();
+    let source = r#"let main () !pure =
+        let byte = Bytes::get (String::bytes "Â") 0 in
+        let n = Option::fold 0 I32::from_u8 byte in
+        let _ = U64::from_u8 (U8::wrapping_from_i32 n) in ()"#;
+    for planner in [Planning::Guarded, Planning::Full] {
+        let a = analyze_with_ordinary(
+            source,
+            1,
+            None,
+            &declarations,
+            &mut { LIMIT },
+            planner,
+            Retention::Conservative,
+        )
+        .unwrap();
+        assert!(a.ordinaries().map(|d| d.kind).eq(entries));
+    }
+}

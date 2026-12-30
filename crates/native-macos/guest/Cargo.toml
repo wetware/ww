@@ -1,0 +1,19 @@
+[package]
+name = "ww-native-init"
+edition = "2021"
+version = "0.1.0"
+publish = false
+
+[workspace]
+
+[features]
+# Qualification only. This changes the initramfs digest.
+observe = []
+observe-fds = ["observe"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[profile.release]
+panic = "abort"
+strip = true

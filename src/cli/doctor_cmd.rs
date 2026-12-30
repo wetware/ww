@@ -49,6 +49,9 @@ pub(super) async fn doctor() -> Result<()> {
         }
     }
 
+    #[cfg(native_cells)]
+    native_prerequisites().await;
+
     // Optional: Kubo
     let ipfs = std::process::Command::new("ipfs").arg("version").output();
     match ipfs {
@@ -197,5 +200,37 @@ pub(super) async fn doctor() -> Result<()> {
     } else {
         println!("\nSome required checks failed. Fix the issues above and re-run.");
         std::process::exit(1);
+    }
+}
+
+#[cfg(native_cells)]
+async fn native_prerequisites() {
+    println!("  Native Cells ................ optional, prepared linux/arm64 only");
+    #[cfg(not(target_arch = "aarch64"))]
+    println!("    Client only. This machine cannot lend ARM64 compute.");
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    println!("    Guest assets not provisioned by ww. Verify the signed launcher and run vzlauncher --doctor (crates/native-macos/README.md).");
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let probe = tokio::task::spawn_blocking(|| {
+            let group = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+            let base = group
+                .lines()
+                .find_map(|line| line.strip_prefix("0::"))
+                .unwrap_or("");
+            native_protocol::doctor::check(base, false)
+        });
+        println!("    Checking the current cgroup. Functional namespace probes skipped.");
+        match tokio::time::timeout(std::time::Duration::from_secs(5), probe).await {
+            Ok(Ok(findings)) if findings.is_empty() => {
+                println!("    Static checks passed. Verify actual delegation and limits at launch.")
+            }
+            Ok(Ok(findings)) => {
+                for finding in findings {
+                    println!("    {}: {}", finding.code, finding.message);
+                }
+            }
+            _ => println!("    Native prerequisite check unavailable."),
+        }
     }
 }

@@ -219,6 +219,23 @@ pub(crate) enum ValueKind {
     Managed(TypeId),
 }
 
+impl crate::analysis::RangeOp {
+    pub(crate) fn layout(self) -> (ValueKind, bool, ValueKind) {
+        use crate::analysis::RangeOp::*;
+        let bytes = ValueKind::Scalar(Scalar::Bytes);
+        let text = ValueKind::TEXT;
+        let int = ValueKind::Scalar(Scalar::I32);
+        match self {
+            StringBytes => (text, false, bytes),
+            StringLen | RuneCount => (text, false, int),
+            BytesLen => (bytes, false, int),
+            StringGet => (text, true, ValueKind::OptionByte),
+            BytesGet => (bytes, true, ValueKind::OptionByte),
+            IsUtf8 => (bytes, false, ValueKind::Scalar(Scalar::Bool)),
+        }
+    }
+}
+
 impl ValueKind {
     pub(crate) const UNIT: Self = Self::Scalar(Scalar::Unit);
     pub(crate) fn is_byte_range(self) -> bool {

@@ -2,14 +2,13 @@ use super::{
     build, check, check_embedded, check_interface_memory, executor, invoke, runtime, timeout,
     Duration, Inject, Outcome, TickedExecutor,
 };
+use crate::prelude;
 use glia_frontend::{
     command::{core_wat, STAGE_LIMIT},
     types::Planning::{Full, Guarded},
 };
 mod cell;
 mod oracle;
-#[path = "../../../glia/frontend-cell/src/prelude.rs"]
-mod prelude;
 #[path = "../../../glia/frontend-cell/src/profile.rs"]
 mod profile;
 use oracle::{Event::*, *};

@@ -26,7 +26,8 @@ pub(super) struct RunArgs {
     /// Host selection for commands authenticated through the user Terminal.
     #[command(flatten)]
     pub(super) host: LocalHost,
-    /// Reserved for container execution. This generation supports Wasm only.
+    /// Run an authorized prepared linux/arm64 manifest (registry/repository@sha256:DIGEST).
+    /// Requires native-cells. No pull. Optional command starts with an absolute path.
     #[arg(long)]
     pub container: bool,
     /// Host command name (searched through WW_PATH), local component, UnixFS path or CID, followed by Cell arguments.
@@ -35,6 +36,23 @@ pub(super) struct RunArgs {
 }
 
 impl RunArgs {
+    #[cfg(unix)]
+    fn container_manifest(&self) -> Result<Option<cid::Cid>> {
+        if !self.container {
+            return Ok(None);
+        }
+        #[cfg(not(native_cells))]
+        anyhow::bail!("container execution is unavailable in this build");
+        #[cfg(native_cells)]
+        {
+            let source = self.argv.first().context("missing container reference")?;
+            let (_, digest) = native_oci::pinned(source)
+                .context("--container requires registry/repository@sha256:MANIFEST")?;
+            let image = native_oci::ContainerImage::from_digest(digest, "linux/arm64")?;
+            Ok(Some(image.manifest()))
+        }
+    }
+
     fn is_named(&self) -> bool {
         self.argv
             .first()
@@ -43,14 +61,11 @@ impl RunArgs {
 
     #[cfg(unix)]
     pub(super) fn execute(self) -> Result<ExitCode> {
-        ensure!(
-            !self.container,
-            "container execution is unavailable in this generation"
-        );
-        if let Some(source) = self.argv.first().cloned() {
+        let manifest = self.container_manifest()?;
+        if let Some(source) = self.argv.first().filter(|_| manifest.is_none()) {
             // Reserve names, CIDs and UnixFS paths for ordinary resolution.
             // Only a classified local .glia source may open a compiler session.
-            if let Ok(local @ local::LocalOperand::Glia(_)) = local::LocalOperand::classify(&source)
+            if let Ok(local @ local::LocalOperand::Glia(_)) = local::LocalOperand::classify(source)
             {
                 return Ok(crate::glia_cmd::exit(
                     self.execute_local(local, crate::glia_cmd::compile_local),
@@ -61,10 +76,10 @@ impl RunArgs {
             .enable_all()
             .build()?;
         let result = runtime.block_on(tokio::task::LocalSet::new().run_until(async move {
-            if self.is_named() {
+            if manifest.is_none() && self.is_named() {
                 self.run_named().await
             } else {
-                self.run_explicit().await
+                self.run_explicit(manifest).await
             }
         }));
         // A command may finish without consuming terminal stdin. Tokio implements
@@ -104,7 +119,7 @@ impl RunArgs {
     }
 
     #[cfg(unix)]
-    async fn run_explicit(self) -> Result<ExitCode> {
+    async fn run_explicit(self, manifest: Option<cid::Cid>) -> Result<ExitCode> {
         let host = self.host.clone();
         host.with_session(tokio::signal::ctrl_c(), async move |session| {
             let mut stdin = tokio::io::stdin();
@@ -117,7 +132,7 @@ impl RunArgs {
                 stderr: &mut stderr,
                 terminal,
             };
-            explicit::run(session, self, io).await
+            explicit::run(session, self, manifest, io).await
         })
         .await
     }
@@ -173,11 +188,14 @@ mod tests {
                 container: true,
                 argv: vec![source.into()],
             };
-            assert!(args
-                .execute()
-                .unwrap_err()
-                .to_string()
-                .contains("container execution is unavailable"));
+            let error = args.execute().unwrap_err().to_string();
+            #[cfg(native_cells)]
+            assert!(error.contains("--container requires"), "{error}");
+            #[cfg(not(native_cells))]
+            assert!(
+                error.contains("container execution is unavailable"),
+                "{error}"
+            );
         }
     }
 
