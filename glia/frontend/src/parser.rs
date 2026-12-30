@@ -610,11 +610,6 @@ fn string_literal(source: &str, span: Span, arena: &mut Arena) -> Result<ExprId,
     arena.push(span, Node::String(value))
 }
 
-fn map_entry(source: &str, key: Span, value: ExprId) -> Result<MapField, Failure> {
-    let text = decoded_string(source, key.clone())?;
-    Ok(MapField { key, text, value })
-}
-
 fn upper_definition(
     arena: &mut Arena,
     start: usize,

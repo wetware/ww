@@ -67,10 +67,10 @@ enum Task<'f> {
     Apply(Expr<'f>, usize),
     Map {
         expr: Expr<'f>,
-        index: usize,
+        // Even slots are keys. Each odd slot holds the following value.
+        slot: usize,
         start: usize,
         scope: Scope,
-        ty: Option<Ty>,
         effect: Option<JoinOperand>,
         nonexpansive: bool,
     },
@@ -1621,13 +1621,12 @@ impl<'f> Checker<'_, 'f, '_> {
             }
             Task::Map {
                 expr,
-                index,
+                slot,
                 start,
                 scope,
-                ty,
                 effect,
                 nonexpansive,
-            } => match self.step_map(expr, index, start, scope, ty.zip(effect), nonexpansive)? {
+            } => match self.step_map(expr, slot, start, scope, effect, nonexpansive)? {
                 Some(result) => result,
                 None => return Ok(()),
             },
@@ -1692,8 +1691,9 @@ impl<'f> Checker<'_, 'f, '_> {
         };
         let count = entries.len();
         if count == 0 {
+            let key = self.tx.fresh_key()?;
             let value = self.tx.alloc(Shape::Variable)?;
-            let map = self.tx.alloc(Shape::Map(value))?;
+            let map = self.tx.alloc(Shape::Map(key, value))?;
             let mut fact = self.leaf(expr, Fact::new(scope, map, self.empty), position)?;
             fact.detail = Detail::Map {
                 start: 0,
@@ -1702,24 +1702,105 @@ impl<'f> Checker<'_, 'f, '_> {
             self.tables.facts[expr.index()] = Some(fact);
             return Ok(());
         }
-        let start = self.reserve_joins(count - 1)?;
+        let joins = count
+            .checked_mul(2)
+            .and_then(|count| count.checked_sub(1))
+            .ok_or(Error::InvalidHandle)?;
+        let start = self.reserve_joins(joins)?;
+        let entry = entries.get(0).expect("map entry");
         push(
             &mut self.tasks,
             Task::Map {
                 expr,
-                index: 0,
+                slot: 0,
                 start,
                 scope,
-                ty: None,
                 effect: None,
                 nonexpansive: true,
             },
         )?;
         push(
             &mut self.tasks,
-            Task::Eval(entries.get(0).unwrap().value, scope, Position::Ordinary),
+            Task::Eval(entry.key_expr, scope, Position::Ordinary),
         )?;
         Ok(())
+    }
+
+    #[inline(never)]
+    fn step_map(
+        &mut self,
+        expr: Expr<'f>,
+        slot: usize,
+        start: usize,
+        scope: Scope,
+        previous: Option<JoinOperand>,
+        nonexpansive: bool,
+    ) -> Result<Option<(Expr<'f>, Fact)>> {
+        let Expression::Map(entries) = expr.kind() else {
+            unreachable!()
+        };
+        let index = slot / 2;
+        let key = slot.is_multiple_of(2);
+        let entry = entries.get(index).expect("map entry");
+        let first = entries.get(0).expect("nonempty map");
+        let part = if key { entry.key_expr } else { entry.value };
+        let fact = self.fact(part);
+        *self.span = part.span();
+        if slot == 0 {
+            self.tx.require_key(fact.judgment.ty)?;
+        } else if index > 0 {
+            let initial = if key { first.key_expr } else { first.value };
+            let ty = self.fact(initial).judgment.ty;
+            self.tx
+                .unify(ty, fact.judgment.ty, self.origin(part.span()))?;
+        }
+        self.equality()?;
+        let next = if key {
+            Some(entry.value)
+        } else {
+            entries.get(index + 1).map(|e| e.key_expr)
+        };
+        let effect = if let Some(previous) = previous {
+            let end = if next.is_none() {
+                expr.span().end
+            } else {
+                part.span().end
+            };
+            *self.span = expr.span().start..end;
+            let joined = self.join(previous, fact.effect, self.origin(self.span.clone()))?;
+            let JoinSource::Join { index: join, .. } = joined.source() else {
+                unreachable!()
+            };
+            self.tables.join_indices[start + slot - 1] = join;
+            joined
+        } else {
+            fact.effect
+        };
+        let nonexpansive = nonexpansive && fact.nonexpansive();
+        if let Some(next) = next {
+            push(
+                &mut self.tasks,
+                Task::Map {
+                    expr,
+                    slot: slot + 1,
+                    start,
+                    scope,
+                    effect: Some(effect),
+                    nonexpansive,
+                },
+            )?;
+            push(&mut self.tasks, Task::Eval(next, scope, Position::Ordinary))?;
+            return Ok(None);
+        }
+        let key = self.fact(first.key_expr).judgment.ty;
+        let value = self.fact(first.value).judgment.ty;
+        let map = self.tx.alloc(Shape::Map(key, value))?;
+        let mut fact = Fact::new(scope, map, effect);
+        fact.detail = Detail::Map {
+            start,
+            nonexpansive,
+        };
+        Ok(Some((expr, fact)))
     }
 
     #[inline(never)]
@@ -1745,69 +1826,6 @@ impl<'f> Checker<'_, 'f, '_> {
             Task::Eval(first, scope, Position::Ordinary),
         )?;
         Ok(())
-    }
-
-    #[inline(never)]
-    fn step_map(
-        &mut self,
-        expr: Expr<'f>,
-        index: usize,
-        start: usize,
-        scope: Scope,
-        accumulator: Option<(Ty, JoinOperand)>,
-        nonexpansive: bool,
-    ) -> Result<Option<(Expr<'f>, Fact)>> {
-        let Expression::Map(entries) = expr.kind() else {
-            unreachable!()
-        };
-        let entry = entries.get(index).expect("map entry");
-        let value = self.fact(entry.value);
-        let (ty, effect, nonexpansive) = if let Some((ty, previous)) = accumulator {
-            *self.span = entry.value.span();
-            self.tx
-                .unify(ty, value.judgment.ty, self.origin(entry.value.span()))?;
-            let end = if index + 1 == entries.len() {
-                expr.span().end
-            } else {
-                entry.value.span().end
-            };
-            *self.span = expr.span().start..end;
-            let joined = self.join(previous, value.effect, self.origin(self.span.clone()))?;
-            let JoinSource::Join { index: join, .. } = joined.source() else {
-                unreachable!()
-            };
-            self.tables.join_indices[start + index - 1] = join;
-            (ty, joined, nonexpansive && value.nonexpansive())
-        } else {
-            (value.judgment.ty, value.effect, value.nonexpansive())
-        };
-        if let Some(next) = entries.get(index + 1) {
-            push(
-                &mut self.tasks,
-                Task::Map {
-                    expr,
-                    index: index + 1,
-                    start,
-                    scope,
-                    ty: Some(ty),
-                    effect: Some(effect),
-                    nonexpansive,
-                },
-            )?;
-            push(
-                &mut self.tasks,
-                Task::Eval(next.value, scope, Position::Ordinary),
-            )?;
-            return Ok(None);
-        }
-        let map = self.tx.alloc(Shape::Map(ty))?;
-        let mut fact = Fact::new(scope, map, effect);
-        fact.detail = Detail::Map {
-            start,
-            nonexpansive,
-        };
-        *self.span = expr.span();
-        Ok(Some((expr, fact)))
     }
 
     #[inline(never)]
@@ -1877,9 +1895,8 @@ impl<'f> Checker<'_, 'f, '_> {
     }
 
     // Nested operands may record their own joins. Reserve this expression's
-    // complete value interval before descending into a map literal.
-    // Nested operands may record their own joins. Reserve the complete
-    // interval first, even when some physical rows will be reused.
+    // complete key and value interval before descending into a map literal,
+    // even when some physical rows will be reused.
     fn reserve_joins(&mut self, count: usize) -> Result<usize> {
         self.tx.charge(count)?;
         let indices = &mut self.tables.join_indices;
@@ -1996,6 +2013,7 @@ impl<'f> Checker<'_, 'f, '_> {
             }
             other => return Err(Problem::NotCallable(other.constructor())),
         };
+        self.equality()?;
         *self.span = span.clone();
         let site = self.origin(span.clone());
         let evaluated = self.join(f.effect, x.effect, site.clone())?;
@@ -2059,6 +2077,7 @@ impl<'f> Checker<'_, 'f, '_> {
             }
             other => return Err(Problem::NotCallable(other.constructor())),
         };
+        self.equality()?;
         *self.span = span.clone();
         let site = self.origin(span.clone());
         // Forward evaluation is input first, then stage construction, then

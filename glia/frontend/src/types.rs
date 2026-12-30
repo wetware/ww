@@ -59,8 +59,8 @@ pub enum Shape {
     Bool,
     String,
     Option(Ty),
-    /// Immutable resident map with string keys and one value type.
-    Map(Ty),
+    /// Immutable resident map from keys to values.
+    Map(Ty, Ty),
     List(Ty),
     /// Ordered components. Reusing the same handle expresses sharing.
     Pair(Ty, Ty),
@@ -136,7 +136,7 @@ impl Shape {
             Self::Bool => Constructor::Bool,
             Self::String => Constructor::String,
             Self::Option(_) => Constructor::Option,
-            Self::Map(_) => Constructor::Map,
+            Self::Map(..) => Constructor::Map,
             Self::List(_) => Constructor::List,
             Self::Pair(..) => Constructor::Pair,
             Self::Tuple(_) => Constructor::Tuple,
@@ -175,14 +175,21 @@ pub struct RowEquality {
     pub origin: Origin,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Requirement {
+    None,
+    Equality,
+    Key,
+}
+
 #[derive(Clone, Copy)]
 struct Node {
     parent: Ty,
     rank: u8,
     shape: Shape,
     birth: u32,
-    // Structural equality obligations attach to a type variable class.
-    requires_equality: bool,
+    // Structural equality and map-key obligations attach to a type variable class.
+    requirement: Requirement,
     integer_only: bool,
     // Traversal scratch only. Even values mark active nodes, odd finished.
     visit: u64,
@@ -371,7 +378,7 @@ impl Graph {
             start: self.nodes.len(),
             start_arguments: self.arguments.len(),
             start_argument_sets: self.argument_sets.len(),
-            pending_equality: Vec::new(),
+            pending: Vec::new(),
             equalities: self.constraints.len(),
             rows: self.rows.len(),
             labels: self.labels.len(),
@@ -393,7 +400,7 @@ struct Undo {
     root: Ty,
     rank: u8,
     shape: Shape,
-    requires_equality: bool,
+    requirement: Requirement,
     integer_only: bool,
 }
 
@@ -402,7 +409,7 @@ pub struct Transaction<'a> {
     start: usize,
     start_arguments: usize,
     start_argument_sets: usize,
-    pending_equality: Vec<Ty>,
+    pending: Vec<(Ty, Requirement)>,
     equalities: usize,
     rows: usize,
     labels: usize,
@@ -451,7 +458,7 @@ impl Drop for Transaction<'_> {
             let root = &mut self.graph.nodes[undo.root.index as usize];
             root.rank = undo.rank;
             root.shape = undo.shape;
-            root.requires_equality = undo.requires_equality;
+            root.requirement = undo.requirement;
             root.integer_only = undo.integer_only;
         }
         self.graph.nodes.truncate(self.start);
@@ -511,7 +518,7 @@ impl<'a> Transaction<'a> {
         if let Some(error) = self.failure.take() {
             return Err(error);
         }
-        if self.depth != 0 || !self.pending_equality.is_empty() {
+        if self.depth != 0 || !self.pending.is_empty() {
             return Err(Error::InvalidHandle);
         }
         // Fresh rows only define expressions over older rows. Only an
@@ -580,7 +587,7 @@ impl<'a> Transaction<'a> {
                         child: root,
                         shape: node.shape,
                         rank: node.rank,
-                        requires_equality: node.requires_equality,
+                        requirement: node.requirement,
                         integer_only: node.integer_only,
                     },
                 )?;
@@ -589,7 +596,7 @@ impl<'a> Transaction<'a> {
             node.shape = Shape::I32;
             node.integer_only = false;
             // All integer leaves support structural equality.
-            node.requires_equality = false;
+            node.requirement = Requirement::None;
             Ok(IntegerKind::I32)
         })
     }
@@ -613,10 +620,10 @@ impl<'a> Transaction<'a> {
         self.attempt(|tx| {
             tx.step()?;
             match shape {
-                Shape::Option(t) | Shape::Map(t) | Shape::List(t) => {
+                Shape::Option(t) | Shape::List(t) => {
                     tx.node(t)?;
                 }
-                Shape::Pair(left, right) => {
+                Shape::Map(left, right) | Shape::Pair(left, right) => {
                     tx.node(left)?;
                     tx.node(right)?;
                 }
@@ -652,7 +659,7 @@ impl<'a> Transaction<'a> {
                     rank: 0,
                     shape,
                     birth: tx.birth,
-                    requires_equality: false,
+                    requirement: Requirement::None,
                     integer_only: false,
                     visit: 0,
                 },
@@ -729,31 +736,57 @@ impl<'a> Transaction<'a> {
         self.attempt(|tx| {
             tx.step()?;
             tx.node(ty)?;
-            push(&mut tx.pending_equality, ty)
+            push(&mut tx.pending, (ty, Requirement::Equality))
+        })
+    }
+
+    /// New parameters cannot alias a published variable, so rollback
+    /// discards their initial requirement with the node itself.
+    pub(crate) fn fresh_key(&mut self) -> Result<Ty, Error> {
+        let ty = self.alloc(Shape::Variable)?;
+        self.graph.nodes[ty.index as usize].requirement = Requirement::Key;
+        Ok(ty)
+    }
+
+    /// Record that a type must be usable as a map key. This implies equality
+    /// today and keeps a distinct obligation for future key restrictions.
+    pub(crate) fn require_key(&mut self, ty: Ty) -> Result<(), Error> {
+        self.attempt(|tx| {
+            tx.step()?;
+            tx.node(ty)?;
+            push(&mut tx.pending, (ty, Requirement::Key))
         })
     }
 
     /// Resolve queued obligations under the checker's visibility rules. Only
     /// variables need a persistent requirement. A later refinement transfers
     /// that requirement to the components selected by the concrete shape.
-    pub(crate) fn check_equality<'s>(
+    ///
+    /// Call after refining constrained parameters and before freezing or
+    /// committing. Return the declaration's `public_equality` for imports,
+    /// its defining `equality` for local types, or `None` if inaccessible.
+    /// A false result leaves a pending obligation and blocks publication.
+    pub fn check_equality<'s>(
         &mut self,
         mut summary: impl FnMut(DeclarationId, &mut u32) -> Result<Option<&'s EqualitySummary>, Error>,
     ) -> Result<bool, Error> {
         self.attempt(|tx| {
-            if tx.pending_equality.is_empty() {
+            if tx.pending.is_empty() {
                 return Ok(true);
             }
             let epoch = tx.next_epoch()?;
-            while let Some(ty) = tx.pending_equality.pop() {
+            while let Some((ty, requirement)) = tx.pending.pop() {
                 let (root, node) = tx.find(ty)?;
-                if node.visit == epoch {
+                // next_epoch reserves two marks. A key visit also satisfies
+                // equality, while an equality visit must allow a later key visit.
+                let mark = epoch + u64::from(requirement == Requirement::Key);
+                if node.visit >= mark {
                     continue;
                 }
-                tx.graph.nodes[root.index as usize].visit = epoch;
+                tx.graph.nodes[root.index as usize].visit = mark;
                 match node.shape {
                     Shape::Variable => {
-                        if !node.requires_equality {
+                        if node.requirement < requirement {
                             // Even an older weak variable may become constrained
                             // without a merge. Log its previous state for rollback.
                             push(
@@ -763,30 +796,30 @@ impl<'a> Transaction<'a> {
                                     child: root,
                                     shape: node.shape,
                                     rank: node.rank,
-                                    requires_equality: false,
+                                    requirement: node.requirement,
                                     integer_only: node.integer_only,
                                 },
                             )?;
-                            tx.graph.nodes[root.index as usize].requires_equality = true;
+                            tx.graph.nodes[root.index as usize].requirement = requirement;
                         }
                     }
                     Shape::Unit | Shape::Integer(_) | Shape::Bool | Shape::String => {}
                     Shape::Arrow { .. } => {
-                        tx.pending_equality.push(root);
+                        tx.pending.push((root, requirement));
                         return Ok(false);
                     }
-                    Shape::Option(t) | Shape::Map(t) | Shape::List(t) => {
-                        push(&mut tx.pending_equality, t)?;
+                    Shape::Option(t) | Shape::List(t) => {
+                        push(&mut tx.pending, (t, requirement))?;
                     }
-                    Shape::Pair(x, y) => {
-                        push(&mut tx.pending_equality, y)?;
-                        push(&mut tx.pending_equality, x)?;
+                    Shape::Pair(x, y) | Shape::Map(x, y) => {
+                        push(&mut tx.pending, (y, requirement))?;
+                        push(&mut tx.pending, (x, requirement))?;
                     }
                     Shape::Tuple(id) => {
                         let args = tx.graph.args(id)?;
                         charge(tx.work, args.len())?;
                         for &t in args.iter().rev() {
-                            push(&mut tx.pending_equality, t)?;
+                            push(&mut tx.pending, (t, requirement))?;
                         }
                     }
                     Shape::Nominal {
@@ -795,14 +828,14 @@ impl<'a> Transaction<'a> {
                     } => {
                         let Some(info) = summary(declaration, tx.work)?.filter(|s| s.comparable)
                         else {
-                            tx.pending_equality.push(root);
+                            tx.pending.push((root, requirement));
                             return Ok(false);
                         };
                         let args = tx.graph.args(arguments)?;
                         charge(tx.work, info.parameters.len())?;
                         for &slot in info.parameters.iter().rev() {
                             let t = *args.get(slot as usize).ok_or(Error::InvalidHandle)?;
-                            push(&mut tx.pending_equality, t)?;
+                            push(&mut tx.pending, (t, requirement))?;
                         }
                     }
                 }
@@ -869,9 +902,7 @@ impl<'a> Transaction<'a> {
             match (left.shape, right.shape) {
                 (Variable, _) | (_, Variable) | (Unit, Unit) | (Bool, Bool) | (String, String) => {}
                 (Integer(left_kind), Integer(right_kind)) if left_kind == right_kind => {}
-                (Option(x), Option(y)) | (Map(x), Map(y)) | (List(x), List(y)) => {
-                    push(&mut self.equations, (x, y))?
-                }
+                (Option(x), Option(y)) | (List(x), List(y)) => push(&mut self.equations, (x, y))?,
                 (Tuple(x), Tuple(y))
                 | (Nominal { arguments: x, .. }, Nominal { arguments: y, .. }) => {
                     let xs = self.graph.args(x)?;
@@ -886,7 +917,7 @@ impl<'a> Transaction<'a> {
                         push(&mut self.equations, (l, r))?;
                     }
                 }
-                (Pair(x, y), Pair(u, v)) => {
+                (Pair(x, y), Pair(u, v)) | (Map(x, y), Map(u, v)) => {
                     // LIFO: match corresponding left fields first.
                     push(&mut self.equations, (y, v))?;
                     push(&mut self.equations, (x, u))?;
@@ -932,7 +963,7 @@ impl<'a> Transaction<'a> {
                     root,
                     rank: winner.rank,
                     shape: winner.shape,
-                    requires_equality: winner.requires_equality,
+                    requirement: winner.requirement,
                     integer_only: winner.integer_only,
                 },
             )?;
@@ -944,10 +975,11 @@ impl<'a> Transaction<'a> {
             }
             node.integer_only =
                 node.shape == Variable && (winner.integer_only || loser.integer_only);
-            node.requires_equality = winner.requires_equality || loser.requires_equality;
-            if node.requires_equality && node.shape != Variable {
-                node.requires_equality = false;
-                push(&mut self.pending_equality, root)?;
+            node.requirement = winner.requirement.max(loser.requirement);
+            if node.requirement != Requirement::None && node.shape != Variable {
+                let requirement = node.requirement;
+                node.requirement = Requirement::None;
+                push(&mut self.pending, (root, requirement))?;
             }
         }
         if self.trail.len() != before {
@@ -987,9 +1019,7 @@ impl<'a> Transaction<'a> {
             self.graph.nodes[id.index as usize].visit = active;
             push(&mut self.visits, (id, true))?;
             match node.shape {
-                Shape::Option(t) | Shape::Map(t) | Shape::List(t) => {
-                    push(&mut self.visits, (t, false))?
-                }
+                Shape::Option(t) | Shape::List(t) => push(&mut self.visits, (t, false))?,
                 Shape::Tuple(arguments) | Shape::Nominal { arguments, .. } => {
                     let args = self.graph.args(arguments)?;
                     charge(self.work, args.len())?;
@@ -997,7 +1027,8 @@ impl<'a> Transaction<'a> {
                         push(&mut self.visits, (child, false))?;
                     }
                 }
-                Shape::Pair(left, right)
+                Shape::Map(left, right)
+                | Shape::Pair(left, right)
                 | Shape::Arrow {
                     argument: left,
                     result: right,

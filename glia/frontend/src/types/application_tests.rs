@@ -137,7 +137,7 @@ fn rejection_restores_constrained_variables_and_invalidates_argument_handles() -
     assert!(!tx.check_equality(|_, _| Ok(None))?);
     assert_eq!(tx.commit(), Err(Error::InvalidHandle));
     let mut tx = graph.begin(&mut work)?;
-    assert!(!tx.find(weak)?.1.requires_equality);
+    assert_eq!(tx.find(weak)?.1.requirement, Requirement::None);
     tx.alloc_tuple(&[weak; 3])?;
     assert_eq!(tx.graph().arguments(stale), None);
     tx.commit()
@@ -154,7 +154,7 @@ fn constrained_scheme_survives_import_and_fresh_instantiation() -> Result<(), Er
         let evaluation = tx.concrete([], 0..1)?;
         let stored = tx.alloc(Shape::Variable)?;
         let marker = tx.alloc(Shape::Variable)?;
-        let map = tx.alloc(Shape::Map(stored))?;
+        let map = tx.alloc(Shape::Map(captured, stored))?;
         let family = tx.alloc_nominal(FAMILY, &[map, marker, captured])?;
         let summary = EqualitySummary {
             comparable: true,
@@ -224,6 +224,111 @@ fn constrained_scheme_survives_import_and_fresh_instantiation() -> Result<(), Er
         assert!(tx.check_equality(|_, _| Ok(None))?);
         tx.unify(function, other, 0..1)?;
         assert!(!tx.check_equality(|_, _| Ok(None))?);
+    }
+    Ok(())
+}
+
+#[test]
+fn key_requirement_is_ordered_shared_and_rollback_safe() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = 10_000;
+    let mut tx = graph.begin(&mut work)?;
+    let weak = tx.alloc(Shape::Variable)?;
+    tx.commit()?;
+
+    let mut tx = graph.begin(&mut work)?;
+    tx.require_equality(weak)?;
+    assert!(tx.check_equality(|_, _| Ok(None))?);
+    assert_eq!(tx.find(weak)?.1.requirement, Requirement::Equality);
+    tx.require_key(weak)?;
+    assert!(tx.check_equality(|_, _| Ok(None))?);
+    assert_eq!(tx.find(weak)?.1.requirement, Requirement::Key);
+    tx.require_equality(weak)?;
+    assert!(tx.check_equality(|_, _| Ok(None))?);
+    assert_eq!(tx.find(weak)?.1.requirement, Requirement::Key);
+    drop(tx);
+    let mut tx = graph.begin(&mut work)?;
+    assert_eq!(tx.find(weak)?.1.requirement, Requirement::None);
+
+    let key = tx.alloc(Shape::Variable)?;
+    let value = tx.alloc(Shape::Variable)?;
+    let map = tx.alloc(Shape::Map(key, value))?;
+    tx.require_key(map)?;
+    tx.require_equality(map)?;
+    assert_eq!(tx.find(key)?.1.requirement, Requirement::None);
+    assert!(tx.check_equality(|_, _| Ok(None))?);
+    assert_eq!(tx.find(key)?.1.requirement, Requirement::Key);
+    assert_eq!(tx.find(value)?.1.requirement, Requirement::Key);
+    tx.commit()
+}
+
+#[test]
+fn key_requirement_refinement_guard_rolls_back() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = 10_000;
+    let mut tx = graph.begin(&mut work)?;
+    let weak = tx.alloc(Shape::Variable)?;
+    tx.commit()?;
+
+    let mut tx = graph.begin(&mut work)?;
+    let key = tx.alloc(Shape::Variable)?;
+    let value = tx.alloc(Shape::I32)?;
+    let map = tx.alloc(Shape::Map(key, value))?;
+    assert_eq!(tx.find(key)?.1.requirement, Requirement::None);
+    tx.require_key(weak)?;
+    assert!(tx.check_equality(|_, _| Ok(None))?);
+    assert_eq!(tx.find(weak)?.1.requirement, Requirement::Key);
+    tx.unify(weak, map, 0..1)?;
+    assert_eq!(tx.commit(), Err(Error::InvalidHandle));
+
+    let mut tx = graph.begin(&mut work)?;
+    assert_eq!(tx.find(weak)?.1.requirement, Requirement::None);
+    assert_eq!(tx.resolve(weak)?.1, Shape::Variable);
+    tx.commit()
+}
+
+#[test]
+fn map_unification_checks_keys_before_values() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = 10_000;
+    let mut tx = graph.begin(&mut work)?;
+    let integer = tx.alloc(Shape::I32)?;
+    let boolean = tx.alloc(Shape::Bool)?;
+    let string = tx.alloc(Shape::String)?;
+    let unit = tx.alloc(Shape::Unit)?;
+    let left = tx.alloc(Shape::Map(integer, string))?;
+    let right = tx.alloc(Shape::Map(boolean, unit))?;
+    assert_eq!(
+        tx.unify(left, right, 0..1),
+        Err(Error::Mismatch {
+            expected: Constructor::I32,
+            actual: Constructor::Bool,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn map_occurs_checks_keys_and_values() -> Result<(), Error> {
+    for key_cycle in [true, false] {
+        let mut graph = Graph::default();
+        let mut work = 10_000;
+        let mut tx = graph.begin(&mut work)?;
+        let x = tx.alloc(Shape::Variable)?;
+        tx.commit()?;
+        let mut tx = graph.begin(&mut work)?;
+        let integer = tx.alloc(Shape::I32)?;
+        let map = if key_cycle {
+            tx.alloc(Shape::Map(x, integer))?
+        } else {
+            tx.alloc(Shape::Map(integer, x))?
+        };
+        assert_eq!(tx.unify(x, map, 0..1), Err(Error::InfiniteType));
+        assert_eq!(tx.commit(), Err(Error::InfiniteType));
+
+        let mut tx = graph.begin(&mut work)?;
+        assert_eq!(tx.resolve(x)?.1, Shape::Variable);
+        tx.commit()?;
     }
     Ok(())
 }

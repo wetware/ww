@@ -410,7 +410,8 @@ impl<'g> Correspondence<'g, '_> {
                     fresh = Some(target);
                 }
                 referenced |= match frozen {
-                    Shape::Option(t) | Shape::Map(t) | Shape::List(t) => t == ty,
+                    Shape::Option(t) | Shape::List(t) => t == ty,
+                    Shape::Map(key, value) => key == ty || value == ty,
                     Shape::Tuple(id) | Shape::Nominal { arguments: id, .. } => {
                         let args = graph.args(id)?;
                         charge(work, args.len())?;

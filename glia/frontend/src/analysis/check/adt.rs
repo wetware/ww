@@ -91,7 +91,7 @@ impl Checker<'_, '_, '_> {
                 }
             }
             let links = context.linked().unwrap_or_default();
-            let imported = crate::analysis::linked_declaration(links, id, work)?;
+            let imported = crate::analysis::linked_type(links, id, work)?;
             Ok(imported.map(|decl| &decl.public_equality))
         })? {
             return Err(Problem::Unsupported);

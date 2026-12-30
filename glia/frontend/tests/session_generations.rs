@@ -355,3 +355,119 @@ fn producer_positions_include_private_discard_alias_and_recursive_members() {
     );
     assert_eq!(s.submit("Data::alias 2").unwrap(), first);
 }
+
+#[test]
+fn map_keys_track_module_replacement_and_restoration() {
+    let mut s = Shell::new();
+    let first = s.submit("let saved = {Data::Item 1: true}").unwrap();
+    assert_eq!(first[0].name, "Data");
+    let compare = "saved == {Data::Item 2: false}";
+    assert_eq!(s.submit(compare).unwrap(), first);
+    s.write("Data", &format!("{DATA} "));
+    s.mismatch(compare);
+    s.submit("saved == saved").unwrap();
+    s.write("Data", DATA);
+    assert_eq!(s.submit(compare).unwrap(), first);
+}
+
+#[test]
+fn map_key_requirements_survive_import_aliases_and_publication() {
+    let mut s = Shell::new();
+    s.write(
+        "Data",
+        "pub type opaque item { Item i32 }
+         pub let make n = Item n
+         pub let internal n = {Item n: true}
+         pub let store k v = {k: v}",
+    );
+    s.submit("let store = Data::store").unwrap();
+    s.submit("let saved = Data::make 1").unwrap();
+    s.submit("let id x = x").unwrap();
+    s.submit("store 1 id").unwrap();
+    s.submit("store true saved").unwrap();
+    s.submit("Data::internal 1").unwrap();
+    for text in [
+        "store id true",
+        "store saved 1",
+        "{saved: 1}",
+        "{(1, saved): 1}",
+    ] {
+        assert!(
+            matches!(
+                s.submit(text),
+                Err(ImportRejected::Submission(Rejected::Check(
+                    Failure::Unsupported(_)
+                )))
+            ),
+            "{text}"
+        );
+    }
+    s.submit("store 1 saved").unwrap();
+}
+
+#[test]
+fn empty_map_generalizes_both_variables_and_weak_maps_roll_back_both() {
+    let mut s = Shell::new();
+    s.submit("let empty = {}").unwrap();
+    s.submit("let id x = x").unwrap();
+    s.submit("if true then empty else {1: id}").unwrap();
+    s.submit("if true then empty else {true: 1}").unwrap();
+    s.submit("let weak = id {}").unwrap();
+    let attempt = "let weak = if true then weak else {1: true}";
+    assert_eq!(
+        s.run(attempt, 1 << 22, Some(Stop::Reject)),
+        Err(ImportRejected::Submission(Rejected::Admission(())))
+    );
+    s.run(attempt, 1 << 22, Some(Stop::Cancel)).unwrap();
+    let next = r#"if true then weak else {"k": 1}"#;
+    s.run(next, 1 << 22, Some(Stop::Interrupt)).unwrap();
+    for text in [
+        "if true then weak else {1: 1}",
+        r#"if true then weak else {"k": true}"#,
+    ] {
+        assert!(matches!(
+            s.submit(text),
+            Err(ImportRejected::Submission(Rejected::Check(
+                Failure::Mismatch { .. }
+            )))
+        ));
+    }
+    s.submit(next).unwrap();
+}
+
+#[test]
+fn imported_nominal_key_requirements_reach_alternative_constructors() {
+    let mut s = Shell::new();
+    s.write(
+        "Data",
+        "pub type table<'k,'v> { Entries map<'k,'v> Single ('k,'v) }
+         pub type opaque secret { Secret i32 }
+         pub let secret = Secret 1",
+    );
+    s.submit("type wrapper<'a,'b> { Wrap Data::table<'a,'b> Other ('a,'b) }")
+        .unwrap();
+    s.submit("let id x = x").unwrap();
+    for constructor in ["Data::Single", "Other"] {
+        s.submit(&format!("{constructor} (1, id)")).unwrap();
+        for key in ["id", "Data::secret"] {
+            let text = format!("{constructor} ({key}, 1)");
+            assert!(
+                matches!(
+                    s.submit(&text),
+                    Err(ImportRejected::Submission(Rejected::Check(
+                        Failure::Unsupported(_)
+                    )))
+                ),
+                "{text}"
+            );
+        }
+    }
+    assert!(matches!(
+        s.submit("type invalid { Bad Data::table<Data::secret, i32> }"),
+        Err(ImportRejected::Submission(Rejected::Check(
+            Failure::Unsupported(_)
+        )))
+    ));
+    s.submit("type valid { Good Data::table<i32, Data::secret> }")
+        .unwrap();
+}

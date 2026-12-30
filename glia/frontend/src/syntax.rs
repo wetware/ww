@@ -18,6 +18,8 @@ pub struct TypeSyntax {
     pub span: Span,
     pub name: Identifier,
     pub visibility: crate::types::TypeVisibility,
+    /// Span of the contextual `eq` in an opaque author's opt-in.
+    pub opaque_equality: Option<Span>,
     pub parameters: Vec<Identifier>,
     pub constructors: Vec<ConstructorSyntax>,
 }
@@ -370,7 +372,7 @@ impl<'a> Expr<'a> {
 }
 
 pub enum Expression<'a> {
-    /// Ordered string-key entries. Duplicate-key policy is not specified here.
+    /// Ordered key/value entries. Duplicate-key policy is not specified here.
     Map(MapEntries<'a>),
     /// Explicit elements in evaluation order and optional final spread.
     List(Arguments<'a>, Option<Expr<'a>>),
@@ -454,20 +456,33 @@ pub struct MapEntries<'a> {
 
 #[derive(Clone)]
 pub struct MapEntry<'a> {
-    /// Span of the quoted key literal, including its delimiters.
+    /// Span of the key expression, including any grouping or delimiters.
     pub key: Span,
-    /// Decoded key bytes without normalization. Escapes follow string_literal.
-    pub key_text: &'a str,
+    pub key_expr: Expr<'a>,
+    /// Decoded key bytes without normalization when the key is a string literal.
+    pub key_text: Option<&'a str>,
     pub value: Expr<'a>,
+}
+
+fn map_entry<'a>(arena: &'a Arena, field: &'a MapField) -> MapEntry<'a> {
+    let key_expr = arena.expr(field.key);
+    let key_text = match &arena[field.key].value {
+        Node::String(text) => Some(text.as_str()),
+        _ => None,
+    };
+    MapEntry {
+        key: key_expr.span(),
+        key_expr,
+        key_text,
+        value: arena.expr(field.value),
+    }
 }
 
 impl<'a> MapEntries<'a> {
     pub fn get(&self, index: usize) -> Option<MapEntry<'a>> {
-        self.entries.get(index).map(|entry| MapEntry {
-            key: entry.key.clone(),
-            key_text: &entry.text,
-            value: self.arena.expr(entry.value),
-        })
+        self.entries
+            .get(index)
+            .map(|field| map_entry(self.arena, field))
     }
 
     pub fn len(&self) -> usize {
@@ -480,11 +495,9 @@ impl<'a> MapEntries<'a> {
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = MapEntry<'a>> + DoubleEndedIterator + 'a {
         let arena = self.arena;
-        self.entries.iter().map(move |entry| MapEntry {
-            key: entry.key.clone(),
-            key_text: &entry.text,
-            value: arena.expr(entry.value),
-        })
+        self.entries
+            .iter()
+            .map(move |field| map_entry(arena, field))
     }
 }
 

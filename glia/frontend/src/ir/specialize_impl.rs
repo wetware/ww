@@ -197,7 +197,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                                     self.budget.enqueue(&mut tasks, TypeTask::Resolve(argument))?;
                                 }
                             }
-                            Shape::Integer(_) | Shape::Variable | Shape::Map(_) | Shape::Arrow { .. } => {
+                            Shape::Integer(_) | Shape::Variable | Shape::Map(..) | Shape::Arrow { .. } => {
                                 return Err(self.unsupported(span))
                             }
                         }

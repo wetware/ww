@@ -406,9 +406,11 @@ fn write_shape(
             write_shape(graph, inner, names, catalog, work, out)?;
             push_text(out, ">", work)
         }
-        Shape::Map(inner) => {
+        Shape::Map(key, value) => {
             push_text(out, "map<", work)?;
-            write_shape(graph, inner, names, catalog, work, out)?;
+            write_shape(graph, key, names, catalog, work, out)?;
+            push_text(out, ", ", work)?;
+            write_shape(graph, value, names, catalog, work, out)?;
             push_text(out, ">", work)
         }
         Shape::List(inner) => {

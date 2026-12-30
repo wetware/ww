@@ -1,8 +1,8 @@
 //! Bounded scheme replay. Types can change after freeze, so snapshot their
 //! resolved shapes. Rows and equality records are already immutable.
 use super::{
-    effects::charge, push, Error, Graph, Judgment, Origin, Planning, ReplayPolicy, Row, RowExpr,
-    Shape, Transaction, Ty, MAX_NODES, MAX_ROWS,
+    effects::charge, push, Error, Graph, Judgment, Origin, Planning, ReplayPolicy, Requirement,
+    Row, RowExpr, Shape, Transaction, Ty, MAX_NODES, MAX_ROWS,
 };
 use std::ops::Range;
 
@@ -43,7 +43,7 @@ pub enum Initializer {
     Function,
     /// A product whose fields are syntactic values, recursively.
     NonexpansiveProduct,
-    /// A map literal whose values are syntactic values, recursively.
+    /// A map literal whose keys and values are nonexpansive.
     NonexpansiveMap,
     /// A constructor value or a component bound by an irrefutable value pattern.
     NonexpansivePattern,
@@ -137,7 +137,7 @@ pub(super) struct Store {
     bindings: Vec<Binding>,
     uses: Vec<Use>,
     types: Vec<(Ty, Shape)>,
-    equality: Vec<bool>,
+    requirement: Vec<Requirement>,
     rows: Vec<Row>,
     omitted: Vec<u32>,
     joins: Vec<Join>,
@@ -179,7 +179,7 @@ impl Store {
         self.derived.truncate(mark.derived);
         self.joins.truncate(mark.joins);
         self.types.truncate(mark.types);
-        self.equality.truncate(mark.types);
+        self.requirement.truncate(mark.types);
         self.rows.truncate(mark.rows);
     }
 
@@ -324,10 +324,10 @@ impl SchemeTraversal {
                             return Ok(true);
                         }
                     }
-                    Shape::Option(inner) | Shape::Map(inner) | Shape::List(inner) => {
+                    Shape::Option(inner) | Shape::List(inner) => {
                         push(&mut self.types, inner)?;
                     }
-                    Shape::Pair(left, right) => {
+                    Shape::Map(left, right) | Shape::Pair(left, right) => {
                         push(&mut self.types, left)?;
                         push(&mut self.types, right)?;
                     }
@@ -669,7 +669,7 @@ impl Transaction<'_> {
     fn plan(&mut self, start: &Declaration, rhs: Judgment) -> Result<Plan, Error> {
         // A pending constraint can apply to a quantified component. Freeze
         // only after the checker has applied the site's visibility policy.
-        if !self.pending_equality.is_empty() {
+        if !self.pending.is_empty() {
             return Err(Error::InvalidHandle);
         }
         let local = if self.planning == Planning::Guarded {
@@ -796,13 +796,13 @@ impl Transaction<'_> {
             let (id, node) = self.find(id)?;
             self.stats.planning += 1;
             if exit {
-                let equality = node.requires_equality;
+                let requirement = node.requirement;
                 let shape = match node.shape {
                     Shape::Pair(left, right) => {
                         Shape::Pair(self.find(left)?.0, self.find(right)?.0)
                     }
                     Shape::Option(t) => Shape::Option(self.find(t)?.0),
-                    Shape::Map(t) => Shape::Map(self.find(t)?.0),
+                    Shape::Map(key, value) => Shape::Map(self.find(key)?.0, self.find(value)?.0),
                     Shape::List(t) => Shape::List(self.find(t)?.0),
                     Shape::Tuple(arguments) | Shape::Nominal { arguments, .. } => node
                         .shape
@@ -823,7 +823,7 @@ impl Transaction<'_> {
                     return Err(Error::SchemeLimit);
                 }
                 push(plan, (id, shape))?;
-                push(&mut self.graph.schemes.equality, equality)?;
+                push(&mut self.graph.schemes.requirement, requirement)?;
                 continue;
             }
             if !types.mark(id.index, mode) {
@@ -833,10 +833,8 @@ impl Transaction<'_> {
                 push(&mut self.visits, (id, true))?;
             }
             match node.shape {
-                Shape::Option(t) | Shape::Map(t) | Shape::List(t) => {
-                    push(&mut self.visits, (t, false))?
-                }
-                Shape::Pair(left, right) => {
+                Shape::Option(t) | Shape::List(t) => push(&mut self.visits, (t, false))?,
+                Shape::Map(left, right) | Shape::Pair(left, right) => {
                     push(&mut self.visits, (right, false))?;
                     push(&mut self.visits, (left, false))?;
                 }
@@ -1042,12 +1040,12 @@ impl Transaction<'_> {
         }
         for index in plan.types.clone() {
             let (id, shape) = self.graph.schemes.types[index];
-            let equality = self.graph.schemes.equality[index];
+            let requirement = self.graph.schemes.requirement[index];
             let ty = |t: Ty| mapped(&types, plan.local_types.start, t.index, t);
             let fresh = match shape {
                 Shape::Pair(left, right) => Shape::Pair(ty(left), ty(right)),
                 Shape::Option(t) => Shape::Option(ty(t)),
-                Shape::Map(t) => Shape::Map(ty(t)),
+                Shape::Map(key, value) => Shape::Map(ty(key), ty(value)),
                 Shape::List(t) => Shape::List(ty(t)),
                 Shape::Tuple(arguments) | Shape::Nominal { arguments, .. } => {
                     let args = self.graph.args(arguments)?;
@@ -1071,9 +1069,7 @@ impl Transaction<'_> {
                 leaf => leaf,
             };
             let fresh = self.alloc(fresh)?;
-            if equality {
-                self.graph.nodes[fresh.index as usize].requires_equality = true;
-            }
+            self.graph.nodes[fresh.index as usize].requirement = requirement;
             types[id.index as usize - plan.local_types.start] = Some(fresh);
         }
         // Only retained entries advance a physical allocation ordinal.
@@ -1254,10 +1250,10 @@ fn precopy_ty(
     shared.seen_types[root.index as usize] = true;
     tx.charge(1)?;
     match shape {
-        Shape::Option(t) | Shape::Map(t) | Shape::List(t) => {
+        Shape::Option(t) | Shape::List(t) => {
             precopy_ty(tx, source, shared, local_types, local_rows, t, depth + 1)?
         }
-        Shape::Pair(left, right) => {
+        Shape::Map(left, right) | Shape::Pair(left, right) => {
             precopy_ty(tx, source, shared, local_types, local_rows, left, depth + 1)?;
             precopy_ty(
                 tx,
@@ -1360,7 +1356,10 @@ fn import_shared_ty(
         Shape::Bool => Shape::Bool,
         Shape::String => Shape::String,
         Shape::Option(t) => Shape::Option(import_shared_ty(tx, source, shared, t, depth + 1)?),
-        Shape::Map(t) => Shape::Map(import_shared_ty(tx, source, shared, t, depth + 1)?),
+        Shape::Map(key, value) => Shape::Map(
+            import_shared_ty(tx, source, shared, key, depth + 1)?,
+            import_shared_ty(tx, source, shared, value, depth + 1)?,
+        ),
         Shape::List(t) => Shape::List(import_shared_ty(tx, source, shared, t, depth + 1)?),
         Shape::Pair(left, right) => Shape::Pair(
             import_shared_ty(tx, source, shared, left, depth + 1)?,
@@ -1393,7 +1392,7 @@ fn import_shared_ty(
         }
     };
     let dst = tx.alloc(shape)?;
-    tx.graph.nodes[dst.index as usize].requires_equality = source.node(root)?.requires_equality;
+    tx.graph.nodes[dst.index as usize].requirement = source.node(root)?.requirement;
     shared.put_type(root, dst);
     Ok(dst)
 }
@@ -1469,16 +1468,28 @@ fn import_local_ty(
             t,
             depth + 1,
         )?),
-        Shape::Map(t) => Shape::Map(import_local_ty(
-            tx,
-            source,
-            shared,
-            local,
-            local_types,
-            local_rows,
-            t,
-            depth + 1,
-        )?),
+        Shape::Map(key, value) => Shape::Map(
+            import_local_ty(
+                tx,
+                source,
+                shared,
+                local,
+                local_types,
+                local_rows,
+                key,
+                depth + 1,
+            )?,
+            import_local_ty(
+                tx,
+                source,
+                shared,
+                local,
+                local_types,
+                local_rows,
+                value,
+                depth + 1,
+            )?,
+        ),
         Shape::List(t) => Shape::List(import_local_ty(
             tx,
             source,
@@ -1566,7 +1577,7 @@ fn import_local_ty(
         }
     };
     let dst = tx.alloc(shape)?;
-    tx.graph.nodes[dst.index as usize].requires_equality = source.node(root)?.requires_equality;
+    tx.graph.nodes[dst.index as usize].requirement = source.node(root)?.requirement;
     local.put_type(root, dst);
     Ok(dst)
 }

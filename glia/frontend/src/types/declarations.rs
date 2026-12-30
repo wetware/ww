@@ -157,7 +157,7 @@ impl TypeTemplate {
                     }
                     K::Option => tx.alloc(Shape::Option(arguments[0]))?,
                     K::List => tx.alloc(Shape::List(arguments[0]))?,
-                    K::Map => tx.alloc(Shape::Map(arguments[0]))?,
+                    K::Map => tx.alloc(Shape::Map(arguments[0], arguments[1]))?,
                     K::Pair => tx.alloc(Shape::Pair(arguments[0], arguments[1]))?,
                     K::Tuple => tx.alloc_tuple(&arguments)?,
                     K::Nominal(id) => tx.alloc_nominal(id, &arguments)?,
@@ -218,6 +218,8 @@ pub struct TypeDeclaration {
     pub equality: EqualitySummary,
     /// As seen by clients, including opaque fields reached through other declarations.
     pub public_equality: EqualitySummary,
+    /// Type parameter positions whose arguments must be eligible map keys.
+    pub key_parameters: Vec<u32>,
 }
 
 impl TypeDeclaration {
@@ -232,6 +234,8 @@ impl TypeDeclaration {
     }
 
     /// Each construction or pattern receives fresh parameters.
+    /// After unification, resolve any key obligations with
+    /// [Transaction::check_equality] before committing.
     pub fn instantiate(
         &self,
         tx: &mut Transaction<'_>,
@@ -240,8 +244,17 @@ impl TypeDeclaration {
         tx.attempt(|tx| {
             let constructor = self.constructor_by_id(id).ok_or(Error::InvalidHandle)?;
             let mut arguments = Vec::new();
-            for _ in &self.parameters {
-                push(&mut arguments, tx.alloc(Shape::Variable)?)?;
+            let mut keys = self.key_parameters.iter().copied().peekable();
+            for index in 0..self.arity() {
+                let parameter = if keys.next_if_eq(&(index as u32)).is_some() {
+                    tx.fresh_key()?
+                } else {
+                    tx.alloc(Shape::Variable)?
+                };
+                push(&mut arguments, parameter)?;
+            }
+            if keys.next().is_some() {
+                return Err(Error::InvalidHandle);
             }
             let nominal = tx.alloc_nominal(self.id, &arguments)?;
             let payload = constructor

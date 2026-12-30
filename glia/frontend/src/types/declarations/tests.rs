@@ -160,3 +160,183 @@ fn deeply_nested_recursive_payload_resolves_and_instantiates_without_unfolding()
         matches!(tx.resolve(current).unwrap().1, Shape::Nominal { declaration, .. } if declaration == tree.id)
     );
 }
+
+#[test]
+fn map_requires_two_arguments_and_preserves_key_value_order() {
+    for source in ["type t { T map<i32> }", "type t { T map<i32, i32, i32> }"] {
+        assert!(matches!(resolve(source), Err(Failure::Unsupported(_))));
+    }
+    let group = resolve("type pairmap<'k, 'v> { M map<'k, 'v> }").unwrap();
+    let item = &group[0];
+    assert_eq!(item.key_parameters, [0]);
+    assert_eq!(item.equality.parameters, [0, 1]);
+    let mut graph = Graph::default();
+    let mut work = 10_000;
+    let mut tx = graph.begin(&mut work).unwrap();
+    let (nominal, payload) = item.instantiate(&mut tx, item.constructors[0].id).unwrap();
+    let (_, Shape::Nominal { arguments, .. }) = tx.resolve(nominal).unwrap() else {
+        panic!()
+    };
+    let arguments = tx.graph().arguments(arguments).unwrap().to_vec();
+    let (_, Shape::Map(key, value)) = tx.resolve(payload.unwrap()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(key, arguments[0]);
+    assert_eq!(value, arguments[1]);
+    assert_ne!(arguments[0], arguments[1]);
+}
+
+#[test]
+fn map_key_parameters_follow_keys_and_constrained_nominals() {
+    let group = resolve(
+        "type marker<'x> { Mark } \
+         type box<'x> { Box 'x } \
+         type table<'k, 'v> { Table map<'k, 'v> } \
+         type wrap<'a> { Wrap table<'a, 'a> } \
+         type nested<'a, 'b> { N map<map<'a, 'b>, i32> } \
+         type ignored<'a, 'b> { I map<marker<'a>, box<'b>> } \
+         type keyed<'a> { Key map<box<'a>, i32> }",
+    )
+    .unwrap();
+    let keys = |name: &str| {
+        group
+            .iter()
+            .find(|item| item.name == name)
+            .unwrap()
+            .key_parameters
+            .clone()
+    };
+    assert!(keys("marker").is_empty());
+    assert!(keys("box").is_empty());
+    assert_eq!(keys("table"), [0]);
+    assert_eq!(keys("wrap"), [0]);
+    assert_eq!(keys("nested"), [0, 1]);
+    assert!(keys("ignored").is_empty());
+    assert_eq!(keys("keyed"), [0]);
+}
+
+#[test]
+fn map_key_constraints_propagate_through_recursive_groups() {
+    let outer = "type outer<'a> { O inner<'a> } ";
+    let inner = "type inner<'a> { I map<'a, i32> Back outer<'a> }";
+    for input in [format!("{outer}{inner}"), format!("{inner}{outer}")] {
+        let group = resolve(&input).unwrap();
+        for declaration in &group {
+            assert_eq!(declaration.key_parameters, [0]);
+        }
+    }
+}
+
+#[test]
+fn map_keys_reject_external_opaque_and_propagate_external_constraints() {
+    let owner = resolve(
+        "pub type opaque port { Port i32 } \
+         pub type holder<'x> { Holder map<'x, i32> } \
+         pub type host { Host map<port, i32> }",
+    )
+    .unwrap();
+    assert!(owner[0].equality.comparable);
+    assert!(!owner[0].public_equality.comparable);
+    assert_eq!(owner[1].key_parameters, [0]);
+    assert!(owner[2].equality.comparable);
+    assert!(!owner[2].public_equality.comparable);
+    assert!(owner[2].key_parameters.is_empty());
+    let resolve_with = |source: &str| {
+        let file = parse_file(source).unwrap();
+        let mut graph = Graph::default();
+        let mut work = 100_000;
+        let mut tx = graph.begin(&mut work).unwrap();
+        TypeDeclaration::resolve(&mut tx, 19, None, file.types(), |_, name| {
+            Ok(owner.iter().find(|d| d.name == name.member.value))
+        })
+    };
+    for source in [
+        "type bad { B map<Net::port, i32> }",
+        "type bad { B map<Net::host, i32> }",
+        "type bad { B Net::holder<Net::port> }",
+        "type bad { B Net::holder<list<Net::port>> }",
+        "type bad { First i32 Second map<Net::port, i32> }",
+    ] {
+        assert!(matches!(resolve_with(source), Err(Failure::Unsupported(_))));
+    }
+    let group =
+        resolve_with("type client<'x> { C Net::holder<'x> D map<Net::holder<'x>, i32> }").unwrap();
+    assert_eq!(group[0].key_parameters, [0]);
+}
+
+#[test]
+fn nullary_constructors_still_require_fresh_key_parameters() {
+    let group = resolve("type keyed<'a, 'k> { Empty Full map<'k, i32> }").unwrap();
+    let item = &group[0];
+    assert_eq!(item.key_parameters, [1]);
+    {
+        let mut graph = Graph::default();
+        let mut work = 10_000;
+        let mut tx = graph.begin(&mut work).unwrap();
+        let (nominal, payload) = item.instantiate(&mut tx, item.constructors[0].id).unwrap();
+        assert!(payload.is_none());
+        let (_, Shape::Nominal { arguments, .. }) = tx.resolve(nominal).unwrap() else {
+            panic!()
+        };
+        let fresh = tx.graph().arguments(arguments).unwrap().to_vec();
+        assert_eq!(fresh.len(), 2);
+        let bad_id = DeclarationId::new(99, 0);
+        let bad = tx.alloc_nominal(bad_id, &[]).unwrap();
+        tx.unify(fresh[1], bad, 0..1).unwrap();
+        let ineligible = EqualitySummary::ineligible();
+        assert!(!tx
+            .check_equality(|id, _| Ok((id == bad_id).then_some(&ineligible)))
+            .unwrap());
+    }
+    let mut broken = item.clone();
+    broken.key_parameters = vec![2];
+    let mut graph = Graph::default();
+    let mut work = 10_000;
+    let mut tx = graph.begin(&mut work).unwrap();
+    assert_eq!(
+        broken.instantiate(&mut tx, broken.constructors[0].id),
+        Err(Error::InvalidHandle)
+    );
+}
+
+#[test]
+fn invalid_keys_report_the_first_source_occurrence_after_propagation() {
+    let owner = resolve("pub type opaque port { Port i32 }").unwrap();
+    let source = "type bad { B (map<Net::port,i32>, map<Net::port,bool>) }
+        type later { C map<Net::port, string> }";
+    let file = parse_file(source).unwrap();
+    let mut graph = Graph::default();
+    let mut work = 100_000;
+    let mut tx = graph.begin(&mut work).unwrap();
+    let Err(Failure::Unsupported(site)) =
+        TypeDeclaration::resolve(&mut tx, 19, None, file.types(), |_, name| {
+            Ok((name.member.value == "port").then_some(&owner[0]))
+        })
+    else {
+        panic!()
+    };
+    assert_eq!(site.span.start, source.find("Net::port").unwrap());
+}
+
+#[test]
+fn opaque_equality_is_contextual_and_exports_only_stored_requirements() {
+    let source = "pub type opaque(eq) eq<'k,'v> { Box rep<'k,'v> }
+                  type rep<'k,'v> { End More ('v, rep<'k,'v>) }
+                  pub type view<'a,'b> { View eq<'a,'b> }";
+    crate::parse_phrase(source).unwrap();
+    let group = resolve(source).unwrap();
+    assert_eq!(group[0].visibility, TypeVisibility::Opaque);
+    assert_eq!(group[0].public_equality, group[0].equality);
+    assert_eq!(group[0].public_equality.parameters, [1]);
+    assert!(!group[1].public_equality.comparable);
+    assert_eq!(group[2].public_equality, group[0].public_equality);
+    for input in ["pub type opaque eq { Eq i32 }", "let eq x = x"] {
+        parse_file(input).unwrap();
+        crate::parse_phrase(input).unwrap();
+    }
+    for option in ["hash", "eq,hash", "eq,eq", ""] {
+        let input = format!("pub type opaque({option}) t {{ T }}");
+        assert!(parse_file(&input).is_err());
+        assert!(crate::parse_phrase(&input).is_err());
+    }
+}

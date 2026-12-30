@@ -161,8 +161,12 @@ pub fn run(src: &str, mode: u8) -> Sample {
                     let first = items.next().unwrap();
                     let second = items.next().unwrap();
                     assert!(items.next().is_none());
-                    assert_eq!(first.key_text.as_bytes(), &[0xc3, 0xa9]);
-                    assert_eq!(second.key_text.as_bytes(), &[0x65, 0xcc, 0x81]);
+                    assert_eq!(first.key_text.unwrap().as_bytes(), &[0xc3, 0xa9]);
+                    assert_eq!(second.key_text.unwrap().as_bytes(), &[0x65, 0xcc, 0x81]);
+                    assert_eq!(
+                        graph.resolve(first.key_judgment.ty, &mut work).unwrap().1,
+                        Shape::String
+                    );
                     assert_eq!(
                         graph.resolve(first.judgment.ty, &mut work).unwrap().1,
                         Shape::I32
