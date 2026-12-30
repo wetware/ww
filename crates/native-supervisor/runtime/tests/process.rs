@@ -10,7 +10,8 @@ use native_runtime::{
     native_capnp::native_executor::Client as Executor,
     system_capnp::{byte_stream::Client as Stream, membrane, process::Client as Process},
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -38,6 +39,7 @@ impl membrane::Server for Withheld {
 }
 
 struct Host {
+    admitted: RefCell<VecDeque<String>>,
     executor: Executor,
     membrane: membrane::Client,
     groups: PathBuf,
@@ -118,6 +120,10 @@ impl Host {
             return Ok(Err(r.get_clean_refusal()?.get_reason()?.to_str()?.into()));
         }
         ensure!(r.has_process() && r.get_instance_id()?.get_bytes()?.len() == 32);
+        // This fixture has one backend slot and consumes records in spawn order.
+        self.admitted
+            .borrow_mut()
+            .push_back(hex::encode(r.get_instance_id()?.get_bytes()?));
         Ok(Ok(r.get_process()?))
     }
 
@@ -371,7 +377,26 @@ async fn trees(host: &Host) -> Result<()> {
     Ok(())
 }
 
-fn event(events: &std::os::unix::net::UnixDatagram, verified: bool) -> Result<serde_json::Value> {
+fn correlate(report: &serde_json::Value, expected: &str) -> Result<()> {
+    ensure!(
+        report["instance"].as_str() == Some(expected),
+        "wrong termination instance"
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_substituted_instance() {
+    let report = serde_json::json!({"instance": "ab".repeat(32)});
+    correlate(&report, &"ab".repeat(32)).unwrap();
+    assert!(correlate(&report, &"ac".repeat(32)).is_err());
+}
+
+fn event(
+    events: &std::os::unix::net::UnixDatagram,
+    verified: bool,
+    accepted: Option<&Host>,
+) -> Result<serde_json::Value> {
     let mut bytes = [0; 4097];
     let len = events.recv(&mut bytes)?;
     ensure!(len <= 4096);
@@ -379,6 +404,14 @@ fn event(events: &std::os::unix::net::UnixDatagram, verified: bool) -> Result<se
     eprintln!("termination {value}");
     ensure!(value["version"] == 1 && value["cleanup_verified"] == verified);
     ensure!(value["trace"]["exit"]["raw"].is_i64());
+    if let Some(host) = accepted {
+        let next = host
+            .admitted
+            .borrow_mut()
+            .pop_front()
+            .context("unexpected termination")?;
+        correlate(&value, &next)?;
+    }
     Ok(value)
 }
 
@@ -455,7 +488,7 @@ async fn release_without_wait(
         .await?;
         live.gone(host)?;
         host.executor.image_request().send().promise.await?;
-        let report = event(events, true)?;
+        let report = event(events, true, Some(host))?;
         ensure!(report["trace"]["first_kill"]["trigger"] == "last_owner");
         ensure!(report["trace"]["exit"]["signal"] == 9);
         ensure!(ids.insert(
@@ -630,6 +663,7 @@ async fn run(fault: Option<&str>, interrupt: bool) -> Result<()> {
     let mut rpc = RpcSystem::new(Box::new(network), None);
     let graft = Rc::new(Cell::new(false));
     let host = Host {
+        admitted: RefCell::default(),
         executor: rpc.bootstrap(Side::Server),
         membrane: capnp_rpc::new_client(Withheld(graft.clone())),
         groups: Path::new("/sys/fs/cgroup").join(config.cgroup_base.trim_start_matches('/')),
@@ -665,12 +699,20 @@ async fn run(fault: Option<&str>, interrupt: bool) -> Result<()> {
             _ => unreachable!(),
         };
         for index in 0..count {
-            let report = event(&events, scenario != "failed-delete" || index != 4)?;
+            // Only these two control jobs returned a Process. A refusal
+            // or an abandoned startup does not publish an instance ID.
+            let accepted = matches!(scenario, "failed-delete" | "cancel") && index == 1;
+            let report = event(
+                &events,
+                scenario != "failed-delete" || index != 4,
+                accepted.then_some(&host),
+            )?;
             eprintln!(
                 "startup {scenario} record={index} verified={}",
                 report["cleanup_verified"]
             );
         }
+        ensure!(host.admitted.borrow().is_empty());
         ensure!(events.recv(&mut [0]).unwrap_err().kind() == std::io::ErrorKind::WouldBlock);
         return Ok(());
     }
@@ -687,7 +729,7 @@ async fn run(fault: Option<&str>, interrupt: bool) -> Result<()> {
             .contains("Membrane"));
         let normal = host.spawn("exit 137", NORMAL_MS, false).await?;
         ensure!(wait(&normal).await? == 137);
-        let event_137 = event(&events, true)?;
+        let event_137 = event(&events, true, Some(&host))?;
         ensure!(event_137["trace"]["exit"]["raw"] == 137 << 8);
         ensure!(event_137["trace"]["exit"]["code"] == 137);
         ensure!(event_137["trace"]["exit"]["signal"].is_null());
@@ -702,7 +744,7 @@ async fn run(fault: Option<&str>, interrupt: bool) -> Result<()> {
             )
             .await?;
         ensure!(wait(&pressure).await? == 137);
-        let oom = event(&events, true)?;
+        let oom = event(&events, true, Some(&host))?;
         ensure!(oom["trace"]["exit"]["signal"] == 9);
         ensure!(oom["trace"]["first_kill"].is_null());
         ensure!(oom["before_delete"]["events_local"]
@@ -718,7 +760,7 @@ async fn run(fault: Option<&str>, interrupt: bool) -> Result<()> {
         // Preflight refusals have no tracked init or termination record.
         let mut ids = std::collections::BTreeSet::new();
         for _ in 0..9 {
-            let event = event(&events, true)?;
+            let event = event(&events, true, Some(&host))?;
             ensure!(ids.insert(
                 event["instance"]
                     .as_str()
@@ -769,7 +811,7 @@ async fn run(fault: Option<&str>, interrupt: bool) -> Result<()> {
     let _disconnected = timeout(Duration::from_secs(2), driver).await??;
     live.gone(&host)?;
     {
-        let event = event(&events, true)?;
+        let event = event(&events, true, Some(&host))?;
         eprintln!("after stop interrupt={interrupt}");
         ensure!(event["trace"]["exit"]["signal"] == 9);
         // Transport teardown may drop the exported Process first.
@@ -777,6 +819,8 @@ async fn run(fault: Option<&str>, interrupt: bool) -> Result<()> {
         let reason = if interrupt { "shutdown" } else { "disconnect" };
         ensure!(trigger == Some(reason) || trigger == Some("last_owner"));
     }
+    ensure!(host.admitted.borrow().is_empty());
+    ensure!(events.recv(&mut [0]).unwrap_err().kind() == std::io::ErrorKind::WouldBlock);
     fs::remove_dir(&host.state)?;
     Ok(())
 }
