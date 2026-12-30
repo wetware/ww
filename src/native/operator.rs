@@ -231,13 +231,15 @@ impl Operator {
     }
 
     pub(crate) fn check_generation(&self, kernel: &[u8], policy: &[u8]) -> Result<()> {
+        use cell::proc::KernelStartupFailure;
+
         ensure!(
             hex::encode(Sha256::digest(kernel)) == self.profile.kernel_sha256,
-            "native profile kernel pin mismatch"
+            KernelStartupFailure::unpaired("native profile kernel_sha256")
         );
         ensure!(
             hex::encode(Sha256::digest(policy)) == self.profile.policy_sha256,
-            "native profile policy pin mismatch"
+            KernelStartupFailure::unpaired("native profile policy_sha256")
         );
         Ok(())
     }
