@@ -531,3 +531,102 @@ fn label_equality_ignores_only_nominal_display_names() -> Result<(), Error> {
     assert_ne!(graph.labels[0], graph.labels[2]);
     Ok(())
 }
+
+// Model the library's indexed callback type directly. The first call can
+// perform an operation before it returns the function for the second call.
+#[test]
+fn imported_handler_protects_both_invocation_stages_only() -> Result<(), Error> {
+    let owner = found_generation();
+    let stop = AbortId(DeclarationId::in_module(owner, 0));
+    let skip = AbortId(DeclarationId::in_module(owner, 1));
+    let foreign = AbortId(DeclarationId::in_module(found_generation(), 0));
+    let mut work = 100_000;
+    let mut source = Graph::default();
+    let mut tx = source.begin(&mut work)?;
+    let start = tx.declaration()?;
+    let unit = tx.alloc(Shape::Unit)?;
+    let index = tx.alloc(Shape::I32)?;
+    let first = tx.unknown()?;
+    let second = tx.unknown()?;
+    let element = tx.alloc(Shape::Variable)?;
+    let stage = tx.alloc(Shape::Arrow {
+        argument: element,
+        latent: second,
+        result: unit,
+    })?;
+    let callback = tx.alloc(Shape::Arrow {
+        argument: index,
+        latent: first,
+        result: stage,
+    })?;
+    let invocation = tx.join(first, second, 0..1)?;
+    let controls = tx.aborts([(stop, "break"), (skip, "continue")], 1..2)?;
+    let latent = tx.discharge(invocation.row(), controls, HANDLER)?;
+    let ty = tx.alloc(Shape::Arrow {
+        argument: callback,
+        latent,
+        result: unit,
+    })?;
+    let evaluation = tx.concrete([], 2..3)?;
+    let id = tx.freeze(
+        start,
+        Initializer::Function,
+        Judgment { ty, evaluation },
+        3..4,
+    )?;
+    tx.commit()?;
+
+    let mut dest = Graph::default();
+    let mut tx = dest.begin(&mut work)?;
+    let unrelated = tx.aborts([(foreign, "break")], 0..1)?;
+    let imported = tx.import_schemes(&source, &[(id, Some(IMPORT))], true)?[0];
+    let a = tx.aborts([(stop, "stop")], 4..5)?;
+    let b = tx.aborts([(skip, "skip")], 5..6)?;
+    let external = tx.concrete(
+        [
+            ("write", None),
+            ("suspend", None),
+            ("fail", Some("ReadError")),
+        ],
+        6..7,
+    )?;
+    let expected = tx.union(unrelated, external, 7..8)?;
+    let empty = tx.concrete([], 8..9)?;
+    let unit = tx.alloc(Shape::Unit)?;
+    let index = tx.alloc(Shape::I32)?;
+    let first = tx.union(a, unrelated, 9..10)?;
+    let second = tx.union(b, external, 10..11)?;
+    for (element, x, y, want) in [(unit, a, b, empty), (index, first, second, expected)] {
+        let instance = tx.instantiate(imported, 11..12)?;
+        let Shape::Arrow {
+            argument, latent, ..
+        } = tx.resolve(instance.ty)?.1
+        else {
+            unreachable!()
+        };
+        let stage = tx.alloc(Shape::Arrow {
+            argument: element,
+            latent: y,
+            result: unit,
+        })?;
+        let actual = tx.alloc(Shape::Arrow {
+            argument: index,
+            latent: x,
+            result: stage,
+        })?;
+        tx.unify(argument, actual, 12..13)?;
+        tx.equal(latent, want, 13..14)?;
+        // Construction, source pull and cleanup occur outside the handler.
+        let pull = tx.concrete([("input", None)], 14..15)?;
+        let cleanup = tx.concrete([("cleanup", None)], 15..16)?;
+        let call = tx.call_effect(instance.id)?;
+        let start = tx.join(a, pull, 16..17)?;
+        let body = tx.join(start, call, 17..18)?;
+        let all = tx.join(body, cleanup, 18..19)?;
+        let outside = tx.union(a, pull, 19..20)?;
+        let outside = tx.union(outside, cleanup, 20..21)?;
+        let full = tx.union(want, outside, 21..22)?;
+        tx.equal(all.row(), full, 22..23)?;
+    }
+    tx.commit()
+}
