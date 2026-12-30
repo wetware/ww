@@ -78,9 +78,9 @@ pub(super) async fn observe<T>(
     grace: Duration,
 ) -> (capnp::Result<T>, bool) {
     tokio::pin!(wait);
-    let both_eof = |result: capnp::Result<Vec<bool>>| {
-        result.is_ok_and(|streams| streams.into_iter().all(|eof| eof))
-    };
+    // A failed handoff can leave no drains even when private wait succeeds.
+    let both_eof =
+        |result: capnp::Result<Vec<bool>>| result.is_ok_and(|streams| streams == [true, true]);
     let mut output = try_join_all(drains);
     tokio::select! {
         result = &mut wait => {
@@ -114,6 +114,19 @@ mod tests {
             results.get().set_data(&remaining[..n]);
             remaining.drain(..n);
             Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn private_wait_requires_both_streams_to_report_complete_output() {
+        for count in 0..=2 {
+            let drains: Vec<Drain> = (0..count)
+                .map(|_| Box::pin(async { Ok(true) }) as Drain)
+                .collect();
+            let (result, complete) =
+                observe(async { Ok(137) }, drains, Duration::from_secs(1)).await;
+            assert_eq!(result.unwrap(), 137);
+            assert_eq!(complete, count == 2);
         }
     }
 

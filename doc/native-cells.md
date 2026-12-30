@@ -114,7 +114,7 @@ printf 'hello\n' | ww run --port 2025 --container \
 
 Expect `hello` and exit 23. The operand selects the manifest. The Host
 uses the top-level `reference` for the private image check. Omit arguments
-or repeat the complete approved argv. The adapter rejects overrides to
+or repeat the complete approved argv. The Host rejects overrides to
 the environment and caller-provided Membranes. Keep commands and their
 input trusted. A fixed interpreter command can itself execute arbitrary
 input.
@@ -129,11 +129,13 @@ grant. Never approve a policy that delegates more than intended.
 
 | Route | Owner session |
 | --- | --- |
-| `runtime` | A Runtime with the offered Wasm rights and the selected container. This preserves ordinary Wasm and Glia execution. |
+| `runtime` | A Runtime with the offered Wasm rights and the selected container. The ordinary owner policy retains Wasm and Glia execution. |
 | `direct` | A repeatable image-bound `command.executor`. The session omits Runtime. |
 | `once` | The same direct designation with one dispatch shared across aliases and descendants. Each new login can receive a new grant. |
 
-A login, load or identity query starts no launcher. Each authorized spawn
+A generation-specific development binding retains its Wasm-only ceiling
+and withholds native authority. A login, load or identity query starts
+no launcher. Each authorized spawn
 uses a fresh supervisor or guest and a fresh writable tree. Subprocesses
 share that tree. One Host reservation spans all logins and epochs.
 The private wait and successful launcher teardown both precede public
