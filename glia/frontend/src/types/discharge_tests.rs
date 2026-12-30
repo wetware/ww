@@ -377,3 +377,256 @@ fn exhausted_solve_rolls_back_before_exact_retry() -> Result<(), Error> {
     assert_eq!(retry, 0);
     Ok(())
 }
+
+fn found_generation() -> crate::source::ModuleGeneration {
+    use crate::source::{Module, SourceLimits, SourceTable};
+
+    let mut sources = SourceTable::new(SourceLimits::new(1, 128, 128));
+    let module = Module::new("Search", "lib/search.glia", "Found").unwrap();
+    let slot = sources.push_module(&module).unwrap();
+    sources.generation_of(slot)
+}
+
+#[test]
+fn discharge_distinguishes_owners_ordinals_and_ordinary_labels() -> Result<(), Error> {
+    let owner = found_generation();
+    let found = AbortId(DeclarationId::in_module(owner, 0));
+    let sibling = AbortId(DeclarationId::in_module(owner, 1));
+    let foreign = AbortId(DeclarationId::in_module(found_generation(), 0));
+    assert_eq!(found.0.source(), foreign.0.source());
+    assert_ne!(found, foreign);
+
+    let mut graph = Graph::default();
+    let mut work = 10_000;
+    let mut tx = graph.begin(&mut work)?;
+    let handled = tx.aborts([(found, "Found"), (found, "Hit")], HANDLER)?;
+    let RowExpr::Fixed(mut labels, _) = tx.inspect(handled)? else {
+        unreachable!()
+    };
+    assert_eq!(labels.next().unwrap().abort_id(), Some(found));
+    assert_eq!(labels.next(), None);
+    let alias = tx.aborts([(found, "Hit")], 3..4)?;
+    tx.equal(alias, handled, 4..5)?;
+    tx.commit()?;
+
+    for other in [Some(foreign), Some(sibling), None] {
+        let mut tx = graph.begin(&mut work)?;
+        let unhandled = match other {
+            Some(id) => tx.aborts([(id, "Found")], 5..6)?,
+            None => tx.concrete([("Found", None)], 5..6)?,
+        };
+        let both = tx.union(alias, unhandled, 6..7)?;
+        let residual = tx.discharge(both, handled, 7..8)?;
+        tx.pure(residual, 8..9)?;
+        let Err(Error::Conflict(proof)) = tx.commit() else {
+            panic!("discharge swallowed a distinct key")
+        };
+        assert_eq!(proof.label.abort_id(), other);
+        assert_eq!(proof.label.name(), "Found");
+        assert_eq!(proof.required, (5..6).into());
+        assert_eq!(graph.labels.len(), 1);
+    }
+
+    // Reuse the rolled-back vocabulary slots with all four keys live.
+    let mut tx = graph.begin(&mut work)?;
+    let others = tx.aborts([(foreign, "Found"), (sibling, "Found")], 9..10)?;
+    let ordinary = tx.concrete([("Found", None)], 10..11)?;
+    let expected = tx.union(others, ordinary, 11..12)?;
+    let input = tx.union(alias, expected, 12..13)?;
+    let residual = tx.discharge(input, handled, 13..14)?;
+    tx.equal(residual, expected, 14..15)?;
+    tx.commit()?;
+    assert_eq!(graph.labels.len(), 4);
+    Ok(())
+}
+
+fn reexport(source: &Graph, binding: BindingId) -> Result<(Graph, BindingId), Error> {
+    let mut graph = Graph::default();
+    let mut work = 10_000;
+    let mut tx = graph.begin(&mut work)?;
+    let imported = tx.import_schemes(source, &[(binding, Some((1..2).into()))], false)?[0];
+    let alias = tx.alias(imported, 2..3)?;
+    tx.commit()?;
+    Ok((graph, alias))
+}
+
+#[test]
+fn diamond_import_preserves_abort_identity_across_aliases_and_session_origins() -> Result<(), Error>
+{
+    let found = AbortId(DeclarationId::in_module(found_generation(), 0));
+    let foreign = AbortId(DeclarationId::in_module(found_generation(), 0));
+    for kind in [Initializer::Function, Initializer::Other] {
+        let mut work = 100_000;
+        let mut source = Graph::default();
+        let mut tx = source.begin(&mut work)?;
+        let start = tx.declaration()?;
+        let unit = tx.alloc(Shape::Unit)?;
+        let latent = tx.aborts([(found, "Found")], HANDLER)?;
+        let ty = tx.alloc(Shape::Arrow {
+            argument: unit,
+            latent,
+            result: unit,
+        })?;
+        let evaluation = tx.concrete([], 0..1)?;
+        let binding = tx.freeze(start, kind, Judgment { ty, evaluation }, 0..1)?;
+        tx.commit()?;
+        let left = reexport(&source, binding)?;
+        let right = reexport(&source, binding)?;
+
+        for session in [false, true] {
+            let mut dest = Graph::default();
+            let mut tx = dest.begin(&mut work)?;
+            // Neither the producer's slot nor its spelling identifies this key.
+            let wrong = tx.aborts([(foreign, "Found")], 3..4)?;
+            tx.concrete([("Found", None)], 4..5)?;
+            let mut import = |(graph, alias): &(Graph, BindingId)| {
+                let id = tx.import_schemes(graph, &[(*alias, Some(IMPORT))], session)?[0];
+                let instance = tx.instantiate(id, 5..6)?;
+                let Shape::Arrow { latent, .. } = tx.resolve(instance.ty)?.1 else {
+                    unreachable!()
+                };
+                Ok::<_, Error>(latent)
+            };
+            let raised = import(&left)?;
+            let handled = import(&right)?;
+            tx.commit()?;
+
+            let mut tx = dest.begin(&mut work)?;
+            let escaped = tx.discharge(raised, wrong, 6..7)?;
+            tx.pure(escaped, 7..8)?;
+            let Err(Error::Conflict(proof)) = tx.commit() else {
+                panic!("a foreign declaration intercepted the imported abort")
+            };
+            assert_eq!(proof.label.abort_id(), Some(found));
+            assert_eq!(proof.required, if session { IMPORT } else { HANDLER });
+
+            let mut tx = dest.begin(&mut work)?;
+            let renamed = tx.aborts([(found, "Hit")], 8..9)?;
+            tx.equal(handled, renamed, 9..10)?;
+            let caught = tx.discharge(raised, handled, 10..11)?;
+            tx.pure(caught, 11..12)?;
+            tx.commit()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn label_equality_ignores_only_nominal_display_names() -> Result<(), Error> {
+    let found = AbortId(DeclarationId::in_module(found_generation(), 0));
+    let mut work = 1000;
+    let mut label = |name| {
+        let mut graph = Graph::default();
+        let mut tx = graph.begin(&mut work)?;
+        tx.aborts([(found, name)], 0..1)?;
+        tx.commit()?;
+        Ok::<_, Error>(graph.labels.pop().unwrap())
+    };
+    assert_eq!(label("Found")?, label("Hit")?);
+    let mut graph = Graph::default();
+    let mut tx = graph.begin(&mut work)?;
+    tx.concrete([("Found", None), ("Found", Some("")), ("Hit", None)], 0..1)?;
+    tx.commit()?;
+    assert_ne!(graph.labels[0], graph.labels[1]);
+    assert_ne!(graph.labels[0], graph.labels[2]);
+    Ok(())
+}
+
+// Model the library's indexed callback type directly. The first call can
+// perform an operation before it returns the function for the second call.
+#[test]
+fn imported_handler_protects_both_invocation_stages_only() -> Result<(), Error> {
+    let owner = found_generation();
+    let stop = AbortId(DeclarationId::in_module(owner, 0));
+    let skip = AbortId(DeclarationId::in_module(owner, 1));
+    let foreign = AbortId(DeclarationId::in_module(found_generation(), 0));
+    let mut work = 100_000;
+    let mut source = Graph::default();
+    let mut tx = source.begin(&mut work)?;
+    let start = tx.declaration()?;
+    let unit = tx.alloc(Shape::Unit)?;
+    let index = tx.alloc(Shape::I32)?;
+    let first = tx.unknown()?;
+    let second = tx.unknown()?;
+    let element = tx.alloc(Shape::Variable)?;
+    let stage = tx.alloc(Shape::Arrow {
+        argument: element,
+        latent: second,
+        result: unit,
+    })?;
+    let callback = tx.alloc(Shape::Arrow {
+        argument: index,
+        latent: first,
+        result: stage,
+    })?;
+    let invocation = tx.join(first, second, 0..1)?;
+    let controls = tx.aborts([(stop, "break"), (skip, "continue")], 1..2)?;
+    let latent = tx.discharge(invocation.row(), controls, HANDLER)?;
+    let ty = tx.alloc(Shape::Arrow {
+        argument: callback,
+        latent,
+        result: unit,
+    })?;
+    let evaluation = tx.concrete([], 2..3)?;
+    let id = tx.freeze(
+        start,
+        Initializer::Function,
+        Judgment { ty, evaluation },
+        3..4,
+    )?;
+    tx.commit()?;
+
+    let mut dest = Graph::default();
+    let mut tx = dest.begin(&mut work)?;
+    let unrelated = tx.aborts([(foreign, "break")], 0..1)?;
+    let imported = tx.import_schemes(&source, &[(id, Some(IMPORT))], true)?[0];
+    let a = tx.aborts([(stop, "stop")], 4..5)?;
+    let b = tx.aborts([(skip, "skip")], 5..6)?;
+    let external = tx.concrete(
+        [
+            ("write", None),
+            ("suspend", None),
+            ("fail", Some("ReadError")),
+        ],
+        6..7,
+    )?;
+    let expected = tx.union(unrelated, external, 7..8)?;
+    let empty = tx.concrete([], 8..9)?;
+    let unit = tx.alloc(Shape::Unit)?;
+    let index = tx.alloc(Shape::I32)?;
+    let first = tx.union(a, unrelated, 9..10)?;
+    let second = tx.union(b, external, 10..11)?;
+    for (element, x, y, want) in [(unit, a, b, empty), (index, first, second, expected)] {
+        let instance = tx.instantiate(imported, 11..12)?;
+        let Shape::Arrow {
+            argument, latent, ..
+        } = tx.resolve(instance.ty)?.1
+        else {
+            unreachable!()
+        };
+        let stage = tx.alloc(Shape::Arrow {
+            argument: element,
+            latent: y,
+            result: unit,
+        })?;
+        let actual = tx.alloc(Shape::Arrow {
+            argument: index,
+            latent: x,
+            result: stage,
+        })?;
+        tx.unify(argument, actual, 12..13)?;
+        tx.equal(latent, want, 13..14)?;
+        // Construction, source pull and cleanup occur outside the handler.
+        let pull = tx.concrete([("input", None)], 14..15)?;
+        let cleanup = tx.concrete([("cleanup", None)], 15..16)?;
+        let call = tx.call_effect(instance.id)?;
+        let start = tx.join(a, pull, 16..17)?;
+        let body = tx.join(start, call, 17..18)?;
+        let all = tx.join(body, cleanup, 18..19)?;
+        let outside = tx.union(a, pull, 19..20)?;
+        let outside = tx.union(outside, cleanup, 20..21)?;
+        let full = tx.union(want, outside, 21..22)?;
+        tx.equal(all.row(), full, 22..23)?;
+    }
+    tx.commit()
+}
