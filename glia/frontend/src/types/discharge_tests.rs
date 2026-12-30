@@ -535,6 +535,90 @@ fn label_equality_ignores_only_nominal_display_names() -> Result<(), Error> {
 // Model the library's indexed callback type directly. The first call can
 // perform an operation before it returns the function for the second call.
 #[test]
+fn selective_failure_discharge_preserves_overflow_and_user_aborts() -> Result<(), Error> {
+    use crate::numeric::NumericFailure::{DivisionByZero, Overflow};
+    let zero = FailureId::Numeric(DivisionByZero);
+    let overflow = FailureId::Numeric(Overflow);
+    let stop = AbortId(DeclarationId::new(1, 0));
+    let mut work = 100_000;
+    let mut producer = Graph::default();
+    let mut tx = producer.begin(&mut work)?;
+    let mark = tx.declaration()?;
+    let unit = tx.alloc(Shape::Unit)?;
+    let failures = tx.failures([zero, overflow], 1..2)?;
+    let handled = tx.failures([zero], HANDLER)?;
+    let latent = tx.discharge(failures, handled, HANDLER)?;
+    let ty = tx.alloc(Shape::Arrow {
+        argument: unit,
+        result: unit,
+        latent,
+    })?;
+    let evaluation = tx.concrete([], 0..1)?;
+    let binding = tx.freeze(
+        mark,
+        Initializer::Function,
+        Judgment { ty, evaluation },
+        0..1,
+    )?;
+    tx.commit()?;
+    for session in [false, true] {
+        let mut dest = Graph::default();
+        let mut tx = dest.begin(&mut work)?;
+        let textual = tx.concrete([("fail", Some("Overflow"))], 2..3)?;
+        let user = tx.aborts([(stop, "Overflow")], 3..4)?;
+        let id = tx.import_schemes(&producer, &[(binding, Some(IMPORT))], session)?[0];
+        let instance = tx.instantiate(id, 4..5)?;
+        let Shape::Arrow { latent, .. } = tx.resolve(instance.ty)?.1 else {
+            unreachable!()
+        };
+        let expected = tx.failures([overflow], 5..6)?;
+        tx.equal(latent, expected, 6..7)?;
+        let both = tx.union(latent, user, 7..8)?;
+        let residual = tx.discharge(both, expected, HANDLER)?;
+        tx.equal(residual, user, 8..9)?;
+        tx.commit()?;
+        let mut tx = dest.begin(&mut work)?;
+        let wrong = tx.discharge(latent, textual, HANDLER)?;
+        tx.pure(wrong, 10..11)?;
+        let Err(Error::Conflict(proof)) = tx.commit() else {
+            panic!("textual label discharged a numeric failure")
+        };
+        assert_eq!(proof.label.failure_id(), Some(overflow));
+        assert_eq!(proof.label.argument(), Some("Overflow"));
+        assert_eq!(proof.label.abort_id(), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn numeric_keys_survive_deduplication_without_parsing_diagnostic_text() -> Result<(), Error> {
+    use crate::numeric::NumericFailure::*;
+    let all = [
+        Overflow,
+        DivisionByZero,
+        PrecisionLoss,
+        InvalidInteger,
+        InvalidBounds,
+    ]
+    .map(FailureId::Numeric);
+    let mut graph = Graph::default();
+    let mut work = 10_000;
+    let mut tx = graph.begin(&mut work)?;
+    let row = tx.failures(all.into_iter().chain(all), 1..2)?;
+    let RowExpr::Fixed(mut labels, _) = tx.inspect(row)? else {
+        unreachable!()
+    };
+    for id in all {
+        let label = labels.next().unwrap();
+        assert_eq!(label.exit_id(), Some(ExitId::Failure(id)));
+        assert_eq!(label.name(), "fail");
+        assert_eq!(label.argument(), Some(id.name()));
+    }
+    assert_eq!(labels.next(), None);
+    tx.commit()
+}
+
+#[test]
 fn imported_handler_protects_both_invocation_stages_only() -> Result<(), Error> {
     let owner = found_generation();
     let stop = AbortId(DeclarationId::in_module(owner, 0));
@@ -629,60 +713,4 @@ fn imported_handler_protects_both_invocation_stages_only() -> Result<(), Error> 
         tx.equal(all.row(), full, 22..23)?;
     }
     tx.commit()
-}
-
-#[test]
-fn selective_failure_discharge_preserves_overflow_and_user_aborts() -> Result<(), Error> {
-    use crate::numeric::NumericFailure::{DivisionByZero, Overflow};
-    let zero = FailureId::Numeric(DivisionByZero);
-    let overflow = FailureId::Numeric(Overflow);
-    let stop = AbortId(DeclarationId::new(1, 0));
-    let mut work = 100_000;
-    let mut producer = Graph::default();
-    let mut tx = producer.begin(&mut work)?;
-    let mark = tx.declaration()?;
-    let unit = tx.alloc(Shape::Unit)?;
-    let failures = tx.failures([zero, overflow], 1..2)?;
-    let handled = tx.failures([zero], HANDLER)?;
-    let latent = tx.discharge(failures, handled, HANDLER)?;
-    let ty = tx.alloc(Shape::Arrow {
-        argument: unit,
-        result: unit,
-        latent,
-    })?;
-    let evaluation = tx.concrete([], 0..1)?;
-    let binding = tx.freeze(
-        mark,
-        Initializer::Function,
-        Judgment { ty, evaluation },
-        0..1,
-    )?;
-    tx.commit()?;
-    for session in [false, true] {
-        let mut dest = Graph::default();
-        let mut tx = dest.begin(&mut work)?;
-        let textual = tx.concrete([("fail", Some("Overflow"))], 2..3)?;
-        let user = tx.aborts([(stop, "Overflow")], 3..4)?;
-        let id = tx.import_schemes(&producer, &[(binding, Some(IMPORT))], session)?[0];
-        let instance = tx.instantiate(id, 4..5)?;
-        let Shape::Arrow { latent, .. } = tx.resolve(instance.ty)?.1 else {
-            unreachable!()
-        };
-        let expected = tx.failures([overflow], 5..6)?;
-        tx.equal(latent, expected, 6..7)?;
-        let both = tx.union(latent, user, 7..8)?;
-        let residual = tx.discharge(both, expected, HANDLER)?;
-        tx.equal(residual, user, 8..9)?;
-        tx.commit()?;
-        let mut tx = dest.begin(&mut work)?;
-        let wrong = tx.discharge(latent, textual, HANDLER)?;
-        tx.pure(wrong, 10..11)?;
-        let Err(Error::Conflict(proof)) = tx.commit() else {
-            panic!("textual label discharged a numeric failure")
-        };
-        assert_eq!(proof.label.failure_id(), Some(overflow));
-        assert_eq!(proof.label.argument(), Some("Overflow"));
-        assert_eq!(proof.label.abort_id(), None);
-    }
-    Ok(())
 }

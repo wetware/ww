@@ -121,6 +121,13 @@ impl Label {
     }
 
     fn copy(name: &str, argument: Option<&str>, id: Option<ExitId>) -> Result<Self, Error> {
+        // Numeric declarations already own static diagnostic spellings.
+        if let Some(ExitId::Failure(failure)) = id {
+            return Ok(Self {
+                text: String::new(),
+                key: StoredKey::Failure(failure),
+            });
+        }
         let mut text = String::new();
         text.try_reserve_exact(name.len() + argument.map_or(0, str::len))
             .map_err(|_| Error::Allocation)?;
