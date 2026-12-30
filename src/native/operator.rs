@@ -99,6 +99,17 @@ impl Profile {
         }
         #[cfg(target_os = "macos")]
         pin(&self.domain).context("invalid trust domain")?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        ensure!(
+            self.limits.wall_millis <= ww_native_macos_assets::MAX_WALL_MILLIS,
+            "macOS native wall_millis exceeds {}",
+            ww_native_macos_assets::MAX_WALL_MILLIS
+        );
+        #[cfg(target_os = "linux")]
+        ensure!(
+            self.cgroup_base.starts_with('/'),
+            "expected absolute cgroup_base"
+        );
         for dir in [&self.state, &self.cache, &self.store, &self.fhs] {
             ensure!(
                 dir.is_absolute() && dir.symlink_metadata()?.is_dir(),
