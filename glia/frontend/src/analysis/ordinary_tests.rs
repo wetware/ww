@@ -817,3 +817,40 @@ fn unsuccessful_member_comparison_is_charged_before_rejection() {
         assert_eq!(costs[1] - costs[0], 4);
     }
 }
+
+#[test]
+fn full_integer_registry_charges_exact_work() {
+    use crate::numeric::BitOp;
+    let mut entries = checks::inventory("All").0.to_vec();
+    for op in [
+        BitOp::And,
+        BitOp::Or,
+        BitOp::Xor,
+        BitOp::Shl,
+        BitOp::Shr,
+        BitOp::Popcount,
+    ] {
+        let start = entries.last().unwrap().origin.span.end + 1;
+        entries.push(OrdinaryDeclaration {
+            kind: OrdinaryKind::I32Bit(op),
+            origin: Origin {
+                source: 3,
+                span: start..start + "I32::".len() + op.name().len(),
+            },
+        });
+    }
+    let mut c = case("R13");
+    c.source = "let main () !pure = let _ = Byte::of_i32 (I32::popcount (I32::shr 31 (-1))) in ()";
+    for planner in [Planning::Full, Planning::Guarded] {
+        let check = |work: &mut u32| run(&c, &entries, planner, work);
+        let mut work = LIMIT;
+        assert_eq!(check(&mut work).unwrap().ordinaries().len(), 11);
+        let mut exact = LIMIT - work;
+        assert_eq!(
+            check(&mut (exact - 1)).err(),
+            Some(Failure::Resource(Error::WorkLimit))
+        );
+        check(&mut exact).unwrap();
+        assert_eq!(exact, 0);
+    }
+}

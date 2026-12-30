@@ -950,9 +950,12 @@ pub fn analyze_with_projections<'s>(
     )
 }
 
-/// Select up to five ordinary bootstrap declarations independently of
-/// operations. No declarations are implicit. Duplicate kinds, duplicate
-/// sites and reversed spans return Failure::InvalidHandle.
+/// Select up to five original ordinary bootstrap declarations plus six I32
+/// bit declarations independently of operations. No declarations are
+/// implicit. I32 bit declarations are pure: the five binary operations are
+/// curried i32 -> i32 -> i32, with the count first for shifts, and
+/// I32::popcount is i32 -> i32. Duplicate kinds, duplicate sites and
+/// reversed spans return Failure::InvalidHandle.
 pub fn analyze_with_ordinary<'s>(
     source: &'s str,
     revision: u32,

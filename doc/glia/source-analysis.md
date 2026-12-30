@@ -692,11 +692,10 @@ text.
 ## Caller-selected bootstrap declarations (2d.7)
 
 Pass a slice of [ordinary declarations](../../glia/frontend/src/analysis/ordinary.rs)
-to `analyze_with_ordinary`. The caller selects zero to five declarations
-independently of the operation prelude. The existing `analyze_with_projections`
+to `analyze_with_ordinary`. The caller can select the five bootstrap declarations
+and six I32 bit operations independently of the operation prelude. The existing `analyze_with_projections`
 adapter accepts up to two projections. `analyze_with_pinned` separately selects
-up to four pinned collection declarations described above. All other entry
-points select none.
+up to four pinned collection declarations described above.
 Unqualified names use lexical scope. Qualified names require an exact
 selected module and member. Only operation signatures participate in
 `perform` lookup, even for an identical qualified spelling. Neither inventory
@@ -752,11 +751,29 @@ modules, infer authenticity from names or choose a library generation.
 and [pinned resolution](https://github.com/wetware/ww/issues/1121) remain
 separate. A later source library must preserve these observable contracts.
 
+### I32 bit operations
+
+The checker accepts six additional caller-selected ordinary declarations.
+The image prelude still selects its original entries. The command and phrase
+planners do not yet execute these operations.
+
+| Qualified name | Pure scheme |
+|---|---|
+| `I32::bit_and`, `I32::bit_or`, `I32::bit_xor` | `i32 → i32 → i32` |
+| `I32::shl`, `I32::shr` | `i32 → i32 → i32` |
+| `I32::popcount` | `i32 → i32` |
+
+Both shifts take the count first and fill vacated bits with zero. Only
+the low five count bits participate, so `I32::shr 31 (-1)` yields 1.
+The [integer evaluator](../../glia/frontend/src/numeric.rs) preserves the
+logical kind even when two kinds use the same storage width.
+
 ### Resource accounting
 
 An empty selection costs no registry allocation. A nonempty selection
 pays one bound check. For n valid slots, the checker prepays 2n units
-for validation and storage plus n(n−1)/2 comparisons, at most ten.
+for validation and storage plus n(n−1)/2 comparisons. The full
+11-entry registry costs 55 comparisons. The five bootstrap entries cost ten.
 Duplicate kinds, repeated sites in one revision, reversed spans and
 oversized inventories return `Failure::InvalidHandle`. Validation precedes
 scheme construction. One fallible reservation stores the entries.

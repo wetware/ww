@@ -767,6 +767,9 @@ impl<'p, 'w> Planner<'p, 'w> {
             .get(start as usize..(start + len) as usize)
             .ok_or(Failure::InconsistentAnalysis)?;
         match kind {
+            // The checker can select these declarations before the shared
+            // command and phrase plan has a bit operation.
+            OrdinaryKind::I32Bit(_) => Err(self.unsupported(span)),
             OrdinaryKind::OptionFold => {
                 if stages.len() != 3 {
                     return Err(self.unsupported(span));
