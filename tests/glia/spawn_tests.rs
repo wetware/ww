@@ -6,11 +6,60 @@ use super::{
 };
 use authority::Epoch;
 use futures::FutureExt;
+use std::future::Future;
 use tokio::sync::{oneshot, watch};
 
 const WAT: &[u8] = include_bytes!("../fixtures/counted-start-component.wat");
 
+// The probe frontend makes two grafts through its driver before blocking
+// on stdin. A spawn reply alone does not establish that either has finished.
+// Forward both real calls before cutting the driver connection. Otherwise
+// the probe can exit on a failed graft before its late owner sends kill.
+pub(super) fn observe_grafts(child: grants::Client, ready: oneshot::Sender<()>) -> grants::Client {
+    struct Probe {
+        child: grants::Client,
+        first: Cell<bool>,
+        ready: Cell<Option<oneshot::Sender<()>>>,
+    }
+
+    impl grants::Server for Probe {
+        async fn graft(
+            self: Rc<Self>,
+            _: grants::GraftParams,
+            mut results: grants::GraftResults,
+        ) -> capnp::Result<()> {
+            let reply = self.child.graft_request().send().promise.await?;
+            results.set(reply.get()?)?;
+            if !self.first.replace(false) {
+                self.ready.take().unwrap().send(()).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    capnp_rpc::new_client(Probe {
+        child,
+        first: Cell::new(true),
+        ready: Cell::new(Some(ready)),
+    })
+}
+
 impl Trace {
+    fn hold_frontend(
+        &self,
+        at: Boundary,
+    ) -> (impl Future<Output = Result<()>>, oneshot::Sender<()>) {
+        let (ready, grafts) = oneshot::channel();
+        self.frontend_ready.set(Some(ready));
+        let (reached, release) = self.hold(Role::Frontend, at);
+        let waiting = async move {
+            reached.await?;
+            grafts.await?;
+            Ok(())
+        };
+        (waiting, release)
+    }
+
     pub(super) fn hold(
         &self,
         role: Role,
@@ -176,7 +225,7 @@ impl Admitted<'_> {
     async fn driver_loss(&self) -> Result<()> {
         let build = self.begin()?;
         let trace = build.trace();
-        let (reached, release) = trace.hold(Role::Frontend, Boundary::BeforeReply);
+        let (reached, release) = trace.hold_frontend(Boundary::BeforeReply);
         let mut caller = Box::pin(build.invoke(WAT, false));
         tokio::select! {
             ready = reached => ready?,
@@ -213,7 +262,7 @@ impl Admitted<'_> {
         } else {
             Boundary::Handoff
         };
-        let (reached, release) = trace.hold(Role::Frontend, at);
+        let (reached, release) = trace.hold_frontend(at);
         let mut caller = Box::pin(build.invoke(WAT, false));
         tokio::select! {
             ready = reached => ready?,

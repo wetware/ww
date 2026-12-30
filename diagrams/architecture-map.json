@@ -95,7 +95,7 @@
       "subtitle": "The Rust pid0 installs the shipped status cell.",
       "files": ["std/kernel/src/lib.rs"],
       "what": "The default Rust pid0 reads `bin/status.wasm`, loads it through `Runtime`, and registers the result at `/status`. The status cell receives a `Membrane` containing only `peerId` and `stat`. Other guest components need an application-specific composition path.",
-      "built": "`install_status_route` reads the component from the image root, calls `Runtime.load`, constructs the narrow status `Membrane`, and passes it to `HttpListener.listen`. The listener forwards that same capability to each request child."
+      "built": "`install_status_route` reads the component from the image root, calls `Runtime.load`, constructs the narrow status `Membrane`, and passes it to `HttpListener.listen`. The listener verifies the Host-issued Wasm target before registration and forwards that same Membrane to each request child."
     },
     {
       "key": "runtime",
@@ -110,7 +110,7 @@
       "title": "Runtime capability",
       "subtitle": "Compiles arbitrary WASM bytes.",
       "files": ["src/launcher.rs"],
-      "what": "`Runtime` is the powerful loading capability. A holder can select WASM bytes and receive an `Executor` that is permanently bound to those bytes.",
+      "what": "`Runtime.load` checks the executable against the grant. Loading a locator also requires source access. Each resulting `Executor` binds the exact Wasm bytes.",
       "built": "`RuntimeImpl` lives in `src/launcher.rs`. It compiles with Wasmtime and caches compiled executors. The capability boundary keeps the compiler and host services out of the executor API."
     },
     {
@@ -126,7 +126,7 @@
       "title": "Image-bound executor",
       "subtitle": "Spawns a cell with one explicit Membrane.",
       "files": ["src/launcher.rs"],
-      "what": "`Executor.spawn(args, env, membrane, fuelPolicy)` creates a process for one pinned binary. The host forwards the exact parent-selected `Membrane` as the child's bootstrap capability.",
+      "what": "`Executor.spawn(args, env, membrane, pipeStderr)` starts one Cell under the bound limits. The Host schedules fuel and forwards the parent-selected `Membrane` to the child.",
       "built": "`src/launcher.rs` bridges Cap’n Proto RPC requests to `cell::Builder` and retains the supplied `Membrane` for the child lifecycle. Executors do not contain a `Runtime` or ambient node authority."
     },
     {

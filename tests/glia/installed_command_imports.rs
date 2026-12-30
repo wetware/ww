@@ -3,7 +3,7 @@
 //! FHS standard-library directory. Compiled artifacts are then executed on a
 //! separate owner-policy installation without source modules or compiler
 //! authorization.
-use super::glia_cli::{boot_host, cli, install_with, Package, DEFAULT_PORT};
+use super::glia_cli::{boot_host, cli, install_with, Package};
 use super::isolated_kubo::Kubo;
 use anyhow::{ensure, Context, Result};
 use release::descriptor::Descriptor;
@@ -56,10 +56,9 @@ impl Host {
         home: &Path,
         kubo: &Kubo,
         descriptor: &Descriptor,
-        package: Package,
         mounts: &[String],
     ) -> Result<Self> {
-        let (child, port, _, root) = boot_host(home, kubo, descriptor, package, mounts).await?;
+        let (child, port, _, root) = boot_host(home, kubo, descriptor, None, mounts).await?;
         Ok(Self { child, port, root })
     }
 
@@ -155,9 +154,67 @@ async fn no_stdlib_directory(kubo: &Kubo, root: cid::Cid) -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated Kubo, built source policy and compiler Cells with matching digests"]
+async fn installed_command_imports_pin_each_concurrent_host() -> Result<()> {
+    let kubo = Kubo::start().context("set WW_TEST_REQUIRE_KUBO=1")?;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let mut hosts = Vec::new();
+    for name in ["first", "second"] {
+        let home = root.join(name);
+        fs::create_dir_all(home.join("work"))?;
+        let descriptor = install_with(&home, &kubo, Package::Source, &[]).await?;
+        let host = Host::boot(
+            &home,
+            &kubo,
+            &descriptor,
+            &["--discover".into(), "off".into()],
+        )
+        .await?;
+        let key = home.join(".ww/identity");
+        let owner = ww::keys::load(key.to_str().context("identity path")?)?;
+        let pin = ww::keys::to_libp2p(&owner)?.public().to_peer_id();
+        hosts.push((home, host, pin));
+    }
+
+    // TCP listeners can share a fixed port on macOS. Exercise both live
+    // installations without depending on which listener the OS would select.
+    let (a, b) = (&hosts[0], &hosts[1]);
+    for ((home, own, pin), (_, other, received)) in [(a, b), (b, a)] {
+        ensure!(own.port != other.port && pin != received);
+        for target in [other, own] {
+            let result = timeout(
+                LIMIT,
+                cli(home)
+                    .args(["auth", "check", "--port", &target.port])
+                    .output(),
+            )
+            .await??;
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            if target.port == own.port {
+                ensure!(result.status.success(), "login failed: {stderr}");
+            } else {
+                ensure!(
+                    result.status.code() == Some(1)
+                        && result.stdout.is_empty()
+                        && stderr.contains(&format!(
+                            "Host identity mismatch. Expected {pin}, received {received}."
+                        )),
+                    "wrong-port login returned {}: {stderr}",
+                    result.status
+                );
+            }
+        }
+    }
+    for (_, host, _) in hosts {
+        host.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires isolated Kubo, built source/owner policies and compiler Cells with matching digests"]
 async fn installed_command_imports_compile_and_execute_without_source_modules() -> Result<()> {
-    let _port = DEFAULT_PORT.lock().await;
     let kubo = Kubo::start().context("set WW_TEST_REQUIRE_KUBO=1")?;
     let dir = tempfile::tempdir()?;
     let home = dir.path().canonicalize()?;
@@ -197,7 +254,7 @@ async fn installed_command_imports_compile_and_execute_without_source_modules() 
 
     // The complete fixture compiles with unreferenced malformed and broken
     // modules present: only the referenced transitive closure is loaded.
-    let baseline = Host::boot(&home, &kubo, &descriptor, Package::Source, &[]).await?;
+    let baseline = Host::boot(&home, &kubo, &descriptor, &[]).await?;
     let baseline_stdlib = kubo.resolve_stdlib(baseline.root).await?;
     let baseline_bytes = compile_ok(&home, &baseline, "main.glia", "baseline.wasm").await?;
 
@@ -275,7 +332,6 @@ async fn installed_command_imports_compile_and_execute_without_source_modules() 
         &home,
         &kubo,
         &descriptor,
-        Package::Source,
         &[overlay_mount, format!("/ipfs/{whiteout}")],
     )
     .await?;
@@ -314,7 +370,7 @@ async fn installed_command_imports_compile_and_execute_without_source_modules() 
     mixed.stop().await?;
 
     // Withdrawing overlay and whiteout restores the original effective library.
-    let restored = Host::boot(&home, &kubo, &descriptor, Package::Source, &[]).await?;
+    let restored = Host::boot(&home, &kubo, &descriptor, &[]).await?;
     let restored_stdlib = kubo.resolve_stdlib(restored.root).await?;
     ensure!(
         restored_stdlib == baseline_stdlib,
@@ -345,7 +401,7 @@ async fn installed_command_imports_compile_and_execute_without_source_modules() 
     fs::write(owner_work.join("overlay.wasm"), &overlay_bytes)?;
     fs::write(owner_work.join("restored.wasm"), &restored_bytes)?;
     fs::write(owner_work.join("removed.wasm"), &removed_bytes)?;
-    let owner = Host::boot(&owner_home, &kubo, &owner_descriptor, Package::Owner, &[]).await?;
+    let owner = Host::boot(&owner_home, &kubo, &owner_descriptor, &[]).await?;
     no_stdlib_directory(&kubo, owner.root).await?;
 
     for (artifact, expected, label) in [
@@ -369,14 +425,13 @@ async fn installed_command_imports_compile_and_execute_without_source_modules() 
 }
 
 #[tokio::test]
-#[ignore = "requires WW_GLIA_RUN_ACCEPTED=1 without a program pin, isolated Kubo and free loopback port 2025"]
+#[ignore = "requires WW_GLIA_RUN_ACCEPTED=1 without a program pin, isolated Kubo"]
 async fn installed_command_imports_run_source_with_accepted_program() -> Result<()> {
     ensure!(
         option_env!("WW_GLIA_RUN_ACCEPTED") == Some("1")
             && option_env!("WW_GLIA_PROGRAM_CID").is_none(),
         "build with single-result execution and no pinned program"
     );
-    let _port = DEFAULT_PORT.lock().await;
     let kubo = Kubo::start().context("set WW_TEST_REQUIRE_KUBO=1")?;
     let dir = tempfile::tempdir()?;
     let home = dir.path().canonicalize()?;
@@ -402,7 +457,7 @@ async fn installed_command_imports_run_source_with_accepted_program() -> Result<
     let work = home.join("work");
     fs::create_dir(&work)?;
     fs::write(work.join("main.glia"), MAIN)?;
-    let host = Host::boot(&home, &kubo, &descriptor, Package::Source, &[]).await?;
+    let host = Host::boot(&home, &kubo, &descriptor, &[]).await?;
     let stdlib = kubo.resolve_stdlib(host.root).await?;
     let result = timeout(
         LIMIT,

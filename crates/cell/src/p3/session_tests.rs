@@ -113,13 +113,15 @@ struct Peer {
 }
 
 impl executor::Server for Peer {
-    fn bytecode_cid(
+    fn executable_cid(
         self: capnp::capability::Rc<Self>,
-        _: executor::BytecodeCidParams,
-        mut results: executor::BytecodeCidResults,
+        _: executor::ExecutableCidParams,
+        mut results: executor::ExecutableCidResults,
     ) -> impl Future<Output = capnp::Result<()>> + 'static {
         self.counts.bytecode_cid.fetch_add(1, Ordering::Relaxed);
-        results.get().set_cid("session-probe");
+        results
+            .get()
+            .set_cid(&crate::routing_key::derive(b"wetware").to_bytes());
         Promise::ok(())
     }
 
@@ -133,7 +135,7 @@ impl executor::Server for Peer {
             .borrow_mut()
             .push(params.get().unwrap().get_membrane().unwrap());
         // Retaining the real imported export and unresolved response is the
-        // pressure on connection-owned cleanup. A later bytecodeCid is the ordered
+        // pressure on connection-owned cleanup. A later executableCid is the ordered
         // dispatch barrier, so no sleeps or native-task scheduling assumption
         // establish readiness.
         Promise::from_future(std::future::pending())

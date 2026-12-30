@@ -2061,20 +2061,19 @@ system::export!({iface_name}Guest);
             pinset_cache,
             std::sync::Arc::clone(&filesystem_resources),
         ).with_content_client(ipfs_client.clone());
-        #[cfg(unix)]
-        let inputs = glia_cmd::configure(inputs, provenance.as_ref(), authority::EpochGuard {
-            issued_seq: rooted_epoch.seq,
-            receiver: epoch_rx.clone(),
-        }, *root_cid, _verifying_key).await;
-        let kernel_launcher = ww::deployment::KernelLauncher::new(
-            executor_pool,
-            kernel_identity,
-            kernel_ready_gate,
-            kernel_bootstrap,
-            inputs,
-        );
-
         let exit_code = 'generations: loop {
+            let inputs = inputs.clone();
+            #[cfg(unix)]
+            let inputs = {
+                let epoch = deployment.current_epoch();
+                let guard = authority::EpochGuard { issued_seq: epoch.seq, receiver: epoch_rx.clone() };
+                glia_cmd::configure(inputs, provenance.as_ref(), guard,
+                    epoch.root.context("unrooted kernel generation")?, _verifying_key).await
+            };
+            let kernel_launcher = ww::deployment::KernelLauncher::new(
+                executor_pool, kernel_identity.clone(), kernel_ready_gate.clone(),
+                kernel_bootstrap.clone(), inputs,
+            );
             runtime_status.set_phase("starting-kernel");
             let outcome = tokio::select! {
                 outcome = deployment.run_generation(&kernel_launcher) => outcome?,

@@ -129,10 +129,7 @@ async fn concurrent_loads_share_code_but_keep_owner_and_fuel() {
                 .unwrap();
             let mut raw = full.load_request();
             let cid = cell::routing_key::derive(&wat::parse_str(COMMAND).unwrap());
-            raw.get()
-                .init_executable()
-                .init_cid()
-                .set_bytes(&cid.to_bytes());
+            raw.get().init_executable().set_cid(&cid.to_bytes());
             let (first, second) = tokio::join!(bytecode(&limited).promise, raw.send().promise);
             let a = first.unwrap().get().unwrap().get_executor().unwrap();
             let b = second.unwrap().get().unwrap().get_executor().unwrap();
@@ -173,7 +170,7 @@ async fn concurrent_loads_share_code_but_keep_owner_and_fuel() {
             assert_eq!(new_launch.owner, Some(user(3)));
             assert!(bytecode(&full).promise.await.is_err());
             assert!(derive(&a, None, None).await.is_err());
-            assert!(b.bytecode_cid_request().send().promise.await.is_err());
+            assert!(b.executable_cid_request().send().promise.await.is_err());
             shutdown.send(()).unwrap();
             compiler.await.unwrap().unwrap();
             server.abort();
@@ -215,7 +212,7 @@ async fn retirement_cancels_compilation_wait_and_breaks_pipeline() {
                 .unwrap();
             let remote: runtime::Client = compat_tests::connect(runtime.client);
             let load = bytecode(&remote);
-            let dependent = load.pipeline.get_executor().bytecode_cid_request().send();
+            let dependent = load.pipeline.get_executor().executable_cid_request().send();
             let mut job = tokio::time::timeout(Duration::from_secs(5), rx.recv())
                 .await
                 .unwrap()
@@ -267,8 +264,7 @@ async fn cancellation_and_retirement_release_retrieval_permits() {
                 let mut req = remote.load_request();
                 req.get()
                     .init_executable()
-                    .init_cid()
-                    .set_bytes(&cell::routing_key::derive(b"raw").to_bytes());
+                    .set_cid(&cell::routing_key::derive(b"raw").to_bytes());
                 req.send()
             };
             for retire in [false, true] {

@@ -252,28 +252,28 @@ fn package_rejects_missing_blocks_symlinks_and_spool_inside_tree() {
 }
 
 #[test]
-fn package_bytes_match_the_original_qualified_fixture() {
-    // Captured by the unchanged original package fixture/exporter at
-    // 9aff997fee4514e4a594a5f0f93bd92ae8d9ccb3 before the package extraction.
+fn package_bytes_match_the_execution_v2_fixture() {
+    // The signed compatibility profile changes the descriptor, manifest,
+    // signature and package root. Regenerate with export_disposable_package_fixture.
     let directory = tempfile::tempdir().unwrap();
     let (tree, spool, key, descriptor) = fixture(directory.path());
     let package = finalize(&tree, &spool, &keyring(&key)).unwrap();
     assert_eq!(
         package.root().to_string(),
-        "bafybeifyyh6o4ng7sumde5mq5xtx47vi336xriqk6guja4hbd6hwlmbzne"
+        "bafybeiehcbc2e7iqvc4f6m4pborudhl2vh2mq7asicpln7c3h4ntupq5hi"
     );
     assert_eq!(
         descriptor.cid().unwrap().to_string(),
-        "bafyreighlxdzzruy7ejfjsojjydtfcywm6d2ctepqyc3irruelj2nvfc7e"
+        "bafyreigmcm5wfyoc53xrxj4qsblv7upa4cziw7nwh5kg3ulkdimkjidbem"
     );
     for (name, digest) in [
         (
             "CHECKSUMS.txt",
-            "146d36eb748979e668d9124c42ca971fb3b2866541ce2d5e4eb4d825bd8acfc6",
+            "a6a5bac894b78598cca2fb62f48a0c1ae41d60e415a6985c626ce051242fec7e",
         ),
         (
             "CHECKSUMS.txt.sig",
-            "26041e16e8857f791b4d97ff4fad340c6e26e4d7dbf4dbdbbd5f6a4331526529",
+            "1328ce2551b779879e50f4808b183abf40959164e9830c751155f49f4237e244",
         ),
     ] {
         assert_eq!(
@@ -295,7 +295,7 @@ fn package_bytes_match_the_original_qualified_fixture() {
     }
     assert_eq!(
         hex::encode(digest.finalize()),
-        "6fe72b1d8691c6fbfd257164c6ffb3594d52b6bf17fb1bbf9d71aa5ce60e7b52"
+        "977b04a69ba6a4a8dd36fb8c6b0b14df9fbbc25f563d0bd37ab3ae1f55df6321"
     );
     assert_eq!(Package::open(&spool).unwrap().root(), package.root());
 }

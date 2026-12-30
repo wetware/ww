@@ -99,8 +99,8 @@ async fn launch_supervisor(
     let runtime = graft.get_runtime()?;
     let entry = format!("/ipfs/{}/{}", provisioned.root, provisioned.entry);
     let main = load(&runtime, Path::new(&entry)).await?;
-    let identity = main.bytecode_cid_request().send().promise.await?;
-    if identity.get()?.get_cid()?.to_str()? != bytecode_cid {
+    let identity = main.executable_cid_request().send().promise.await?;
+    if hex::encode(identity.get()?.get_cid()?) != bytecode_cid {
         return Err(failed("supervisor bytecode CID mismatch"));
     }
 

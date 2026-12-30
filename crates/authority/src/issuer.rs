@@ -7,9 +7,10 @@ use std::rc::Rc;
 
 use auth::SigningDomain;
 use call_guard::{
-    membrane_with_guarded_handoff, Allowlist, GuardedPolicy, MethodKey, Policy, RevocationGuard,
+    membrane_with_guarded_handoff, Allowlist, GuardedPolicy, MethodKey, MethodProfile, Policy,
+    RevocationGuard,
 };
-use capnp::capability::Promise;
+use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 
 use crate::auth_capnp;
@@ -18,6 +19,36 @@ use crate::{
     SessionGrant, SessionTemplate, TerminalServer,
 };
 use tokio::sync::watch;
+
+/// Restrict one executor and its descendants before placing it in a session.
+///
+/// A recipient profile applies to the whole session. When two grants use the
+/// same interface with different permissions, build each grant independently
+/// and combine only the returned method keys for the outer recipient profile.
+/// Export only the returned client. Its recursive guard survives handoff to
+/// listeners, pipelined calls and subsequent derivations.
+///
+/// Omit permissions with an empty profile. Other interfaces (including guest
+/// bootstrap interfaces) remain inaccessible through this grant.
+#[must_use]
+pub fn guard_executor<C: FromClientHook>(
+    client: C,
+    executor: MethodProfile<C>,
+    process: MethodProfile<crate::system_capnp::process::Client>,
+    stream: MethodProfile<crate::system_capnp::byte_stream::Client>,
+) -> (C, Vec<MethodKey>) {
+    let mut keys = executor.method_keys();
+    keys.extend(process.method_keys());
+    keys.extend(stream.method_keys());
+    let policy = method_allowlist(&keys);
+    (membrane_with_guarded_handoff(client, Rc::new(policy)), keys)
+}
+
+fn method_allowlist<'a>(keys: impl IntoIterator<Item = &'a MethodKey>) -> Allowlist {
+    keys.into_iter().fold(Allowlist::new(), |policy, method| {
+        policy.allow(method.interface_id, method.method_id)
+    })
+}
 
 type RecipientMethods = (String, Rc<HashSet<MethodKey>>);
 type CompiledPolicy = HashMap<[u8; 32], RecipientMethods>;
@@ -127,12 +158,7 @@ impl AuthPolicy<auth_capnp::opaque_session::Owned> for KeyMethodAuthorization {
                 method_count = binding.methods.len(),
                 "Terminal authority profile issued"
             );
-            let allowlist = binding
-                .methods
-                .iter()
-                .fold(Allowlist::new(), |policy, method| {
-                    policy.allow(method.interface_id, method.method_id)
-                });
+            let allowlist = method_allowlist(binding.methods.iter());
             let issued_seq = epoch_rx.borrow().seq;
             let guarded = GuardedPolicy::new(Box::new(allowlist))
                 .with_guard(Rc::new(EpochGuard {
@@ -294,6 +320,8 @@ impl auth_capnp::authority::Server for AuthorityServer {
 
 #[cfg(test)]
 mod tests {
+    mod mixed;
+
     use auth::SigningDomain;
     use call_guard::{call_failure_code, CallFailureCode};
     use capnp::capability::Promise;

@@ -56,7 +56,8 @@ impl Registrar {
             Some(self.runtime.pinset_cache.clone()),
             self.registry.clone(),
             ceiling,
-        );
+        )
+        .with_applications(self.runtime.applications.clone());
         Rc::new(match &self.runtime.content_client {
             Some(client) => factory.with_content_client(client.clone()),
             None => factory,
@@ -88,8 +89,9 @@ impl registrar::Server for Registrar {
             return Err(capnp::Error::failed("missing policy".into()));
         }
         let policy = params.get_policy()?;
-        // A null pointer decodes to the disabled union arm.
-        let requested = ExecutionCeiling::decode(params.get_execution()?)?;
+        // Omitted scopes confer no execution rights.
+        let execution = params.get_execution()?;
+        let requested = ExecutionCeiling::decode(execution)?;
         let ceiling = self.ceiling.intersect(&requested);
         self.gate.begin_registration().map_err(rejected)?;
         // PID0's initialize deadline bounds this round trip. No watch borrow
@@ -126,6 +128,11 @@ mod tests {
     use crate::registration_capnp::policy_service;
     use authority::Epoch;
     use tokio::sync::{watch, Notify};
+
+    fn general(mut wire: crate::registration_capnp::execution_ceiling::Builder<'_>) {
+        wire.reborrow().init_runtime().init_wasm().set_any(());
+        wire.init_direct().init_wasm().set_any(());
+    }
 
     #[derive(Default)]
     struct Policy {
@@ -211,10 +218,12 @@ mod tests {
                 request
                     .get()
                     .init_execution()
-                    .init_images(1)
-                    .set(0, cell::routing_key::derive(b"other").to_string().as_str());
+                    .init_direct()
+                    .init_wasm()
+                    .init_only(1)
+                    .set(0, &cell::routing_key::derive(b"other").to_bytes());
             } else {
-                request.get().init_execution().set_general(());
+                general(request.get().init_execution());
             }
             request.send().promise.await.unwrap();
             let registration = server.policy.get().unwrap();
@@ -229,17 +238,19 @@ mod tests {
             }
             let attempt = registration.issuer.as_ref().unwrap().begin().unwrap();
             assert_eq!(
-                attempt
-                    .offer
-                    .runtime_request()
-                    .send()
-                    .promise
-                    .await
-                    .is_err(),
+                {
+                    let mut req = attempt.issuer.runtime_request();
+                    req.get().init_scope().init_wasm().set_any(());
+                    req
+                }
+                .send()
+                .promise
+                .await
+                .is_err(),
                 paired
             );
-            let mut exec = attempt.offer.executor_request();
-            exec.get().set_wasm(b"other");
+            let mut exec = attempt.issuer.executor_request();
+            exec.get().init_executable().set_bytecode(b"other");
             assert_eq!(exec.send().promise.await.is_err(), paired);
         }
     }
@@ -250,7 +261,7 @@ mod tests {
         for mode in [
             "omitted",
             "disabled",
-            "empty",
+            "invalid-empty",
             "disjoint",
             "general",
             "invalid-cid",
@@ -271,21 +282,40 @@ mod tests {
                 .set_policy(capnp_rpc::new_client_from_rc(policy.clone()));
             match mode {
                 "omitted" => {}
-                "disabled" => request.get().init_execution().set_disabled(()),
-                "empty" => {
-                    request.get().init_execution().init_images(0);
+                "disabled" => {
+                    request.get().init_execution();
+                }
+                "invalid-empty" => {
+                    request
+                        .get()
+                        .init_execution()
+                        .init_direct()
+                        .init_wasm()
+                        .init_only(0);
                 }
                 "disjoint" => request
                     .get()
                     .init_execution()
-                    .init_images(1)
-                    .set(0, cell::routing_key::derive(b"other").to_string().as_str()),
-                "general" => request.get().init_execution().set_general(()),
-                "invalid-cid" => request.get().init_execution().init_images(1).set(0, "bad"),
+                    .init_direct()
+                    .init_wasm()
+                    .init_only(1)
+                    .set(0, &cell::routing_key::derive(b"other").to_bytes()),
+                "general" => general(request.get().init_execution()),
+                "invalid-cid" => request
+                    .get()
+                    .init_execution()
+                    .init_direct()
+                    .init_wasm()
+                    .init_only(1)
+                    .set(0, b"bad"),
                 "invalid-fuel" => request
                     .get()
                     .init_execution()
-                    .init_per_epoch()
+                    .get_limits()
+                    .unwrap()
+                    .get_wasm()
+                    .unwrap()
+                    .init_per_interval()
                     .set_restrict_to(0),
                 _ => unreachable!(),
             }
@@ -295,8 +325,9 @@ mod tests {
                 result = &mut pending => {
                     let error = result.err().unwrap().to_string();
                     match mode {
+                        "invalid-empty" => assert!(error.contains("execution outside grant")),
                         "invalid-cid" => assert!(error.contains("invalid executable CID")),
-                        "invalid-fuel" => assert!(error.contains("perEpoch must be positive")),
+                        "invalid-fuel" => assert!(error.contains("perInterval must be positive")),
                         _ => panic!("unexpected error: {error}"),
                     }
                     assert!(server.policy.get().is_none());
@@ -313,15 +344,17 @@ mod tests {
             assert_eq!(installed.issuer.is_some(), mode == "general");
             if let Some(issuer) = &installed.issuer {
                 let attempt = issuer.begin().unwrap();
-                assert!(attempt
-                    .offer
-                    .runtime_request()
-                    .send()
-                    .promise
-                    .await
-                    .is_err());
-                let mut image = attempt.offer.executor_request();
-                image.get().set_wasm(b"allowed");
+                assert!({
+                    let mut req = attempt.issuer.runtime_request();
+                    req.get().init_scope().init_wasm().set_any(());
+                    req
+                }
+                .send()
+                .promise
+                .await
+                .is_err());
+                let mut image = attempt.issuer.executor_request();
+                image.get().init_executable().set_bytecode(b"allowed");
                 image.send().promise.await.unwrap();
                 tx.send_modify(|epoch| epoch.seq += 1);
                 assert!(issuer.begin().is_err());
@@ -357,7 +390,7 @@ mod tests {
 
             let policy = Rc::new(Policy::default());
             let mut request = install(pid0);
-            request.get().init_execution().set_general(());
+            general(request.get().init_execution());
             request
                 .get()
                 .set_policy(capnp_rpc::new_client_from_rc(policy.clone()));

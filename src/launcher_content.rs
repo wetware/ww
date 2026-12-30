@@ -5,24 +5,105 @@ use capnp::capability::Rc;
 use cell::executable::Executable;
 use cell::image::{select_executable, ExecutableSelection};
 use cid::Cid;
+use std::sync::Arc;
+use tokio::sync::OnceCell;
+
+/// Exactly one immutable image, shared by its derived Executors. Never retain
+/// a Runtime client or a mutable path as a source of executable identity.
+pub(super) struct Binding {
+    pub identity: Cid,
+    bytes: OnceCell<Arc<Vec<u8>>>,
+    provider: Option<ipfs::HttpClient>,
+}
+
+impl Binding {
+    pub fn supplied(identity: Cid, bytes: Arc<Vec<u8>>) -> Self {
+        Self {
+            identity,
+            bytes: OnceCell::new_with(Some(bytes)),
+            provider: None,
+        }
+    }
+
+    pub fn raw(
+        identity: Cid,
+        access: &super::scope::WasmAccess,
+        client: &ipfs::HttpClient,
+    ) -> capnp::Result<Self> {
+        access.execute(&identity)?;
+        access.source(&identity)?;
+        Ok(Self {
+            identity,
+            bytes: OnceCell::new(),
+            provider: Some(client.clone()),
+        })
+    }
+
+    pub async fn materialize(
+        &self,
+        host: &Arc<cache::HostResources>,
+        guard: &authority::EpochGuard,
+    ) -> capnp::Result<&Arc<Vec<u8>>> {
+        guard.check()?;
+        if let Some(bytes) = self.bytes.get() {
+            return Ok(bytes);
+        }
+        let mut epoch = guard.receiver.clone();
+        let init = self.bytes.get_or_try_init(|| async {
+            guard.check()?;
+            let client = self
+                .provider
+                .as_ref()
+                .ok_or_else(|| capnp::Error::failed("unavailable image".into()))?;
+            let selection = retrieve(host, client, self.identity, &[]).await?;
+            guard.check()?;
+            match selection {
+                ExecutableSelection::File { source_file, bytes }
+                    if source_file == self.identity
+                        && cell::routing_key::derive(&bytes) == self.identity =>
+                {
+                    Ok(Arc::new(bytes))
+                }
+                _ => Err(capnp::Error::failed("direct image mismatch".into())),
+            }
+        });
+        tokio::select! {
+            biased;
+            Ok(_) = epoch.wait_for(|e| e.seq != guard.issued_seq) =>
+                Err(authority::stale_epoch_error("execution epoch expired")),
+            result = tokio::time::timeout(ipfs::transfer::TOTAL_TIMEOUT, init) =>
+                result.map_err(|_| capnp::Error::failed("image retrieval timed out".into()))?,
+        }
+    }
+}
+
+async fn retrieve(
+    host: &Arc<cache::HostResources>,
+    client: &ipfs::HttpClient,
+    root: Cid,
+    path: &[String],
+) -> capnp::Result<ExecutableSelection> {
+    let busy = |_| capnp::Error::overloaded("executable retrieval unavailable".into());
+    let logical = host.try_logical_io().map_err(busy)?;
+    let _transaction = host
+        .try_foreground_transaction(logical, &[])
+        .map_err(busy)?;
+    // Keep the entire traversal in the call future. Dropping the call drops
+    // the HTTP body and the Host permits, including on epoch retirement.
+    select_executable(client, root, path)
+        .await
+        .map_err(|_| capnp::Error::failed("executable retrieval failed".into()))
+}
 
 impl RuntimeImpl {
     async fn select(&self, root: Cid, path: &[String]) -> capnp::Result<ExecutableSelection> {
+        self.rights.wasm.source(&root)?;
         let host = &self.filesystem_resources;
-        let busy = |_| capnp::Error::overloaded("executable retrieval unavailable".into());
-        let logical = host.try_logical_io().map_err(busy)?;
-        let _transaction = host
-            .try_foreground_transaction(logical, &[])
-            .map_err(busy)?;
-        // Keep the entire traversal in the call future. Dropping the call drops
-        // the HTTP body and the Host permits, including on epoch retirement.
         let client = self
             .content_client
             .as_ref()
             .ok_or_else(|| capnp::Error::failed("executable retrieval not provisioned".into()))?;
-        select_executable(client, root, path)
-            .await
-            .map_err(|_| capnp::Error::failed("executable retrieval failed".into()))
+        retrieve(host, client, root, path).await
     }
 
     async fn load_input(
@@ -48,11 +129,7 @@ impl RuntimeImpl {
             }
             ExecutableSelection::Directory(cid) => {
                 let _current = current_epoch(&self.guard)?;
-                results
-                    .get()
-                    .init_outcome()
-                    .init_directory()
-                    .set_bytes(&cid.to_bytes());
+                results.get().init_outcome().set_directory(&cid.to_bytes());
                 Ok(())
             }
         }
@@ -68,12 +145,9 @@ impl RuntimeImpl {
         let _current = current_epoch(&self.guard)?;
         let mut reply = results.get();
         let mut loaded = reply.reborrow().init_outcome().init_loaded();
-        loaded
-            .reborrow()
-            .init_bytecode_cid()
-            .set_bytes(&identity.to_bytes());
+        loaded.reborrow().set_executable_cid(&identity.to_bytes());
         if let Some(cid) = source {
-            loaded.init_source_file().set_bytes(&cid.to_bytes());
+            loaded.set_source_file(&cid.to_bytes());
         }
         reply.set_executor(executor);
         Ok(())
@@ -81,6 +155,42 @@ impl RuntimeImpl {
 }
 
 impl runtime::Server for RuntimeImpl {
+    async fn with_limits(
+        self: Rc<Self>,
+        params: runtime::WithLimitsParams,
+        mut results: runtime::WithLimitsResults,
+    ) -> capnp::Result<()> {
+        self.check_epoch()?;
+        let params = params.get()?;
+        let scope = params
+            .has_scope()
+            .then(|| super::scope::read_scope(params.get_scope()?))
+            .transpose()?;
+        let rights = self.rights.restrict(
+            scope.as_ref().map(|s| s.request()).as_ref(),
+            super::scope::restrictions(params.get_limits()?)?,
+        )?;
+        // Never reuse cached capability clients across views.
+        let derived = RuntimeImpl {
+            rights,
+            owner: self.owner,
+            content_client: self.content_client.clone(),
+            wasm_debug: self.wasm_debug,
+            guard: self.guard.clone(),
+            cache_policy: self.cache_policy,
+            executor_cache: Default::default(),
+            runtime_engine: self.runtime_engine.clone(),
+            compile_tx: self.compile_tx.clone(),
+            pinset_cache: self.pinset_cache.clone(),
+            fuel_observer: self.fuel_observer.clone(),
+            filesystem_resources: self.filesystem_resources.clone(),
+            outbound_registry: self.outbound_registry.clone(),
+        };
+        let _current = current_epoch(&self.guard)?;
+        results.get().set_runtime(capnp_rpc::new_client(derived));
+        Ok(())
+    }
+
     async fn load(
         self: Rc<Self>,
         params: runtime::LoadParams,

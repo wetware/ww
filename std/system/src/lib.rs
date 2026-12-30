@@ -103,7 +103,7 @@ pub fn bytecode_executor(
     let system_capnp::load_outcome::Loaded(loaded) = reply.get_outcome()?.which()? else {
         return Err(capnp::Error::failed("expected loaded bytecode".into()));
     };
-    let cid = loaded.get_bytecode_cid()?.get_bytes()?;
+    let cid = loaded.get_executable_cid()?;
     // CIDv1, raw, BLAKE3-256, 32-byte digest.
     if loaded.has_source_file() || cid.len() != 36 || !cid.starts_with(&[1, 0x55, 0x1e, 32]) {
         return Err(capnp::Error::failed(
@@ -1140,7 +1140,7 @@ mod graft_tests {
         ));
         let mut rpc = membrane::rpc_system(Box::new(network), None);
         let remote: system_capnp::executor::Client = rpc.bootstrap(Side::Server);
-        let pending = remote.bytecode_cid_request().send();
+        let pending = remote.executable_cid_request().send();
         let disconnect = rpc.get_disconnector();
         let result = futures::executor::block_on(select_session_with_disconnect(
             std::future::pending(),
@@ -1198,7 +1198,7 @@ mod graft_tests {
             "pending call must be rejected before the guest driver is dropped"
         );
         assert!(remote
-            .bytecode_cid_request()
+            .executable_cid_request()
             .send()
             .promise
             .now_or_never()
@@ -1234,7 +1234,7 @@ mod graft_tests {
         );
         use futures::FutureExt;
         assert!(remote
-            .bytecode_cid_request()
+            .executable_cid_request()
             .send()
             .promise
             .now_or_never()
@@ -1260,15 +1260,14 @@ mod graft_tests {
         let mut cid = [0; 36];
         cid[..4].copy_from_slice(&[1, 0x55, 0x1e, 32]);
         let mut loaded = reply.reborrow().init_outcome().init_loaded();
-        loaded.reborrow().init_bytecode_cid().set_bytes(&cid);
-        loaded.init_source_file().set_bytes(&cid);
+        loaded.reborrow().set_executable_cid(&cid);
+        loaded.set_source_file(&cid);
         assert!(bytecode_executor(reply.reborrow_as_reader()).is_err());
         reply
             .reborrow()
             .init_outcome()
             .init_loaded()
-            .init_bytecode_cid()
-            .set_bytes(&cid);
+            .set_executable_cid(&cid);
         assert!(bytecode_executor(reply.into_reader()).is_ok());
     }
 
@@ -1341,3 +1340,11 @@ mod graft_tests {
         ));
     }
 }
+
+// Bind the execution ABI to the component bytes covered by the deployment
+// digest. This declares compatibility and does not confer any authority.
+#[cfg(target_arch = "wasm32")]
+#[used]
+#[link_section = "ww.execution"]
+static EXECUTION_GENERATION: [u8; 8] =
+    <system_capnp::executor::Client as capnp::traits::HasTypeId>::TYPE_ID.to_le_bytes();

@@ -271,6 +271,12 @@ login. Epoch expiry stops both accept loops.
 `VatClient.dial` starts its client-side `RpcSystem` before a typed method waits
 for a result. The first typed response reports bootstrap or transport failure.
 
+Both stream and HTTP listeners verify the [Executor target](api/wasm-guest.md#listener-targets)
+before registration. A guarded handback must resolve to a trusted local
+Wasm Executor. An opaque forwarding server cannot establish provenance.
+Epoch retirement cancels resolution. A target that remains unresolved for
+60 seconds fails registration without reserving the protocol or route.
+
 `StreamListener.listen` spawns one process per inbound stream, forwards the
 registration-time `Membrane`, and pumps bytes through process stdin and stdout.
 `StreamDialer.dial` returns a bidirectional `ByteStream` capability.
@@ -293,9 +299,8 @@ requests, responses, and pipelines.
 `ConnectionPermit` accounts only for gateway-owned accepted connection state.
 It returns once that local state and transport end, without requiring a remote
 cleanup acknowledgement. Backend lifecycle cleanup proceeds independently after
-termination or final ownership loss. The same algorithm accepts local, wrapped,
-forwarded, or remote Executors; a single-child timeout never disconnects a shared
-executor connection or kills a sibling.
+termination or final ownership loss. A single-child timeout never disconnects
+a shared Executor or kills a sibling.
 
 A final registration epoch check occurs after scheduling and immediately before
 `Executor.spawn()` dispatch, with no intervening yield. Stale admission drops

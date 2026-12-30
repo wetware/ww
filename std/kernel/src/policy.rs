@@ -129,8 +129,14 @@ pub(super) async fn activate(
         let mut request = registrar.install_request();
         request.get().set_policy(export);
         // Every selected policy may distribute execution within Host limits.
-        // Terminal supplies the offer only during verified authorization.
-        request.get().init_execution().set_general(());
+        // Terminal supplies the issuer only during verified authorization.
+        let mut execution = request.get().init_execution();
+        let mut runtime = execution.reborrow().init_runtime();
+        runtime.reborrow().init_wasm().set_any(());
+        runtime.set_acquire_wasm(true);
+        let mut direct = execution.init_direct();
+        direct.reborrow().init_wasm().set_any(());
+        direct.set_acquire_wasm(true);
         request.send().promise.await?;
         capnp::Result::Ok(())
     };

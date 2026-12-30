@@ -1,4 +1,4 @@
-//! Native issuance for a single registered policy generation.
+//! Host issuance for a single registered policy generation.
 //! No launcher, policy or guest can activate a grant through RPC.
 use super::*;
 use crate::registration_capnp::execution_ceiling;
@@ -9,7 +9,8 @@ use std::{
     collections::HashSet,
     rc::Rc,
 };
-use system_capnp::{execution_offer, executor, runtime};
+
+use system_capnp::{execution_issuer, executor, runtime};
 
 // Provisional per-authorization retention bounds. Count successfully staged
 // grants even when policy drops its RPC references before returning.
@@ -17,7 +18,7 @@ const MAX_PENDING_GRANTS: usize = 16;
 const MAX_PENDING_BYTES: usize = 2 * cell::sched::MAX_COMPONENT_BYTES;
 
 #[derive(Clone, Default)]
-enum Scope {
+pub(super) enum Scope {
     #[default]
     Disabled,
     Images(HashSet<Cid>),
@@ -27,68 +28,101 @@ enum Scope {
 /// Omitted registration fields grant no authority.
 #[derive(Clone, Default)]
 pub struct ExecutionCeiling {
-    scope: Scope,
+    runtime: Scope,
+    direct: Scope,
+    acquire_runtime: bool,
+    acquire_direct: Scope,
     limits: FuelLimits,
+}
+
+impl Scope {
+    fn intersect(&self, requested: &Self) -> Self {
+        match (self, requested) {
+            (Self::Disabled, _) | (_, Self::Disabled) => Self::Disabled,
+            (Self::General, other) | (other, Self::General) => other.clone(),
+            (Self::Images(left), Self::Images(right)) => {
+                let ids: HashSet<_> = left.intersection(right).copied().collect();
+                if ids.is_empty() {
+                    Self::Disabled
+                } else {
+                    Self::Images(ids)
+                }
+            }
+        }
+    }
 }
 
 impl ExecutionCeiling {
     pub fn general(limits: FuelLimits) -> Self {
         Self {
-            scope: Scope::General,
+            runtime: Scope::General,
+            direct: Scope::General,
+            acquire_runtime: true,
+            acquire_direct: Scope::General,
             limits,
         }
     }
 
     pub fn images(images: impl IntoIterator<Item = Cid>, limits: FuelLimits) -> Self {
+        let ids: HashSet<_> = images.into_iter().collect();
         Self {
-            scope: Scope::Images(images.into_iter().collect()),
+            direct: if ids.is_empty() {
+                Scope::Disabled
+            } else {
+                Scope::Images(ids)
+            },
             limits,
+            ..Default::default()
         }
+    }
+
+    /// Permit retrieval of this exact raw identity. It must also be in the
+    /// direct selection and independently allowed by the other ceilings.
+    pub fn with_direct_acquisition(mut self, cid: Cid) -> Self {
+        self.acquire_direct = Scope::Images([cid].into());
+        self
+    }
+
+    /// The generated-program policy holds this loader privately and supplies bytes.
+    pub fn with_inline_runtime(mut self) -> Self {
+        self.runtime = Scope::General;
+        self.acquire_runtime = false;
+        self
     }
 
     pub fn decode(wire: execution_ceiling::Reader<'_>) -> capnp::Result<Self> {
-        let limits = read_limits(wire.get_lifetime()?, wire.get_per_epoch()?)?;
-        match wire.which()? {
-            execution_ceiling::Disabled(()) => Ok(Self::default()),
-            execution_ceiling::General(()) => Ok(Self::general(limits)),
-            execution_ceiling::Images(images) => {
-                let mut allowed = HashSet::new();
-                for text in images? {
-                    let text = text?.to_str()?;
-                    let invalid = || capnp::Error::failed("invalid executable CID".into());
-                    let cid = ipfs::cid_identity::parse_cid(text).map_err(|_| invalid())?;
-                    // Canonical CIDv1/raw/BLAKE3-256 as emitted by routing_key::derive.
-                    if cid.to_string() != text
-                        || cid.codec() != 0x55
-                        || cid.hash().code() != 0x1e
-                        || cid.hash().size() != 32
-                    {
-                        return Err(invalid());
-                    }
-                    allowed.insert(cid);
-                }
-                Ok(Self::images(allowed, limits))
-            }
+        let runtime = scope::read_scope(wire.get_runtime()?)?;
+        let direct = scope::read_scope(wire.get_direct()?)?;
+        let limits = read_limits(wire.get_limits()?)?;
+        let ceiling = Self {
+            runtime: runtime.images()?,
+            direct: direct.images()?,
+            acquire_runtime: runtime.acquire,
+            acquire_direct: if direct.acquire {
+                Scope::General
+            } else {
+                Scope::Disabled
+            },
+            limits,
+        };
+        if ceiling.is_disabled() && wire.get_limits()?.has_wasm() {
+            return Err(capnp::Error::failed("Wasm limits without execution".into()));
         }
+        Ok(ceiling)
     }
 
     pub fn intersect(&self, requested: &Self) -> Self {
-        let scope = match (&self.scope, &requested.scope) {
-            (Scope::Disabled, _) | (_, Scope::Disabled) => Scope::Disabled,
-            (Scope::General, other) | (other, Scope::General) => other.clone(),
-            (Scope::Images(left), Scope::Images(right)) => {
-                Scope::Images(left.intersection(right).copied().collect())
-            }
-        };
         Self {
-            scope,
+            runtime: self.runtime.intersect(&requested.runtime),
+            direct: self.direct.intersect(&requested.direct),
+            acquire_runtime: self.acquire_runtime && requested.acquire_runtime,
+            acquire_direct: self.acquire_direct.intersect(&requested.acquire_direct),
             limits: self.limits.intersect(requested.limits),
         }
     }
 
     pub fn is_disabled(&self) -> bool {
-        matches!(self.scope, Scope::Disabled)
-            || matches!(&self.scope, Scope::Images(images) if images.is_empty())
+        matches!(self.runtime, Scope::Disabled) && matches!(self.direct, Scope::Disabled)
     }
 }
 
@@ -99,6 +133,7 @@ pub struct ExecutionFactory(Rc<Resources>);
 
 #[derive(Clone)]
 struct Resources {
+    applications: Option<Arc<Applications>>,
     content_client: Option<ipfs::HttpClient>,
     wasm_debug: bool,
     guard: EpochGuard,
@@ -111,7 +146,16 @@ struct Resources {
     ceiling: ExecutionCeiling,
 }
 
+pub type Applications = dyn Fn(&LoginIssuer, ed25519_dalek::VerifyingKey) -> Vec<(&'static str, capnp::capability::Client)>
+    + Send
+    + Sync;
+
 impl ExecutionFactory {
+    pub fn with_applications(mut self, applications: Option<Arc<Applications>>) -> Self {
+        Rc::make_mut(&mut self.0).applications = applications;
+        self
+    }
+
     /// Supply the Host's immutable retrieval facility to general Runtime grants.
     pub fn with_content_client(mut self, client: ipfs::HttpClient) -> Self {
         Rc::make_mut(&mut self.0).content_client = Some(client);
@@ -131,6 +175,7 @@ impl ExecutionFactory {
         ceiling: ExecutionCeiling,
     ) -> Self {
         Self(Rc::new(Resources {
+            applications: None,
             content_client: None,
             wasm_debug,
             guard,
@@ -146,6 +191,24 @@ impl ExecutionFactory {
 }
 
 impl Resources {
+    // Direct image grants do not imply Runtime authority.
+    fn rights(&self) -> scope::Rights {
+        scope::Rights {
+            wasm: scope::WasmAccess::new(
+                self.ceiling.runtime.clone(),
+                self.content_client.is_some() && self.ceiling.acquire_runtime,
+            ),
+            fuel: self.ceiling.limits,
+        }
+    }
+
+    fn scoped_runtime(&self, owner: UserId, rights: scope::Rights) -> RuntimeImpl {
+        let mut runtime = self.runtime(owner, rights.fuel);
+        runtime.rights = rights;
+        runtime.rights.fuel = self.ceiling.limits.intersect(runtime.rights.fuel);
+        runtime
+    }
+
     fn runtime(&self, owner: UserId, limits: FuelLimits) -> RuntimeImpl {
         runtime_with_options(
             self.wasm_debug,
@@ -170,32 +233,224 @@ impl Resources {
 
 impl ExecutionIssuer for ExecutionFactory {
     fn begin(&self) -> capnp::Result<ExecutionAttempt> {
+        self.attempt(None)
+    }
+
+    fn begin_for(&self, verified: ed25519_dalek::VerifyingKey) -> capnp::Result<ExecutionAttempt> {
+        self.attempt(Some(verified))
+    }
+}
+
+impl ExecutionFactory {
+    fn attempt(
+        &self,
+        verified: Option<ed25519_dalek::VerifyingKey>,
+    ) -> capnp::Result<ExecutionAttempt> {
         self.0.guard.check()?;
         if self.0.ceiling.is_disabled() {
             return Err(capnp::Error::failed("execution disabled".into()));
         }
-        Ok(ExecutionAttempt::new(self.0.guard.clone(), |pending| {
-            capnp_rpc::new_client(Offer {
+        let mut applications = Vec::new();
+        let mut attempt = ExecutionAttempt::new(self.0.guard.clone(), |pending| {
+            let issuer = LoginIssuer {
                 resources: self.0.clone(),
                 pending,
                 usage: Cell::default(),
-            })
-        }))
+            };
+            if let (Some(bind), Some(key)) = (&self.0.applications, verified) {
+                applications = bind(&issuer, key);
+                // The application batch reserves metadata only. Bound it separately
+                // so policies that ignore offers retain their full RPC budget.
+                issuer.usage.set((0, 0));
+            }
+            capnp_rpc::new_client(issuer)
+        });
+        attempt.applications = applications;
+        attempt.wasm_runtime = self
+            .0
+            .rights()
+            .template()
+            .map(|request| request.acquire_wasm);
+        Ok(attempt)
     }
 }
 
-struct Offer {
+/// Borrowed by the Host during application staging for one verified login.
+pub struct LoginIssuer {
     resources: Rc<Resources>,
     pending: PendingExecution,
     usage: Cell<(usize, usize)>,
 }
 
-impl Offer {
+/// Committed Wasm image slots for one constrained application. The wire
+/// client only sees the application's executor, never this constructor.
+pub struct ApplicationImages {
+    resources: Rc<Resources>,
+    user: UserId,
+    pins: Vec<(Cid, usize)>,
+}
+
+impl ApplicationImages {
+    pub fn executor(
+        &self,
+        index: usize,
+        bytes: Vec<u8>,
+        limits: FuelLimits,
+    ) -> capnp::Result<executor::Client> {
+        self.resources.guard.check()?;
+        let Some(&(cid, size)) = self.pins.get(index) else {
+            return Err(capnp::Error::failed("unknown application image".into()));
+        };
+        if bytes.len() != size || cell::routing_key::derive(&bytes) != cid {
+            return Err(capnp::Error::failed("application image mismatch".into()));
+        }
+        Ok(rpc::wasm_executor(
+            self.resources.runtime(self.user, limits).executor(
+                content::Binding::supplied(cid, Arc::new(bytes)),
+                tokio::sync::OnceCell::new(),
+                self.resources.compile_tx.clone(),
+            ),
+        ))
+    }
+}
+
+impl LoginIssuer {
+    pub fn guard(&self) -> &EpochGuard {
+        &self.resources.guard
+    }
+
+    /// Reserve each pinned component against this attempt before any I/O.
+    /// The constructor runs synchronously only after session installation.
+    pub fn application<T: executor::Server + 'static>(
+        &self,
+        pins: Vec<(Cid, usize)>,
+        build: impl FnOnce(ApplicationImages) -> T + 'static,
+    ) -> capnp::Result<executor::Client> {
+        self.resources.guard.check()?;
+        if pins.is_empty() || pins.len() > MAX_PENDING_GRANTS - self.usage.get().0 {
+            return Err(capnp::Error::overloaded(
+                "application capacity exhausted".into(),
+            ));
+        }
+        for (cid, size) in &pins {
+            if !(1..=cell::sched::MAX_COMPONENT_BYTES).contains(size)
+                || !scope::canonical_wasm(cid)
+                || !self.resources.ceiling.direct.contains(cid)
+            {
+                return Err(capnp::Error::failed("application image withheld".into()));
+            }
+        }
+        let bytes = pins.iter().map(|(_, size)| *size).sum();
+        self.check_capacity(bytes)?;
+        let resources = self.resources.clone();
+        let additional = pins.len() - 1;
+        let grant = self.stage(bytes, move |user| {
+            build(ApplicationImages {
+                resources,
+                user,
+                pins,
+            })
+        })?;
+        let (count, used) = self.usage.get();
+        self.usage.set((count + additional, used));
+        Ok(rpc::wasm_executor(grant))
+    }
+
+    /// The private generated-program loader may only load supplied Wasm.
+    pub fn stage_inline_runtime(&self, limits: FuelLimits) -> capnp::Result<runtime::Client> {
+        let request = scope::Request {
+            wasm: scope::Selection::Any,
+            ..Default::default()
+        };
+        let limits = scope::RestrictionsByBackend { wasm: Some(limits) };
+        Ok(capnp_rpc::new_client(self.stage_runtime(&request, limits)?))
+    }
+
+    fn stage_runtime(
+        &self,
+        request: &scope::Request<'_>,
+        limits: scope::RestrictionsByBackend,
+    ) -> capnp::Result<Deferred<RuntimeImpl>> {
+        self.resources.guard.check()?;
+        self.check_capacity(0)?;
+        let resources = self.resources.clone();
+        let rights = resources.rights().restrict(Some(request), limits)?;
+        let charge = match &rights.wasm.images {
+            Scope::Images(ids) => ids.len() * std::mem::size_of::<Cid>(),
+            _ => 0,
+        };
+        self.check_capacity(charge)?;
+        let _current = current_epoch(&self.resources.guard)?;
+        self.stage(charge, move |user| resources.scoped_runtime(user, rights))
+    }
+
+    // A raw binding requires both acquisition rights and a provisioned source.
+    fn stage_wasm(
+        &self,
+        input: cell::executable::Executable<'_>,
+        limits: FuelLimits,
+        acquire: bool,
+        single_use: bool,
+    ) -> capnp::Result<Deferred<ExecutorImpl>> {
+        use cell::executable::Executable;
+        self.resources.guard.check()?;
+        self.check_capacity(0)?;
+        let resources = self.resources.clone();
+        let ceiling = &resources.ceiling;
+        if matches!(ceiling.direct, Scope::Disabled) {
+            return Err(capnp::Error::failed("image withheld".into()));
+        }
+        let (binding, charge) = match input {
+            Executable::Bytecode(bytes) if !acquire => {
+                if bytes.is_empty() || bytes.len() > cell::sched::MAX_COMPONENT_BYTES {
+                    return Err(capnp::Error::failed("invalid component size".into()));
+                }
+                self.check_capacity(bytes.len())?;
+                let id = cell::routing_key::derive(bytes);
+                if matches!(&ceiling.direct, Scope::Images(images) if !images.contains(&id)) {
+                    return Err(capnp::Error::failed("image withheld".into()));
+                }
+                (
+                    content::Binding::supplied(id, Arc::new(bytes.to_vec())),
+                    bytes.len(),
+                )
+            }
+            Executable::Cid(id) if acquire => {
+                let client = resources
+                    .content_client
+                    .as_ref()
+                    .ok_or_else(|| capnp::Error::failed("image acquisition unavailable".into()))?;
+                let charge = id.to_bytes().len();
+                self.check_capacity(charge)?;
+                let access = scope::WasmAccess {
+                    images: ceiling.direct.clone(),
+                    acquire: ceiling.acquire_direct.contains(&id),
+                    traversal: Scope::Disabled,
+                };
+                (content::Binding::raw(id, &access, client)?, charge)
+            }
+            _ => return Err(capnp::Error::failed("unbound direct image".into())),
+        };
+        let _current = current_epoch(&self.resources.guard)?;
+        self.stage(charge, move |user| {
+            resources
+                .runtime(user, limits)
+                .executor(
+                    binding,
+                    tokio::sync::OnceCell::new(),
+                    resources.compile_tx.clone(),
+                )
+                .restrict(Default::default(), single_use)
+        })
+    }
+
     fn check_capacity(&self, bytes: usize) -> capnp::Result<()> {
         self.pending.check_open()?;
         let (count, used) = self.usage.get();
         if count >= MAX_PENDING_GRANTS || bytes > MAX_PENDING_BYTES - used {
-            return Err(capnp::Error::overloaded("execution offer exhausted".into()));
+            return Err(capnp::Error::overloaded(
+                "execution issuer exhausted".into(),
+            ));
         }
         Ok(())
     }
@@ -219,55 +474,39 @@ impl Offer {
     }
 }
 
-impl execution_offer::Server for Offer {
+impl execution_issuer::Server for LoginIssuer {
     async fn runtime(
         self: Rc<Self>,
-        params: execution_offer::RuntimeParams,
-        mut results: execution_offer::RuntimeResults,
+        params: execution_issuer::RuntimeParams,
+        mut results: execution_issuer::RuntimeResults,
     ) -> capnp::Result<()> {
         self.resources.guard.check()?;
         self.check_capacity(0)?;
-        if !matches!(self.resources.ceiling.scope, Scope::General) {
+        if matches!(self.resources.ceiling.runtime, Scope::Disabled) {
             return Err(capnp::Error::failed("general execution withheld".into()));
         }
         let params = params.get()?;
-        let limits = read_limits(params.get_lifetime()?, params.get_per_epoch()?)?;
-        let resources = self.resources.clone();
-        let _current = current_epoch(&self.resources.guard)?;
-        let grant = self.stage(0, move |user| resources.runtime(user, limits))?;
+        let scope = scope::read_scope(params.get_scope()?)?;
+        let grant =
+            self.stage_runtime(&scope.request(), scope::restrictions(params.get_limits()?)?)?;
         results.get().set_runtime(capnp_rpc::new_client(grant));
         Ok(())
     }
 
     async fn executor(
         self: Rc<Self>,
-        params: execution_offer::ExecutorParams,
-        mut results: execution_offer::ExecutorResults,
+        params: execution_issuer::ExecutorParams,
+        mut results: execution_issuer::ExecutorResults,
     ) -> capnp::Result<()> {
         self.resources.guard.check()?;
         let params = params.get()?;
-        let limits = read_limits(params.get_lifetime()?, params.get_per_epoch()?)?;
-        let wasm = params.get_wasm()?;
-        if wasm.is_empty() || wasm.len() > cell::sched::MAX_COMPONENT_BYTES {
-            return Err(capnp::Error::failed("invalid component size".into()));
-        }
-        self.check_capacity(wasm.len())?;
-        if let Scope::Images(images) = &self.resources.ceiling.scope {
-            if !images.contains(&cell::routing_key::derive(wasm)) {
-                return Err(capnp::Error::failed("image withheld".into()));
-            }
-        }
-        let resources = self.resources.clone();
-        let bytecode = Arc::new(wasm.to_vec());
-        let _current = current_epoch(&self.resources.guard)?;
-        let grant = self.stage(wasm.len(), move |user| {
-            resources.runtime(user, limits).executor(
-                bytecode,
-                tokio::sync::OnceCell::new(),
-                resources.compile_tx.clone(),
-            )
-        })?;
-        results.get().set_executor(capnp_rpc::new_client(grant));
+        self.check_capacity(0)?;
+        let limits = read_limits(params.get_limits()?)?;
+        let input = cell::executable::Executable::read(params.get_executable()?)
+            .map_err(|error| capnp::Error::failed(error.to_string()))?;
+        let grant =
+            self.stage_wasm(input, limits, params.get_acquire(), params.get_single_use())?;
+        results.get().set_executor(rpc::wasm_executor(grant));
         Ok(())
     }
 }
@@ -287,6 +526,18 @@ impl<T> Deferred<T> {
 
 #[allow(refining_impl_trait)]
 impl runtime::Server for Deferred<RuntimeImpl> {
+    fn with_limits(
+        self: Rc<Self>,
+        params: runtime::WithLimitsParams,
+        results: runtime::WithLimitsResults,
+    ) -> Promise<(), capnp::Error> {
+        Promise::from_future(runtime::Server::with_limits(
+            pry!(self.active()),
+            params,
+            results,
+        ))
+    }
+
     fn load(
         self: Rc<Self>,
         params: runtime::LoadParams,
@@ -297,21 +548,29 @@ impl runtime::Server for Deferred<RuntimeImpl> {
 }
 
 #[allow(refining_impl_trait)]
-impl executor::Server for Deferred<ExecutorImpl> {
+impl<T: executor::Server + 'static> executor::Server for Deferred<T> {
     fn spawn(
         self: Rc<Self>,
         params: executor::SpawnParams,
         results: executor::SpawnResults,
     ) -> Promise<(), capnp::Error> {
-        executor::Server::spawn(pry!(self.active()), params, results)
+        Promise::from_future(executor::Server::spawn(
+            pry!(self.active()),
+            params,
+            results,
+        ))
     }
 
-    fn bytecode_cid(
+    fn executable_cid(
         self: Rc<Self>,
-        params: executor::BytecodeCidParams,
-        results: executor::BytecodeCidResults,
+        params: executor::ExecutableCidParams,
+        results: executor::ExecutableCidResults,
     ) -> Promise<(), capnp::Error> {
-        executor::Server::bytecode_cid(pry!(self.active()), params, results)
+        Promise::from_future(executor::Server::executable_cid(
+            pry!(self.active()),
+            params,
+            results,
+        ))
     }
 
     fn with_limits(
@@ -319,7 +578,11 @@ impl executor::Server for Deferred<ExecutorImpl> {
         params: executor::WithLimitsParams,
         results: executor::WithLimitsResults,
     ) -> Promise<(), capnp::Error> {
-        executor::Server::with_limits(pry!(self.active()), params, results)
+        Promise::from_future(executor::Server::with_limits(
+            pry!(self.active()),
+            params,
+            results,
+        ))
     }
 }
 

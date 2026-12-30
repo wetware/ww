@@ -133,12 +133,12 @@ impl membrane::Policy for DenyKill {
 
 #[allow(refining_impl_trait)]
 impl system_capnp::executor::Server for ObservedExecutor {
-    fn bytecode_cid(
+    fn executable_cid(
         self: capnp::capability::Rc<Self>,
-        _params: system_capnp::executor::BytecodeCidParams,
-        mut results: system_capnp::executor::BytecodeCidResults,
+        _params: system_capnp::executor::ExecutableCidParams,
+        mut results: system_capnp::executor::ExecutableCidResults,
     ) -> Promise<(), capnp::Error> {
-        let bytecode_cid = self.inner.bytecode_cid_request().send().promise;
+        let bytecode_cid = self.inner.executable_cid_request().send().promise;
         Promise::from_future(async move {
             let response = bytecode_cid.await?;
             results.get().set_cid(response.get()?.get_cid()?);
@@ -176,6 +176,9 @@ impl system_capnp::executor::Server for ObservedExecutor {
             self.spawned
                 .send(Child { exit })
                 .expect("observe child spawn");
+            results
+                .get()
+                .set_instance_id(response.get()?.get_instance_id()?)?;
             results.get().set_process(process);
             Ok(())
         })
@@ -443,16 +446,16 @@ impl Harness {
         } = prepared;
         let (spawned, children) = mpsc::unbounded_channel();
         let calls = Arc::new(AtomicUsize::new(0));
-        let executor: system_capnp::executor::Client = capnp_rpc::new_client(ObservedExecutor {
-            inner: executor,
+        let denied_kills = Rc::new(Cell::new(0));
+        let executor = membrane::membrane(executor, Rc::new(DenyKill(denied_kills.clone())));
+        let executor_rpc = SharedExecutor::new(executor);
+        // This fixture owns both transport endpoints and the exact loaded target.
+        let executor = rpc::wasm_executor(ObservedExecutor {
+            inner: executor_rpc.remote.clone(),
             spawned,
             calls: calls.clone(),
             fail_spawn,
         });
-        let denied_kills = Rc::new(Cell::new(0));
-        let executor = membrane::membrane(executor, Rc::new(DenyKill(denied_kills.clone())));
-        let executor_rpc = SharedExecutor::new(executor);
-        let executor = executor_rpc.remote.clone();
         let (grafts_tx, grafts) = mpsc::unbounded_channel();
         let membrane = capnp_rpc::new_client(GatedMembrane(grafts_tx));
         let budget = ConnectionBudget::new(2).expect("two gateway connection slots");
@@ -498,15 +501,13 @@ impl Harness {
             .expect("normal executor spawned P3 child")
     }
 
-    async fn executor_bytecode_cid(&self) -> String {
-        bounded(self.executor.bytecode_cid_request().send().promise)
+    async fn executor_bytecode_cid(&self) -> Vec<u8> {
+        bounded(self.executor.executable_cid_request().send().promise)
             .await
             .expect("shared Executor connection remains callable")
             .get()
             .unwrap()
             .get_cid()
-            .unwrap()
-            .to_str()
             .unwrap()
             .to_owned()
     }
@@ -550,10 +551,11 @@ async fn real_p3_delayed_output_uses_supplied_membrane_and_completes() {
         .run_until(async {
             let mut prepared = PreparedExecutor::new(&wasm).await;
             let metrics = prepared.engine.runtime_engine().fuel_metrics();
-            // Both the observing proxy and the stream listener use legacy spawn.
+            // Both the observing proxy and the stream listener inherit the grant limits at spawn.
             let mut restrict = prepared.executor.with_limits_request();
-            restrict.get().init_lifetime().set_restrict_to(u64::MAX);
-            restrict.get().init_per_epoch().set_restrict_to(u64::MAX);
+            let mut wasm = restrict.get().init_limits().init_wasm();
+            wasm.reborrow().init_lifetime().set_restrict_to(u64::MAX);
+            wasm.init_per_interval().set_restrict_to(u64::MAX);
             let derived = restrict
                 .send()
                 .promise
@@ -775,7 +777,7 @@ async fn real_p3_timing_out_one_sibling_preserves_the_other() {
             budget_released(&h.budget, 0).await;
             h.executor_rpc.disconnect().await;
             assert!(
-                bounded(h.executor.bytecode_cid_request().send().promise)
+                bounded(h.executor.executable_cid_request().send().promise)
                     .await
                     .is_err(),
                 "listener must use the RPC import, not bypass it with the local Executor"

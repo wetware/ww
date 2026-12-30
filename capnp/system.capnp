@@ -59,7 +59,7 @@ interface Membrane @0xdb52c25106bc2c5e {
     identity  :AuthSchema.Identity,
 
     extras :List(Export),
-    commandPath :List(CID)
+    commandPath :List(CommandDirectory)
     # Ordered immutable UnixFS directory CIDs disclosed by this Membrane.
     # At most 128 entries, each CIDv0 or CIDv1 DAG-PB with SHA2-256.
     # Empty by default. Disclosure grants no execution or retrieval authority.
@@ -74,31 +74,65 @@ struct UserId @0xbb3b119b4827a34e {
   # Canonical 49-byte ww:user:v1 identity. The ID carries no authority.
 }
 
-interface ExecutionOffer @0xe6704a9fea0b147e {
-  # Terminal supplies this capability for one authorization attempt.
-  # Sealing ends issuance. Calls on pending grants fail immediately.
-  # Only login commitment activates grants and binds the decision's UserId.
-  # Aborting the attempt permanently invalidates all its grants.
-  # Each fuel restriction intersects the corresponding operator ceiling.
-  runtime @0 (
-    lifetime :FuelLimit,
-    perEpoch :FuelLimit
-  ) -> (runtime :Runtime);
-
-  executor @1 (
-    wasm :Data,
-    lifetime :FuelLimit,
-    perEpoch :FuelLimit
-  ) -> (executor :Executor);
-  # The Host checks the supplied bytes against the execution ceiling.
-  # The resulting Executor can launch only those bytes.
+# These scopes select executable identities, independently of distribution.
+# An omitted selection denies. Reject empty, duplicate or malformed only lists.
+# R3 admits at most 128 entries per backend before allocation.
+struct WasmSelection {
+  union {
+    none @0 :Void;
+    any  @1 :Void;  # Within the parent grant and operator ceiling only.
+    only @2 :List(CID);
+  }
 }
 
-interface AuthPolicy @0xb1322fcb32c13bc1 {
-  authorize @0 (verifyingKey :Data, execution :ExecutionOffer) -> (decision :Decision);
+struct ContainerSelection {
+  union {
+    none @0 :Void;
+    any  @1 :Void;  # Within the parent grant and operator ceiling only.
+    only @2 :List(ContainerImage);
+  }
+}
+
+struct ExecutionScope {
+  wasm       @0 :WasmSelection;
+  containers @1 :ContainerSelection;
+  # Each flag can retain only the source rights of this particular grant.
+  # Authorize provider access, cache hits, directories and missing edges
+  # independently of final execution. Unknown file identity needs authorized
+  # traversal or a verified mapping. Recheck final identity before compilation,
+  # cache publication and handoff. No general retrieval or registry access.
+  acquireWasm       @2 :Bool = false;
+  acquireContainers @3 :Bool = false;
+}
+
+interface ExecutionIssuer @0xba8c70e5a81a0c7e {
+  # One verified login attempt. Calls stage inert capabilities and perform
+  # bounded local checks only. All pending methods refuse immediately.
+  # Seal ends issuance. Commit binds UserId. Abort invalidates every grant.
+  runtime @0 (scope :ExecutionScope, limits :ResourceLimits) -> (runtime :Runtime);
+  # Require explicit nonempty scope. Omitted backend fields deny.
+
+  executor @1 (executable :Executable, limits :ResourceLimits,
+               singleUse :Bool = false, acquire :Bool = false) -> (executor :Executor);
+  # Bind only an independently known identity. No resolution, preparation
+  # or compilation during login. Acquisition is scoped to this exact input.
+  # Reject acquire on inline bytes. A known raw Wasm identity alone does
+  # not authorize retrieval. Reject unresolved locators during staging.
+}
+
+interface AuthPolicy @0xdbcaf24c23d226b9 {
+  authorize @0 (verifyingKey :Data, execution :ExecutionIssuer,
+                availableRuntime :ExecutionScope,
+                applications :List(Export)) -> (decision :Decision);
+  # The policy selects named application capabilities for its session.
+  # An absent list offers nothing. Grants stay inert until login commits.
+  # availableRuntime is a bounded request template. Supply any per eligible
+  # backend and the permitted acquisition flags. Never serialize only lists.
+  # Keep the effective allowlists in the issuer. Omit the template when
+  # Runtime issuance is withheld, including direct-only registration.
   # Terminal sends the 32-byte Ed25519 key from a verified challenge.
   # Only the trusted policy selected for this generation can bind a user.
-  # A null execution pointer withholds issuance. Keep the offer private.
+  # A null execution pointer withholds issuance. Keep the issuer private.
 
   struct Decision {
     union {
@@ -111,87 +145,96 @@ interface AuthPolicy @0xb1322fcb32c13bc1 {
   }
 }
 
-struct CID {
-  bytes @0 :Data;
-  # One canonical binary CID, including version, codec and multihash.
-  # Preserve the implicit version and codec of CIDv0.
+# A single canonical binary CID. Preserve implicit version and codec for
+# CIDv0 locators. Reject nonminimal encodings and trailing bytes.
+using CID = Data;
+
+# Preserve the existing inline-composite commandPath list and record ID.
+struct CommandDirectory @0xba38874160b445d7 {
+  bytes @0 :CID;
 }
 
-struct UnixFSPath {
+struct UnixFSPath @0xad1f0bec8464d428 {
   root @0 :CID;
   path @1 :Text;
   # Nonempty relative UTF-8 path. Reject empty, "." and ".." components
   # and ASCII control bytes. Match names literally without normalization.
 }
 
-struct Executable {
+struct ContainerImage {
+  manifest @0 :CID;
+  # CIDv1/raw/SHA2-256 of exact selected OCI manifest bytes.
+  platform @1 :Text;
+  # Canonical platform, initially linux/arm64. No implicit Host default.
+  # Resolve one approved profile within this grant. Reject ambiguity.
+  # Separate grants may designate different profiles of the same manifest.
+  # Neither the index nor configuration digest identifies the executable.
+}
+
+struct Executable @0xf936f3348f3397c2 {
   union {
-    bytecode @0 :Data;
-    cid      @1 :CID;
-    # Raw block or UnixFS object. The codec determines how to read it.
-    unixfs   @2 :UnixFSPath;
+    bytecode  @0 :Data; # Nonempty Wasm component.
+    cid       @1 :CID;  # Wasm raw block or UnixFS locator.
+    unixfs    @2 :UnixFSPath;
+    container @3 :ContainerImage;
   }
 }
 
-struct LoadOutcome {
+struct LoadOutcome @0xed54015cbcac7a9e {
   union {
     invalid @0 :Void;
-    # An absent or uninitialized result must fail closed.
     loaded :group {
-      bytecodeCid @1 :CID;
-      # CIDv1/raw/BLAKE3-256 of the exact bytes bound to the Executor.
-      sourceFile @2 :CID;
-      # Selected file or raw block CID. Absent for supplied bytecode.
+      executableCid @1 :CID;  # Same identity as Executor.executableCid.
+      sourceFile @2 :CID;     # Only Wasm cid and unixfs loads.
     }
-    missing @3 :Void;
-    # A verified UnixFS directory lacks a requested path component.
-    directory @4 :CID;
-    # The selected object is a directory. No implicit entry point.
+    missing @3 :Void;  # Only a verified missing UnixFS path component.
+    directory @4 :CID; # No implicit entry point.
   }
 }
 
-interface Runtime @0x9bdd19be8444b694 {
+interface Runtime @0xa7d21406442b16c1 {
   load @0 (executable :Executable) -> (executor :Executor, outcome :LoadOutcome);
-  # One method grants all three input forms. Use only provisioned retrieval
-  # facilities and enforce resource limits independently of method access.
-  # Keep executor directly pipelineable. Set it exactly for loaded.
-  # Reject the call on malformed input, denial, unavailable blocks,
-  # verification failure, resource exhaustion or compilation failure.
+  # Keep executor directly pipelineable. Set exactly for loaded. Reject
+  # denied, unsupported, unavailable or unverifiable inputs by RPC error.
+  # Failure, cancellation or resource exhaustion never produces missing.
+  # Resolve only through authorized sources. Verify before returning loaded.
+  withLimits @1 (limits :ResourceLimits, scope :ExecutionScope) -> (runtime :Runtime);
+  # Absent scope inherits. In a present scope, omitted selections and
+  # false flags drop rights. Reject empty results and unauthorized entries.
+  # An any selection keeps a restricted parent restricted. No new acquisition.
 }
 
-struct FuelPolicy {
-  union {
-    scheduled @0 :Void;
-    # Inherit both Executor ceilings. The Store still meters
-    # guest work and enforces executor handoffs.
-
-    oneshot @1 :OneshotFuel;
-    # Finite lifetime and per-epoch compute allowances. Lifetime exhaustion
-    # terminates execution. Epoch exhaustion suspends ongoing work.
-  }
-}
-
-struct OneshotFuel {
-  totalBudget @0 :UInt64;
-  # Total cumulative guest-compute authority. 0 permits process preparation,
-  # but installs no executable fuel and runs no guest code. Proc::run returns
-  # explicit total-authority exhaustion before executable instantiation.
-
-  maxPerEpoch @1 :UInt64;
-  # Cumulative epoch allowance and upper bound for the fixed desired quantum.
-  # Zero selects 10,000,000. Positive values are capped at 10,000,000.
-
-  minPerEpoch @2 :UInt64;
-  # Lower bound for the fixed desired quantum. Zero selects 10,000 before
-  # capping the lower bound at the effective maxPerEpoch. Clamp 1,000,000
-  # to this range once, before the first grant. Both balances cap every grant.
-}
-
-struct FuelLimit {
+struct Limit {
   union {
     inherit @0 :Void;
     restrictTo @1 :UInt64;
   }
+}
+
+struct WasmFuel {
+  lifetime @0 :Limit;    # Fuel units per Cell. Zero runs no guest code.
+  perInterval @1 :Limit; # Renewable scheduler-interval fuel. Zero invalid.
+}
+
+struct NativeCpuRate {
+  quotaMicros @0 :UInt64;
+  periodMicros @1 :UInt64; # Must equal the issuer's fixed period.
+}
+
+struct NativeLimits {
+  rate @0 :NativeCpuRate; # Absent inherits. No lifetime CPU promise.
+  memoryBytes @1 :Limit;
+  pidsMax @2 :Limit;
+  nofile @3 :Limit;
+  wallMillis @4 :Limit;
+}
+
+struct ResourceLimits {
+  # Absent pointers inherit. A present field must be supported by the
+  # effective grant, even if empty. Validate units, values and period before
+  # intersection. Both fields are valid together only on mixed grants.
+  wasm @0 :WasmFuel;
+  native @1 :NativeLimits;
 }
 
 struct CellInstanceId @0xcb57eaaca83bfe86 {
@@ -199,37 +242,34 @@ struct CellInstanceId @0xcb57eaaca83bfe86 {
   # Exactly 32 opaque bytes. Copying an ID conveys no authority or ownership.
 }
 
-interface Executor {
-  spawn @0 (
-    args :List(Text),
-    env :List(Text),
-    membrane :Membrane,
-    fuelPolicy :FuelPolicy,
-    pipeStderr :Bool = false
-  ) -> (process :Process, instanceId :CellInstanceId);
-  # Older Executors omit instanceId. A successful current spawn always sets it.
-  # Spawn one child with the supplied Membrane as its bootstrap capability.
-  # Retain the returned owning Process capability for continued execution.
-  # Set pipeStderr to route untrusted guest bytes to Process.stderr instead of
-  # the Host metadata drain. In this mode spawn waits for executable instantiation
-  # before returning Process. The caller must drain the bounded pipe concurrently.
-  # There is no detach or daemon mode.
+interface Executor @0xe5581b54d7e0a7a9 {
+  spawn @0 (args :List(Text), env :List(Text), membrane :Membrane,
+            pipeStderr :Bool = false) -> (process :Process, instanceId :CellInstanceId);
+  # The grant fixes the executable and execution profile. Only the Host
+  # schedules. Ordinary containers reject a Membrane. The Host Wasm backend
+  # and direct bootstrap profiles require one. Wrappers can reject caller
+  # Membranes and supply their own. Pre-attenuate spawn-only grants and
+  # authenticate their designation. Reject unsupported stream requests.
+  # Backends support pipeStderr. Drain concurrently when requested. A
+  # successful spawn returns the owning Process and a separate instanceId.
+  # Retain Process through completion. No detach. Empty container argv uses
+  # the pinned image command. Piped Wasm spawn waits for instantiation.
 
-  bytecodeCid @1 () -> (cid :Text, supportsPipedStderr :Bool);
-  # Return the canonical CIDv1/raw/BLAKE3-256 identity of this Executor's WASM bytecode.
-  # This does not identify a deployment/image root, execution environment, or Process instance.
-  # Check supportsPipedStderr before requesting pipeStderr on an unknown Executor.
+  executableCid @1 () -> (cid :CID);
+  # Wasm uses CIDv1/raw/BLAKE3-256 of the exact component bytes.
+  # Containers use ContainerImage.manifest. No acquisition or readiness claim.
 
-  withLimits @2 (
-    lifetime :FuelLimit,
-    perEpoch :FuelLimit
-  ) -> (executor :Executor);
-  # Derive a repeatable Executor for the same bytecode. Each restriction
-  # intersects the corresponding ceiling. An omitted limit inherits it.
-  # Zero lifetime permits no execution. Zero perEpoch rejects derivation.
+  withLimits @2 (limits :ResourceLimits, singleUse :Bool = false) -> (executor :Executor);
+  # Intersect per-Cell limits. True narrows to one shared dispatch across
+  # aliases and descendants. False inherits, including spent authority.
+  # Consume immediately before irreversible dispatch. No refund on failure.
+  # Keep method guards per capability through delegation and pipelining.
 }
 
-interface StreamListener {
+# Only register targets from a verified, compatible execution generation.
+# A typed capability slot alone proves no such pairing. No inspection grant
+# is required for a stream listener.
+interface StreamListener @0x8b116e047f8ba81a {
   listen @0 (
     executor :Executor,
     protocol :Text,
@@ -242,7 +282,9 @@ interface StreamListener {
   # for gateway connection lifetime, not remote child cleanup acknowledgement.
 }
 
-interface HttpListener {
+# Pair the execution generation before registration. Identity alone does
+# not prove materialization or readiness.
+interface HttpListener @0xef46c84a3eeaad13 {
   listen @0 (
     executor :Executor,
     prefix :Text,

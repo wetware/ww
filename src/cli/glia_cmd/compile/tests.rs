@@ -28,7 +28,7 @@ impl Drop for EpochOwner {
     }
 }
 
-struct Policy(SourcePolicy, PeerId);
+struct Policy(VerifyingKey, PeerId);
 struct Session(PeerId, executor::Client);
 
 impl auth_policy::Server for Policy {
@@ -37,17 +37,14 @@ impl auth_policy::Server for Policy {
         p: auth_policy::AuthorizeParams,
         mut r: auth_policy::AuthorizeResults,
     ) -> capnp::Result<()> {
-        let bound: executor::Client = capnp_rpc::new_client(
-            self.0
-                .bind(p.get()?)
-                .await
-                .map_err(|e| capnp::Error::failed(format!("{e:#}")))?,
-        );
+        let params = p.get()?;
+        assert_eq!(params.get_verifying_key()?, self.0.as_bytes());
+        let bound: executor::Client = authority::get_extra(&params.get_applications()?, GRANT)?;
         assert!(
-            bound.bytecode_cid_request().send().promise.await.is_err(),
+            bound.executable_cid_request().send().promise.await.is_err(),
             "grant active before commitment"
         );
-        let user = UserId::from_public_key(&self.0.recipient).unwrap();
+        let user = UserId::from_public_key(&self.0).unwrap();
         let mut grant = r.get().init_decision().init_granted();
         grant.reborrow().init_user_id().set_bytes(&user.to_bytes());
         grant.set_session(capnp_rpc::new_client(Session(self.1, bound)));
@@ -137,16 +134,11 @@ async fn installed_source_terminal() -> Result<()> {
         root: Some(root),
         head: vec![],
     });
-    let epochs = EpochOwner(epochs);
-    let installed = Installed::new(
+    let installed = Arc::new(Installed::new(
         evidence.context("no signed capture")?,
         receiver.clone(),
         client,
-    );
-    let guard = EpochGuard {
-        issued_seq: 0,
-        receiver,
-    };
+    ));
     let key = ww::keys::generate()?;
     let recipient = key.verifying_key();
     let key = ww::keys::to_libp2p(&key)?;
@@ -161,134 +153,164 @@ async fn installed_source_terminal() -> Result<()> {
         .map(str::parse)
         .collect::<Result<Vec<Cid>, _>>()?;
     assert_eq!(allowed.len(), 3);
-    let issuer = ExecutionFactory::new(
-        false,
-        guard.clone(),
-        pool.runtime_engine(),
-        Some(compiler),
-        rpc::CachePolicy::Isolated,
-        resources.clone(),
-        None,
-        Default::default(),
-        ExecutionCeiling::images(allowed, Default::default()),
-    );
-    let policy = SourcePolicy {
-        installed: Arc::new(installed),
-        guard: guard.clone(),
-        descriptor,
-        root,
-        recipient,
-    };
-    let registration = RegisteredPolicy {
-        policy: capnp_rpc::new_client(Policy(policy, peer)),
-        issuer: Some(Rc::new(issuer)),
-    };
-    let terminal = TerminalServer::with_registered_policy(peer, guard, registration).single_use();
-    let (client, stream) = tokio::io::duplex(8192);
-    let host = tokio::task::LocalSet::new();
-    let server = {
-        let _enter = host.enter();
-        serve(capnp_rpc::new_client(terminal), stream)
-    };
-    let task = tokio::task::spawn_blocking(move || {
-        tokio::runtime::Handle::current().block_on(tokio::task::LocalSet::new().run_until(
-            exercise_client(
-                client,
-                peer,
-                key,
-                std::future::pending(),
-                async |mut session| {
-                    assert!(!session.grant.has_runtime());
-                    assert_eq!(session.grant.get_extras()?.len(), 1);
-                    let input =
-                        include_bytes!("../../../../tests/glia/conformance/m1/unit-main.glia");
-                    let report =
-                        source(session.grant, input.to_vec(), session.interrupt.as_mut()).await;
-                    eprintln!(
-                        "source exit={:?} cleanup={:?} diagnostic bytes={}",
-                        report.exit,
-                        report.cleanup,
-                        report.diagnostics.len()
-                    );
-                    let bytes = report.result?.into_bytes();
-                    assert_eq!((report.exit, report.cleanup), (Some(0), Cleanup::Confirmed));
-                    assert!(wasmparser::Parser::is_component(&bytes));
-                    use wasmparser::WasmFeatures as Features;
-                    wasmparser::Validator::new_with_features(
-                        Features::WASM3
-                            | Features::COMPONENT_MODEL
-                            | Features::CM_ASYNC
-                            | Features::CM_ASYNC_STACKFUL
-                            | Features::CM_THREADING,
-                    )
-                    .validate_all(&bytes)?;
-                    eprintln!(
-                        "accepted {} bytes {}",
-                        bytes.len(),
-                        cell::routing_key::derive(&bytes)
-                    );
-                    let bad = source(
-                        session.grant,
-                        b"let main = (".to_vec(),
-                        session.interrupt.as_mut(),
-                    )
-                    .await;
-                    eprintln!(
-                        "negative exit={:?} cleanup={:?} diagnostic bytes={}",
-                        bad.exit,
-                        bad.cleanup,
-                        bad.diagnostics.len()
-                    );
-                    assert!(bad.result.is_err() && !bad.diagnostics.is_empty());
-                    assert_eq!(bad.cleanup, Cleanup::Confirmed);
-                    let cancelled = source(
-                        session.grant,
-                        input.to_vec(),
-                        std::pin::pin!(std::future::ready(Ok(()))),
-                    )
-                    .await;
-                    assert!(cancelled.result.is_err());
-                    assert_eq!(cancelled.cleanup, Cleanup::NotDispatched);
-                    let bound: executor::Client =
-                        authority::get_extra(&session.grant.get_extras()?, GRANT)?;
-                    let launch = || {
-                        let mut q = bound.spawn_request();
-                        q.get().set_pipe_stderr(true);
-                        let mut argv = q.get().init_args(2);
-                        argv.set(0, "command-driver");
-                        argv.set(1, "source");
-                        q
-                    };
-                    let mut wrong = launch();
-                    wrong.get().get_args()?.set(1, "wat");
-                    assert!(wrong.send().promise.await.is_err());
-                    // Hold stdin open. Cleanup must not require input or a free slot.
-                    let stalled = launch().send().promise.await?.get()?.get_process()?;
-                    assert!(launch().send().promise.await.is_err());
-                    let wait = stalled.wait_request().send().promise;
-                    stalled.kill_request().send().promise.await?;
-                    assert_ne!(wait.await?.get()?.get_exit_code(), 0);
-                    assert_eq!(binding::LAUNCHES.available_permits(), 3);
-                    eprintln!("blocked input cancelled, wait confirmed, capacity restored");
-                    let _pending = launch().send().promise.await?.get()?.get_process()?;
-                    drop(epochs);
-                    let stale =
-                        source(session.grant, input.to_vec(), session.interrupt.as_mut()).await;
-                    assert!(stale.result.is_err());
-                    Ok(())
-                },
-            ),
-        ))
-    });
-    let (result, closed) = host.run_until(async { tokio::join!(task, server) }).await;
-    closed??;
-    host.await;
-    assert_eq!(binding::LAUNCHES.available_permits(), 3);
+    assert_eq!(installed.descriptor(), descriptor);
+    for issued_seq in [0, 1] {
+        if issued_seq != 0 {
+            // The retiring Terminal invalidated its grant and unrooted the
+            // deployment. Re-establish the signed root before a fresh login.
+            assert_eq!(epochs.borrow().seq, issued_seq);
+            assert!(epochs.borrow().root.is_none());
+            epochs.send_modify(|current| current.root = Some(root));
+        }
+        let guard = EpochGuard {
+            issued_seq,
+            receiver: receiver.clone(),
+        };
+        let epochs = EpochOwner(epochs.clone());
+        let key = key.clone();
+        let issuer = ExecutionFactory::new(
+            false,
+            guard.clone(),
+            pool.runtime_engine(),
+            Some(compiler.clone()),
+            rpc::CachePolicy::Isolated,
+            resources.clone(),
+            None,
+            Default::default(),
+            ExecutionCeiling::images(allowed.iter().copied(), Default::default()),
+        );
+        let issuer = issuer.with_applications(Some(policy::applications::provider(
+            installed.clone(),
+            recipient,
+            None,
+            None,
+        )));
+        let registration = RegisteredPolicy {
+            policy: capnp_rpc::new_client(Policy(recipient, peer)),
+            issuer: Some(Rc::new(issuer)),
+        };
+        let terminal =
+            TerminalServer::with_registered_policy(peer, guard, registration).single_use();
+        let (client, stream) = tokio::io::duplex(8192);
+        let host = tokio::task::LocalSet::new();
+        let server = {
+            let _enter = host.enter();
+            serve(capnp_rpc::new_client(terminal), stream)
+        };
+        let task = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(tokio::task::LocalSet::new().run_until(
+                exercise_client(
+                    client,
+                    peer,
+                    key,
+                    std::future::pending(),
+                    async |mut session| {
+                        assert!(!session.grant.has_runtime());
+                        assert_eq!(session.grant.get_extras()?.len(), 1);
+                        let input =
+                            include_bytes!("../../../../tests/glia/conformance/m1/unit-main.glia");
+                        let report =
+                            source(session.grant, input.to_vec(), session.interrupt.as_mut()).await;
+                        eprintln!(
+                            "source exit={:?} cleanup={:?} diagnostic bytes={}",
+                            report.exit,
+                            report.cleanup,
+                            report.diagnostics.len()
+                        );
+                        let bytes = report.result?.into_bytes();
+                        assert_eq!((report.exit, report.cleanup), (Some(0), Cleanup::Confirmed));
+                        assert!(wasmparser::Parser::is_component(&bytes));
+                        use wasmparser::WasmFeatures as Features;
+                        wasmparser::Validator::new_with_features(
+                            Features::WASM3
+                                | Features::COMPONENT_MODEL
+                                | Features::CM_ASYNC
+                                | Features::CM_ASYNC_STACKFUL
+                                | Features::CM_THREADING,
+                        )
+                        .validate_all(&bytes)?;
+                        eprintln!(
+                            "accepted {} bytes {}",
+                            bytes.len(),
+                            cell::routing_key::derive(&bytes)
+                        );
+                        let bad = source(
+                            session.grant,
+                            b"let main = (".to_vec(),
+                            session.interrupt.as_mut(),
+                        )
+                        .await;
+                        eprintln!(
+                            "negative exit={:?} cleanup={:?} diagnostic bytes={}",
+                            bad.exit,
+                            bad.cleanup,
+                            bad.diagnostics.len()
+                        );
+                        assert!(bad.result.is_err() && !bad.diagnostics.is_empty());
+                        assert_eq!(bad.cleanup, Cleanup::Confirmed);
+                        let cancelled = source(
+                            session.grant,
+                            input.to_vec(),
+                            std::pin::pin!(std::future::ready(Ok(()))),
+                        )
+                        .await;
+                        assert!(cancelled.result.is_err());
+                        assert_eq!(cancelled.cleanup, Cleanup::NotDispatched);
+                        let bound: executor::Client =
+                            authority::get_extra(&session.grant.get_extras()?, GRANT)?;
+                        let launch = || {
+                            let mut q = bound.spawn_request();
+                            q.get().set_pipe_stderr(true);
+                            let mut argv = q.get().init_args(2);
+                            argv.set(0, "command-driver");
+                            argv.set(1, "source");
+                            q
+                        };
+                        let mut wrong = launch();
+                        wrong.get().get_args()?.set(1, "wat");
+                        assert!(wrong.send().promise.await.is_err());
+                        // Hold stdin open. Cleanup must not require input or a free slot.
+                        let stalled = launch().send().promise.await?.get()?.get_process()?;
+                        assert!(launch().send().promise.await.is_err());
+                        let wait = stalled.wait_request().send().promise;
+                        stalled.kill_request().send().promise.await?;
+                        assert_ne!(wait.await?.get()?.get_exit_code(), 0);
+                        assert_eq!(binding::LAUNCHES.available_permits(), 3);
+                        eprintln!("blocked input cancelled, wait confirmed, capacity restored");
+                        let _pending = launch().send().promise.await?.get()?.get_process()?;
+                        drop(epochs);
+                        // A busy launch pool cannot account for this denial.
+                        let error = bound
+                            .executable_cid_request()
+                            .send()
+                            .promise
+                            .await
+                            .err()
+                            .context("retired compiler still reports its identity")?;
+                        assert_eq!(
+                            authority::call_failure_code(&error),
+                            Some(authority::CallFailureCode::StaleEpoch)
+                        );
+                        let stale =
+                            source(session.grant, input.to_vec(), session.interrupt.as_mut()).await;
+                        assert!(stale.result.is_err());
+                        Ok(())
+                    },
+                ),
+            ))
+        });
+        let (result, closed) = host.run_until(async { tokio::join!(task, server) }).await;
+        closed??;
+        host.await;
+        assert_eq!(binding::LAUNCHES.available_permits(), 3);
+        result??;
+    }
+    drop(compiler);
     drop(stop);
     worker.await??;
     drop(pool);
     fs.shutdown().await?;
-    result?
+    Ok(())
 }
 
 fn installed_host() -> Result<crate::auth_cmd::LocalHost> {
@@ -327,12 +349,17 @@ async fn installed_owner_grant() -> Result<()> {
             }
             let bound: executor::Client = authority::get_extra(&extras, GRANT)?;
             let wat: executor::Client = authority::get_extra(&extras, WAT_GRANT)?;
-            let identity = bound.bytecode_cid_request().send().promise.await?;
-            let wat_identity = wat.bytecode_cid_request().send().promise.await?;
+            let identity = bound.executable_cid_request().send().promise.await?;
+            let wat_identity = wat.executable_cid_request().send().promise.await?;
             let expected = std::env::var("WW_TEST_GLIA_IMAGES")?;
-            let driver = expected.split(',').next().unwrap();
-            assert_eq!(identity.get()?.get_cid()?.to_str()?, driver);
-            assert_eq!(wat_identity.get()?.get_cid()?.to_str()?, driver);
+            let driver = expected
+                .split(',')
+                .next()
+                .unwrap()
+                .parse::<Cid>()?
+                .to_bytes();
+            assert_eq!(identity.get()?.get_cid()?, driver);
+            assert_eq!(wat_identity.get()?.get_cid()?, driver);
             let spawn = || {
                 let mut request = bound.spawn_request();
                 request.get().set_pipe_stderr(true);
@@ -363,21 +390,23 @@ async fn installed_owner_grant() -> Result<()> {
 /// Exercise the installed Host with an independently authorized, immutable
 /// echo command. Never select a tool grant or request Runtime.load here.
 #[tokio::test]
-#[ignore = "requires disposable owner HOME, WW_TEST_GLIA_PORT and WW_TEST_GLIA_ECHO"]
+#[ignore = "requires build pin WW_GLIA_PROGRAM_CID, disposable owner HOME, WW_TEST_GLIA_PORT and WW_TEST_GLIA_ECHO"]
 async fn installed_echo() -> Result<()> {
     let bytes = std::fs::read(std::env::var("WW_TEST_GLIA_ECHO")?)?;
-    assert_eq!(bytes.len(), 2364);
     let selected = cell::routing_key::derive(&bytes);
+    assert_eq!(
+        selected.to_string(),
+        option_env!("WW_GLIA_PROGRAM_CID").context("build with the fixed echo CID")?
+    );
     for input in [0x00, 0xff] {
         installed_host()?.with_session(std::future::pending(), async |session| {
             let grant = session.grant;
             assert!(grant.has_stat() && !grant.has_runtime());
             let extras = grant.get_extras()?;
             let command: executor::Client = authority::get_extra(&extras, "command.executor")?;
-            let info = command.bytecode_cid_request().send().promise.await?;
+            let info = command.executable_cid_request().send().promise.await?;
             let info = info.get()?;
-            assert_eq!(info.get_cid()?.to_str()?, selected.to_string());
-            assert!(info.get_supports_piped_stderr());
+            assert_eq!(info.get_cid()?, selected.to_bytes());
             let (_, epoch) = watch::channel(Epoch::zero());
             let mut spawn = command.spawn_request();
             spawn.get().set_membrane(authority::membrane_client(epoch, session.peer.to_bytes()));
@@ -415,19 +444,17 @@ async fn installed_shell() -> Result<()> {
                 return Ok(());
             }
             let shell = shell?;
-            let reply = shell.bytecode_cid_request().send().promise.await?;
+            let reply = shell.executable_cid_request().send().promise.await?;
             let id = reply.get()?;
-            assert!(id.get_supports_piped_stderr());
-            assert_eq!(id.get_cid()?.to_str()?, expected);
+            assert_eq!(id.get_cid()?, expected.parse::<Cid>()?.to_bytes());
             assert!(shell.with_limits_request().send().promise.await.is_err());
-            for case in 0..5 {
+            for case in 0..4 {
                 let mut denied = shell.spawn_request();
                 denied.get().set_pipe_stderr(true);
                 match case {
                     0 => denied.get().set_pipe_stderr(false),
                     1 => denied.get().init_args(1).set(0, "source"),
                     2 => denied.get().init_env(1).set(0, "A=B"),
-                    3 => denied.get().init_fuel_policy().set_scheduled(()),
                     _ => denied.get().set_membrane(authority::membrane_client(
                         watch::channel(Epoch::zero()).1,
                         session.peer.to_bytes(),
@@ -535,8 +562,11 @@ async fn broken_source_grant_preserves_bounded_error_over_rpc() -> Result<()> {
                     let extras = session.grant.get_extras()?;
                     assert_eq!(extras.len(), 3);
                     let shell: executor::Client = authority::get_extra(&extras, "glia.shell")?;
-                    let info = shell.bytecode_cid_request().send().promise.await?;
-                    assert_eq!(info.get()?.get_cid()?.to_str()?, "static-shell");
+                    let info = shell.executable_cid_request().send().promise.await?;
+                    assert_eq!(
+                        info.get()?.get_cid()?,
+                        cell::routing_key::derive(b"static-shell").to_bytes()
+                    );
 
                     // Delegation: pass a broken capability as an argument over
                     // another RPC hop and have that server invoke it.
@@ -559,7 +589,7 @@ async fn broken_source_grant_preserves_bounded_error_over_rpc() -> Result<()> {
                     // A broken reference can still report "resolved" successfully.
                     broken.client.when_resolved().await?;
                     let first = broken
-                        .bytecode_cid_request()
+                        .executable_cid_request()
                         .send()
                         .promise
                         .await
@@ -567,7 +597,7 @@ async fn broken_source_grant_preserves_bounded_error_over_rpc() -> Result<()> {
                         .expect("expected error")
                         .to_string();
                     let second = broken
-                        .bytecode_cid_request()
+                        .executable_cid_request()
                         .send()
                         .promise
                         .await
@@ -689,14 +719,14 @@ async fn broken_and_live_identical_exceptions_are_indistinguishable_over_rpc() -
                     let broken: executor::Client = authority::get_extra(&extras, GRANT)?;
                     let live: executor::Client = authority::get_extra(&extras, "live")?;
                     let broken_error = broken
-                        .bytecode_cid_request()
+                        .executable_cid_request()
                         .send()
                         .promise
                         .await
                         .err()
                         .expect("expected error");
                     let live_error = live
-                        .bytecode_cid_request()
+                        .executable_cid_request()
                         .send()
                         .promise
                         .await
@@ -979,10 +1009,10 @@ struct CountedExecutor {
     spawn_calls: Rc<std::cell::Cell<usize>>,
 }
 impl executor::Server for CountedExecutor {
-    async fn bytecode_cid(
+    async fn executable_cid(
         self: Rc<Self>,
-        _: executor::BytecodeCidParams,
-        _: executor::BytecodeCidResults,
+        _: executor::ExecutableCidParams,
+        _: executor::ExecutableCidResults,
     ) -> capnp::Result<()> {
         self.bytecode_calls.set(self.bytecode_calls.get() + 1);
         Err(capnp::Error::failed("unexpected preflight".into()))
@@ -1233,13 +1263,14 @@ impl executor::Server for ForwardingExecutor {
 
 struct StaticExecutor;
 impl executor::Server for StaticExecutor {
-    async fn bytecode_cid(
+    async fn executable_cid(
         self: Rc<Self>,
-        _: executor::BytecodeCidParams,
-        mut results: executor::BytecodeCidResults,
+        _: executor::ExecutableCidParams,
+        mut results: executor::ExecutableCidResults,
     ) -> capnp::Result<()> {
-        results.get().set_cid("static-shell");
-        results.get().set_supports_piped_stderr(true);
+        results
+            .get()
+            .set_cid(&cell::routing_key::derive(b"static-shell").to_bytes());
         Ok(())
     }
 }
@@ -1248,10 +1279,10 @@ struct DenyingExecutor {
     message: String,
 }
 impl executor::Server for DenyingExecutor {
-    async fn bytecode_cid(
+    async fn executable_cid(
         self: Rc<Self>,
-        _: executor::BytecodeCidParams,
-        _: executor::BytecodeCidResults,
+        _: executor::ExecutableCidParams,
+        _: executor::ExecutableCidResults,
     ) -> capnp::Result<()> {
         Err(capnp::Error::failed(self.message.clone()))
     }
@@ -1269,7 +1300,12 @@ async fn check_permission(
     let extras = grant.get_extras()?;
     let command: executor::Client = authority::get_extra(&extras, "command.executor")?;
     let compiler: executor::Client = authority::get_extra(&extras, GRANT)?;
-    assert!(command.bytecode_cid_request().send().promise.await.is_err());
+    assert!(command
+        .executable_cid_request()
+        .send()
+        .promise
+        .await
+        .is_err());
     assert!(command.with_limits_request().send().promise.await.is_err());
 
     let mut stalled = compiler.spawn_request();
@@ -1284,7 +1320,12 @@ async fn check_permission(
     let bad = source(grant, b"let main () =".to_vec(), session.interrupt.as_mut()).await;
     assert!(bad.result.is_err());
     assert_eq!(bad.cleanup, Cleanup::Confirmed);
-    assert!(command.bytecode_cid_request().send().promise.await.is_err());
+    assert!(command
+        .executable_cid_request()
+        .send()
+        .promise
+        .await
+        .is_err());
 
     let accepted = source(grant, program.to_vec(), session.interrupt.as_mut()).await;
     assert_eq!(
@@ -1294,9 +1335,8 @@ async fn check_permission(
     let bytes = accepted.result?.into_bytes();
     let id = cell::routing_key::derive(&bytes);
     let inspect = || async {
-        let info = command.bytecode_cid_request().send().promise.await?;
-        assert!(info.get()?.get_supports_piped_stderr());
-        assert_eq!(info.get()?.get_cid()?.to_str()?, id.to_string());
+        let info = command.executable_cid_request().send().promise.await?;
+        assert_eq!(info.get()?.get_cid()?, id.to_bytes());
         Ok::<_, anyhow::Error>(())
     };
     inspect().await?;
@@ -1328,7 +1368,12 @@ async fn check_permission(
     let (code, out) = transfer(&owner, stdin, &mut stderr).await?;
     assert_eq!((code, out.as_slice(), stderr.len()), (0, expected, 0));
     assert!(spawn().send().promise.await.is_err());
-    assert!(command.bytecode_cid_request().send().promise.await.is_err());
+    assert!(command
+        .executable_cid_request()
+        .send()
+        .promise
+        .await
+        .is_err());
     eprintln!(
         "accepted {} bytes {id}, post-spawn {stdin:02x?} -> {expected:02x?}, exit 0",
         bytes.len()
@@ -1342,10 +1387,10 @@ struct RecordingExecutor {
     args: Rc<RefCell<Vec<String>>>,
 }
 impl executor::Server for RecordingExecutor {
-    async fn bytecode_cid(
+    async fn executable_cid(
         self: Rc<Self>,
-        _: executor::BytecodeCidParams,
-        _: executor::BytecodeCidResults,
+        _: executor::ExecutableCidParams,
+        _: executor::ExecutableCidResults,
     ) -> capnp::Result<()> {
         self.bytecode_calls.set(self.bytecode_calls.get() + 1);
         Err(capnp::Error::failed("unexpected preflight".into()))
@@ -1482,22 +1527,21 @@ async fn source_and_wat_keep_their_distinct_input_limits() -> Result<()> {
 }
 
 struct VerifyExecutor {
-    cid: String,
+    cid: Cid,
     calls: Rc<Cell<usize>>,
     allow: bool,
 }
 impl executor::Server for VerifyExecutor {
-    async fn bytecode_cid(
+    async fn executable_cid(
         self: Rc<Self>,
-        _: executor::BytecodeCidParams,
-        mut results: executor::BytecodeCidResults,
+        _: executor::ExecutableCidParams,
+        mut results: executor::ExecutableCidResults,
     ) -> capnp::Result<()> {
         self.calls.set(self.calls.get() + 1);
         if !self.allow {
             return Err(capnp::Error::failed("unexpected tool verification".into()));
         }
-        results.get().set_cid(&self.cid);
-        results.get().set_supports_piped_stderr(true);
+        results.get().set_cid(&self.cid.to_bytes());
         Ok(())
     }
     async fn spawn(
@@ -1512,7 +1556,7 @@ impl executor::Server for VerifyExecutor {
 fn probe_tool(cid: Cid, allow: bool) -> (Tool, Rc<Cell<usize>>) {
     let calls = Rc::new(Cell::new(0));
     let client: executor::Client = capnp_rpc::new_client(VerifyExecutor {
-        cid: cid.to_string(),
+        cid,
         calls: calls.clone(),
         allow,
     });
@@ -1670,14 +1714,6 @@ fn wat_paths_and_limits_are_distinct_from_source() {
     assert_eq!(WAT_GRANT, admission::Grant::Wat.name());
     assert_eq!(GRANT, admission::Grant::Source.name());
     assert_ne!(WAT_GRANT, GRANT);
-    assert_eq!(
-        WAT_PATHS,
-        [
-            admission::ToolRole::Driver.path(),
-            admission::ToolRole::Assembler.path()
-        ]
-    );
-    assert!(!WAT_PATHS.contains(&admission::ToolRole::Frontend.path()));
     assert_eq!(Mode::Wat.roles(), 2);
     assert_eq!(Mode::Source.roles(), 3);
     assert_eq!(Mode::Wat.driver_args(), ["command-driver", "wat"]);

@@ -134,6 +134,15 @@ impl Running {
     // The CLI uses the same key for pinning and login. Keep the actual pin
     // fixed here so a transport mismatch cannot count as policy denial.
     async fn login(&self, key: &SigningKey, expected: LoginStatus) -> Result<()> {
+        self.inspect(key, expected, None).await
+    }
+
+    async fn inspect(
+        &self,
+        key: &SigningKey,
+        expected: LoginStatus,
+        expected_grants: Option<(bool, &[&str])>,
+    ) -> Result<()> {
         type Terminal = terminal::Client<ww::system_capnp::membrane::Owned>;
         let address = format!("/ip4/127.0.0.1/tcp/{}", self.port).parse()?;
         let mut swarm = client_transport::dial(address, self.pin).await?;
@@ -150,6 +159,24 @@ impl Running {
             let result = response.get()?;
             assert_eq!(result.get_status()?, expected);
             assert_eq!(result.has_session(), expected == LoginStatus::Granted);
+            if let Some((owner, exports)) = expected_grants {
+                let session = result.get_session()?;
+                let reply = session.graft_request().send().promise.await?;
+                let grant = reply.get()?;
+                let mut names = grant
+                    .get_extras()?
+                    .iter()
+                    .map(|e| Ok(e.get_name()?.to_str()?.to_owned()))
+                    .collect::<Result<Vec<_>>>()?;
+                names.sort();
+                assert_eq!(names, exports);
+                assert_eq!(grant.has_runtime(), owner);
+                assert_eq!(grant.has_authority(), owner);
+                assert!(!grant.has_identity());
+                assert_eq!(grant.get_network()?.get_stream().has_dialer(), owner);
+                assert_eq!(grant.get_routing()?.has_finder(), owner);
+                assert_eq!(!authority::command_path(grant)?.is_empty(), owner);
+            }
             Ok(())
         };
         tokio::select! {
@@ -310,7 +337,7 @@ async fn fresh_owner(home: &Path, kubo: &Kubo, personal: &Generation) -> Result<
     let stderr = String::from_utf8_lossy(&output.stderr);
     ensure!(
         !output.status.success()
-            && stderr.contains("failed to activate /boot/auth.wasm")
+            && stderr.contains("PID0 startup failed: unpaired boot/auth.wasm")
             && !stderr.contains("[kernel][INFO] ready"),
         "unexpected invalid policy result: {stderr}"
     );

@@ -293,7 +293,7 @@ async fn checkpoint(mode: Checkpoint, launches: Option<&AtomicUsize>) -> Result<
         Checkpoint::Callback => "target/remote-executor/callback-worker.wasm",
     };
     let worker = fs::read(worker_path).context("run make remote-executor-probes first")?;
-    let expected_cid = kernel::runtime_cid(&worker).to_string();
+    let expected_cid = hex::encode(kernel::runtime_cid(&worker).to_bytes());
     let recipient = SigningKey::from_bytes(&[22; 32]);
     let unlisted = SigningKey::from_bytes(&[23; 32]);
     let mut config =
@@ -429,7 +429,7 @@ async fn package_bound_supervisor() {
 async fn package_supervisor_delegation() {
     let worker = fs::read("target/remote-executor/callback-worker.wasm")
         .expect("run make remote-executor-probes first");
-    let worker_cid = cell::routing_key::derive(&worker).to_string();
+    let worker_cid = hex::encode(cell::routing_key::derive(&worker).to_bytes());
     // One supervisor, three stand-ins and two workers.
     observed_supervisor("callback-worker.wasm", Some(worker_cid), 6).await;
 }
@@ -491,7 +491,7 @@ async fn supervisor_checkpoint(worker: &str, delegation_worker_cid: Option<Strin
             "role": "supervisor",
             "provisioned": launch(root_a),
             "substituted": launch(root_b),
-            "bytecode_cid": bytecode_cid,
+            "bytecode_cid": hex::encode(cell::routing_key::derive(&main).to_bytes()),
             "delegation_worker_cid": delegation_worker_cid,
         }),
         None,

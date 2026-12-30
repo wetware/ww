@@ -1,26 +1,28 @@
 # ErrorClient admission convention (`glia.source`)
 
-**Status:** adopted for the Glia development policy's `glia.source` grant
-(#868) only. This is **not** a general Wetware convention. Do not apply it to
+The installed compiler uses this convention for `glia.source` and
+`glia.wat` (#868). This is **not** a general Wetware convention. Do not apply it to
 other capabilities without separate architectural review. It adds no Cap'n
 Proto interface or schema field, status capability, diagnostic registry or
 additional RPC round trip.
 
 ## Semantics
 
-The issuer is the bound development source policy. For `glia.source`:
+The Host offers constrained Executors. The active policy selects session
+exports. The following cases apply to `glia.source` and its WAT counterpart.
 
 - Unauthorized or absent grant: the session exports no `glia.source` capability.
   The client reports the exact generic denial
-  `session lacks installed source grant`. The stock owner policy takes this
-  path; `policy_not_configured` is reserved and not produced by current code.
-- Authorized but unavailable: the issuer exports a permanently broken
+  `session lacks installed source grant`. A policy that omits the grant
+  takes this path. Current issuers reserve `policy_not_configured`.
+- For a missing signed role, the issuer offers a permanently broken
   `executor::Client` carrying a bounded disclosure-safe diagnostic. The
   implementation reuses the pinned fork's public
   `capnp_rpc::new_future_client::<executor::Client>` with a ready-failed
   future; no private RPC machinery is duplicated.
-- Authorized and available: the issuer exports the working `glia.source`
-  capability.
+- When all roles are present, the Host defers reads until first use.
+  A missing or substituted effective file fails the call. The Host does
+  not infer a missing signed role from an acquisition failure.
 
 The broken capability preserves its error across remote invocation,
 pipelining, delegation and repeated calls. Two hazards matter to future

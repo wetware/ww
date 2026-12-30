@@ -44,8 +44,9 @@ uses a dedicated Rust worker that writes the bytes `remote worker\x00\xff\n`
 and exits with status 37. `authenticated_remote_callback` uses a separate Rust
 worker for the delegated sink and withheld-sink cases. The Host tests use
 Cargo's development test profile. `lifetimes::distributed_process_ownership`
-uses a worker controlled by stdin and a separate Host B subprocess for abrupt
-disconnection. These tests run on demand. The command above provisions the
+uses a worker controlled by stdin. It runs the three graceful cases both in
+process and with Host B in a separate process. A fresh Host B subprocess
+exercises abrupt disconnection. The command above provisions the
 disposable daemon and passes its API through the fixture-specific variable.
 
 ## Call trace
@@ -54,7 +55,7 @@ disposable daemon and passes its API through the fixture-specific variable.
    `Runtime.load` for `/bin/worker.wasm` and locally starts the publisher Cell.
    Only Host A's PID0 loads the worker.
 2. The publisher Cell obtains the worker `Executor` from its `Membrane` and
-   passes it to `VatListener.serveAuthenticated`. The test protocol creates
+   passes it to `VatListener.serveAuthenticated`. The R3 test protocol `remote-executor-checkpoint-r3` creates
    a fresh `Terminal` per connection. PID0 waits for the publisher to
    acknowledge registration.
 3. The native harness connects Host B to Host A's explicit loopback multiaddr
@@ -62,7 +63,7 @@ disposable daemon and passes its API through the fixture-specific variable.
    `VatClient.dial` with Host A's PeerID and the test protocol.
 4. The client calls `Terminal.login` with its scoped `Signer`. Listed
    identities receive `Granted` and the delegated `Executor`. Each listed
-   client compares `Executor.bytecodeCid` with the CID computed from the
+   client compares `Executor.executableCid` with the CID computed from the
    local worker WASM bytes before either Host boots. Both listed clients
    require `PermissionDenied` from `Executor.withLimits`.
 5. The `inspect` client submits the same `Executor.spawn` request as the
@@ -105,7 +106,7 @@ returned remote `Process`.
 
 The Terminal applies one method allowlist recursively to the returned
 `Executor`, `Process` and stdout stream. The `inspect` profile allows
-`Executor.bytecodeCid` only. The `spawn` profile also allows
+`Executor.executableCid` only. The `spawn` profile also allows
 `Executor.spawn`, `Process.stdout`, `Process.wait` and `ByteStream.read`.
 The test checks denial of `Executor.withLimits`, `Process.bootstrap` and
 `ByteStream.close` on the corresponding references.
@@ -113,7 +114,7 @@ The test checks denial of `Executor.withLimits`, `Process.bootstrap` and
 The `spawn` profile permits repeated spawns of the fixed image. The policy
 filters method calls and leaves the existing `Executor.spawn` argument
 contract in force. `Runtime` stays in the process-local PID0 graft.
-`bytecodeCid` identifies the loaded WASM bytes.
+`executableCid` identifies the loaded WASM bytes.
 
 ## Reverse delegation
 
@@ -217,7 +218,7 @@ tuple for package A before it constructs the supervisor's `Membrane`.
 The harness supplies the recipient for the test. The test does not perform
 recipient authentication. The root CID identifies the package tree.
 The UnixFS file CID identifies its executable file object.
-`Executor.bytecodeCid` identifies the loaded bytes as a CIDv1/raw/BLAKE3-256
+`Executor.executableCid` identifies the loaded bytes as a CIDv1/raw/BLAKE3-256
 value. Matching executable bytes across roots does not authorize package B.
 
 For package A, test PID0 supplies the checked package root as configuration
@@ -253,7 +254,7 @@ expected worker bytecode CID from that artifact before booting the Host.
 
 The supervisor reads and loads the sibling worker, then starts a separate
 ordinary Cell in the stand-in role of `main.wasm`. The stand-in verifies
-`Executor.bytecodeCid` before spawning. Both the stand-in and callback worker
+`Executor.executableCid` before spawning. Both the stand-in and callback worker
 check that their bootstrap omits `Runtime`. The worker requires
 `PermissionDenied` from `ResultSink.unrelated`, then successfully calls
 `ResultSink.submit` and exits with status 37. PID0 verifies exactly one

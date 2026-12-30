@@ -101,7 +101,7 @@ struct RuntimeProbe {
     peer: PeerId,
 }
 
-fn executor_client(reported: String, calls: Rc<Calls>, peer: PeerId) -> executor::Client {
+fn executor_client(reported: Cid, calls: Rc<Calls>, peer: PeerId) -> executor::Client {
     capnp_rpc::new_client(FakeExecutor {
         reported,
         peer,
@@ -111,9 +111,9 @@ fn executor_client(reported: String, calls: Rc<Calls>, peer: PeerId) -> executor
 
 fn make_executor(case: Case, calls: Rc<Calls>, peer: PeerId) -> executor::Client {
     let reported = if case == Case::Substitute {
-        other_bytecode().to_string()
+        other_bytecode()
     } else {
-        bytecode().to_string()
+        bytecode()
     };
     executor_client(reported, calls, peer)
 }
@@ -160,18 +160,14 @@ impl runtime::Server for RuntimeProbe {
                 results
                     .get()
                     .init_outcome()
-                    .init_directory()
-                    .set_bytes(&directory(3).to_bytes());
+                    .set_directory(&directory(3).to_bytes());
                 Ok(())
             }
             Case::MalformedOutcome if root == first => {
                 let executor = make_executor(self.case, self.calls.clone(), self.peer);
                 let mut reply = results.get();
                 let mut loaded = reply.reborrow().init_outcome().init_loaded();
-                loaded
-                    .reborrow()
-                    .init_bytecode_cid()
-                    .set_bytes(&bytecode().to_bytes());
+                loaded.reborrow().set_executable_cid(&bytecode().to_bytes());
                 reply.set_executor(executor);
                 Ok(())
             }
@@ -185,13 +181,8 @@ impl runtime::Server for RuntimeProbe {
                 let executor = make_executor(self.case, self.calls.clone(), self.peer);
                 let mut reply = results.get();
                 let mut loaded = reply.reborrow().init_outcome().init_loaded();
-                loaded
-                    .reborrow()
-                    .init_bytecode_cid()
-                    .set_bytes(&bytecode().to_bytes());
-                loaded
-                    .init_source_file()
-                    .set_bytes(&directory(9).to_bytes());
+                loaded.reborrow().set_executable_cid(&bytecode().to_bytes());
+                loaded.set_source_file(&directory(9).to_bytes());
                 reply.set_executor(executor);
                 if self.case == Case::RetireAfterLoad {
                     self.calls.retired.set(true);
@@ -238,13 +229,10 @@ impl runtime::Server for PathRuntime {
                     return Err(capnp::Error::failed("malformed local component".into()));
                 }
                 let cid = cell::routing_key::derive(&bytes);
-                let executor = executor_client(cid.to_string(), self.calls.clone(), self.peer);
+                let executor = executor_client(cid, self.calls.clone(), self.peer);
                 let mut reply = results.get();
                 let mut loaded = reply.reborrow().init_outcome().init_loaded();
-                loaded
-                    .reborrow()
-                    .init_bytecode_cid()
-                    .set_bytes(&cid.to_bytes());
+                loaded.reborrow().set_executable_cid(&cid.to_bytes());
                 reply.set_executor(executor);
                 Ok(())
             }
@@ -252,17 +240,11 @@ impl runtime::Server for PathRuntime {
                 if self.case == PathCase::HostFailureStops {
                     return Err(capnp::Error::failed("host retrieval failed".into()));
                 }
-                let executor =
-                    executor_client(bytecode().to_string(), self.calls.clone(), self.peer);
+                let executor = executor_client(bytecode(), self.calls.clone(), self.peer);
                 let mut reply = results.get();
                 let mut loaded = reply.reborrow().init_outcome().init_loaded();
-                loaded
-                    .reborrow()
-                    .init_bytecode_cid()
-                    .set_bytes(&bytecode().to_bytes());
-                loaded
-                    .init_source_file()
-                    .set_bytes(&directory(9).to_bytes());
+                loaded.reborrow().set_executable_cid(&bytecode().to_bytes());
+                loaded.set_source_file(&directory(9).to_bytes());
                 reply.set_executor(executor);
                 Ok(())
             }
@@ -305,24 +287,23 @@ impl membrane::Server for Session {
 }
 
 struct FakeExecutor {
-    reported: String,
+    reported: Cid,
     peer: PeerId,
     calls: Rc<Calls>,
 }
 
 impl executor::Server for FakeExecutor {
-    async fn bytecode_cid(
+    async fn executable_cid(
         self: Rc<Self>,
-        _: executor::BytecodeCidParams,
-        mut results: executor::BytecodeCidResults,
+        _: executor::ExecutableCidParams,
+        mut results: executor::ExecutableCidResults,
     ) -> capnp::Result<()> {
         self.calls.inspections.set(self.calls.inspections.get() + 1);
         if self.calls.retired.get() {
             return Err(authority::stale_epoch_error("execution epoch expired"));
         }
         let mut info = results.get();
-        info.set_cid(&self.reported);
-        info.set_supports_piped_stderr(true);
+        info.set_cid(&self.reported.to_bytes());
         Ok(())
     }
 
@@ -526,6 +507,7 @@ impl Case {
             epochs.subscribe(),
         );
         let command = RunArgs {
+            container: false,
             host: crate::auth_cmd::LocalHost::default(),
             argv: ["welcome", "--flag", "two words"].map(String::from).into(),
         };
@@ -765,15 +747,11 @@ impl PathCase {
         };
         let image = match self {
             Self::LocalImageExecutor => Some(executor_client(
-                cell::routing_key::derive(&local_named_bytes()).to_string(),
+                cell::routing_key::derive(&local_named_bytes()),
                 calls.clone(),
                 pin,
             )),
-            Self::LocalImageMismatch => Some(executor_client(
-                other_bytecode().to_string(),
-                calls.clone(),
-                pin,
-            )),
+            Self::LocalImageMismatch => Some(executor_client(other_bytecode(), calls.clone(), pin)),
             _ => None,
         };
         let runtime =
@@ -796,6 +774,7 @@ impl PathCase {
             epochs.subscribe(),
         );
         let command = RunArgs {
+            container: false,
             host: crate::auth_cmd::LocalHost::default(),
             argv: ["welcome", "--flag", "two words"].map(String::from).into(),
         };

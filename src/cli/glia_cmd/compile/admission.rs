@@ -14,8 +14,7 @@ use crate::installation::startup::selection::MissingImage;
 use anyhow::anyhow;
 use ww::system_capnp::executor;
 
-/// Installed compilation grants. Development policy issues these separately;
-/// stock owner policy exports neither.
+/// Policies select the two installed compilation grants independently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Grant {
     Source,
@@ -38,7 +37,7 @@ impl Grant {
     }
 }
 
-/// Fixed compiler roles selected by the development source policy.
+/// Fixed roles used by the installed compiler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToolRole {
     Driver,

@@ -57,6 +57,8 @@ operations in that order. Deployment then selects `/boot/kernel.wasm` against
 the explicit effective root CID. The prepared result carries the verified file,
 exact component bytes, byte-derived runtime identity, and static validation.
 The same prepared root and kernel enter generation construction.
+The Host checks the [execution generation](capabilities.md#execution-generation)
+of the effective kernel and selected services before launching PID0.
 
 Kernel selection verifies UnixFS blocks and rejects symlinks, unsupported types,
 invalid traversal, and logical components larger than 8 MiB. Static validation
@@ -139,11 +141,14 @@ validation on the R2 Host.
 The spawn lattice is deliberately small:
 
 ```
-Runtime ──load(Executable)──> Executor ──spawn(args, env, Membrane)──> Process
+Runtime ──load(Executable)──> Executor ──spawn(args, env, membrane, pipeStderr)──> Process
 ```
 
-`Runtime` authorizes selecting and loading arbitrary code. `Executor` is
-image-bound spawn authority. `Process` owns the lifetime of one child
+`Runtime` authorizes loading Wasm within an explicit scope. Locator inputs
+require acquisition rights. The [login issuer](capabilities.md#execution-issuance-contract)
+can also bind an `Executor` directly. An `Executor` fixes one executable.
+Spawn, inspection and derivation require separate method grants.
+`Process` owns the lifetime of one child
 (stdio, lifecycle, and optionally its guest export through
 `Process.bootstrap()`). A child receives `Runtime`, an `Executor`, or neither
 only through an explicit grant.

@@ -14,7 +14,7 @@ mod delegation;
 #[path = "lifetime_client.rs"]
 mod lifetime_client;
 
-const PROTOCOL: &str = "remote-executor-checkpoint";
+const PROTOCOL: &str = "remote-executor-checkpoint-r3";
 
 pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -102,7 +102,7 @@ fn set_policy(
     lifetime_io: bool,
 ) -> capnp::Result<()> {
     let inspect = MethodProfile::new()
-        .allow_method(executor::Client::bytecode_cid_request)
+        .allow_method(executor::Client::executable_cid_request)
         .map_err(failed)?;
     let count = 1 + u32::from(spawn_recipient.is_some());
     let mut profiles = policy.reborrow().init_profiles(count);
@@ -226,14 +226,14 @@ async fn login(
             match case {
                 "inspect" => {
                     expect_denied("Executor.spawn", spawn_worker(&worker).await)?;
-                    println!("verified bytecodeCid {expected_cid}; withLimits and spawn denied");
+                    println!("verified executableCid {expected_cid}; withLimits and spawn denied");
                 }
                 "spawn" => {
                     let child = spawn_worker(&worker)
                         .await
                         .map_err(|error| failed(format!("Executor.spawn: {error}")))?;
                     check_worker(&child, b"remote worker\x00\xff\n", 37).await?;
-                    println!("verified bytecodeCid {expected_cid}; withLimits denied; worker stdout and exit 37 verified");
+                    println!("verified executableCid {expected_cid}; withLimits denied; worker stdout and exit 37 verified");
                 }
                 "callback" => {
                     let prefix = job_prefix.ok_or_else(|| failed("missing job token prefix"))?;
@@ -241,7 +241,7 @@ async fn login(
                 }
                 "lifetimes" => lifetime_client::run(&worker).await?,
                 "disconnect" => lifetime_client::await_disconnect(&worker).await?,
-                _ => println!("verified bytecodeCid {expected_cid}; withLimits denied"),
+                _ => println!("verified executableCid {expected_cid}; withLimits denied"),
             }
         }
         (_, _, has_session) => {
@@ -273,15 +273,15 @@ async fn check_executor(worker: &executor::Client, expected_cid: &str) -> capnp:
 
 async fn check_bytecode(worker: &executor::Client, expected_cid: &str) -> capnp::Result<()> {
     let response = worker
-        .bytecode_cid_request()
+        .executable_cid_request()
         .send()
         .promise
         .await
-        .map_err(|error| failed(format!("Executor.bytecodeCid: {error}")))?;
-    let cid = response.get()?.get_cid()?.to_str().map_err(failed)?;
+        .map_err(|error| failed(format!("Executor.executableCid: {error}")))?;
+    let cid = hex::encode(response.get()?.get_cid()?);
     if cid != expected_cid {
         return Err(failed(format!(
-            "bytecodeCid {cid}, expected {expected_cid}"
+            "executableCid {cid}, expected {expected_cid}"
         )));
     }
     Ok(())

@@ -580,20 +580,22 @@ async fn probe_report_with_authority(
         .unwrap_or_else(|error| panic!("probe emitted invalid JSON ({error}): {text:?}"))
 }
 
-struct BytecodeCidExecutor {
+struct ExecutableCidExecutor {
     bytecode_cid: String,
     calls: Rc<Cell<u32>>,
 }
 
 #[allow(refining_impl_trait)]
-impl system_capnp::executor::Server for BytecodeCidExecutor {
-    fn bytecode_cid(
+impl system_capnp::executor::Server for ExecutableCidExecutor {
+    fn executable_cid(
         self: capnp::capability::Rc<Self>,
-        _params: system_capnp::executor::BytecodeCidParams,
-        mut results: system_capnp::executor::BytecodeCidResults,
+        _params: system_capnp::executor::ExecutableCidParams,
+        mut results: system_capnp::executor::ExecutableCidResults,
     ) -> Promise<(), capnp::Error> {
         self.calls.set(self.calls.get() + 1);
-        results.get().set_cid(&self.bytecode_cid);
+        results
+            .get()
+            .set_cid(&cell::routing_key::derive(self.bytecode_cid.as_bytes()).to_bytes());
         Promise::ok(())
     }
 }
@@ -723,10 +725,11 @@ impl system_capnp::vat_client::Server for RecordingVatDialer {
             return Promise::err(capnp::Error::failed("unexpected vat protocol".into()));
         }
         self.calls.vat_dialer.set(self.calls.vat_dialer.get() + 1);
-        let executor: system_capnp::executor::Client = capnp_rpc::new_client(BytecodeCidExecutor {
-            bytecode_cid: "network-returned-executor".into(),
-            calls: Rc::default(),
-        });
+        let executor: system_capnp::executor::Client =
+            capnp_rpc::new_client(ExecutableCidExecutor {
+                bytecode_cid: "network-returned-executor".into(),
+                calls: Rc::default(),
+            });
         results
             .get()
             .init_cap()
@@ -775,8 +778,7 @@ fn reply_probe_load(
         .get()
         .init_outcome()
         .init_loaded()
-        .init_bytecode_cid()
-        .set_bytes(&cid.to_bytes());
+        .set_executable_cid(&cid.to_bytes());
     results.get().set_executor(executor);
     Ok(())
 }
@@ -795,10 +797,11 @@ impl system_capnp::runtime::Server for CountingRuntime {
         results: system_capnp::runtime::LoadResults,
     ) -> Promise<(), capnp::Error> {
         self.calls.set(self.calls.get() + 1);
-        let executor: system_capnp::executor::Client = capnp_rpc::new_client(BytecodeCidExecutor {
-            bytecode_cid: self.bytecode_cid.clone(),
-            calls: self.executor_calls.clone(),
-        });
+        let executor: system_capnp::executor::Client =
+            capnp_rpc::new_client(ExecutableCidExecutor {
+                bytecode_cid: self.bytecode_cid.clone(),
+                calls: self.executor_calls.clone(),
+            });
         capnp_rpc::pry!(reply_probe_load(params, results, executor));
         Promise::ok(())
     }
@@ -881,7 +884,7 @@ struct CancellationTrackedRuntime {
     started: Arc<tokio::sync::Notify>,
 }
 
-struct GatedBytecodeCidExecutor {
+struct GatedExecutableCidExecutor {
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
 }
@@ -952,7 +955,6 @@ impl system_capnp::executor::Server for CountingExecutor {
             request.get().set_args(params.get_args()?)?;
             request.get().set_env(params.get_env()?)?;
             request.get().set_membrane(params.get_membrane()?);
-            request.get().set_fuel_policy(params.get_fuel_policy()?)?;
             request.get().set_pipe_stderr(params.get_pipe_stderr());
             let response = request.send().promise.await?;
             results.get().set_process(response.get()?.get_process()?);
@@ -1072,15 +1074,17 @@ async fn issue_recipient_executor(
 }
 
 #[allow(refining_impl_trait)]
-impl system_capnp::executor::Server for GatedBytecodeCidExecutor {
-    async fn bytecode_cid(
+impl system_capnp::executor::Server for GatedExecutableCidExecutor {
+    async fn executable_cid(
         self: capnp::capability::Rc<Self>,
-        _params: system_capnp::executor::BytecodeCidParams,
-        mut results: system_capnp::executor::BytecodeCidResults,
+        _params: system_capnp::executor::ExecutableCidParams,
+        mut results: system_capnp::executor::ExecutableCidResults,
     ) -> Result<(), capnp::Error> {
         self.started.notify_one();
         self.release.notified().await;
-        results.get().set_cid(KNOWN_CID);
+        results
+            .get()
+            .set_cid(&cell::routing_key::derive(b"epoch-test").to_bytes());
         Ok(())
     }
 }
@@ -1116,10 +1120,11 @@ impl system_capnp::runtime::Server for GatedDropTrackedRuntime {
     ) -> Result<(), capnp::Error> {
         self.started.notify_one();
         self.release.notified().await;
-        let executor: system_capnp::executor::Client = capnp_rpc::new_client(BytecodeCidExecutor {
-            bytecode_cid: "record-pinned".into(),
-            calls: Rc::default(),
-        });
+        let executor: system_capnp::executor::Client =
+            capnp_rpc::new_client(ExecutableCidExecutor {
+                bytecode_cid: "record-pinned".into(),
+                calls: Rc::default(),
+            });
         reply_probe_load(params, results, executor)
     }
 }
@@ -1301,7 +1306,10 @@ fn capnp_fork_gate_same_cap_two_names_survives_redelivery() {
                 assert!(observed.iter().any(|entry| {
                     entry["delivery"] == delivery
                         && entry["name"] == alias
-                        && entry["bytecode_cid"] == identity
+                        && entry["bytecode_cid"]
+                            == serde_json::json!(
+                                cell::routing_key::derive(identity.as_bytes()).to_bytes()
+                            )
                 }));
             }
         }
@@ -1590,7 +1598,7 @@ fn attenuated_runtime_recursively_denies_returned_executor_through_real_wasm() {
         assert_eq!(
             executor_calls.get(),
             0,
-            "denied Executor.bytecodeCid reached the server"
+            "denied Executor.executableCid reached the server"
         );
     });
 }
@@ -1718,7 +1726,7 @@ fn late_delegation_uses_explicit_conduit_without_mutating_birth_set() {
         );
         assert_eq!(
             report["detail"]["delegated_bytecode_cid"],
-            serde_json::json!("late-x")
+            serde_json::json!(cell::routing_key::derive(b"late-x").to_bytes())
         );
         assert_eq!(conduit_calls.get(), 1);
         assert_eq!(delegated_calls.get(), 1);
@@ -1940,10 +1948,11 @@ fn typed_network_capabilities_are_callable_through_real_wasm() {
             http_dialer: Some(probe_http_dialer(&harness.backend_url)),
             ..FixedAuthority::default()
         };
-        let executor: system_capnp::executor::Client = capnp_rpc::new_client(BytecodeCidExecutor {
-            bytecode_cid: "bound-network-executor".into(),
-            calls: Rc::default(),
-        });
+        let executor: system_capnp::executor::Client =
+            capnp_rpc::new_client(ExecutableCidExecutor {
+                bytecode_cid: "bound-network-executor".into(),
+                calls: Rc::default(),
+            });
         let bound_executor = Grant {
             name: "bound-executor".into(),
             cap: executor.client,
@@ -1979,7 +1988,9 @@ fn typed_network_capabilities_are_callable_through_real_wasm() {
             if name == "vat-dialer" {
                 assert_eq!(
                     report["detail"]["executor_bytecode_cid"],
-                    "network-returned-executor"
+                    serde_json::json!(
+                        cell::routing_key::derive(b"network-returned-executor").to_bytes()
+                    )
                 );
             }
         }
@@ -2053,7 +2064,7 @@ fn parent_local_drop_does_not_revoke_membrane_pinned_authority() {
         );
         assert_eq!(
             report["detail"]["bytecode_cid"],
-            serde_json::json!("record-pinned")
+            serde_json::json!(cell::routing_key::derive(b"record-pinned").to_bytes())
         );
     });
 }
@@ -2149,7 +2160,7 @@ fn epoch_revocation_rejects_an_in_flight_production_p3_capability_call() {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let executor: system_capnp::executor::Client =
-            capnp_rpc::new_client(GatedBytecodeCidExecutor {
+            rpc::wasm_executor(GatedExecutableCidExecutor {
                 started: started.clone(),
                 release: release.clone(),
             });

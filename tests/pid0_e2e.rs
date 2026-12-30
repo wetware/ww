@@ -2247,15 +2247,17 @@ mod rust_lifecycle {
                 count_event_code(&logs, 1) > 0,
                 "the host must classify the initial failure as authoritative\n{logs}"
             );
-            let diagnostic = logs
-                .lines()
-                .find(|line| line.starts_with("PID0 startup failed: "))
-                .expect("Host startup diagnostic");
-            eprintln!("{diagnostic}");
-            assert!(
-                diagnostic.contains("PID0 #initialize returned err (code 2)"),
-                "the guest must fail initialization before committing readiness\n{logs}"
-            );
+            if status_bytes.is_some() {
+                assert!(
+                    logs.contains("unpaired bin/status.wasm"),
+                    "Host must refuse corrupt status before starting PID0\n{logs}"
+                );
+            } else {
+                assert!(
+                    logs.contains("PID0 startup failed: PID0 #initialize returned err (code 2)"),
+                    "missing status must fail guest initialization\n{logs}"
+                );
+            }
             assert_route_unavailable(&client, http_addr, "/status").await;
         }
     }
@@ -3322,6 +3324,46 @@ async fn invalid_selected_kernel_fails_without_installed_or_embedded_fallback() 
             !logs.contains("Loaded selected kernel artifact"),
             "{case} reached PID0 generation construction\n{logs}"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_execution_role_cannot_start_a_generation() {
+    let _guard = e2e_lock().await;
+    let (kubo_addr, client) = require_kubo().await;
+    for (role, artifact) in [
+        ("boot/kernel.wasm", KERNEL_WASM_PATH),
+        ("boot/auth.wasm", "target/owner-policy.wasm"),
+        ("bin/status.wasm", STATUS_WASM_PATH),
+    ] {
+        let mut bytes = required_artifact(artifact);
+        let marker = b"ww.execution";
+        let offset = bytes
+            .windows(marker.len() + 8)
+            .position(|window| {
+                window.starts_with(marker)
+                    && window[marker.len()..] == authority::EXECUTION_GENERATION
+            })
+            .expect("execution marker")
+            + marker.len();
+        bytes[offset] ^= 1;
+        let stale = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(stale.path(), bytes).unwrap();
+        let admin = unused_addr().await;
+        let http = unused_addr().await;
+        let home = tempfile::tempdir().unwrap();
+        let mut options = NodeOptions::installed(Some(http));
+        options.mounts.push(format!(
+            "{}:/{role}",
+            stale.path().canonicalize().unwrap().display()
+        ));
+        let mut node = RunningNode::spawn(home.path(), admin, kubo_addr, &options);
+        let (exit, _) = wait_for_exit_without_readiness(&client, admin, &mut node).await;
+        let logs = node.logs();
+        assert_eq!(exit.code(), Some(1), "{role}\n{logs}");
+        assert!(logs.contains(&format!("unpaired {role}")), "{logs}");
+        assert!(!logs.contains("[kernel][INFO] ready"), "{logs}");
+        assert_route_unavailable(&client, http, "/status").await;
     }
 }
 

@@ -33,6 +33,21 @@ impl Drop for Charge {
     }
 }
 
+// These Host adapters replace the caller's arguments and membrane. Preserve
+// the invoker of this specific RPC independently of the committed grant owner.
+pub(super) fn spawn_request(
+    client: &executor::Client,
+    call: &executor::SpawnParams,
+) -> capnp::Result<
+    capnp::capability::Request<executor::spawn_params::Owned, executor::spawn_results::Owned>,
+> {
+    let mut request = client.spawn_request();
+    if let Some(origin) = call.hook.invocation_origin() {
+        request.hook.set_invocation_origin(origin)?;
+    }
+    Ok(request)
+}
+
 struct Build {
     tools: Rc<Tools>,
     unused: RefCell<[Option<Slot>; 3]>,
@@ -95,6 +110,7 @@ impl Build {
     async fn dispatch(
         &self,
         role: usize,
+        call: &executor::SpawnParams,
         membrane: membrane::Client,
     ) -> Result<(process::Client, CellInstanceId)> {
         let (tool, args): (_, &[&str]) = match role {
@@ -106,7 +122,7 @@ impl Build {
             ASSEMBLER => (&self.tools.assembler, &["assembler"]),
             _ => anyhow::bail!("unknown stage"),
         };
-        let mut request = tool.client.spawn_request();
+        let mut request = spawn_request(&tool.client, call)?;
         request.get().set_pipe_stderr(true);
         request.get().set_membrane(membrane);
         let mut argv = request.get().init_args(args.len() as u32);
@@ -260,14 +276,13 @@ fn denied() -> capnp::Error {
 
 pub(super) struct Bound(pub(super) Rc<Tools>, pub(super) super::program::Receipt);
 impl executor::Server for Bound {
-    async fn bytecode_cid(
+    async fn executable_cid(
         self: Rc<Self>,
-        _: executor::BytecodeCidParams,
-        mut results: executor::BytecodeCidResults,
+        _: executor::ExecutableCidParams,
+        mut results: executor::ExecutableCidResults,
     ) -> capnp::Result<()> {
         self.0.verify().await.map_err(|_| denied())?;
-        results.get().set_cid(self.0.driver.expected.to_string());
-        results.get().set_supports_piped_stderr(true);
+        results.get().set_cid(&self.0.driver.expected.to_bytes());
         Ok(())
     }
 
@@ -282,7 +297,6 @@ impl executor::Server for Bound {
         if args.has_membrane()
             || !args.get_env()?.is_empty()
             || !args.get_pipe_stderr()
-            || args.has_fuel_policy()
             || args.get_args()?.len() != 2
             || args.get_args()?.get(0)?.to_str()? != expected[0]
             || args.get_args()?.get(1)?.to_str()? != expected[1]
@@ -301,7 +315,7 @@ impl executor::Server for Bound {
             Mode::Wat => Roles::Wat(capnp_rpc::new_client(Stage(build.clone(), ASSEMBLER))),
         };
         let (driver, id) = build
-            .dispatch(DRIVER, capnp_rpc::new_client(roles))
+            .dispatch(DRIVER, &p, capnp_rpc::new_client(roles))
             .await
             .map_err(|_| denied())?;
         let _live = self.0.generation.live().map_err(|_| denied())?;

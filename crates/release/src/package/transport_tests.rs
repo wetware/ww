@@ -63,7 +63,7 @@ fn unsigned_tree_transport_preserves_large_files_empty_directories_and_receipts(
 }
 
 #[test]
-fn signed_car_preserves_the_qualified_root_descriptor_and_signature() {
+fn signed_car_preserves_the_execution_v2_root_descriptor_and_signature() {
     let temp = tempfile::tempdir().unwrap();
     let (tree, spool, key, descriptor) = fixture(temp.path());
     let package = finalize(&tree, &spool, &keyring(&key)).unwrap();
@@ -72,7 +72,7 @@ fn signed_car_preserves_the_qualified_root_descriptor_and_signature() {
     let imported = read_car(&car, &temp.path().join("imported")).unwrap();
     assert_eq!(
         imported.root().to_string(),
-        "bafybeifyyh6o4ng7sumde5mq5xtx47vi336xriqk6guja4hbd6hwlmbzne"
+        "bafybeiehcbc2e7iqvc4f6m4pborudhl2vh2mq7asicpln7c3h4ntupq5hi"
     );
     assert_eq!(
         imported

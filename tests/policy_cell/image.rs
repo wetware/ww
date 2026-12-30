@@ -101,7 +101,7 @@ impl Image {
             let bytes = command()?;
             format!(
                 "images {} {}",
-                cell::routing_key::derive(&bytes),
+                hex::encode(cell::routing_key::derive(&bytes).to_bytes()),
                 hex::encode(bytes)
             )
         } else {

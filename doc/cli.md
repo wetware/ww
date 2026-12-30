@@ -191,6 +191,14 @@ ww run SOURCE [ARG...]
 
 On Unix, run one WASI P3 command Cell on an already-running Host.
 
+Use a CLI and Host from the [same execution generation](capabilities.md#execution-generation).
+The client requires `/ww/0.3.0/terminal`. Rebuild the FHS and policy with
+the Host. There is no protocol fallback.
+
+`ww run --container` is reserved. The CLI rejects container execution
+before source selection and does not retry through Wasm. After SOURCE,
+`--container` is an ordinary argument to the Cell.
+
 All ordinary `ww run` operands authenticate to the selected Host's
 [user Terminal](capabilities.md#user-terminal-login). Without `--host` the
 CLI uses `~/.ww/identity` and the local `--port`; with `--host` it follows the
@@ -218,22 +226,22 @@ regular-file checks. Only verified absence advances the search.
 A directory result, retrieval failure, malformed outcome, denied call, missing
 execution grant, missing or non-directory local entry, or invalid `WW_PATH`
 stops the invocation without selecting a later executable. `@host` and other
-immutable entries require the session `Runtime`. A unique image-bound
+immutable entries require a `Runtime` with traversal rights. A unique image-bound
 `command.executor` can execute an exact matching local candidate without
-general `Runtime`. The returned Executor must report the exact loaded bytecode
-CID before spawn. `WW_PATH` and disclosed directory CIDs convey no retrieval or
-execution authority; `Runtime.load` remains explicit and independent of
-ambient search configuration. No installer file or profile configuration is
-required.
+general `Runtime`. Before spawn, the CLI checks `Executor.executableCid` against
+the expected binary CIDv1/raw/BLAKE3-256 of the Wasm bytes. `WW_PATH`
+and disclosed directory CIDs convey no retrieval or execution authority.
+`Runtime.load` remains independent of ambient search configuration.
+No installer file or profile configuration is required.
 
 Explicit operands preserve their resolution conventions independently of
 `WW_PATH`. Local components are read once and loaded as bytecode. A CID,
 `/ipfs/` or `/ipns/` operand with a `Runtime` grant is loaded as an immutable
-`Executable` input so the Host retrieves and verifies content; IPNS resolves
-once to an immutable target before loading. Directory operands select immediate
-`main.wasm` and preserve the existing `argv[0]`. An image-bound
-`command.executor` session resolves and verifies exact bytes locally, including
-Kubo resolution when needed.
+`Executable` input. The Host needs permission to retrieve that source.
+IPNS resolves once to an immutable target before loading. Directory operands
+select immediate `main.wasm` and preserve the existing `argv[0]`. An
+image-bound `command.executor` session resolves and verifies exact bytes
+locally, including Kubo resolution when needed.
 
 `ww run` never falls back to legacy command authorization after denial or
 failure. Existing installations that predate the bundled policy require an

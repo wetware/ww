@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use crate::auth::{TrustedKeys, MAX_MANIFEST_BYTES};
 use ipfs::ipns::{canonical_name, parse_name, SignedRecord, MAX_RECORD_SIZE};
 
-pub const COMPATIBILITY_PROFILE: &str = "wetware-host-pid0-p3-v1";
+pub const COMPATIBILITY_PROFILE: &str = "wetware-host-pid0-p3-v2";
 pub const KERNEL_PATH: &str = "fhs/boot/kernel.wasm";
 pub const AUTH_PATH: &str = "fhs/boot/auth.wasm";
 pub const DISCOVERY_PATH: &str = "fhs/boot/discovery.wasm";

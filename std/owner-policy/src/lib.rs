@@ -52,16 +52,34 @@ impl auth_policy::Server for Policy {
 
         // Only this login can activate the staged Runtime. Never cache it on
         // Policy or substitute a bootstrap capability if issuance fails.
-        // The development profile makes an owner decision and grants Stat.
-        // Never request a Runtime, including on an unpaired Host.
-        #[cfg(feature = "glia-source")]
-        let session = self.base.clone();
-        #[cfg(not(feature = "glia-source"))]
         let mut session = self.base.clone();
+        // The paired development wrapper keeps the ExecutionIssuer and the
+        // Runtime template private. On a stock Host this build grants only Stat.
+        let paired = !params.has_execution() && !params.has_available_runtime();
+        if !cfg!(feature = "glia-source") || paired {
+            for entry in params.get_applications()? {
+                let name = match entry.get_name()?.to_str()? {
+                    "glia.source" => "glia.source",
+                    "glia.wat" => "glia.wat",
+                    "glia.shell" => "glia.shell",
+                    #[cfg(feature = "glia-source")]
+                    "command.executor" => "command.executor",
+                    _ => continue,
+                };
+                if session.applications.iter().any(|(key, _)| *key == name) {
+                    return Err(capnp::Error::failed("duplicate application".into()));
+                }
+                session
+                    .applications
+                    .push((name, entry.get_cap().get_as_capability()?));
+            }
+        }
         #[cfg(not(feature = "glia-source"))]
-        if params.has_execution() {
-            let request = params.get_execution()?.runtime_request();
-            session.runtime = Some(request.send().promise.await?.get()?.get_runtime()?);
+        if params.has_available_runtime() {
+            let mut request = params.get_execution()?.runtime_request();
+            request.get().set_scope(params.get_available_runtime()?)?;
+            let reply = request.send().promise.await?;
+            session.runtime = Some(reply.get()?.get_runtime()?);
         }
         let mut grant = results.get().init_decision().init_granted();
         grant.reborrow().init_user_id().set_bytes(&id.to_bytes());
@@ -74,6 +92,7 @@ impl auth_policy::Server for Policy {
 // for the owner, independently of any future additions to PID0's grant.
 #[derive(Clone)]
 struct OwnerSession {
+    applications: Vec<(&'static str, sys::executor::Client)>,
     runtime: Option<sys::runtime::Client>,
     peer_id: Vec<u8>,
     command_path: Vec<Vec<u8>>,
@@ -102,6 +121,7 @@ impl Policy {
         let http = network.get_http();
         let routing = grant.get_routing()?;
         let base = OwnerSession {
+            applications: Vec::new(),
             runtime: None,
             peer_id: host.to_bytes(),
             command_path: system::command_path(grant)?,
@@ -146,11 +166,21 @@ impl membrane::Server for OwnerSession {
     ) -> capnp::Result<()> {
         let mut grant = results.get();
         grant.set_peer_id(&self.peer_id);
-        system::set_command_path(grant.reborrow(), &self.command_path)?;
         grant.set_stat(self.stat.clone());
+        if !self.applications.is_empty() {
+            let mut extras = grant.reborrow().init_extras(self.applications.len() as u32);
+            for (index, (name, client)) in self.applications.iter().enumerate() {
+                let mut entry = extras.reborrow().get(index as u32);
+                entry.set_name(*name);
+                entry
+                    .init_cap()
+                    .set_as_capability(client.client.clone().hook);
+            }
+        }
         if cfg!(feature = "glia-source") {
             return Ok(());
         }
+        system::set_command_path(grant.reborrow(), &self.command_path)?;
         if let Some(runtime) = &self.runtime {
             grant.set_runtime(runtime.clone());
         }
@@ -226,8 +256,87 @@ mod tests {
     struct Stub;
     impl sys::stat::Server for Stub {}
     impl sys::runtime::Server for Stub {}
+    impl sys::executor::Server for Stub {}
     impl auth_capnp::identity::Server for Stub {}
     impl registration_capnp::registrar::Server for Stub {}
+
+    #[test]
+    fn owner_requests_only_the_available_runtime_after_key_verification() -> capnp::Result<()> {
+        use capnp::traits::ImbueMut;
+        use std::{cell::Cell, rc::Rc};
+
+        struct Issuer(Rc<Cell<usize>>);
+        impl sys::execution_issuer::Server for Issuer {
+            async fn runtime(
+                self: capnp::capability::Rc<Self>,
+                params: sys::execution_issuer::RuntimeParams,
+                mut results: sys::execution_issuer::RuntimeResults,
+            ) -> capnp::Result<()> {
+                self.0.set(self.0.get() + 1);
+                let scope = params.get()?.get_scope()?;
+                assert!(matches!(
+                    scope.get_wasm()?.which()?,
+                    sys::wasm_selection::Any(())
+                ));
+                assert!(scope.get_acquire_wasm());
+                assert!(!scope.has_containers() && !scope.get_acquire_containers());
+                results.get().set_runtime(capnp_rpc::new_client(Stub));
+                Ok(())
+            }
+        }
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
+        let other = ed25519_dalek::SigningKey::from_bytes(&[2; 32]).verifying_key();
+        let host = PublicKey::from(ed25519::PublicKey::try_from_bytes(key.as_bytes()).unwrap())
+            .to_peer_id();
+        let mut message = capnp::message::Builder::new_default();
+        let mut caps = Vec::new();
+        let mut source = message.init_root::<membrane::graft_results::Builder<'_>>();
+        source.imbue_mut(&mut caps);
+        source.set_peer_id(&host.to_bytes());
+        source.set_stat(capnp_rpc::new_client(Stub));
+        let policy: auth_policy::Client =
+            capnp_rpc::new_client(Policy::from_graft(source.into_reader())?);
+        for (verified, available) in [(other, true), (key, false), (key, true)] {
+            let calls = Rc::new(Cell::new(0));
+            let mut request = policy.authorize_request();
+            request.get().set_verifying_key(verified.as_bytes());
+            request
+                .get()
+                .set_execution(capnp_rpc::new_client(Issuer(calls.clone())));
+            let application: sys::executor::Client = capnp_rpc::new_client(Stub);
+            let mut entry = request.get().init_applications(1).get(0);
+            entry.set_name("glia.source");
+            entry.init_cap().set_as_capability(application.client.hook);
+            if available {
+                let mut scope = request.get().init_available_runtime();
+                scope.reborrow().init_wasm().set_any(());
+                scope.set_acquire_wasm(true);
+            }
+            let reply = futures::executor::block_on(request.send().promise)?;
+            let expected = verified == key && available && !cfg!(feature = "glia-source");
+            assert_eq!(calls.get(), usize::from(expected));
+            match reply.get()?.get_decision()?.which()? {
+                auth_policy::decision::Denied(()) => assert_ne!(verified, key),
+                auth_policy::decision::Granted(grant) => {
+                    assert_eq!(verified, key);
+                    let grant = futures::executor::block_on(
+                        grant.get_session()?.graft_request().send().promise,
+                    )?;
+                    assert_eq!(grant.get()?.has_runtime(), expected);
+                    let extras = grant.get()?.get_extras()?;
+                    if cfg!(feature = "glia-source") {
+                        assert!(extras.is_empty());
+                    } else {
+                        // Explicit tool selection is independent of Runtime.
+                        assert_eq!(extras.len(), 1);
+                        assert_eq!(extras.get(0).get_name()?.to_str()?, "glia.source");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn owner_keeps_only_selected_handles_across_grafts() -> capnp::Result<()> {
@@ -272,6 +381,39 @@ mod tests {
             assert!(grant.get_extras()?.is_empty());
             assert!(!grant.get_network()?.get_stream().has_dialer());
             assert!(!grant.get_routing()?.has_finder());
+        }
+        // An offer is not an instruction to forward every entry. Only the
+        // paired restricted profile accepts an independently offered command.
+        for names in [
+            &["glia.wat", "native.executor", "command.executor"][..],
+            &["glia.wat", "glia.wat"][..],
+        ] {
+            let mut request = policy.authorize_request();
+            request.get().set_verifying_key(key.as_bytes());
+            let mut list = request.get().init_applications(names.len() as u32);
+            for (index, name) in names.iter().enumerate() {
+                let client: sys::executor::Client = capnp_rpc::new_client(Stub);
+                let mut entry = list.reborrow().get(index as u32);
+                entry.set_name(*name);
+                entry.init_cap().set_as_capability(client.client.hook);
+            }
+            let reply = futures::executor::block_on(request.send().promise);
+            if names.len() == 2 {
+                assert!(reply.is_err_and(|e| e.to_string().contains("duplicate application")));
+                continue;
+            }
+            let reply = reply?;
+            let auth_policy::decision::Granted(grant) = reply.get()?.get_decision()?.which()?
+            else {
+                panic!("expected owner grant");
+            };
+            let response =
+                futures::executor::block_on(grant.get_session()?.graft_request().send().promise)?;
+            let extras = response.get()?.get_extras()?;
+            assert_eq!(extras.len(), 1 + u32::from(cfg!(feature = "glia-source")));
+            assert_eq!(extras.get(0).get_name()?.to_str()?, "glia.wat");
+            #[cfg(feature = "glia-source")]
+            assert_eq!(extras.get(1).get_name()?.to_str()?, "command.executor");
         }
         Ok(())
     }

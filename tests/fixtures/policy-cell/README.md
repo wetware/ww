@@ -144,7 +144,7 @@ enables the HTTP listener and checks `/status`. PID0 drains more than one
 pipe buffer of policy output during setup.
 Alice receives Stat and a writable Leaf. Bob can read Alice's value, but
 `Leaf.write` returns `PermissionDenied`. In normal mode the policy receives
-the offer and withholds execution from both users. In general mode the same
+the issuer and withholds execution from both users. In general mode the same
 policy grants Runtime to Alice, withholds it from Bob and denies the Host
 principal. An unknown key receives no session.
 
@@ -162,7 +162,7 @@ PID0 → policy        child Membrane with Stat, Service and pending-test Barrie
 policy → PID0        PolicyService via system::serve and Process.bootstrap
 PID0 → Host          PolicyService and optional ceiling via Registrar.install
 client → Terminal    Signer for the login challenge
-Terminal → policy    verified login public key and optional ExecutionOffer
+Terminal → policy    verified login public key and optional ExecutionIssuer
 policy → Terminal    session Membrane on success, paired with a UserId
 Terminal → Alice     session → Stat and Service → Leaf.read and Leaf.write
                      optional Runtime or image-bound Executor
@@ -195,13 +195,13 @@ The registrar calls `PolicyService.ready` on the same export that implements
 `AuthPolicy`. A successful cast alone cannot satisfy the handshake.
 
 Terminal sends the verified public key to `AuthPolicy.authorize`.
-Only the execution tests enable a private `ExecutionOffer` on this call.
+Only the execution tests enable a private `ExecutionIssuer` on this call.
 The policy selects an identity and a live session. The Host checks the
 [canonical ID](../../../doc/capabilities.md#portable-user-identity) and
 applies recursive epoch checks. The login client receives no identity
 assertion. A test proxy checks the expected binding on selected replies
 before forwarding the decision to Terminal. Session grafts expose only
-the fields listed above. No offer, registrar or policy export
+the fields listed above. No issuer, registrar or policy export
 enters the session. The public fixture data and the two user roles
 define no production configuration format.
 
@@ -221,7 +221,7 @@ define no production configuration format.
   Test PID0 registers a general ceiling on the first boot. On the second
   boot it registers only the CID of the [test command](../counted-start-component.wat)
   and passes the command bytes to the policy. The policy checks that the
-  restricted offer rejects a Runtime request and other bytes. In both
+  restricted issuer rejects a Runtime request and other bytes. In both
   cases the policy verifies that the pending grant rejects calls before
   it returns Alice's decision. Alice loads the command through Runtime or
   receives the image-bound Executor as the `command` export. The client

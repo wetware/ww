@@ -393,6 +393,21 @@ fn canonical_multiplatform_descriptor_preserves_actual_build_provenance() {
 }
 
 #[test]
+fn previous_execution_profile_cannot_pair_with_this_host_or_deployment() {
+    let fixture = Fixture::new();
+    let mut previous = descriptor(fixture.name(), 1);
+    let old = "wetware-host-pid0-p3-v1";
+    previous.deployment.compatibility = old.into();
+    assert!(previous.validate().is_err());
+    previous.deployment.compatibility = COMPATIBILITY_PROFILE.into();
+    previous.hosts[0].compatibility = old.into();
+    assert!(previous.validate().is_err());
+    previous.deployment.compatibility = old.into();
+    previous.hosts[1].compatibility = old.into();
+    assert!(previous.validate().is_err());
+}
+
+#[test]
 fn signed_welcome_requires_the_declared_path_digest_and_bytes() {
     let fixture = Fixture::new();
     let mut d = descriptor(fixture.name(), 1);
@@ -880,7 +895,7 @@ fn version_one_descriptor_golden_cid() {
     let descriptor = descriptor(name, 7);
     assert_eq!(
         descriptor.cid().unwrap().to_string(),
-        "bafyreialiysos4suv6rxesralecyon26yl32wqkqpk2parn4a52vj3mugu"
+        "bafyreie7ibyo5w5r52bh2u23bikog2lq44hftwzll5sttfsxs3fxslem2u"
     );
 }
 

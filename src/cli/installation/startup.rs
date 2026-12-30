@@ -57,21 +57,38 @@ pub(crate) async fn resolve(
             };
             let source = sources.first().context("missing managed FHS capture")?;
             match authenticate(&home, &receipt, source) {
-                Ok(evidence) => Ok(evidence.map(|(descriptor, signed)| {
-                    // Compute bytecode identities from the same authenticated
-                    // capture. Never reopen paths for an issuance ceiling.
-                    let images = source
-                        .entries()
-                        .iter()
-                        .filter_map(|entry| {
-                            let data = entry.data.as_ref()?;
-                            (entry.path.ends_with(".wasm")
-                                && data.len() <= ww::cell::sched::MAX_COMPONENT_BYTES)
-                                .then(|| (entry.path.clone(), ww::cell::routing_key::derive(data)))
-                        })
-                        .collect();
-                    (descriptor, signed, images)
-                })),
+                Ok(evidence) => {
+                    // Authenticated execution consumers can select only a
+                    // compatible inventory. An overlay is checked separately
+                    // against these exact signed digests at selection time.
+                    if evidence.is_some() {
+                        for entry in source.entries() {
+                            if ww::packaging::execution_role(&entry.path) {
+                                let data = entry.data.as_ref().context("missing execution role")?;
+                                ww::packaging::verify_execution_generation(data).with_context(
+                                    || format!("unpaired installed {}", entry.path),
+                                )?;
+                            }
+                        }
+                    }
+                    Ok(evidence.map(|(descriptor, signed)| {
+                        // Compute bytecode identities from the same authenticated
+                        // capture. Never reopen paths for an issuance ceiling.
+                        let images = source
+                            .entries()
+                            .iter()
+                            .filter_map(|entry| {
+                                let data = entry.data.as_ref()?;
+                                (entry.path.ends_with(".wasm")
+                                    && data.len() <= ww::cell::sched::MAX_COMPONENT_BYTES)
+                                    .then(|| {
+                                        (entry.path.clone(), ww::cell::routing_key::derive(data))
+                                    })
+                            })
+                            .collect();
+                        (descriptor, signed, images)
+                    }))
+                }
                 Err(error) => {
                     // Ordinary boot requires local ownership, not a release
                     // keyring. Authenticated consumers must require evidence.

@@ -205,7 +205,7 @@ impl Admitted<'_> {
         let tool: executor::Client =
             authority::get_extra(&saved.get()?.get_extras()?, "glia.frontend")?;
         denied(
-            tool.bytecode_cid_request().send().promise.await,
+            tool.executable_cid_request().send().promise.await,
             PermissionDenied,
         );
         let derived = tool.clone().with_limits_request().send();

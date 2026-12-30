@@ -58,8 +58,7 @@ impl Host {
         descriptor: &Descriptor,
         mounts: &[String],
     ) -> Result<Self> {
-        let (child, port, _, root) =
-            boot_host(home, kubo, descriptor, Package::StdlibProbe, mounts).await?;
+        let (child, port, _, root) = boot_host(home, kubo, descriptor, None, mounts).await?;
         Ok(Self { child, port, root })
     }
 
