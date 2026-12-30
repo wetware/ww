@@ -11,6 +11,7 @@ use crate::types::{BindingId, Graph, InstanceId, JoinOperand, Judgment, Origin, 
 mod algebraic;
 pub use algebraic::{Pattern, Test};
 mod bindings;
+pub mod descriptors;
 mod imports;
 mod input;
 use crate::{Comparison, Expression, Phrase, Span};
