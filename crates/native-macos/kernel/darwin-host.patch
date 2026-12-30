@@ -1,0 +1,9 @@
+--- a/scripts/mod/file2alias.c
++++ b/scripts/mod/file2alias.c
+@@ -47 +47 @@
+-} uuid_t;
++} kernel_uuid_t;
+@@ -52,2 +52,3 @@
+  * we handle those differences explicitly below */
++#define uuid_t kernel_uuid_t
+ #include "../../include/linux/mod_devicetable.h"
