@@ -321,7 +321,9 @@ and every value is nonexpansive.
 `Expression::Map(MapEntries)` retains both expressions and the key span.
 For a string literal, `key_text` contains the decoded UTF-8 bytes without
 normalization. Other expressions have no literal text. The frontend keeps
-every entry, including repeated keys. Duplicate-key semantics remain open.
+every entry, including repeated keys. A replacement must retain the latest
+supplied key representation in the new map. Earlier roots retain the
+previous representation. The frontend does not execute replacements.
 
 `Analysis::map` and `Checked::map` return an allocation-free `MapItems`
 view. Each `MapItem` gives the judgment, effect occurrence and cumulative

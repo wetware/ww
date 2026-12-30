@@ -209,3 +209,24 @@ fn map_observation_retains_repeated_keys_and_equal_row_joins() {
         assert_eq!(entries[1].prefix, fact.effect);
     }
 }
+
+#[test]
+fn shell_plan_rejects_generic_maps_before_publication() {
+    use crate::ir::specialize::phrase;
+    use session::{Rejected, Session};
+
+    let mut session = Session::<()>::default();
+    for (revision, text) in (17..).zip(["{}", "{1: true}", "{(1, true): 2}"]) {
+        let parsed = crate::parse_phrase(text).unwrap();
+        let mut budget = 100_000;
+        let result = session.prepare(&parsed, revision, &mut budget, |checked, work| {
+            phrase::plan_algebraic(checked, work, phrase::Limits::default())
+        });
+        assert!(matches!(
+            result,
+            Err(Rejected::Admission(phrase::Rejection::Submission(
+                phrase::Failure::Unsupported(Origin { source, span })
+            ))) if source == revision && span == (0..text.len())
+        ));
+    }
+}
