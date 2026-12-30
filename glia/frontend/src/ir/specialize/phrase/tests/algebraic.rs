@@ -224,3 +224,55 @@ fn irrefutable_patterns_respect_pending_capacity() {
         })
         .unwrap();
 }
+
+#[test]
+fn descriptors_survive_new_local_indices_and_exact_retries() {
+    let mut session = Session::default();
+    types(&mut session);
+    let sample = admit(&mut session, 2, "let t = Branch (Leaf 2, Empty)");
+    let registry = descriptors::Registry::default();
+    let first = registry
+        .prepare(&sample, &mut 100000, Limits::default())
+        .unwrap();
+    let old_ty = sample.results().last().unwrap().unwrap();
+    let old = first.submission.descriptor(old_ty).unwrap();
+    assert_eq!(registry.retained_bytes(), 0);
+    let registry = first.next;
+    let retained = registry.retained_bytes();
+    let next = admit(&mut session, 3, "(true, (), 1, (true, false), t)");
+    let mut work = 100000;
+    let prepared = registry
+        .prepare(&next, &mut work, Limits::default())
+        .unwrap();
+    let cost = 100000 - work;
+    let bytes = prepared.requested_bytes;
+    assert!(bytes >= prepared.retained_bytes());
+    let index = next
+        .operations()
+        .iter()
+        .position(|op| matches!(op.kind, Kind::Load(_)))
+        .unwrap();
+    let local = next.results()[index].unwrap();
+    assert_ne!(local, old_ty);
+    assert_eq!(prepared.submission.descriptor(local), Some(old));
+    drop(prepared);
+    let retry = |mut work, bytes| {
+        registry.prepare(
+            &next,
+            &mut work,
+            Limits {
+                bytes,
+                ..Limits::default()
+            },
+        )
+    };
+    assert_eq!(retry(cost - 1, bytes).unwrap_err(), Failure::WorkLimit);
+    assert_eq!(retry(cost, bytes - 1).unwrap_err(), Failure::StorageLimit);
+    assert_eq!(registry.retained_bytes(), retained);
+    let prepared = retry(cost, bytes).unwrap();
+    assert_eq!(prepared.submission.descriptor(local), Some(old));
+    eprintln!(
+        "translation work={cost} requested={bytes} retained={}",
+        prepared.retained_bytes()
+    );
+}

@@ -12,6 +12,7 @@ mod algebraic;
 pub mod equality;
 pub use algebraic::{Pattern, Test};
 mod bindings;
+pub mod descriptors;
 mod imports;
 mod input;
 use crate::{Comparison, Expression, Phrase, Span};
