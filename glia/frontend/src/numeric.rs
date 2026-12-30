@@ -177,6 +177,62 @@ fn from_i128(kind: IntegerKind, value: i128) -> Option<Integer> {
     }
 }
 
+/// Closed numeric value accepted by scalar storage helpers.
+///
+/// Storage preserves raw bits without wire discriminants or normalization.
+/// Equality and hashing are intentionally absent.
+#[derive(Clone, Copy, Debug)]
+pub enum NumericValue {
+    /// Fixed-width integer value.
+    Integer(Integer),
+    /// IEEE 754 floating-point value with raw bits.
+    Float(Float),
+}
+
+impl NumericValue {
+    /// Returns the numeric kind of this value.
+    pub fn kind(self) -> NumericKind {
+        match self {
+            Self::Integer(value) => NumericKind::Integer(value.kind()),
+            Self::Float(value) => value.kind(),
+        }
+    }
+
+    /// Returns the raw bit pattern zero-extended to `u64`.
+    ///
+    /// Bits above the logical width are zero. Signed zeros and NaN sign and
+    /// payload bits are preserved.
+    pub fn bits(self) -> u64 {
+        match self {
+            Self::Integer(value) => value.bits(),
+            Self::Float(Float::F32(bits)) => u64::from(bits),
+            Self::Float(Float::F64(bits)) => bits,
+        }
+    }
+
+    /// Decodes raw storage bits when storage reports `expected` as its kind.
+    ///
+    /// Returns `None` when `stored` is `None`, when `stored` differs from
+    /// `expected`, or when `bits` contains nonzero bits above the logical
+    /// width of `expected`. Valid bits are preserved without normalization.
+    pub fn from_storage(
+        expected: NumericKind,
+        stored: Option<NumericKind>,
+        bits: u64,
+    ) -> Option<Self> {
+        if stored != Some(expected) {
+            return None;
+        }
+        match expected {
+            NumericKind::Integer(kind) => Integer::from_bits(kind, bits).map(Self::Integer),
+            NumericKind::F32 => u32::try_from(bits)
+                .ok()
+                .map(|bits| Self::Float(Float::F32(bits))),
+            NumericKind::F64 => Some(Self::Float(Float::F64(bits))),
+        }
+    }
+}
+
 /// Closed set of integer bit operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BitOp {

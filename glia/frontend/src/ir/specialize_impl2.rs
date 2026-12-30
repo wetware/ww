@@ -778,8 +778,35 @@ impl<'p, 'w> Planner<'p, 'w> {
             .get(start as usize..(start + len) as usize)
             .ok_or(Failure::InconsistentAnalysis)?;
         match kind {
-            // The checker can select these declarations before the shared
-            // command and phrase plan has a bit operation.
+            OrdinaryKind::I32Bit(op) if self.budget.phrase_bits => {
+                let Op::Apply { callee, .. } = node.op else {
+                    return Err(Failure::InconsistentAnalysis);
+                };
+                let reference = program.node(callee);
+                let arity = phrase::NumericOp::I32Bit(op).arity();
+                if !matches!(reference.op, Op::Ordinary { .. }) || stages.len() != arity {
+                    return Err(self.unsupported(span));
+                }
+                let word = ValueKind::Scalar(Scalar::I32);
+                self.verify_kind(node.judgment.ty, word, &draft.subst, span)?;
+                self.schedule(
+                    tasks,
+                    Task::Emit(Action::Session {
+                        reference,
+                        call: Some((node, false)),
+                    }),
+                )?;
+                for stage in stages.iter().rev() {
+                    self.verify_kind(
+                        program.node(stage.argument).judgment.ty,
+                        word,
+                        &draft.subst,
+                        span,
+                    )?;
+                    self.schedule(tasks, Task::Eval(stage.argument, false))?;
+                }
+                Ok(())
+            }
             OrdinaryKind::I32Bit(_) | OrdinaryKind::U32Bit(_) => Err(self.unsupported(span)),
             OrdinaryKind::OptionFold => {
                 if stages.len() != 3 {
