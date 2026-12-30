@@ -164,8 +164,12 @@ fn i32_bits_preserve_checked_identity_and_argument_order() {
                 },
                 &mut (1 << 20),
             )
+            .map_err(Box::new)
         };
-        assert!(matches!(check(&[]), Err(Failure::Unsupported(_))));
+        assert!(matches!(
+            *check(&[]).err().unwrap(),
+            Failure::Unsupported(_)
+        ));
         let a = check(&declarations).unwrap();
         let shift = a
             .bindings()
@@ -198,8 +202,8 @@ fn i32_bits_preserve_checked_identity_and_argument_order() {
         );
         declarations[0].kind = OrdinaryKind::I32Bit(BitOp::Or);
         assert!(matches!(
-            check(&declarations[..1]),
-            Err(Failure::InvalidHandle)
+            *check(&declarations[..1]).err().unwrap(),
+            Failure::InvalidHandle
         ));
         declarations[0].kind = OrdinaryKind::I32Bit(BitOp::And);
     }
