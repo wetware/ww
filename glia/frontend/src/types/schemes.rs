@@ -1068,7 +1068,7 @@ impl Transaction<'_> {
                 },
                 leaf => leaf,
             };
-            let fresh = self.alloc(fresh)?;
+            let fresh = self.alloc_validated(fresh)?;
             self.graph.nodes[fresh.index as usize].requirement = requirement;
             types[id.index as usize - plan.local_types.start] = Some(fresh);
         }
@@ -1391,7 +1391,7 @@ fn import_shared_ty(
             }
         }
     };
-    let dst = tx.alloc(shape)?;
+    let dst = tx.alloc_validated(shape)?;
     tx.graph.nodes[dst.index as usize].requirement = source.node(root)?.requirement;
     shared.put_type(root, dst);
     Ok(dst)
@@ -1576,7 +1576,7 @@ fn import_local_ty(
             }
         }
     };
-    let dst = tx.alloc(shape)?;
+    let dst = tx.alloc_validated(shape)?;
     tx.graph.nodes[dst.index as usize].requirement = source.node(root)?.requirement;
     local.put_type(root, dst);
     Ok(dst)

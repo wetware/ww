@@ -340,3 +340,32 @@ fn opaque_equality_is_contextual_and_exports_only_stored_requirements() {
         assert!(crate::parse_phrase(&input).is_err());
     }
 }
+
+#[test]
+fn public_map_allocation_and_template_substitution_require_eligible_keys() {
+    let group = resolve("type table<'k> { Table map<'k, i32> } type outer<'k> { Outer table<'k> }")
+        .unwrap();
+    for template in
+        std::iter::once(None).chain(group.iter().map(|d| d.constructors[0].payload.as_ref()))
+    {
+        let mut graph = Graph::default();
+        let mut work = 10_000;
+        let mut tx = graph.begin(&mut work).unwrap();
+        let unit = tx.alloc(Shape::Unit).unwrap();
+        let latent = tx.unknown().unwrap();
+        let key = tx
+            .alloc(Shape::Arrow {
+                argument: unit,
+                result: unit,
+                latent,
+            })
+            .unwrap();
+        if let Some(template) = template {
+            template.instantiate(&mut tx, &[key]).unwrap();
+        } else {
+            tx.alloc(Shape::Map(key, unit)).unwrap();
+        }
+        assert!(!tx.check_equality(|_, _| Ok(None)).unwrap());
+        assert_eq!(tx.commit(), Err(Error::InvalidHandle));
+    }
+}

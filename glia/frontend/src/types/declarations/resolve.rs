@@ -269,6 +269,7 @@ fn template(
             Node {
                 span: part.span.clone(),
                 kind,
+                key_parameter: false,
                 arguments,
             },
         )
@@ -528,6 +529,30 @@ fn summarize_keys(
     }
     if let Some(span) = invalid {
         return Err(Failure::Unsupported(Origin { source, span }));
+    }
+    // A caller can substitute an individual payload template without
+    // instantiating the whole family. Preserve its parameter constraints,
+    // including ones inherited through a nested nominal application.
+    for item in group {
+        if item.key_parameters.is_empty() {
+            continue;
+        }
+        tx.charge(item.arity() + item.constructors.len())
+            .map_err(Resource)?;
+        let mut keyed = filled::<bool>(item.arity()).map_err(Resource)?;
+        for &position in &item.key_parameters {
+            keyed[position as usize] = true;
+        }
+        for ctor in &mut item.constructors {
+            if let Some(field) = &mut ctor.payload {
+                tx.charge(field.nodes.len()).map_err(Resource)?;
+                for node in &mut field.nodes {
+                    if let K::Variable(position) = node.kind {
+                        node.key_parameter = keyed[position as usize];
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

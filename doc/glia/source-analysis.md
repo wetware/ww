@@ -306,9 +306,10 @@ maps requires equality for both keys and values.
 `TypeDeclaration::key_parameters` lists the type parameters that must
 remain eligible as keys, even when a constructor omits the corresponding
 map field. Declaration checking propagates these requirements through
-recursive groups and imported types. A low-level graph caller that refines
-a constrained parameter must call `Transaction::check_equality` before
-freezing or committing. Supply the defining equality summary for local types
+recursive groups and imported types. A low-level graph caller must call
+`Transaction::check_equality` after allocating a map, substituting a
+constrained template or refining a constrained parameter. Discharge
+these obligations before freezing or committing. Supply the defining equality summary for local types
 and the public summary for imports. An unresolved requirement blocks commit.
 
 Each entry contains two expressions. The checker visits the key before the

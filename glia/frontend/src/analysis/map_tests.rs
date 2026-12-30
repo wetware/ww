@@ -230,3 +230,25 @@ fn shell_plan_rejects_generic_maps_before_publication() {
         ));
     }
 }
+
+#[test]
+fn deferred_key_rejection_points_to_the_refining_operand() {
+    for expression in [
+        "if true then need else call",
+        "[need, call]",
+        "match true { case true -> need case false -> call }",
+    ] {
+        let source = format!(
+            "let need k = let _ = {{k: 1}} in ()
+             let call f = f ()
+             let main () = let _ = {expression} in ()"
+        );
+        for planner in [Planning::Guarded, Planning::Full] {
+            let error = analyze_with_planning(&source, 1, &mut (1 << 21), planner).err();
+            let Some(Failure::Unsupported(site)) = error else {
+                panic!("{expression}: {error:?}");
+            };
+            assert_eq!(&source[site.span], "call", "{expression}");
+        }
+    }
+}

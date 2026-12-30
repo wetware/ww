@@ -57,7 +57,7 @@ impl PinnedKind {
             Self::MapGet => {
                 let k = tx.fresh_key()?;
                 let v = tx.alloc(Shape::Variable)?;
-                let map = tx.alloc(Shape::Map(k, v))?;
+                let map = tx.alloc_validated(Shape::Map(k, v))?;
                 let option = tx.alloc(Shape::Option(v))?;
                 let lookup = arrow(tx, map, empty, option)?;
                 arrow(tx, k, empty, lookup)
@@ -68,7 +68,7 @@ impl PinnedKind {
                 let effects = tx.unknown()?;
                 let option = tx.alloc(Shape::Option(v))?;
                 let callback = arrow(tx, option, effects, option)?;
-                let map = tx.alloc(Shape::Map(k, v))?;
+                let map = tx.alloc_validated(Shape::Map(k, v))?;
                 let apply = arrow(tx, map, effects, map)?;
                 let with_callback = arrow(tx, callback, empty, apply)?;
                 arrow(tx, k, empty, with_callback)

@@ -1303,11 +1303,7 @@ impl<'f> Checker<'_, 'f, '_> {
                     ..
                 }) = self.constructor(None, "Some")?
                 {
-                    self.tx.unify(
-                        expected.ok_or(Problem::Unsupported)?,
-                        payload.judgment.ty,
-                        self.origin(child.span()),
-                    )?;
+                    self.operand(child, expected.ok_or(Problem::Unsupported)?)?;
                     (ty, Some(id))
                 } else {
                     (self.tx.alloc(Shape::Option(payload.judgment.ty))?, None)
@@ -1693,7 +1689,7 @@ impl<'f> Checker<'_, 'f, '_> {
         if count == 0 {
             let key = self.tx.fresh_key()?;
             let value = self.tx.alloc(Shape::Variable)?;
-            let map = self.tx.alloc(Shape::Map(key, value))?;
+            let map = self.tx.alloc_validated(Shape::Map(key, value))?;
             let mut fact = self.leaf(expr, Fact::new(scope, map, self.empty), position)?;
             fact.detail = Detail::Map {
                 start: 0,
@@ -1794,7 +1790,7 @@ impl<'f> Checker<'_, 'f, '_> {
         }
         let key = self.fact(first.key_expr).judgment.ty;
         let value = self.fact(first.value).judgment.ty;
-        let map = self.tx.alloc(Shape::Map(key, value))?;
+        let map = self.tx.alloc_validated(Shape::Map(key, value))?;
         let mut fact = Fact::new(scope, map, effect);
         fact.detail = Detail::Map {
             start,
@@ -1911,6 +1907,9 @@ impl<'f> Checker<'_, 'f, '_> {
         *self.span = expr.span();
         self.tx
             .unify(ty, fact.judgment.ty, self.origin(expr.span()))?;
+        // A refinement can expose a forbidden key under a function type.
+        // Check before the enclosing branch, arm or list widens the span.
+        self.equality()?;
         Ok(fact)
     }
 

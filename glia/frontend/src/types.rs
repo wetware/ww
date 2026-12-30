@@ -616,7 +616,18 @@ impl<'a> Transaction<'a> {
         })
     }
 
+    /// Map allocation queues a key obligation. Discharge it with
+    /// [Self::check_equality] before freezing a scheme or committing.
     pub fn alloc(&mut self, shape: Shape) -> Result<Ty, Error> {
+        if let Shape::Map(key, _) = shape {
+            self.require_key(key)?;
+        }
+        self.alloc_validated(shape)
+    }
+
+    // Only for shapes whose key requirements were already established by
+    // the checker, a declaration template or a frozen scheme.
+    pub(crate) fn alloc_validated(&mut self, shape: Shape) -> Result<Ty, Error> {
         self.attempt(|tx| {
             tx.step()?;
             match shape {
@@ -709,6 +720,9 @@ impl<'a> Transaction<'a> {
         }
     }
 
+    /// Build a nominal application from already validated arguments. A
+    /// declaration ID alone cannot check arity or parameter requirements.
+    /// Use [TypeDeclaration::instantiate] to obtain a constructor instance.
     pub fn alloc_nominal(
         &mut self,
         declaration: DeclarationId,
