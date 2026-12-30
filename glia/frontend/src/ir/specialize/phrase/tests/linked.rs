@@ -618,3 +618,28 @@ fn imported_algebraic_calls_retain_payload_and_result_type() {
         Some(returned)
     );
 }
+
+#[test]
+fn producer_and_submission_use_the_same_numeric_instructions() {
+    let p = prepare(
+        &mut Session::default(),
+        71,
+        "M::offset - 4",
+        &[("M", "pub let offset = 2 - 7")],
+        Planning::Guarded,
+        admit,
+    );
+    let [producer] = p.producers() else { panic!() };
+    let sub = &p.operations()[2];
+    let earlier = &producer.body.operations[2];
+    assert_eq!(earlier.kind.numeric(), sub.kind.numeric());
+    assert_eq!(earlier.arithmetic.as_ref().unwrap().1, 19..20);
+    assert_eq!(sub.arithmetic.as_ref().unwrap().1, 10..11);
+    assert_eq!(
+        earlier.kind.numeric().unwrap().eval(&[
+            crate::numeric::Integer::I32(2),
+            crate::numeric::Integer::I32(7)
+        ]),
+        Ok(NumericResult::Integer(crate::numeric::Integer::I32(-5)))
+    );
+}

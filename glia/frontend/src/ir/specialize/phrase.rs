@@ -14,6 +14,8 @@ pub use algebraic::{Pattern, Test};
 mod bindings;
 pub mod descriptors;
 mod imports;
+mod numeric;
+pub use numeric::{NumericOp, NumericResult};
 mod input;
 use crate::{Comparison, Expression, Phrase, Span};
 pub(super) use bindings::function as check_function;
