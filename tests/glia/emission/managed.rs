@@ -734,6 +734,41 @@ fn call_main(store: &mut Store<CoreState>, instance: &Instance) -> wasmtime::Res
     main.call(&mut *store, ())
 }
 
+#[test]
+fn command_failure_identity_survives_callback_and_tail_transfer() {
+    let source = r#"let visit n =
+  let _ = perform IO::read_byte () in
+  let _ = perform IO::write_string "v" in n
+let visit_tail n = visit n
+let main () =
+  let _ = List::map visit_tail [1, 2] in perform IO::write_string "end""#;
+    let text = list_wat(source);
+    assert!(text.contains("return_call"));
+    // Only the test copy exposes the internal tag. The ABI still reports
+    // both uncaught failures as 1, even after reusing the same instance.
+    let probe = text.replacen("(global $exit ", "(global $exit (export \"probe\") ", 1);
+    let engine = wasm_engine().unwrap();
+    let (mut store, instance) = instantiate_core(&engine, &probe, CoreState::default()).unwrap();
+    let tag = instance.get_global(&mut store, "probe").unwrap();
+    for (read, write, expected, attempts) in [
+        (true, true, 1, 0),
+        (false, true, 2, 1),
+        (false, false, 0, 3),
+    ] {
+        let state = store.data_mut();
+        state.fail_read = read;
+        state.fail_write = write;
+        state.write_calls = 0;
+        assert_eq!(
+            call_main(&mut store, &instance).unwrap(),
+            i32::from(expected != 0)
+        );
+        assert_eq!(tag.get(&mut store).i32(), Some(expected));
+        assert_eq!(store.data().write_calls, attempts);
+    }
+    assert_eq!(store.data().output, b"vvend");
+}
+
 async fn forced_gc_and_replacement() {
     let engine = wasm_engine().unwrap();
     let source = r#"let main () =
