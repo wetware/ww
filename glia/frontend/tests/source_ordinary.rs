@@ -109,3 +109,98 @@ fn unselected_name_and_checked_external_alias_stop_at_different_stages() {
         );
     }
 }
+
+#[test]
+fn i32_bits_preserve_checked_identity_and_argument_order() {
+    use glia_frontend::{
+        analysis::{
+            analyze_sources, BindingKind, Failure, OrdinaryDeclaration, OrdinaryKind,
+            SourceAnalysis, SourceSelection,
+        },
+        numeric::BitOp,
+        source::{SourceLimits, SourceTable},
+        types::{Origin, Shape},
+    };
+    let src = "let shift = I32::shr
+        let mask = I32::shl 31 1
+        let top = shift 31 mask
+        let main () !pure =
+          let bits = I32::bit_or (I32::bit_and mask top) (I32::bit_xor mask top) in
+          let _ = I32::popcount bits in ()";
+    let names = "I32::bit_and\nI32::bit_or\nI32::bit_xor\nI32::shl\nI32::shr\nI32::popcount";
+    let mut sources = SourceTable::new(SourceLimits::new(4, 4096, 8192));
+    let command = sources.push_command(src).unwrap();
+    let source = sources.push_auxiliary(names).unwrap();
+    let mut declarations = [
+        BitOp::And,
+        BitOp::Or,
+        BitOp::Xor,
+        BitOp::Shl,
+        BitOp::Shr,
+        BitOp::Popcount,
+    ]
+    .map(|op| {
+        let name = format!("I32::{}", op.name());
+        let start = names.find(&name).unwrap();
+        OrdinaryDeclaration {
+            kind: OrdinaryKind::I32Bit(op),
+            origin: Origin {
+                source,
+                span: start..start + name.len(),
+            },
+        }
+    });
+    for planning in [Planning::Full, Planning::Guarded] {
+        let check = |items: &[OrdinaryDeclaration]| {
+            analyze_sources(
+                &sources,
+                SourceAnalysis {
+                    command,
+                    prelude: None,
+                    revision: 1,
+                    planning,
+                    retention: Retention::Conservative,
+                    selection: SourceSelection::Ordinary(items),
+                },
+                &mut (1 << 20),
+            )
+        };
+        assert!(matches!(check(&[]), Err(Failure::Unsupported(_))));
+        let a = check(&declarations).unwrap();
+        let shift = a
+            .bindings()
+            .iter()
+            .find(|b| &src[b.span.clone()] == "shift")
+            .unwrap();
+        let BindingKind::Alias(target) = shift.kind else {
+            panic!("missing primitive alias")
+        };
+        assert_eq!(
+            a.ordinary(target).unwrap().kind,
+            OrdinaryKind::I32Bit(BitOp::Shr)
+        );
+        let call = a
+            .definitions()
+            .map(|(def, _)| def.body)
+            .find(|e| &src[e.span()] == "shift 31 mask")
+            .unwrap();
+        let stages: Vec<_> = a.stages(call).unwrap().collect();
+        assert_eq!(stages.len(), 2);
+        assert_eq!(&src[stages[0].0.span()], "31");
+        assert_eq!(&src[stages[1].0.span()], "mask");
+        assert_eq!(stages[1].1.span, call.span());
+        assert_eq!(
+            a.graph()
+                .resolve(stages[1].1.result.ty, &mut (1 << 20))
+                .unwrap()
+                .1,
+            Shape::I32
+        );
+        declarations[0].kind = OrdinaryKind::I32Bit(BitOp::Or);
+        assert!(matches!(
+            check(&declarations[..1]),
+            Err(Failure::InvalidHandle)
+        ));
+        declarations[0].kind = OrdinaryKind::I32Bit(BitOp::And);
+    }
+}

@@ -4,6 +4,7 @@
 use super::modules::LinkedModule;
 use super::pinned::{self, PinnedDeclaration};
 use super::{Analysis, Binding, Problem, Tables};
+use crate::numeric::BitOp;
 use crate::types::{BindingId, Error, Initializer, Judgment, Origin, Row, Shape, Transaction, Ty};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +19,7 @@ pub enum OrdinaryKind {
     ByteOfI32,
     ByteToI32,
     OptionFold,
+    I32Bit(BitOp),
 }
 
 impl OrdinaryKind {
@@ -28,6 +30,7 @@ impl OrdinaryKind {
             Self::ByteOfI32 => ("Byte", "of_i32"),
             Self::ByteToI32 => ("Byte", "to_i32"),
             Self::OptionFold => ("Option", "fold"),
+            Self::I32Bit(op) => ("I32", op.name()),
         }
     }
 
@@ -76,6 +79,22 @@ impl OrdinaryKind {
                         result: last,
                     })?,
                 )
+            }
+            Self::I32Bit(op) => {
+                // Binary operations are curried i32 -> i32 -> i32. Shifts
+                // take the count first; Popcount takes one i32 argument.
+                let i32_ty = tx.alloc(Shape::I32)?;
+                let result = match op {
+                    BitOp::Popcount => i32_ty,
+                    BitOp::And | BitOp::Or | BitOp::Xor | BitOp::Shl | BitOp::Shr => {
+                        tx.alloc(Shape::Arrow {
+                            argument: i32_ty,
+                            latent: empty,
+                            result: i32_ty,
+                        })?
+                    }
+                };
+                (i32_ty, result)
             }
         };
         tx.alloc(Shape::Arrow {
@@ -217,7 +236,7 @@ impl Tables {
         }
         // Compare each module name once, including on misses. The Pair path
         // keeps the original module check followed by one check per member.
-        for namespace in ["Pair", "Byte", "Option"] {
+        for namespace in ["Pair", "Byte", "Option", "I32"] {
             tx.charge(1)?;
             if namespace.len() != module.len() {
                 continue;
@@ -305,7 +324,7 @@ impl Selection<'_> {
             });
         }
         tx.charge(1)?;
-        if len > 5 || (matches!(self, Self::Projections(_)) && len > 2) {
+        if len > 11 || (matches!(self, Self::Projections(_)) && len > 2) {
             return Err(Error::InvalidHandle);
         }
         // Prepay validation, every pair comparison and all registry slots
