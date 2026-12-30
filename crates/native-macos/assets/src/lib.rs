@@ -246,4 +246,4 @@ pub use distribution::{install_linux, install_mac, remove, LinuxAssets, MacAsset
 #[cfg(all(feature = "host", target_os = "macos", target_arch = "aarch64"))]
 mod host;
 #[cfg(all(feature = "host", target_os = "macos", target_arch = "aarch64"))]
-pub use host::{run_guest, verify_guest, Guest};
+pub use host::{run_guest, verify_guest, Guest, MAX_WALL_MILLIS};

@@ -9,7 +9,13 @@ use std::process::{Child, Command};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as Lines};
 use tokio::net::UnixStream;
+use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
+
+/// Maximum workload wall time supported by this launcher profile.
+/// The Host must reject larger requests before dispatch.
+pub const MAX_WALL_MILLIS: u64 = 90_000;
+const SESSION_LIMIT: Duration = Duration::from_millis(MAX_WALL_MILLIS + 50_000);
 
 #[derive(Clone, Debug)]
 pub struct Guest {
@@ -213,12 +219,19 @@ pub async fn run_guest<F: Future>(
     run: impl FnOnce(UnixStream, UnixStream) -> F,
 ) -> io::Result<F::Output> {
     let g = guest.clone();
-    let (assets, store) = timeout(
+    let (command, log, lease) = timeout(
         Duration::from_secs(30),
-        tokio::task::spawn_blocking(move || prepare(&g, true)),
+        tokio::task::spawn_blocking(move || launch_inputs(&g)),
     )
     .await?
     .map_err(io::Error::other)??;
+    session(command, log, lease, run).await
+}
+
+type Lease = (MacAssets, tempfile::TempDir);
+
+fn launch_inputs(guest: &Guest) -> io::Result<(Command, File, Lease)> {
+    let (assets, store) = prepare(guest, true)?;
     let store = store.ok_or_else(|| io::Error::other("missing staged store"))?;
     let log_dir = directory(
         guest
@@ -252,15 +265,67 @@ pub async fn run_guest<F: Future>(
         .arg("--image")
         .arg(&guest.image)
         .args(["--memory-mib", "6144", "--cpus", "2", "--idle-ms", "30000"]);
-    session(command, log, run).await
+    Ok((command, log, (assets, store)))
 }
 
+// Only sockets cross between the launcher worker and the RPC LocalSet. If the
+// caller drops its future, closing cancel_tx notifies the owner without blocking
+// the executor. Dropping the JoinHandle does not cancel the owner's cleanup.
 async fn session<F: Future>(
-    mut cmd: Command,
+    cmd: Command,
     log: File,
+    lease: impl Send + 'static,
     run: impl FnOnce(UnixStream, UnixStream) -> F,
 ) -> io::Result<F::Output> {
-    let (rpc, peer) = pair()?;
+    let (ready, connected) = oneshot::channel::<(Socket, Socket)>();
+    let (cancel_tx, cancelled) = oneshot::channel::<()>();
+    let owner = tokio::task::spawn_blocking(move || {
+        let _lease = lease;
+        // A private driver permits cleanup even if the caller's runtime stops.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                tokio::select! {
+                    biased;
+                    _=cancelled=>Err(io::Error::other("guest transaction cancelled")),
+                    result=own(cmd,log,ready)=>result,
+                }
+            })
+    });
+    let job = async {
+        let Ok((rpc, control)) = connected.await else {
+            return Ok(None);
+        };
+        let rpc = UnixStream::from_std(rpc)?;
+        let control = UnixStream::from_std(control)?;
+        Ok::<_, io::Error>(Some(run(rpc, control).await))
+    };
+    let join = async { owner.await.map_err(io::Error::other)? };
+    // A failed worker must cancel even an unresponsive callback. A finished
+    // callback still needs a successful worker join before we can return.
+    tokio::pin!(join, job);
+    let output = tokio::select! {
+        result = &mut join => {
+            result?;
+            job.await?
+        }
+        result = &mut job => {
+            join.await?;
+            result?
+        }
+    };
+    drop(cancel_tx);
+    output.ok_or_else(|| io::Error::other("launcher did not connect"))
+}
+
+async fn own(
+    mut cmd: Command,
+    log: File,
+    ready: oneshot::Sender<(Socket, Socket)>,
+) -> io::Result<()> {
+    let (rpc, peer) = Socket::pair()?;
+    rpc.set_nonblocking(true)?;
     let (commands, input) = pair()?;
     let (events, output) = pair()?;
     let (raw, err) = pair()?;
@@ -295,19 +360,19 @@ async fn session<F: Future>(
             Ok::<_, io::Error>(())
         })
         .await??;
-        let (control, endpoint) = UnixStream::pair()?;
-        let (out, ()) = tokio::try_join!(
-            async { Ok::<_, io::Error>(run(rpc, control).await) },
-            relay(endpoint, commands, reader, &mut child)
-        )?;
-        Ok::<_, io::Error>(out)
+        let (endpoint, control) = pair()?;
+        control.set_nonblocking(true)?;
+        ready
+            .send((rpc, control))
+            .map_err(|_| io::Error::other("guest owner disappeared"))?;
+        relay(endpoint, commands, reader, &mut child).await
     };
     // Covers the 90 s workload, reservation, startup, private wait and shutdown.
-    let (out, ()) = timeout(Duration::from_secs(140), async {
+    timeout(SESSION_LIMIT, async {
         tokio::try_join!(transaction, console(raw, log))
     })
     .await??;
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -349,24 +414,44 @@ exit "$STATUS"
         event(&mut c, "stopped", "guest").await?;
         let mut s = String::new();
         c.read_line(&mut s).await?;
-        assert_eq!(s, "{\"event\":\"exited\",\"code\":0}\n");
+        if s != "{\"event\":\"exited\",\"code\":0}\n" {
+            return Err(io::Error::other("missing verified exit"));
+        }
         Ok(())
     }
     #[tokio::test(flavor = "current_thread")]
     async fn relay_waits_and_preserves_console() -> io::Result<()> {
         let mut file = tempfile::tempfile()?;
-        session(fake("0"), file.try_clone()?, job).await??;
+        session(fake("0"), file.try_clone()?, (), job).await??;
         file.rewind()?;
         let mut s = String::new();
         file.read_to_string(&mut s)?;
         assert_eq!(s, "ww-exit raw\n");
-        assert!(session(fake("7"), tempfile::tempfile()?, job)
+        let error = session(fake("7"), tempfile::tempfile()?, (), job)
             .await
-            .is_err());
+            .unwrap_err();
+        assert!(error.to_string().contains("launcher exited"));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn relay_failure_stops_a_pending_job() -> io::Result<()> {
+        let session = session(
+            fake("0"),
+            tempfile::tempfile()?,
+            (),
+            |rpc, mut control| async move {
+                control.write_u8(b'X').await.unwrap();
+                let _keep = (rpc, control);
+                std::future::pending::<()>().await
+            },
+        );
+        let error = timeout(Duration::from_secs(3), session).await?.unwrap_err();
+        assert!(error.to_string().contains("unexpected Host command"));
         Ok(())
     }
     #[tokio::test(flavor = "current_thread")]
-    async fn cancellation_reaps_before_return() -> io::Result<()> {
+    async fn cancellation_preserves_worker_progress_and_reaps() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let pidfile = dir.path().join("pid");
         let mut cmd = Command::new("/bin/bash");
@@ -375,15 +460,37 @@ exit "$STATUS"
             &format!("echo $$ > \"$PIDFILE\"\n{SCRIPT}"),
             "test",
         ]);
+        // A delayed lease release models a slow filesystem after reap.
+        struct SlowLease {
+            _held: oneshot::Sender<()>,
+        }
+        impl Drop for SlowLease {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(350));
+            }
+        }
+        let (held, released) = oneshot::channel();
         let stopped = timeout(
             Duration::from_millis(500),
-            session(cmd, tempfile::tempfile()?, |a, b| async move {
-                let _keep = (a, b);
-                std::future::pending::<()>().await
-            }),
+            session(
+                cmd,
+                tempfile::tempfile()?,
+                SlowLease { _held: held },
+                |a, b| async move {
+                    let _keep = (a, b);
+                    std::future::pending::<()>().await
+                },
+            ),
         )
         .await;
         assert!(stopped.is_err());
+        let mut released = released;
+        sleep(Duration::from_millis(20)).await;
+        assert!(matches!(
+            released.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(timeout(Duration::from_secs(3), released).await?.is_err());
         let pid = std::fs::read_to_string(pidfile)?
             .trim()
             .parse::<i32>()
