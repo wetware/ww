@@ -1,3 +1,4 @@
+use crate::prelude;
 use cell::engine::wasm_engine;
 use glia_frontend::{
     analysis::{
@@ -24,9 +25,6 @@ const EMIT: Limits = Limits {
     scratch_bytes: 1 << 20,
     output_bytes: STAGE_LIMIT,
 };
-
-#[path = "../../glia/frontend-cell/src/prelude.rs"]
-mod prelude;
 
 const LIST_PRELUDE: &str = concat!(
     include_str!("../../glia/frontend/tests/fixtures/collections/preludes/collections.prelude"),
