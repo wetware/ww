@@ -632,3 +632,44 @@ fn option_spellings_keep_application_and_match_boundaries() {
         assert!(matches!(expression(&phrase).kind(), Name(n) if n.module.is_some()));
     }
 }
+
+#[test]
+fn byte_literals_are_ascii_with_exact_octet_escapes() {
+    use glia_frontend::parse_phrase_with_status;
+    for (source, expected) in [
+        (r#"b"""#, &b""[..]),
+        (r#"b"\x00\x7f\x80\xFf""#, b"\x00\x7f\x80\xff"),
+        (r#"b"let \"\\\n\r\t""#, b"let \"\\\n\r\t"),
+    ] {
+        let phrase = parse_phrase(source).unwrap();
+        let expr = expression(&phrase);
+        assert_eq!(expr.span(), 0..source.len());
+        assert!(matches!(expr.kind(), Bytes(bytes) if bytes == expected));
+    }
+    for (src, bad) in [
+        (r#"b"λ""#, "λ"),
+        (r#"b"\x1g""#, r"\x1g"),
+        (r#"b"\z""#, r"\z"),
+        ("b\"x\ny\"", "\n"),
+    ] {
+        let err = parse_phrase_with_status(src).unwrap_err();
+        assert!(!err.unexpected_eof);
+        assert_eq!(&src[err.diagnostic.span], bad);
+    }
+    for src in [r#"b"\x""#, r#"b"\xf""#, r#""\xFF""#] {
+        assert!(parse_phrase(src).is_err());
+    }
+    for src in ["b\"", "b\"\\", "b\"\\xF"] {
+        assert!(parse_phrase_with_status(src).unwrap_err().unexpected_eof);
+    }
+    assert!(matches!(
+        expression(&parse_phrase(r#"b "λ""#).unwrap()).kind(),
+        Apply(..)
+    ));
+}
+
+#[test]
+fn byte_literal_cannot_form_a_type_variable() {
+    assert!(parse_phrase(r#"type bad<'b"λ"> { Bad }"#).is_err());
+    assert!(parse_phrase("type good<'b> { Good 'b }").is_ok());
+}

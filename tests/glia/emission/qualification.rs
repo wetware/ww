@@ -109,7 +109,7 @@ async fn boundaries(front: &Frontend) {
         (fixture!("specialize/weak-error"), "check Mismatch"),
         (fixture!("specialize/staged"), "specialization Unsupported"),
         (
-            fixture!("specialize/callback"),
+            fixture!("specialize/computed-callback"),
             "specialization Unsupported",
         ),
         (
@@ -122,6 +122,11 @@ async fn boundaries(front: &Frontend) {
         assert!(guarded.starts_with(reason), "{source}: {guarded}");
         reject(front, source.as_bytes(), &guarded).await;
     }
+    let callback = fixture!("specialize/callback");
+    assert_eq!(
+        front.run(callback.as_bytes()).await.output.unwrap(),
+        compile(callback)
+    );
     reject(front, b"let \xff", "InvalidUtf8 4..5").await;
     reject(front, b"let \xe2\x80", "InvalidUtf8 4..6").await;
 

@@ -202,6 +202,7 @@ fn write_type(
         TypeDisplay::Byte => out.write_str("byte"),
         TypeDisplay::OptionByte => out.write_str("option<byte>"),
         TypeDisplay::String => out.write_str("string"),
+        TypeDisplay::Bytes => out.write_str("bytes"),
         TypeDisplay::Option(inner) => {
             out.write_str("option<")?;
             write_type(registry, *inner, out, depth + 1)?;
@@ -450,6 +451,7 @@ fn name(c: Constructor) -> &'static str {
         Constructor::Byte => "byte",
         Constructor::Integer(kind) => kind.name(),
         Constructor::String => "string",
+        Constructor::Bytes => "bytes",
         Constructor::Bool => "bool",
         Constructor::Option => "option",
         Constructor::Map => "map",

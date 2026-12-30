@@ -84,6 +84,7 @@ fn first_order(
             Expression::Integer(_)
             | Expression::Magnitude { .. }
             | Expression::String(_)
+            | Expression::Bytes(_)
             | Expression::Unit => return Ok(true),
             Expression::Group(inner) => expr = inner,
             Expression::Name(name) => {
