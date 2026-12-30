@@ -68,6 +68,7 @@ struct Trace {
     before_driver: Cell<Option<Box<dyn FnOnce()>>>,
     before_graft: Cell<Option<Box<dyn FnOnce()>>>,
     before_tool: Cell<Option<Box<dyn FnOnce()>>>,
+    frontend_ready: Cell<Option<tokio::sync::oneshot::Sender<()>>>,
     grafts: Cell<usize>,
     launches: RefCell<Vec<(Role, Cid)>>,
     children: RefCell<Vec<grants::Client>>,

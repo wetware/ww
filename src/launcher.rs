@@ -38,6 +38,13 @@ use rpc::outbound::{CellEffects, OutboundRegistry};
 static RPC_EOF_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static NEXT_CHILD_CELL_ID: AtomicU64 = AtomicU64::new(1);
 
+#[path = "launcher_dispatch.rs"]
+mod dispatch;
+pub(crate) use dispatch::Dispatch;
+
+#[path = "launcher_scope.rs"]
+mod scope;
+
 #[path = "launcher_content.rs"]
 mod content;
 
@@ -95,12 +102,13 @@ struct ExecutionGrant {
 
 /// The Runtime capability: compiles WASM and returns attenuated Executors.
 ///
-/// **OCAP discipline**: Runtime is the powerful capability (can load any binary).
+/// Each Runtime can load only executable identities within its own scope.
 /// An Executor can spawn instances of one image and derive restricted Executors.
 /// Runtime owns compilation and caching. Executors carry no Runtime capability.
 pub struct RuntimeImpl {
+    rights: scope::Rights,
     content_client: Option<ipfs::HttpClient>,
-    grant: ExecutionGrant,
+    owner: Option<UserId>,
     wasm_debug: bool,
     guard: EpochGuard,
     /// Runtime-wide cache policy (from `WW_RUNTIME_CACHE_POLICY` env var).
@@ -136,22 +144,31 @@ impl RuntimeImpl {
     /// Create a new ExecutorImpl bound to the given bytecode and wrap it as a client.
     fn make_executor(
         &self,
+        identity: cid::Cid,
         bytecode: Arc<Vec<u8>>,
         component: Option<Arc<wasmtime::component::Component>>,
     ) -> system_capnp::executor::Client {
-        capnp_rpc::new_client(self.executor(bytecode, tokio::sync::OnceCell::from(component), None))
+        rpc::wasm_executor(self.executor(
+            content::Binding::supplied(identity, bytecode),
+            tokio::sync::OnceCell::from(component),
+            None,
+        ))
     }
 
     fn executor(
         &self,
-        bytecode: Arc<Vec<u8>>,
+        binding: content::Binding,
         component: tokio::sync::OnceCell<Option<Arc<wasmtime::component::Component>>>,
         compile_tx: Option<mpsc::Sender<CompileRequest>>,
     ) -> ExecutorImpl {
         ExecutorImpl {
-            grant: self.grant,
+            dispatch: Dispatch::default(),
+            grant: ExecutionGrant {
+                owner: self.owner,
+                limits: self.rights.fuel,
+            },
             image: capnp::capability::Rc::new(ExecutorImage {
-                bytecode,
+                binding,
                 component,
                 compile_tx,
                 runtime_engine: self.runtime_engine.clone(),
@@ -336,8 +353,12 @@ fn runtime_with_options(
     options: RuntimeClientOptions,
 ) -> RuntimeImpl {
     RuntimeImpl {
+        rights: scope::Rights {
+            wasm: scope::WasmAccess::general(options.content_client.is_some()),
+            fuel: options.grant.limits,
+        },
         content_client: options.content_client,
-        grant: options.grant,
+        owner: options.grant.owner,
         wasm_debug,
         guard,
         cache_policy,
@@ -351,13 +372,13 @@ fn runtime_with_options(
     }
 }
 
-fn read_text_list(list: capnp::text_list::Reader<'_>) -> capnp::Result<Vec<String>> {
+pub(crate) fn read_text_list(list: capnp::text_list::Reader<'_>) -> capnp::Result<Vec<String>> {
     list.iter().map(|text| Ok(text?.to_string()?)).collect()
 }
 
 // Keep retirement serialized with each synchronous publication. Never
 // hold this borrow across an await or another check of the same watch.
-fn current_epoch(
+pub(crate) fn current_epoch(
     guard: &EpochGuard,
 ) -> capnp::Result<tokio::sync::watch::Ref<'_, authority::Epoch>> {
     let epoch = guard.receiver.borrow();
@@ -376,6 +397,7 @@ impl RuntimeImpl {
     ) -> capnp::Result<(cid::Cid, system_capnp::executor::Client)> {
         self.check_epoch()?;
         let key = cell::routing_key::derive(&bytes);
+        self.rights.wasm.execute(&key)?;
         if matches!(self.cache_policy, CachePolicy::Shared) {
             if let Some(client) = self.executor_cache.borrow().get(&key).cloned() {
                 tracing::debug!(?key, "runtime.load: executor cache hit (shared)");
@@ -406,9 +428,9 @@ impl RuntimeImpl {
                 .executor_cache
                 .borrow_mut()
                 .entry(key)
-                .or_insert_with(|| self.make_executor(bytecode, component))
+                .or_insert_with(|| self.make_executor(key, bytecode, component))
                 .clone(),
-            CachePolicy::Isolated => self.make_executor(bytecode, component),
+            CachePolicy::Isolated => self.make_executor(key, bytecode, component),
         };
         Ok((key, client))
     }
@@ -427,13 +449,14 @@ impl RuntimeImpl {
 /// which solves the WAGI CGI env var problem (per-request env vars like
 /// REQUEST_METHOD, PATH_INFO, etc.).
 pub struct ExecutorImpl {
+    dispatch: Dispatch,
     image: capnp::capability::Rc<ExecutorImage>,
     grant: ExecutionGrant,
 }
 
 /// Resources and issuance epoch shared by every native view of this image.
 struct ExecutorImage {
-    bytecode: Arc<Vec<u8>>,
+    binding: content::Binding,
     // Runtime.load supplies a ready result. An offered image starts empty
     // and shares the first successful compilation across all derived views.
     component: tokio::sync::OnceCell<Option<Arc<wasmtime::component::Component>>>,
@@ -698,6 +721,9 @@ impl system_capnp::executor::Server for ExecutorImpl {
     ) -> Promise<(), capnp::Error> {
         pry!(self.image.guard.check());
 
+        pry!(self.dispatch.check());
+        let dispatch = self.dispatch.clone();
+
         // Resolve once at dispatch. The caller can retire during asynchronous setup.
         let parent_id = params
             .hook
@@ -709,20 +735,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
         let env = pry!(read_text_list(pry!(params.get_env())));
         let pipe_stderr = params.get_pipe_stderr();
 
-        // An omitted policy reads as the Cap'n Proto default, scheduled @0.
-        let fuel_scheduler = match pry!(pry!(params.get_fuel_policy()).which()) {
-            system_capnp::fuel_policy::Scheduled(()) => self.grant.limits.scheduled(),
-            system_capnp::fuel_policy::Oneshot(Ok(oneshot)) => self.grant.limits.oneshot(
-                oneshot.get_total_budget(),
-                oneshot.get_max_per_epoch(),
-                oneshot.get_min_per_epoch(),
-            ),
-            system_capnp::fuel_policy::Oneshot(Err(e)) => {
-                return Promise::err(capnp::Error::failed(format!(
-                    "invalid oneshot fuel policy: {e}"
-                )));
-            }
-        };
+        let fuel_scheduler = self.grant.limits.scheduled();
 
         // Retain the exact Membrane supplied by the parent. The host forwards
         // this object unchanged as the child's bootstrap capability.
@@ -748,6 +761,10 @@ impl system_capnp::executor::Server for ExecutorImpl {
         span.follows_from(tracing::Span::current());
         let child_span = span.clone();
         let future = async move {
+            let bytecode = image
+                .binding
+                .materialize(&image.filesystem_resources, &image.guard)
+                .await?;
             let component = image
                 .component
                 .get_or_try_init(|| async {
@@ -757,7 +774,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
                     let compiled = compile_with_service(
                         image.compile_tx.clone(),
                         image.runtime_engine.engine(),
-                        image.bytecode.clone(),
+                        bytecode.clone(),
                     )
                     .await?;
                     image.guard.check()?;
@@ -784,7 +801,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
             // or shutdown signal), but the WIT membrane channel is universal.
             let program = match component {
                 Some(component) => Program::Precompiled(component.clone()),
-                None => Program::Bytes((*image.bytecode).clone()),
+                None => Program::Bytes((**bytecode).clone()),
             };
             let (mut builder, mut handles) =
                 Builder::ordinary(program, guest_stdin, guest_stdout, guest_stderr, filesystem);
@@ -899,6 +916,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
             let observation = ownership_tests::observe(&mut lifecycle, &image, observed_cleanup);
             let instance_id = lifecycle.effects.instance_id();
             let admission = current_epoch(&image.guard)?;
+            dispatch.consume()?;
             let lifecycle_task = tokio::task::spawn_local(lifecycle.run().instrument(child_span));
             drop(admission);
             let handoff = SpawnHandoffGuard::new(lifecycle_task.abort_handle(), terminate);
@@ -946,15 +964,14 @@ impl system_capnp::executor::Server for ExecutorImpl {
         Promise::from_future(future.instrument(span))
     }
 
-    fn bytecode_cid(
+    fn executable_cid(
         self: capnp::capability::Rc<Self>,
-        _params: system_capnp::executor::BytecodeCidParams,
-        mut results: system_capnp::executor::BytecodeCidResults,
+        _params: system_capnp::executor::ExecutableCidParams,
+        mut results: system_capnp::executor::ExecutableCidResults,
     ) -> Promise<(), capnp::Error> {
         pry!(self.image.guard.check());
-        let cid = cell::routing_key::derive(&self.image.bytecode);
-        results.get().set_cid(cid.to_string());
-        results.get().set_supports_piped_stderr(true);
+        let cid = self.image.binding.identity;
+        results.get().set_cid(&cid.to_bytes());
         Promise::ok(())
     }
 
@@ -965,42 +982,53 @@ impl system_capnp::executor::Server for ExecutorImpl {
     ) -> Promise<(), capnp::Error> {
         pry!(self.image.guard.check());
         let params = pry!(params.get());
-        let requested = pry!(read_limits(
-            pry!(params.get_lifetime()),
-            pry!(params.get_per_epoch())
+        let requested = pry!(read_limits(pry!(params.get_limits())));
+        let _current = pry!(current_epoch(&self.image.guard));
+        results.get().set_executor(rpc::wasm_executor(
+            self.restrict(requested, params.get_single_use()),
         ));
-        let limits = self.grant.limits.intersect(requested);
-        results.get().set_executor(capnp_rpc::new_client(Self {
-            image: self.image.clone(),
-            grant: ExecutionGrant {
-                limits,
-                ..self.grant
-            },
-        }));
         Promise::ok(())
     }
 }
 
-fn read_limits(
-    lifetime: system_capnp::fuel_limit::Reader<'_>,
-    per_epoch: system_capnp::fuel_limit::Reader<'_>,
-) -> capnp::Result<FuelLimits> {
+impl ExecutorImpl {
+    fn restrict(&self, requested: FuelLimits, single_use: bool) -> Self {
+        Self {
+            image: self.image.clone(),
+            dispatch: self.dispatch.restrict(single_use),
+            grant: ExecutionGrant {
+                limits: self.grant.limits.intersect(requested),
+                ..self.grant
+            },
+        }
+    }
+}
+
+fn read_limits(limits: system_capnp::resource_limits::Reader<'_>) -> capnp::Result<FuelLimits> {
+    if limits.has_native() {
+        return Err(capnp::Error::failed(
+            "native limits unavailable for Wasm".into(),
+        ));
+    }
+    let wasm = limits.get_wasm()?;
+    let lifetime = wasm.get_lifetime()?;
+    let per_epoch = wasm.get_per_interval()?;
     Ok(FuelLimits {
         lifetime: read_limit(lifetime)?,
         per_epoch: read_limit(per_epoch)?
             .map(|n| {
                 NonZeroU64::new(n).ok_or_else(|| {
-                    capnp::Error::failed("executor.withLimits: perEpoch must be positive".into())
+                    capnp::Error::failed("executor.withLimits: perInterval must be positive".into())
                 })
             })
             .transpose()?,
     })
 }
 
-fn read_limit(limit: system_capnp::fuel_limit::Reader<'_>) -> capnp::Result<Option<u64>> {
+fn read_limit(limit: system_capnp::limit::Reader<'_>) -> capnp::Result<Option<u64>> {
     match limit.which()? {
-        system_capnp::fuel_limit::Inherit(()) => Ok(None),
-        system_capnp::fuel_limit::RestrictTo(n) => Ok(Some(n)),
+        system_capnp::limit::Inherit(()) => Ok(None),
+        system_capnp::limit::RestrictTo(n) => Ok(Some(n)),
     }
 }
 
@@ -3212,14 +3240,14 @@ mod tests {
                     .get_executor()
                     .expect("Executor result");
                 let response = executor
-                    .bytecode_cid_request()
+                    .executable_cid_request()
                     .send()
                     .promise
                     .await
                     .expect("fresh Executor must answer");
                 assert_eq!(
-                    response.get().unwrap().get_cid().unwrap().to_str().unwrap(),
-                    cell::routing_key::derive(&bytes).to_string(),
+                    response.get().unwrap().get_cid().unwrap(),
+                    cell::routing_key::derive(&bytes).to_bytes(),
                     "Executor must return the canonical bytecode CID",
                 );
 
@@ -3240,7 +3268,7 @@ mod tests {
                 );
                 assert!(
                     executor
-                        .bytecode_cid_request()
+                        .executable_cid_request()
                         .send()
                         .promise
                         .await
@@ -3300,22 +3328,10 @@ mod tests {
                         .unwrap()
                         .get_executor()
                         .unwrap();
-                    assert!(executor
-                        .bytecode_cid_request()
-                        .send()
-                        .promise
-                        .await
-                        .unwrap()
-                        .get()
-                        .unwrap()
-                        .get_supports_piped_stderr());
-                    for explicit_scheduled in [false, true] {
+                    {
                         let mut spawn = executor.spawn_request();
                         spawn.get().set_membrane(membrane.clone());
                         spawn.get().set_pipe_stderr(true);
-                        if explicit_scheduled {
-                            spawn.get().init_fuel_policy().set_scheduled(());
-                        }
                         let response = spawn.send().promise.await;
                         if traps_at_start {
                             assert!(response

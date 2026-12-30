@@ -215,19 +215,17 @@ async fn spawn_manual_oneshot_greeter(
     )
     .expect("one-shot Executor");
 
-    let mut spawn = executor.spawn_request();
+    let mut derive = executor.with_limits_request();
+    let mut fuel = derive.get().init_limits().init_wasm();
+    fuel.reborrow().init_lifetime().set_restrict_to(10_000_000);
+    fuel.init_per_interval().set_restrict_to(10_000);
+    let mut spawn = derive.send().pipeline.get_executor().spawn_request();
     spawn
         .get()
         .set_membrane(authority::membrane_client(epoch_rx, b"test-peer"));
     {
         let mut env = spawn.get().init_env(1);
         env.set(0, "WW_PEER_ID=deadbeefcafebabe");
-    }
-    {
-        let mut policy = spawn.get().init_fuel_policy().init_oneshot();
-        policy.set_total_budget(10_000_000);
-        policy.set_max_per_epoch(10_000);
-        policy.set_min_per_epoch(0);
     }
     let process = spawn
         .send()

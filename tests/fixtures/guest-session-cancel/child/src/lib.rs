@@ -144,8 +144,18 @@ fn register(cx: &mut Context<'_>) {
 }
 
 async fn roundtrip(remote: &executor::Client) {
-    let response = remote.bytecode_cid_request().send().promise.await.unwrap();
-    assert_eq!(response.get().unwrap().get_cid().unwrap(), "session-probe");
+    let response = remote
+        .executable_cid_request()
+        .send()
+        .promise
+        .await
+        .unwrap();
+    // CIDv1/raw/BLAKE3-256 of b"wetware", from the Host routing-key vectors.
+    let expected: [u8; 36] = [
+        1, 85, 30, 32, 124, 70, 101, 203, 192, 33, 11, 22, 123, 4, 95, 53, 58, 21, 237, 198, 8,
+        151, 88, 96, 143, 200, 224, 91, 153, 47, 195, 157, 88, 50, 19, 107,
+    ];
+    assert_eq!(response.get().unwrap().get_cid().unwrap(), expected);
 }
 
 async fn wait_pending(gate: wit_bindgen::FutureReader<()>, register_work: bool) {
@@ -291,7 +301,7 @@ impl exports::wetware::session_cancel::child::Guest for Child {
         event(25);
         assert!(retained
             .import
-            .bytecode_cid_request()
+            .executable_cid_request()
             .send()
             .promise
             .now_or_never()

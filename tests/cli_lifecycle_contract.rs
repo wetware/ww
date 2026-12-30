@@ -122,6 +122,8 @@ fn normal_startup_reaches_listener_with_damaged_native_metadata() {
     let home = temporary.path().canonicalize().unwrap();
     let bin = home.join(".ww/bin");
     std::fs::create_dir_all(&bin).unwrap();
+    // The listener must fail before importing the baseline. Never mount HOME.
+    std::fs::create_dir(home.join(".ww/fhs")).unwrap();
     let installed = bin.join("ww");
     std::fs::copy(env!("CARGO_BIN_EXE_ww"), &installed).unwrap();
     let admin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -151,7 +153,6 @@ fn normal_startup_reaches_listener_with_damaged_native_metadata() {
                 "/ip4/127.0.0.1/tcp/0",
                 "--ipfs-url",
                 "http://127.0.0.1:1",
-                ".",
             ]);
         let (status, _, stderr) = bounded_output(&mut command, &home);
         assert!(!status.success());

@@ -116,7 +116,7 @@ async fn exercise_execution(
     epoch.send_modify(|current| current.seq += 1);
     for executor in executors {
         ensure!(executor
-            .bytecode_cid_request()
+            .executable_cid_request()
             .send()
             .promise
             .await
@@ -155,11 +155,16 @@ async fn execute_command(
         ensure!(extras.len() == 2 && !grant.has_runtime());
         authority::get_extra(&extras, "command")?
     };
-    let cid = executor.bytecode_cid_request().send().promise.await?;
-    ensure!(cid.get()?.get_cid()?.to_str()? == cell::routing_key::derive(&wasm).to_string());
+    let cid = executor.executable_cid_request().send().promise.await?;
+    ensure!(cid.get()?.get_cid()? == cell::routing_key::derive(&wasm).to_bytes());
     let executor = if mode == "limited" {
         let mut derive = executor.with_limits_request();
-        derive.get().init_lifetime().set_restrict_to(u64::MAX);
+        derive
+            .get()
+            .init_limits()
+            .init_wasm()
+            .init_lifetime()
+            .set_restrict_to(u64::MAX);
         derive.send().promise.await?.get()?.get_executor()?
     } else {
         executor

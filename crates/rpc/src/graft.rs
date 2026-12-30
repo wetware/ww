@@ -895,14 +895,17 @@ mod tests {
     struct ExecutorStub;
     #[allow(refining_impl_trait)]
     impl system_capnp::executor::Server for ExecutorStub {
-        fn bytecode_cid(
+        fn executable_cid(
             self: capnp::capability::Rc<Self>,
-            _params: system_capnp::executor::BytecodeCidParams,
-            mut results: system_capnp::executor::BytecodeCidResults,
+            _params: system_capnp::executor::ExecutableCidParams,
+            mut results: system_capnp::executor::ExecutableCidResults,
         ) -> capnp::capability::Promise<(), capnp::Error> {
-            results
-                .get()
-                .set_cid("bafkr4if3s6yv23hd3hgfvftj2g2uwdrqazv53p36p5lqyy7n77d5t5p54a");
+            results.get().set_cid(
+                &"bafkr4if3s6yv23hd3hgfvftj2g2uwdrqazv53p36p5lqyy7n77d5t5p54a"
+                    .parse::<cid::Cid>()
+                    .unwrap()
+                    .to_bytes(),
+            );
             capnp::capability::Promise::ok(())
         }
     }
@@ -1290,7 +1293,7 @@ mod tests {
                     .expect("HTTP listener");
                 let child_membrane =
                     authority::membrane_client(guard.receiver.clone(), b"test-peer");
-                let executor: system_capnp::executor::Client = capnp_rpc::new_client(ExecutorStub);
+                let executor: system_capnp::executor::Client = crate::wasm_executor(ExecutorStub);
                 let mut listen = network.listen_request();
                 listen.get().set_executor(executor);
                 listen.get().set_prefix("/status");

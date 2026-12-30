@@ -171,7 +171,12 @@ impl Generation {
             // Same per-process fuel ceiling as the command-driver stage suite.
             // Derivation belongs to the provisioner, before any role is exported.
             let mut limits = tool.with_limits_request();
-            limits.get().init_lifetime().set_restrict_to(10_000_000_000);
+            limits
+                .get()
+                .init_limits()
+                .init_wasm()
+                .init_lifetime()
+                .set_restrict_to(10_000_000_000);
             let bounded = self
                 .checked(|| limits.send().promise)
                 .await?
@@ -185,16 +190,12 @@ impl Generation {
 
     async fn verify_executor(&self, tool: &executor::Client, expected: Cid) -> Result<()> {
         let reply = self
-            .checked(|| tool.bytecode_cid_request().send().promise)
+            .checked(|| tool.executable_cid_request().send().promise)
             .await?;
         let identity = reply.get()?;
         ensure!(
-            identity.get_cid()?.to_str()? == expected.to_string(),
+            identity.get_cid()? == expected.to_bytes(),
             "wrong Executor bytecode"
-        );
-        ensure!(
-            identity.get_supports_piped_stderr(),
-            "tool lacks piped stderr"
         );
         Ok(())
     }

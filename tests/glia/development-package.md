@@ -57,7 +57,31 @@ the running Host before admitting tools. `glia-dev-package` starts no Wetware
 service, activates no owner policy and issues no compiler or execution grants.
 Rebuild all artifacts together after compiler or Host changes.
 
-## Production-path disposable rehearsal
+## Stock authorization
+
+Build the stock Host and FHS without any `WW_GLIA_*` pins. The installed
+case signs the unchanged `fhs-sources.json` inventory with a disposable key.
+It uses Kubo 0.33.0, ephemeral loopback ports and private homes.
+
+```sh
+unset WW_GLIA_DEV_HOST WW_GLIA_SOURCE_POLICY_SHA256 WW_GLIA_SHELL_SHA256 WW_GLIA_RUN_ACCEPTED WW_GLIA_PROGRAM_CID
+make -j1 glia-fhs-tools glia-fhs-fixtures glia-source-policy policy-cell-probes
+WW_TEST_REQUIRE_KUBO=1 \
+  cargo test --locked -p ww --test cli_image_update \
+    --config 'profile.test.package."sha2:0.10".opt-level=3' \
+    --config 'profile.test.package."sha2:0.11".opt-level=3' \
+    --config 'profile.test.package.blake3.opt-level=3' \
+    --config 'profile.test.package.cranelift-codegen.opt-level=1' \
+    -- --ignored --exact glia_development::personal::installed_shell::stock_personal --nocapture
+```
+
+The stock owner runs ordinary commands, compiles source and WAT, opens a
+terminal shell and executes both source and a saved artifact. A replacement
+policy selects source for one credential and WAT for another. Both grants
+exclude program execution. The test checks that the original owner loses
+access. See [policy issuance](../../doc/capabilities.md#personal-owner-policy).
+
+## Restricted production-path disposable rehearsal
 
 `make -j1 glia-production-package` reuses the same packages and harness. It
 builds the release Host with the existing build-time opt-in pins matching the

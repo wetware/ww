@@ -12,9 +12,10 @@ use system_capnp::{executor, runtime};
 
 #[derive(Default)]
 pub(super) struct Store {
-    backing: HashMap<Cid, Vec<u8>>,
+    pub(super) backing: HashMap<Cid, Vec<u8>>,
     local: HashMap<Cid, Vec<u8>>,
     hits: usize,
+    pub(super) reads: usize,
 }
 
 impl Store {
@@ -41,6 +42,7 @@ impl Store {
     }
 
     fn fetch(&mut self, cid: Cid) -> Result<Vec<u8>, StatusCode> {
+        self.reads += 1;
         if let Some(bytes) = self.local.get(&cid) {
             self.hits += 1;
             return Ok(bytes.clone());
@@ -51,20 +53,23 @@ impl Store {
     }
 }
 
-async fn load(runtime: &runtime::Client, input: Executable<'_>) -> capnp::Result<LoadOutcome> {
+pub(super) async fn load(
+    runtime: &runtime::Client,
+    input: Executable<'_>,
+) -> capnp::Result<LoadOutcome> {
     let mut request = runtime.load_request();
     let mut wire = request.get().init_executable();
     match &input {
         Executable::Bytecode(bytes) => wire.set_bytecode(bytes),
-        Executable::Cid(cid) => wire.init_cid().set_bytes(&cid.to_bytes()),
+        Executable::Cid(cid) => wire.set_cid(&cid.to_bytes()),
         Executable::Unixfs { root, components } => {
             let mut path = wire.init_unixfs();
-            path.reborrow().init_root().set_bytes(&root.to_bytes());
+            path.reborrow().set_root(&root.to_bytes());
             path.set_path(components.join("/").as_str());
         }
     }
     let call = request.send();
-    let dependent = call.pipeline.get_executor().bytecode_cid_request().send();
+    let dependent = call.pipeline.get_executor().executable_cid_request().send();
     let response = call.promise.await;
     let identity = dependent.promise.await;
     if response.is_err() {
@@ -72,10 +77,7 @@ async fn load(runtime: &runtime::Client, input: Executable<'_>) -> capnp::Result
     }
     let outcome = input.read_outcome(response?.get()?).unwrap();
     if let LoadOutcome::Loaded { bytecode_cid, .. } = &outcome {
-        assert_eq!(
-            identity.unwrap().get()?.get_cid()?.to_str()?,
-            bytecode_cid.to_string()
-        );
+        assert_eq!(identity.unwrap().get()?.get_cid()?, bytecode_cid.to_bytes());
     } else {
         assert!(identity.is_err());
     }
@@ -91,12 +93,29 @@ impl ExecutionFactory {
     ) -> capnp::Result<runtime::Client> {
         use authority::ExecutionIssuer;
         let attempt = self.clone().with_content_client(client).begin()?;
-        let mut request = attempt.offer.runtime_request();
+        let mut request = attempt.issuer.runtime_request();
+        let mut scope = request.get().init_scope();
+        scope.reborrow().init_wasm().set_any(());
+        scope.set_acquire_wasm(true);
         if let Some(fuel) = limits.lifetime {
-            request.get().init_lifetime().set_restrict_to(fuel);
+            request
+                .get()
+                .get_limits()
+                .unwrap()
+                .get_wasm()
+                .unwrap()
+                .init_lifetime()
+                .set_restrict_to(fuel);
         }
         if let Some(fuel) = limits.per_epoch {
-            request.get().init_per_epoch().set_restrict_to(fuel.get());
+            request
+                .get()
+                .get_limits()
+                .unwrap()
+                .get_wasm()
+                .unwrap()
+                .init_per_interval()
+                .set_restrict_to(fuel.get());
         }
         let grant = request.send().promise.await?.get()?.get_runtime()?;
         attempt.seal().commit_for_test(owner, || Ok(()))?;
@@ -243,10 +262,10 @@ async fn load_executor(
     let mut wire = request.get().init_executable();
     match &input {
         Executable::Bytecode(bytes) => wire.set_bytecode(bytes),
-        Executable::Cid(cid) => wire.init_cid().set_bytes(&cid.to_bytes()),
+        Executable::Cid(cid) => wire.set_cid(&cid.to_bytes()),
         Executable::Unixfs { root, components } => {
             let mut path = wire.init_unixfs();
-            path.reborrow().init_root().set_bytes(&root.to_bytes());
+            path.reborrow().set_root(&root.to_bytes());
             path.set_path(components.join("/").as_str());
         }
     }

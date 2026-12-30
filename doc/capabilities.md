@@ -569,7 +569,7 @@ lowercase base32 with a multibase prefix (80 characters total).
 ### User Terminal login
 
 The client authenticates the pinned Host PeerID and opens only
-`/ww/0.2.0/terminal` before presenting a single-use `Signer`. A native client
+`/ww/0.3.0/terminal` before presenting a single-use `Signer`. A native client
 selects the pin from the personal Host identity, a trusted profile, a PeerID,
 or an explicit multiaddr with terminal `/p2p`. The Host identity and the
 caller’s login credential are independent; the default personal installation
@@ -584,7 +584,7 @@ challenge, login credential or policy.
 | Field | Encoding |
 |---|---|
 | `peer-hex` | Lowercase hex of the canonical binary `PeerId::to_bytes()`, including the multihash prefix |
-| Domain | `ww-user-login/ww/0.2.0/terminal/peer/<peer-hex>` |
+| Domain | `ww-user-login/ww/0.3.0/terminal/peer/<peer-hex>` |
 | Payload type | `/<domain>/challenge` |
 | Payload | `uint64_be(nonce) || uint64_be(epochSeq)` (exactly 16 bytes) |
 
@@ -600,8 +600,33 @@ the Host and service. It contains no transport connection identifier or
 channel binding. Each new login requires a fresh proof.
 
 An unsupported protocol ends negotiation before signer presentation.
-Neither side falls back to `/ww/0.1.0/terminal` or the application domain.
-Application vats retain their existing protocols and signing domains.
+Never retry an older user Terminal or substitute the application domain.
+
+### Execution generation
+
+Regenerate bindings from [system.capnp](../capnp/system.capnp) and
+[registration.capnp](../src/kernel/registration.capnp). Rebuild the Host,
+CLI, PID0, policy, Glia consumers, services and fixtures together. Use the
+generated interface IDs for each method profile. Older execution protocols
+are incompatible. Signed Host and deployment descriptors both require the
+`wetware-host-pid0-p3-v2` compatibility profile.
+
+The [guest library](../std/system/src/lib.rs) embeds the little-endian
+`Executor` interface ID in a `ww.execution` custom section. The component
+digest covers this section. The [package checks](../crates/cell/src/packaging.rs)
+require exactly one matching section for PID0, policy, status, discovery,
+Glia driver and shell when present. [Boot preparation](../src/kernel/preparation.rs)
+checks the effective kernel and selected services after overlays.
+Plain Wasm commands need no execution marker. The marker declares wire
+compatibility only. Verify the selected bytes and check deployment epoch
+liveness separately.
+
+Use a generation-specific protocol and authenticated designation for remote
+execution grants, including callbacks. The [remote fixture](../tests/fixtures/remote-executor/README.md)
+uses `remote-executor-checkpoint-r3`. Keep unrelated vat protocols unchanged.
+A spawn-only borrower can use the designated Executor without inspecting it.
+[Listener registration](api/wasm-guest.md#listener-targets) also requires
+Host evidence for the target, including when a guest hands it back.
 
 ### Trusted policy boundary
 
@@ -616,7 +641,7 @@ supply an administrative identity.
 
 Terminal sends the verified 32-byte Ed25519 public key to `AuthPolicy.authorize`.
 When PID0 registers an effective execution ceiling, Terminal also supplies
-a fresh [execution offer](#native-execution-issuance-contract).
+a fresh [execution issuer](#execution-issuance-contract).
 `TerminalServer::with_policy_cell` omits issuance. The policy returns
 denial or a `UserId` and a session `Membrane`.
 The adapter rejects missing or invalid IDs and missing session capabilities.
@@ -635,51 +660,35 @@ Another language can implement the service without adopting Rust's
 credential store or method profiles. A Glia binding would need to
 preserve the capability reference across the asynchronous reply.
 
-### Native execution issuance contract
+### Execution issuance contract
 
-The [native factory](../src/launcher_issuance.rs) and
-[commitment handle](../crates/authority/src/execution.rs) support staged
-execution grants. The [registrar](../src/kernel/registration.rs) accepts
-the optional ceiling in [registration.capnp](../src/kernel/registration.capnp).
-The Host currently permits the same images and default fuel limits as
-PID0's root Runtime. Stock PID0 registers `general` and inherits both Host
-fuel limits. The [test PID0 and Rust policy](../tests/fixtures/policy-cell/README.md#test-pid0-capability-graph)
-also exercise an image-only ceiling through the reserved user Terminal.
+The [Host factory](../src/launcher_issuance.rs) stages Wasm grants for
+one verified login. Only the trusted policy receives the `ExecutionIssuer`.
+Keep the issuer private. The policy can wrap or retain grants. Terminal
+cannot inspect which grants the policy placed inside the session.
 
-A general Runtime permits all three [load inputs](api/wasm-guest.md#runtime)
-through one method grant. The stock Host supplies its Kubo client to PID0
-and to each general Runtime. Holders can cause bounded retrieval of known
-immutable content outside the deployment. Use an image-bound Executor when
-a user must run only one approved image. Withhold Runtime from that user.
-
-Only the trusted policy receives the offer in [system.capnp](../capnp/system.capnp).
-Keep the offer private. A policy can retain or wrap issued capabilities.
-The Host activates all staged grants for the winning decision and cannot
-inspect which capabilities the policy placed inside its session. Sealing
-makes every retained offer reference unusable.
-
-1. Decode `Registrar.install.execution` with `ExecutionCeiling::decode`.
-   Intersect the result with the Host ceiling. Omission, `disabled` and an
-   empty image set withhold execution. Reject malformed ceilings. Bind the
-   `launcher::issuance::ExecutionFactory` to the registration's epoch,
-   compiler, engine, cache settings, filesystem resources and outbound
-   registry. Publish the registered policy and optional
-   `Rc<dyn ExecutionIssuer>` together through `KernelReadyGate`. Skip factory
-   creation when `ExecutionCeiling::is_disabled()` returns true.
-2. After proof verification, call `ExecutionIssuer::begin()` once per attempt.
-   Only the registered policy receives `AuthPolicy.authorize.execution`.
-   In `authorize_with_cell`, send `attempt.offer.clone()` via `set_execution`.
-   Keep the unique `ExecutionAttempt` in the authorization future. An absent
-   issuer leaves the offer null. Do not recover from issuance errors by
-   granting PID0's Runtime.
-3. Policy can select multiple live capabilities, wrap them and return a
-   session. `ExecutionOffer.runtime` requires `general`. For `images`,
-   `ExecutionOffer.executor` checks the canonical CIDv1/raw/BLAKE3-256
-   of the supplied bytes against the allowed set. The CID identifies
-   bytecode only. The Host defers compilation until use. Fuel limits
-   intersect independently per Cell. The provisional retention limits
-   are 16 grants and 16 MiB of component bytes per attempt, with at most
-   8 MiB per component. Releasing a reference does not refund the attempt.
+1. The [registrar](../src/kernel/registration.rs) intersects PID0's
+   `ExecutionCeiling` with Host restrictions. The `runtime` and `direct`
+   scopes authorize issuance independently. Omitting either scope withholds
+   that route. Omitting the ceiling withholds both. Stock PID0 requests
+   `wasm.any` and `acquireWasm` on each route and inherits Host fuel limits.
+   An image-only direct registration cannot issue a Runtime.
+2. After proof verification, Terminal starts one [attempt](../crates/authority/src/execution.rs)
+   for the effective ceiling. `AuthPolicy.authorize` receives the verified
+   key, optional `execution` issuer and optional named `applications` from
+   the same attempt. When Runtime issuance is available,
+   `availableRuntime` contains `wasm.any` and the permitted acquisition flag.
+   This request template never discloses an allowlist. The Host enforces
+   the actual ceiling. Never substitute PID0's Runtime.
+3. `ExecutionIssuer.runtime(scope, limits)` requires an explicit nonempty
+   [scope](api/wasm-guest.md#runtime).
+   `ExecutionIssuer.executor(executable, limits, singleUse, acquire)`
+   binds inline bytes with `acquire = false` or
+   a canonical raw Wasm CID with `acquire = true` and separate authority to
+   retrieve that identity. Reject unresolved locators. The issuer performs
+   no provider reads or compilation during login. Each attempt can stage
+   16 grants and retain 16 MiB including selections and descriptors. Each
+   component is limited to 8 MiB. Dropping references does not refund usage.
 4. Policy must await the requested grants before returning its decision.
    Call `attempt.seal()` immediately on reply. All aliases then lose issuance
    authority. Move the resulting `ExecutionCommitment` into `SessionGrant`
@@ -724,7 +733,7 @@ generation before and after the call and again at readiness. A repeated
 graft cannot replace the registered policy. PID0 owns the policy Process
 and must exit if the Process fails. Deployment then retires the generation.
 
-The Host reserves `/ww/0.2.0/terminal` for this generation and admits logins
+The Host reserves `/ww/0.3.0/terminal` for this generation and admits logins
 only after readiness. Each stream receives a single-use Terminal.
 PID0 no longer publishes a stock command service. All ordinary command
 admission uses the user Terminal and the active policy selected by the FHS.
@@ -763,12 +772,36 @@ PeerID plays no role in the decision. No enrollment file is required.
 
 Each successful authorization creates a fresh session with Host peer
 metadata, `Stat`, available networking and routing capabilities, and
-`Authority.guard`. After matching the owner, the policy awaits
-`ExecutionOffer.runtime` and adds the result to that session's `runtime`
-field. Terminal binds the Runtime to the owner's `UserId` at login commitment.
-Without an offer the session omits Runtime. A failed request fails login.
-The session omits `Identity` and all extras. Keep the persistent identity
-outside the image and all mounts.
+`Authority.guard`. After matching the owner, the policy sends the supplied
+`availableRuntime` template to `ExecutionIssuer.runtime`. Terminal binds
+the resulting Runtime to the owner's `UserId` at login commitment. Without
+the template, the session omits Runtime. A failed request fails login.
+The session omits `Identity`. Keep the persistent identity outside the image
+and all mounts.
+
+The stock owner selects only `glia.source`, `glia.wat` and `glia.shell` from
+`AuthPolicy.authorize.applications`. Each name identifies a constrained
+Executor. The Host never appends capabilities to the policy's session.
+A replacement policy can copy just `glia.source` to `Membrane.graft.extras`
+and omit Runtime and `command.executor`. The user can then compile a file
+but cannot execute the result through that session. Policies may
+ignore the optional list. No application offer grants container authority.
+
+The Host derives image pins and sizes from the authenticated managed FHS
+capture. It checks each role against the direct Wasm ceiling. Staging
+retains only metadata for up to 16 image slots totaling at most 16 MiB
+per attempt, independently of the policy's existing RPC quota. Terminal
+activates the constrained Executors with the same committed user and
+epoch as ordinary grants. On first use the Host verifies the effective
+tool files against the signed inventory and Wasm CIDs. Source and
+shell resolve the effective standard library, including overlays and
+whiteouts. WAT uses just the driver and assembler. Successful acquisition
+is local to that grant.
+
+Each generation constructs its own bindings. An authoritative Stem replaces
+the managed baseline as the root source. It supplies no managed capture,
+so those generations receive no installed Glia offers. The Host never
+inherits tool authority from a retired epoch.
 
 Stock PID0 copies the effective generation's verified `/bin` directory CID
 into the policy bootstrap. The owner policy discloses that list as
@@ -780,18 +813,18 @@ Stock `ww run NAME` selects search entries from `WW_PATH`. When unset, the CLI
 implicitly searches `@host`; an explicit empty value disables named lookup.
 `@host` expands the authenticated session's ordered `commandPath` list in
 place, while other entries name local directories, directory CIDs, `/ipfs/`
-paths or `/ipns/` paths. Immutable entries use `Runtime.load(Executable.unixfs
-...)` and require the session Runtime grant. The CLI verifies the loaded
-Executor's canonical bytecode CID and does not fetch executable bytes for
-immutable named resolution. Search configuration grants no execution or
-retrieval authority.
+paths or `/ipns/` paths. Immutable entries use `Runtime.load` with
+`Executable.unixfs` and require a Runtime with traversal rights. The CLI
+verifies the loaded Executor's canonical executable CID without fetching
+executable bytes for immutable named resolution. Search configuration
+grants no execution or retrieval authority.
 A disclosed CID can identify part of a Host's deployment even when the content
 is public. Retirement closes the old session but cannot revoke copied metadata.
 The Host does not look up or pin policy-selected paths at login.
 
 Existing installations require explicit migration. Before activating this
 policy, review any selected `/boot/auth.wasm` for how it handles execution
-offers. Preserve operator policies and existing keys. Legacy command grants
+issuance. Preserve operator policies and existing keys. Legacy command grants
 and obsolete command-specific settings were retired; they do not enroll users
 or authorize migration.
 
@@ -857,7 +890,7 @@ different grant.
 PID0 retains its root `Membrane` and the policy `Process`. The policy bootstrap
 contains no Executor. At generation activation, a replacement `/boot/auth.wasm`
 inherits the same distribution ceiling. Only the selected policy receives the
-private [execution offer](#native-execution-issuance-contract) during verified
+private [execution issuer](#execution-issuance-contract) during verified
 authorization. The policy can withhold execution, request narrower grants or
 deny the Host principal. All ordinary command admission uses the authenticated user Terminal and active policy.
 
@@ -912,7 +945,7 @@ references that were not issued by the host.
 
 ### Delegate per-Cell fuel authority
 
-A holder of an image-bound Executor can restrict the fuel available to each
+An Executor holder with derivation authority can restrict fuel for each
 Cell started through a derived Executor. For example, the following Rust
 client inherits the lifetime ceiling and restricts nominal grant authority to
 25,000 units per epoch. A synchronized settlement can charge bounded excess.
@@ -920,8 +953,9 @@ See [fuel grants and accounting](designs/fuel-scheduling.md#authority-and-grants
 
 ```rust
 let mut request = executor.with_limits_request();
-request.get().init_lifetime().set_inherit(());
-request.get().init_per_epoch().set_restrict_to(25_000);
+let mut fuel = request.get().init_limits().init_wasm();
+fuel.reborrow().init_lifetime().set_inherit(());
+fuel.init_per_interval().set_restrict_to(25_000);
 let reply = request.send();
 let derived = reply.pipeline.get_executor();
 ```
@@ -932,8 +966,10 @@ Process share that Cell's Store. An aggregate client budget requires a
 separate admission policy.
 
 Method profiles must explicitly allow `withLimits @2` for further derivation.
-The command profile permits `spawn @0` and `bytecodeCid @1`. An issuer can
-derive an Executor before delegating through that profile.
+Grant `spawn @0` and `executableCid @1` independently. Derive a restricted
+Executor before delegating only spawn. Guard each capability separately,
+including returned Process and ByteStream capabilities. Combining methods
+across sibling grants would broaden access through their shared interface ID.
 `KeyMethodAuthorization` keeps method, revocation, and epoch checks on
 capabilities passed back to a service in the same session. Custom session
 issuers that accept guarded references as listener targets can use

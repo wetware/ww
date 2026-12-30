@@ -15,10 +15,24 @@ pub(super) async fn derive(
 ) -> capnp::Result<executor::Client> {
     let mut request = executor.with_limits_request();
     if let Some(n) = lifetime {
-        request.get().init_lifetime().set_restrict_to(n);
+        request
+            .get()
+            .get_limits()
+            .unwrap()
+            .get_wasm()
+            .unwrap()
+            .init_lifetime()
+            .set_restrict_to(n);
     }
     if let Some(n) = per_epoch {
-        request.get().init_per_epoch().set_restrict_to(n);
+        request
+            .get()
+            .get_limits()
+            .unwrap()
+            .get_wasm()
+            .unwrap()
+            .init_per_interval()
+            .set_restrict_to(n);
     }
     request.send().promise.await?.get()?.get_executor()
 }
@@ -36,18 +50,13 @@ pub(super) async fn spawn(
     policy: Policy,
     pipe_stderr: bool,
 ) -> capnp::Result<process::Client> {
-    let mut request = executor.spawn_request();
+    let view = match policy {
+        Policy::Omitted | Policy::Scheduled => executor.clone(),
+        Policy::Oneshot(total) => derive(executor, Some(total), Some(10_000_000)).await?,
+    };
+    let mut request = view.spawn_request();
     request.get().set_membrane(membrane.clone());
     request.get().set_pipe_stderr(pipe_stderr);
-    match policy {
-        Policy::Omitted => {}
-        Policy::Scheduled => request.get().init_fuel_policy().set_scheduled(()),
-        Policy::Oneshot(total) => request
-            .get()
-            .init_fuel_policy()
-            .init_oneshot()
-            .set_total_budget(total),
-    }
     tokio::time::timeout(Duration::from_secs(10), request.send().promise)
         .await
         .expect("spawn did not complete its Process handoff")?
@@ -110,8 +119,22 @@ async fn each_spawn_admits_an_independent_store_with_the_effective_limits() {
             ] {
                 let view = derive(&parent, lifetime, epoch).await.unwrap();
                 let mut inherit = view.with_limits_request();
-                inherit.get().init_lifetime().set_inherit(());
-                inherit.get().init_per_epoch().set_inherit(());
+                inherit
+                    .get()
+                    .get_limits()
+                    .unwrap()
+                    .get_wasm()
+                    .unwrap()
+                    .init_lifetime()
+                    .set_inherit(());
+                inherit
+                    .get()
+                    .get_limits()
+                    .unwrap()
+                    .get_wasm()
+                    .unwrap()
+                    .init_per_interval()
+                    .set_inherit(());
                 let inherited = inherit
                     .send()
                     .promise
@@ -196,7 +219,7 @@ async fn derived_views_share_only_the_issued_image_and_keep_the_original_epoch()
                     view = derive(&view, Some(u64::MAX), None).await.unwrap();
                 }
                 let cid =
-                    |executor: &executor::Client| executor.bytecode_cid_request().send().promise;
+                    |executor: &executor::Client| executor.executable_cid_request().send().promise;
                 let (a, b) = tokio::join!(cid(&parent), cid(&view));
                 assert_eq!(
                     a.unwrap().get().unwrap().get_cid().unwrap(),
@@ -239,8 +262,22 @@ async fn derived_views_share_only_the_issued_image_and_keep_the_original_epoch()
                 );
 
                 let mut invalid = parent.with_limits_request();
-                invalid.get().init_lifetime().set_restrict_to(0);
-                invalid.get().init_per_epoch().set_restrict_to(0);
+                invalid
+                    .get()
+                    .get_limits()
+                    .unwrap()
+                    .get_wasm()
+                    .unwrap()
+                    .init_lifetime()
+                    .set_restrict_to(0);
+                invalid
+                    .get()
+                    .get_limits()
+                    .unwrap()
+                    .get_wasm()
+                    .unwrap()
+                    .init_per_interval()
+                    .set_restrict_to(0);
                 let derivation = invalid.send();
                 let promised = derivation.pipeline.get_executor();
                 let mut dependent = promised.spawn_request();
@@ -270,7 +307,10 @@ async fn strict_native_derivation_releases_intermediate_views() {
             let guard = EpochGuard::fixed(authority::Epoch::zero());
             let membrane = authority::membrane_client(guard.receiver.clone(), b"test");
             let image = Rc::new(ExecutorImage {
-                bytecode: Arc::new(wat::parse_str(COMMAND).unwrap()),
+                binding: {
+                    let bytes = Arc::new(wat::parse_str(COMMAND).unwrap());
+                    content::Binding::supplied(cell::routing_key::derive(&bytes), bytes)
+                },
                 component: tokio::sync::OnceCell::from(None),
                 compile_tx: None,
                 runtime_engine: engine,
@@ -282,6 +322,7 @@ async fn strict_native_derivation_releases_intermediate_views() {
                 outbound_registry: OutboundRegistry::default(),
             });
             let parent = Rc::new(ExecutorImpl {
+                dispatch: Dispatch::default(),
                 image: image.clone(),
                 grant: ExecutionGrant::default(),
             });
@@ -359,8 +400,12 @@ async fn measure_spawn_after_one_and_one_hundred_derivations() {
             let bytecode = Arc::new(wat::parse_str(COMMAND).unwrap());
             let component = cell::engine::compile_component(&engine.engine(), &bytecode).unwrap();
             let root = capnp_rpc::new_client(ExecutorImpl {
+                dispatch: Dispatch::default(),
                 image: Rc::new(ExecutorImage {
-                    bytecode,
+                    binding: content::Binding::supplied(
+                        cell::routing_key::derive(&bytecode),
+                        bytecode,
+                    ),
                     component: tokio::sync::OnceCell::from(Some(Arc::new(component))),
                     compile_tx: None,
                     runtime_engine: engine,

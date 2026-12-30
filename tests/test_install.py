@@ -176,7 +176,7 @@ esac
                               'sha256': {'/': {'bytes': checksum}}, 'size': data.stat().st_size})
         fields = {'schema': 2, 'hosts': [{'artifact': artifacts[0]}],
                   'deployment': {'root': {'/': self.directories['fhs']},
-                                 'compatibility': 'wetware-host-pid0-p3-v1', 'files': artifacts[1:]}}
+                                 'compatibility': 'wetware-host-pid0-p3-v2', 'files': artifacts[1:]}}
         (self.root / 'descriptor.json').write_text(json.dumps([1, fields]))
         self.publish_metadata()
 

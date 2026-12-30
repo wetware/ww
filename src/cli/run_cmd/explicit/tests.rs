@@ -138,7 +138,7 @@ struct RuntimeProbe {
     peer: PeerId,
 }
 
-fn make_executor(reported: String, calls: Rc<Calls>, peer: PeerId) -> executor::Client {
+fn make_executor(reported: Cid, calls: Rc<Calls>, peer: PeerId) -> executor::Client {
     capnp_rpc::new_client(FakeExecutor {
         reported,
         peer,
@@ -156,12 +156,9 @@ fn loaded(
     let mut outcome = reply.reborrow().init_outcome().init_loaded();
     outcome
         .reborrow()
-        .init_bytecode_cid()
-        .set_bytes(&bytecode_cid.to_bytes());
+        .set_executable_cid(&bytecode_cid.to_bytes());
     if let Some(source_file) = source_file {
-        outcome
-            .init_source_file()
-            .set_bytes(&source_file.to_bytes());
+        outcome.set_source_file(&source_file.to_bytes());
     }
     reply.set_executor(executor);
 }
@@ -178,7 +175,7 @@ impl runtime::Server for RuntimeProbe {
         if self.epochs.borrow().seq != 0 {
             return Err(authority::stale_epoch_error("execution epoch expired"));
         }
-        let executor = || make_executor(bytecode().to_string(), self.calls.clone(), self.peer);
+        let executor = || make_executor(bytecode(), self.calls.clone(), self.peer);
         let directory_root = directory(1);
         match (self.case, input) {
             (Case::LocalRuntime, LoadInput::Bytecode(bytes)) => {
@@ -204,11 +201,7 @@ impl runtime::Server for RuntimeProbe {
             (Case::DirectoryRuntime | Case::BareCidDirectory, LoadInput::Cid(root))
                 if root == directory_root =>
             {
-                results
-                    .get()
-                    .init_outcome()
-                    .init_directory()
-                    .set_bytes(&root.to_bytes());
+                results.get().init_outcome().set_directory(&root.to_bytes());
                 Ok(())
             }
             (
@@ -224,8 +217,7 @@ impl runtime::Server for RuntimeProbe {
                 results
                     .get()
                     .init_outcome()
-                    .init_directory()
-                    .set_bytes(&directory(3).to_bytes());
+                    .set_directory(&directory(3).to_bytes());
                 Ok(())
             }
             (Case::NestedDirectoryRuntime, LoadInput::Unixfs { root, components })
@@ -241,11 +233,7 @@ impl runtime::Server for RuntimeProbe {
             (Case::MissingMain | Case::DirectoryMain, LoadInput::Cid(root))
                 if root == directory_root =>
             {
-                results
-                    .get()
-                    .init_outcome()
-                    .init_directory()
-                    .set_bytes(&root.to_bytes());
+                results.get().init_outcome().set_directory(&root.to_bytes());
                 Ok(())
             }
             (Case::MissingMain | Case::DirectoryMain, LoadInput::Unixfs { root, components })
@@ -257,8 +245,7 @@ impl runtime::Server for RuntimeProbe {
                     results
                         .get()
                         .init_outcome()
-                        .init_directory()
-                        .set_bytes(&directory(4).to_bytes());
+                        .set_directory(&directory(4).to_bytes());
                 }
                 Ok(())
             }
@@ -309,24 +296,23 @@ impl membrane::Server for Session {
 }
 
 struct FakeExecutor {
-    reported: String,
+    reported: Cid,
     peer: PeerId,
     calls: Rc<Calls>,
 }
 
 impl executor::Server for FakeExecutor {
-    async fn bytecode_cid(
+    async fn executable_cid(
         self: Rc<Self>,
-        _: executor::BytecodeCidParams,
-        mut results: executor::BytecodeCidResults,
+        _: executor::ExecutableCidParams,
+        mut results: executor::ExecutableCidResults,
     ) -> capnp::Result<()> {
         self.calls.inspections.set(self.calls.inspections.get() + 1);
         if self.calls.retired.get() {
             return Err(authority::stale_epoch_error("execution epoch expired"));
         }
         let mut info = results.get();
-        info.set_cid(&self.reported);
-        info.set_supports_piped_stderr(true);
+        info.set_cid(&self.reported.to_bytes());
         Ok(())
     }
 
@@ -523,21 +509,21 @@ impl Case {
         let mut extras = Vec::new();
         match self {
             Case::LocalImage => {
-                let reported = cell::routing_key::derive(&local_bytes()).to_string();
+                let reported = cell::routing_key::derive(&local_bytes());
                 extras.push((
                     COMMAND_EXECUTOR.into(),
                     Some(make_executor(reported, calls.clone(), pin)),
                 ));
             }
             Case::LocalImageMismatch => {
-                let reported = cell::routing_key::derive(b"other image").to_string();
+                let reported = cell::routing_key::derive(b"other image");
                 extras.push((
                     COMMAND_EXECUTOR.into(),
                     Some(make_executor(reported, calls.clone(), pin)),
                 ));
             }
             Case::RetireImage => {
-                let reported = cell::routing_key::derive(&local_bytes()).to_string();
+                let reported = cell::routing_key::derive(&local_bytes());
                 extras.push((
                     COMMAND_EXECUTOR.into(),
                     Some(make_executor(reported, calls.clone(), pin)),
@@ -545,11 +531,11 @@ impl Case {
                 calls.retired.set(true);
             }
             Case::AmbiguousAuthority => {
-                let image = make_executor(bytecode().to_string(), calls.clone(), pin);
+                let image = make_executor(bytecode(), calls.clone(), pin);
                 extras.push((COMMAND_EXECUTOR.into(), Some(image)));
             }
             Case::DuplicateImage => {
-                let image = make_executor(bytecode().to_string(), calls.clone(), pin);
+                let image = make_executor(bytecode(), calls.clone(), pin);
                 extras.push((COMMAND_EXECUTOR.into(), Some(image.clone())));
                 extras.push((COMMAND_EXECUTOR.into(), Some(image)));
             }
@@ -569,6 +555,7 @@ impl Case {
             epochs.subscribe(),
         );
         let command = RunArgs {
+            container: false,
             host: crate::auth_cmd::LocalHost::default(),
             argv: expected_args.clone(),
         };

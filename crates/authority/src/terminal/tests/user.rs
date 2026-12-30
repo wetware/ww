@@ -142,7 +142,7 @@ impl auth_capnp::signer::Server for InvalidProof {
         let domain = match *self {
             Self::Host => crate::user_terminal_domain(&credential(78).public().to_peer_id()),
             Self::Service => SigningDomain::new(format!(
-                "ww-user-login/ww/0.2.0/other/peer/{}",
+                "ww-user-login/ww/0.3.0/other/peer/{}",
                 hex::encode(host().to_bytes())
             )),
             Self::Application | Self::DomainOnly => application.clone(),

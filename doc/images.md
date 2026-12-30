@@ -60,8 +60,8 @@ paths and file content. Kubo's default import behavior pins this root. Repeated
 imports of unchanged content under the same Kubo settings yield the same root.
 
 The directory-root CID differs from the identity of a contained executable.
-`Executor.bytecodeCid()` identifies only the loaded WASM bytes using
-CIDv1/raw/BLAKE3-256. Kubo's file CID uses its own import encoding. A deployment
+`Executor.executableCid()` returns the binary CIDv1/raw/BLAKE3-256 of the
+exact Wasm component bytes. Kubo's file CID uses its own import encoding. A deployment
 can compose this directory with other layers into a different effective root.
 Push neither creates a deployment nor updates Atom or IPNS.
 

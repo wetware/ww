@@ -590,9 +590,7 @@ async fn listener_handlers_keep_accept_context(filter_handlers: bool) {
             let mut listen = stream.listen_request();
             listen.get().set_protocol("trace-stream");
             listen.get().set_membrane(membrane);
-            listen
-                .get()
-                .set_executor(capnp_rpc::new_client(RejectSpawn));
+            listen.get().set_executor(crate::wasm_executor(RejectSpawn));
             listen.send().promise.await.unwrap();
 
             for (protocol, message, expected) in [

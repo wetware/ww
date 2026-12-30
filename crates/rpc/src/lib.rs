@@ -2764,3 +2764,6 @@ mod tests {
             .await;
     }
 }
+
+mod execution;
+pub use execution::{wasm_executor, wasm_executor_from_rc};

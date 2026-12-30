@@ -3,15 +3,15 @@
 
 use crate::{mount, routing_key, sched::MAX_COMPONENT_BYTES};
 use anyhow::{bail, ensure, Result};
-use authority::system_capnp::{c_i_d, executable, executor, load_outcome, runtime};
+use authority::system_capnp::{executable, executor, load_outcome, runtime};
 use cid::Cid;
 use ipfs::cid_identity::decode_cid;
 
 const RAW: u64 = 0x55;
 const DAG_PB: u64 = 0x70;
 
-fn locator(value: c_i_d::Reader<'_>) -> Result<Cid> {
-    let cid = decode_cid(value.get_bytes()?)?;
+fn locator(value: &[u8]) -> Result<Cid> {
+    let cid = decode_cid(value)?;
     ensure!(
         matches!(cid.codec(), RAW | DAG_PB),
         "unsupported executable codec"
@@ -19,7 +19,7 @@ fn locator(value: c_i_d::Reader<'_>) -> Result<Cid> {
     Ok(cid)
 }
 
-fn directory(value: c_i_d::Reader<'_>) -> Result<Cid> {
+fn directory(value: &[u8]) -> Result<Cid> {
     let cid = locator(value)?;
     ensure!(cid.codec() == DAG_PB, "expected a UnixFS directory CID");
     Ok(cid)
@@ -55,6 +55,7 @@ impl<'a> Executable<'a> {
                 );
                 Self::Bytecode(bytes)
             }
+            executable::Container(_) => bail!("container execution withheld"),
             executable::Cid(value) => Self::Cid(locator(value?)?),
             executable::Unixfs(value) => {
                 let value = value?;
@@ -76,7 +77,7 @@ impl<'a> Executable<'a> {
         match reply.get_outcome()?.which()? {
             load_outcome::Loaded(loaded) => {
                 let executor = reply.get_executor()?;
-                let bytecode_cid = decode_cid(loaded.get_bytecode_cid()?.get_bytes()?)?;
+                let bytecode_cid = decode_cid(loaded.get_executable_cid()?)?;
                 ensure!(
                     routing_key::is_canonical(&bytecode_cid),
                     "invalid bytecode identity"

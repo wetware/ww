@@ -54,6 +54,10 @@ pub mod topic_capnp {
     include!(concat!(env!("OUT_DIR"), "/capnp/topic_capnp.rs"));
 }
 
+/// ABI declaration expected inside authenticated execution components.
+pub const EXECUTION_GENERATION: [u8; 8] =
+    <system_capnp::executor::Client as capnp::traits::HasTypeId>::TYPE_ID.to_le_bytes();
+
 /// Implement Cap'n Proto promise-pipeline conversion for a generated capability client.
 ///
 /// `capnpc` 0.25 declares capability interfaces as pipelined but does not emit the
@@ -401,12 +405,12 @@ mod wire_type_id_tests {
             0xbb3b_119b_4827_a34e
         );
         assert_eq!(
-            <crate::system_capnp::execution_offer::Client as HasTypeId>::TYPE_ID,
-            0xe670_4a9f_ea0b_147e
+            <crate::system_capnp::execution_issuer::Client as HasTypeId>::TYPE_ID,
+            0xba8c_70e5_a81a_0c7e
         );
         assert_eq!(
             <crate::system_capnp::auth_policy::Client as HasTypeId>::TYPE_ID,
-            0xb132_2fcb_32c1_3bc1
+            0xdbca_f24c_23d2_26b9
         );
         assert_eq!(
             <crate::system_capnp::node_stat::Reader<'static> as HasTypeId>::TYPE_ID,

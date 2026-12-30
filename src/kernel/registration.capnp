@@ -2,26 +2,22 @@
 
 using System = import "/system.capnp";
 
-struct ExecutionCeiling {
-  union {
-    disabled @0 :Void;
-    images @1 :List(Text);
-    # Permit only Executors for these canonical bytecode CIDs.
-    general @2 :Void;
-    # Permit both Runtime and image-bound Executor grants.
-  }
-  lifetime @3 :System.FuelLimit;
-  perEpoch @4 :System.FuelLimit;
+struct ExecutionCeiling @0xf44bb5a5e3c63521 {
+  # Missing scopes deny the corresponding issuance route. Intersect each
+  # with independent Host policy, acquisition grants and backend availability.
+  runtime @0 :System.ExecutionScope;
+  direct @1 :System.ExecutionScope;
+  limits @2 :System.ResourceLimits;
 }
 
 # Private bootstrap contract. Only the trusted PID0 root graft carries this.
-interface Registrar {
+interface Registrar @0x835f193463e303bf {
   install @0 (policy :PolicyService, execution :ExecutionCeiling) -> ();
   # Omission disables execution issuance. Host restrictions still apply.
 }
 
 # The selected policy acknowledges initialization on the same capability
 # that will answer Terminal's AuthPolicy calls. Never probe with a login key.
-interface PolicyService extends(System.AuthPolicy) {
+interface PolicyService @0xb069e9b37998e62d extends(System.AuthPolicy) {
   ready @0 () -> ();
 }

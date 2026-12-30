@@ -212,13 +212,16 @@ async fn user_terminal_never_negotiates_the_legacy_service() {
         Duration::from_secs(10),
         tokio::task::LocalSet::new().run_until(async {
             let (mut server, mut dial, peer) = connected_controls().await;
+            let _previous = server
+                .accept(libp2p::StreamProtocol::new("/ww/0.2.0/terminal"))
+                .unwrap();
             let _legacy = server
                 .accept(libp2p::StreamProtocol::new("/ww/0.1.0/terminal"))
                 .unwrap();
             let result = crate::user_terminal::open(&mut dial, peer).await;
             assert!(
                 matches!(result, Err(libp2p_stream::OpenStreamError::UnsupportedProtocol(p))
-                if p.as_ref() == "/ww/0.2.0/terminal")
+                if p.as_ref() == "/ww/0.3.0/terminal")
             );
         }),
     )
@@ -525,7 +528,7 @@ async fn cancellation_and_disconnect_discard_pending_issuance() {
         rc::Rc,
         task::Poll,
     };
-    use system_capnp::execution_offer;
+    use system_capnp::execution_issuer;
     use tokio::sync::{mpsc, oneshot};
 
     #[derive(Default)]
@@ -543,11 +546,11 @@ async fn cancellation_and_disconnect_discard_pending_issuance() {
             }))
         }
     }
-    impl execution_offer::Server for Offer {
+    impl execution_issuer::Server for Offer {
         async fn runtime(
             self: Rc<Self>,
-            _: execution_offer::RuntimeParams,
-            _: execution_offer::RuntimeResults,
+            _: execution_issuer::RuntimeParams,
+            _: execution_issuer::RuntimeResults,
         ) -> capnp::Result<()> {
             let (activate, activated) = oneshot::channel();
             self.0.stage(move |user| {

@@ -19,11 +19,16 @@ use anyhow::{ensure, Context, Result};
 use execution::CommandIo;
 
 #[derive(clap::Args)]
-#[command(override_usage = "ww run [--host <HOST> | --port <PORT>] <SOURCE> [ARG]...")]
+#[command(
+    override_usage = "ww run [--host <HOST> | --port <PORT>] [--container] <SOURCE> [ARG]..."
+)]
 pub(super) struct RunArgs {
     /// Host selection for commands authenticated through the user Terminal.
     #[command(flatten)]
     pub(super) host: LocalHost,
+    /// Reserved for container execution. This generation supports Wasm only.
+    #[arg(long)]
+    pub container: bool,
     /// Host command name (searched through WW_PATH), local component, UnixFS path or CID, followed by Cell arguments.
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, value_name = "SOURCE [ARG]...")]
     pub argv: Vec<String>,
@@ -38,6 +43,10 @@ impl RunArgs {
 
     #[cfg(unix)]
     pub(super) fn execute(self) -> Result<ExitCode> {
+        ensure!(
+            !self.container,
+            "container execution is unavailable in this generation"
+        );
         if let Some(source) = self.argv.first().cloned() {
             // Reserve names, CIDs and UnixFS paths for ordinary resolution.
             // Only a classified local .glia source may open a compiler session.
@@ -151,6 +160,25 @@ mod tests {
         let args = parse(&["ww", "run", "welcome", "--port", "1234"]);
         assert_eq!(args.host.port.get(), 2025);
         assert_eq!(args.argv, ["welcome", "--port", "1234"]);
+        let args = parse(&["ww", "run", "welcome", "--container", "other"]);
+        assert!(!args.container);
+        assert_eq!(args.argv, ["welcome", "--container", "other"]);
+    }
+
+    #[test]
+    fn container_refusal_precedes_local_glia_and_named_selection() {
+        for source in ["hello.glia", "hello", "trial.invalid/image@sha256:bad"] {
+            let args = super::RunArgs {
+                host: super::LocalHost::default(),
+                container: true,
+                argv: vec![source.into()],
+            };
+            assert!(args
+                .execute()
+                .unwrap_err()
+                .to_string()
+                .contains("container execution is unavailable"));
+        }
     }
 
     #[test]

@@ -66,28 +66,12 @@ async fn legacy_server_rejects_derivation_and_dependent_spawn() {
 
 #[test]
 fn accepted_fuel_schema_ids() {
-    use system_capnp::{executor, fuel_limit};
-    assert_eq!(executor::Client::TYPE_ID, legacy::Client::TYPE_ID);
-    assert_eq!(
-        executor::spawn_params::Reader::TYPE_ID,
-        legacy::spawn_params::Reader::TYPE_ID
-    );
-    assert_eq!(
-        executor::spawn_results::Reader::TYPE_ID,
-        legacy::spawn_results::Reader::TYPE_ID
-    );
+    use system_capnp::executor;
+    assert_ne!(executor::Client::TYPE_ID, legacy::Client::TYPE_ID);
+    assert_eq!(executor::Client::TYPE_ID, 0xe558_1b54_d7e0_a7a9);
     assert_eq!(
         system_capnp::cell_instance_id::Reader::TYPE_ID,
         0xcb57_eaac_a83b_fe86
-    );
-    assert_eq!(fuel_limit::Reader::TYPE_ID, 0x899e61d4c401bc62);
-    assert_eq!(
-        executor::with_limits_params::Reader::TYPE_ID,
-        0xd3c38e41c5624d7f
-    );
-    assert_eq!(
-        executor::with_limits_results::Reader::TYPE_ID,
-        0xc5a0869beda1e037
     );
 }
 
@@ -141,44 +125,18 @@ async fn native_executor() -> capnp::Result<(
     Ok((native, membrane, publisher, registry))
 }
 
-// Use the frozen result builder so the reply really has just one pointer.
-struct ProcessOnly(system_capnp::executor::Client);
-
-impl legacy::Server for ProcessOnly {
-    async fn spawn(
-        self: Rc<Self>,
-        params: legacy::SpawnParams,
-        mut results: legacy::SpawnResults,
-    ) -> capnp::Result<()> {
-        let mut request = self.0.spawn_request();
-        request
-            .get()
-            .set_membrane(params.get()?.get_membrane().get_as_capability()?);
-        let process = request.send().promise.await?.get()?.get_process()?;
-        results
-            .get()
-            .get_process()
-            .set_as_capability(process.into_client_hook());
-        Ok(())
-    }
-}
-
 #[tokio::test]
-async fn current_caller_accepts_legacy_process_without_instance_id() -> capnp::Result<()> {
+async fn current_caller_rejects_legacy_spawn_before_dispatch() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let (native, membrane, _publisher, _registry) = native_executor().await?;
-            let old: legacy::Client = capnp_rpc::new_client(ProcessOnly(native));
+            let spawns = Rc::new(Cell::new(0));
+            let old: legacy::Client = capnp_rpc::new_client(LegacyServer(spawns.clone()));
             let current: system_capnp::executor::Client = connect(old.client);
-            let mut request = current.spawn_request();
-            request.get().set_membrane(membrane);
-            let response = request.send().promise.await?;
-            let reply = response.get()?;
-            assert_eq!(CellInstanceId::from_spawn_result(reply)?, None);
-            assert_eq!(fuel_tests::exit_code(reply.get_process()?).await, 0);
-            Ok(())
+            let err = current.spawn_request().send().promise.await.err().unwrap();
+            assert_eq!(err.kind, capnp::ErrorKind::Unimplemented);
+            assert_eq!(spawns.get(), 0);
         })
-        .await
+        .await;
 }
 
 #[test]
@@ -273,12 +231,12 @@ async fn spawn_rejects_malformed_argument_and_environment_lists_before_admission
 }
 
 #[tokio::test]
-async fn legacy_spawn_uses_derived_native_executor_over_rpc() -> capnp::Result<()> {
+async fn legacy_spawn_rejected_on_derived_wasm_executor_over_rpc() -> capnp::Result<()> {
     tokio::task::LocalSet::new()
         .run_until(async {
             use crate::legacy_executor_capnp::{raw_params, raw_tag};
-            use system_capnp::{executor, process};
-            let (native, membrane, _publisher, _registry) = native_executor().await?;
+            use system_capnp::executor;
+            let (native, membrane, _publisher, registry) = native_executor().await?;
             let root: executor::Client = connect(native.client);
 
             for lifetime in [true, false] {
@@ -290,10 +248,15 @@ async fn legacy_spawn_uses_derived_native_executor_over_rpc() -> capnp::Result<(
                             2,
                             None,
                         );
+                    let limits = request
+                        .get()
+                        .get_lifetime()
+                        .init_as::<raw_params::Builder>();
+                    let wasm = limits.get_lifetime().init_as::<raw_params::Builder>();
                     let mut pointer = if lifetime {
-                        request.get().get_lifetime()
+                        wasm.get_lifetime()
                     } else {
-                        request.get().get_per_epoch()
+                        wasm.get_per_epoch()
                     };
                     if unknown_tag {
                         pointer.init_as::<raw_tag::Builder>().set_discriminant(99);
@@ -301,14 +264,25 @@ async fn legacy_spawn_uses_derived_native_executor_over_rpc() -> capnp::Result<(
                         pointer.set_as::<capnp::data::Owned>(&b"wrong pointer type"[..])?;
                     }
                     let result = request.send();
-                    let dependent = result.pipeline.get_executor().bytecode_cid_request().send();
+                    let dependent = result
+                        .pipeline
+                        .get_executor()
+                        .executable_cid_request()
+                        .send();
                     assert!(result.promise.await.is_err());
                     assert!(dependent.promise.await.is_err());
                 }
             }
             for lifetime in [100_000, 0] {
                 let mut request = root.with_limits_request();
-                request.get().init_lifetime().set_restrict_to(lifetime);
+                request
+                    .get()
+                    .get_limits()
+                    .unwrap()
+                    .get_wasm()
+                    .unwrap()
+                    .init_lifetime()
+                    .set_restrict_to(lifetime);
                 let result = request.send();
                 let promised: legacy::Client = result.pipeline.get_executor().cast_to();
                 let mut spawn = promised.spawn_request();
@@ -319,52 +293,25 @@ async fn legacy_spawn_uses_derived_native_executor_over_rpc() -> capnp::Result<(
                 let pending = spawn.send();
                 let retained: legacy::Client =
                     result.promise.await?.get()?.get_executor()?.cast_to();
-                let process: process::Client = pending
-                    .promise
-                    .await?
-                    .get()?
-                    .get_process()
-                    .get_as_capability()?;
-                let status = process
-                    .wait_request()
-                    .send()
-                    .promise
-                    .await?
-                    .get()?
-                    .get_exit_code();
-                assert_eq!(status, if lifetime == 0 { 1 } else { 0 });
+                assert_eq!(
+                    pending.promise.await.err().unwrap().kind,
+                    capnp::ErrorKind::Unimplemented
+                );
                 let mut spawn = retained.spawn_request();
                 spawn
                     .get()
                     .get_membrane()
                     .set_as_capability(membrane.clone().into_client_hook());
-                spawn.get().set_pipe_stderr(true);
                 spawn
                     .get()
                     .init_fuel_policy()
                     .init_oneshot()
                     .set_total_budget(u64::MAX);
-                let response = spawn.send().promise.await;
-                if lifetime == 0 {
-                    assert!(response
-                        .err()
-                        .expect("zero lifetime rejects piped handoff")
-                        .to_string()
-                        .contains("failed to initialize"));
-                } else {
-                    let process: process::Client =
-                        response?.get()?.get_process().get_as_capability()?;
-                    assert_eq!(
-                        process
-                            .wait_request()
-                            .send()
-                            .promise
-                            .await?
-                            .get()?
-                            .get_exit_code(),
-                        0
-                    );
-                }
+                assert_eq!(
+                    spawn.send().promise.await.err().unwrap().kind,
+                    capnp::ErrorKind::Unimplemented
+                );
+                assert!(registry.live_snapshots().is_empty());
             }
             Ok(())
         })
@@ -372,8 +319,8 @@ async fn legacy_spawn_uses_derived_native_executor_over_rpc() -> capnp::Result<(
 }
 
 #[tokio::test]
-async fn legacy_profile_preserves_prederived_native_ceiling_and_process_guards() -> capnp::Result<()>
-{
+async fn restricted_profile_preserves_prederived_wasm_ceiling_and_process_guards(
+) -> capnp::Result<()> {
     use membrane::{denied_method_key, Allowlist, CallFailureCode, GuardedPolicy, RevocationGuard};
     use system_capnp::{executor, process};
 
@@ -381,7 +328,14 @@ async fn legacy_profile_preserves_prederived_native_ceiling_and_process_guards()
         .run_until(async {
             let (native, child, _publisher, _registry) = native_executor().await?;
             let mut limits = native.with_limits_request();
-            limits.get().init_lifetime().set_restrict_to(0);
+            limits
+                .get()
+                .get_limits()
+                .unwrap()
+                .get_wasm()
+                .unwrap()
+                .init_lifetime()
+                .set_restrict_to(0);
             let derived = limits.send().promise.await?.get()?.get_executor()?;
             let guard = RevocationGuard::new();
             let methods = Allowlist::new()
@@ -393,7 +347,7 @@ async fn legacy_profile_preserves_prederived_native_ceiling_and_process_guards()
                 Rc::new(GuardedPolicy::new(Box::new(methods)).with_guard(guard.clone())),
             );
             let executor: executor::Client = connect(export.client);
-            executor.bytecode_cid_request().send().promise.await?;
+            executor.executable_cid_request().send().promise.await?;
             let denied = executor.with_limits_request().send();
             let mut child_spawn = denied.pipeline.get_executor().spawn_request();
             child_spawn.get().set_membrane(child.clone());
@@ -430,7 +384,7 @@ async fn legacy_profile_preserves_prederived_native_ceiling_and_process_guards()
             );
             guard.revoke();
             for error in [
-                executor.bytecode_cid_request().send().promise.await.err(),
+                executor.executable_cid_request().send().promise.await.err(),
                 process.wait_request().send().promise.await.err(),
             ] {
                 assert_eq!(

@@ -65,11 +65,11 @@ handlers receive verified viewer context.
 
 ## X-Wetware-Cell response header (Farcaster Snap provenance)
 **Status:** Implemented in `crates/rpc/src/http_listener.rs`.
-**Meaning:** The listener reads `Executor.bytecodeCid()` during route preflight
-and includes that bytecode CID in `X-Wetware-Cell`. The value identifies the
-Executor's loaded WASM bytes, not a deployment/image root, execution environment,
-or Process instance. The header alone does not prove execution independently
-of the operator. Broader provenance semantics remain a separate design question.
+**Meaning:** The listener reads `Executor.executableCid()` during route preflight
+and includes the canonical text CID in `X-Wetware-Cell`. The value identifies
+the Wasm component bytes bound to the Executor. The header alone does not
+prove execution independently of the operator. Broader provenance semantics
+remain a separate design question.
 
 ## Cache: bloom filter for mutex contention reduction
 **What:** Add a lock-free bloom filter in front of `Mutex<ArcInner>` in `PinsetCache`. Definite-miss CIDs skip the mutex entirely.

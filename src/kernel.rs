@@ -260,6 +260,7 @@ struct Binding {
 /// Runtime construction inputs shared by the kernel and its child Executors.
 #[derive(Clone)]
 pub struct RuntimeInputs {
+    applications: Option<Arc<crate::launcher::issuance::Applications>>,
     binding: Option<Binding>,
     content_client: Option<ipfs::HttpClient>,
     wasm_debug: bool,
@@ -271,6 +272,15 @@ pub struct RuntimeInputs {
 }
 
 impl RuntimeInputs {
+    /// Native, generation-local constructors. The active policy chooses exports.
+    pub fn with_applications(
+        mut self,
+        applications: Arc<crate::launcher::issuance::Applications>,
+    ) -> Self {
+        self.applications = Some(applications);
+        self
+    }
+
     /// Compose an application policy only for this exact registration epoch.
     /// The issuer intersects its ceiling with both PID0 and Host restrictions.
     pub fn with_policy_binding(
@@ -302,6 +312,7 @@ impl RuntimeInputs {
         filesystem_resources: Arc<cache::HostResources>,
     ) -> Self {
         Self {
+            applications: None,
             binding: None,
             content_client: None,
             wasm_debug,
@@ -561,6 +572,23 @@ impl Generation {
             prepared.effective_root() == root.cid,
             "prepared kernel belongs to a different effective root"
         );
+        tokio::select! {
+            biased;
+            _ = terminate_rx.changed() => return Ok(Outcome::Terminated),
+            _ = generation_revoked(&guard, root.cid) => return Ok(Outcome::Terminated),
+            result = prepared.check_execution_generation(
+                root.tree.ipfs(), bootstrap.route_registry.is_some(),
+                discovery_activation.config().is_some()
+            ) => if let Err(error) = result {
+                return match error.downcast::<cell::proc::KernelStartupFailure>() {
+                    Ok(failure) => Ok(Outcome::StartupFailed(failure)),
+                    Err(error) => Err(error),
+                };
+            },
+        }
+        if !generation_is_current(&guard, root.cid, &terminate_rx) {
+            return Ok(Outcome::Terminated);
+        }
         let identity = prepared.identity();
         tracing::info!(
             kernel_source = %identity.source,

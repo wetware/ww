@@ -42,8 +42,7 @@ impl system_capnp::runtime::Server for StubRuntime {
             .get()
             .init_outcome()
             .init_loaded()
-            .init_bytecode_cid()
-            .set_bytes(&cid);
+            .set_executable_cid(&cid);
         results
             .get()
             .set_executor(capnp_rpc::new_client(StubExecutor));

@@ -5,7 +5,10 @@ use cid::Cid;
 const RAW_CODEC: u64 = 0x55;
 const BLAKE3_256_MULTIHASH_CODE: u64 = 0x1e;
 
-pub(crate) fn is_canonical(cid: &Cid) -> bool {
+/// Check the version, codec, hash algorithm and digest length of a decoded Wasm CID.
+/// Callers must also verify binary encoding before accepting untrusted input.
+#[must_use]
+pub fn is_canonical(cid: &Cid) -> bool {
     cid.version() == cid::Version::V1
         && cid.codec() == RAW_CODEC
         && cid.hash().code() == BLAKE3_256_MULTIHASH_CODE

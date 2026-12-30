@@ -1,5 +1,5 @@
 //! Application-side source binding. No access to a bootstrap Runtime.
-//! Only the selected user policy receives an issuance offer.
+//! Only the selected user policy receives an execution issuer.
 use crate::installation::startup::selection::{Approval, Generation, Installed};
 use anyhow::{ensure, Context, Result};
 use authority::EpochGuard;
@@ -9,6 +9,7 @@ use glia_geometry::{escape_char, is_escaped};
 use std::{rc::Rc, sync::Arc};
 use tokio::sync::Semaphore;
 use unicode_segmentation::UnicodeSegmentation;
+use ww::launcher::issuance::ApplicationImages;
 use ww::system_capnp::{auth_policy, executor};
 
 /// Compilation mode and its distinct installed grant.
@@ -68,13 +69,14 @@ const FUEL: u64 = 10_000_000_000;
 pub(super) const STDLIB_ENV: &str = "WW_GLIA_STDLIB";
 
 // Selection is sequential. Avoid multiplying the Composer inspection
-// allowance with overlapping logins, including during replacement.
+// allowance with concurrent tool requests, including during replacement.
 static ACQUISITION: Semaphore = Semaphore::const_new(1);
 
 /// One explicit grant, scoped to source and all three roles, or to WAT and only
 /// its driver and assembler. No execution or generated-command grant follows.
 /// Only trusted policy configuration can construct this value. Never populate
 /// it from a client-supplied locator.
+#[derive(Clone)]
 struct SourcePolicy {
     installed: Arc<Installed>,
     guard: EpochGuard,
@@ -97,66 +99,19 @@ struct Tools {
     library: Option<Cid>,
 }
 
-// Stage under the login's existing aggregate grant, byte and fuel ceilings.
-// The issuer binds these pending Executors to the committed user.
-async fn stage_image(
-    generation: &Generation,
-    offer: &ww::system_capnp::execution_offer::Client,
-    bytes: Vec<u8>,
-) -> Result<Tool> {
+fn tool(images: &ApplicationImages, index: usize, bytes: Vec<u8>) -> Result<Tool> {
     let expected = cell::routing_key::derive(&bytes);
-    let mut request = offer.executor_request();
-    request.get().set_wasm(&bytes);
-    request.get().init_lifetime().set_restrict_to(FUEL);
-    drop(bytes);
-    let client = generation
-        .until_retired(async { Ok(request.send().promise.await?.get()?.get_executor()?) })
-        .await?;
+    let limits = cell::proc::FuelLimits {
+        lifetime: Some(FUEL),
+        ..Default::default()
+    };
+    let client = images.executor(index, bytes, limits)?;
     Ok(Tool { client, expected })
 }
 
 impl SourcePolicy {
-    // Expose only the constrained composition to the granting policy.
-    async fn bind(
-        &self,
-        params: auth_policy::authorize_params::Reader<'_>,
-    ) -> Result<binding::Bound> {
-        self.bind_mode(params, Mode::Source).await
-    }
-
-    async fn bind_wat(
-        &self,
-        params: auth_policy::authorize_params::Reader<'_>,
-    ) -> Result<binding::Bound> {
-        self.bind_mode(params, Mode::Wat).await
-    }
-
-    async fn bind_mode(
-        &self,
-        params: auth_policy::authorize_params::Reader<'_>,
-        mode: Mode,
-    ) -> Result<binding::Bound> {
-        Ok(binding::Bound(
-            Rc::new(self.stage(params, mode).await?),
-            Default::default(),
-        ))
-    }
-
-    /// Called within AuthPolicy.authorize. Terminal supplies both the
-    /// verified credential and offer. It seals that offer before commitment.
-    async fn stage(
-        &self,
-        params: auth_policy::authorize_params::Reader<'_>,
-        mode: Mode,
-    ) -> Result<Tools> {
-        ensure!(params.has_execution(), "execution withheld");
-        let verified = VerifyingKey::from_bytes(params.get_verifying_key()?.try_into()?)?;
-        ensure!(
-            verified == self.recipient && !verified.is_weak(),
-            "{} grant denied",
-            mode.label()
-        );
-        let offer = params.get_execution()?;
+    async fn acquire(&self, mode: Mode, images: &ApplicationImages) -> Result<Tools> {
+        let verified = self.recipient;
         let _slot = ACQUISITION.try_acquire().context("image selection busy")?;
         match mode {
             Mode::Source => {
@@ -178,11 +133,10 @@ impl SourcePolicy {
                     .installed
                     .standard_library_directory(&generation)
                     .await?;
-                let stage = async |bytes| stage_image(&generation, &offer, bytes).await;
                 let [driver, frontend, assembler] = selected.images;
-                let driver = stage(driver).await?;
-                let frontend = stage(frontend).await?;
-                let assembler = stage(assembler).await?;
+                let driver = tool(images, 0, driver)?;
+                let frontend = tool(images, 1, frontend)?;
+                let assembler = tool(images, 2, assembler)?;
                 generation.live()?;
                 Ok(Tools {
                     generation,
@@ -208,10 +162,9 @@ impl SourcePolicy {
                     )
                     .await?;
                 let generation = selected.generation;
-                let stage = async |bytes| stage_image(&generation, &offer, bytes).await;
                 let [driver, assembler] = selected.images;
-                let driver = stage(driver).await?;
-                let assembler = stage(assembler).await?;
+                let driver = tool(images, 0, driver)?;
+                let assembler = tool(images, 1, assembler)?;
                 generation.live()?;
                 Ok(Tools {
                     generation,
@@ -230,11 +183,10 @@ impl Tool {
     async fn verify(&self, generation: &Generation) -> Result<()> {
         generation
             .until_retired(async {
-                let response = self.client.bytecode_cid_request().send().promise.await?;
+                let response = self.client.executable_cid_request().send().promise.await?;
                 let id = response.get()?;
                 ensure!(
-                    id.get_supports_piped_stderr()
-                        && id.get_cid()?.to_str()? == self.expected.to_string(),
+                    id.get_cid()? == self.expected.to_bytes(),
                     "unexpected installed Executor"
                 );
                 Ok(())
@@ -526,9 +478,8 @@ async fn invoke(
         }
     }
     let Some(executor) = found else {
-        // No grant capability was issued (for example the stock owner policy
-        // or an unauthorized policy). Absence is not issuer evidence, so the
-        // generic denial is preserved exactly and dispatch never starts.
+        // An absent grant does not identify a missing tool. Keep the
+        // generic denial and stop before dispatch.
         return Err(admission::denial_for(
             mode.grant(),
             admission::AdmissionCause::resolve(None),

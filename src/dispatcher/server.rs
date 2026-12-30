@@ -277,14 +277,17 @@ mod tests {
             ))
         }
 
-        fn bytecode_cid(
+        fn executable_cid(
             self: capnp::capability::Rc<Self>,
-            _params: system_capnp::executor::BytecodeCidParams,
-            mut results: system_capnp::executor::BytecodeCidResults,
+            _params: system_capnp::executor::ExecutableCidParams,
+            mut results: system_capnp::executor::ExecutableCidResults,
         ) -> Promise<(), capnp::Error> {
-            results
-                .get()
-                .set_cid("bafkr4if3s6yv23hd3hgfvftj2g2uwdrqazv53p36p5lqyy7n77d5t5p54a");
+            results.get().set_cid(
+                &"bafkr4if3s6yv23hd3hgfvftj2g2uwdrqazv53p36p5lqyy7n77d5t5p54a"
+                    .parse::<cid::Cid>()
+                    .unwrap()
+                    .to_bytes(),
+            );
             Promise::ok(())
         }
     }
@@ -347,7 +350,7 @@ mod tests {
                 let mut listen = listener.listen_request();
                 listen
                     .get()
-                    .set_executor(capnp_rpc::new_client(DispatchTestExecutor));
+                    .set_executor(rpc::wasm_executor(DispatchTestExecutor));
                 listen.get().set_prefix("/status");
                 listen.get().set_membrane(membrane);
                 listen

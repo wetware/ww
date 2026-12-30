@@ -1102,14 +1102,14 @@ async fn child_lifecycle_probe() {
             load.send().promise.await.unwrap().get().unwrap(),
         )
         .unwrap();
-        let mut spawn = executor.spawn_request();
+        let mut derive = executor.with_limits_request();
+        let mut fuel = derive.get().init_limits().init_wasm();
+        fuel.reborrow().init_lifetime().set_restrict_to(budget);
+        fuel.init_per_interval().set_restrict_to(10_000);
+        let mut spawn = derive.send().pipeline.get_executor().spawn_request();
         spawn
             .get()
             .set_membrane(capnp_rpc::new_client(EmptyMembrane));
-        let mut fuel = spawn.get().init_fuel_policy().init_oneshot();
-        fuel.set_total_budget(budget);
-        fuel.set_max_per_epoch(10_000);
-        fuel.set_min_per_epoch(0);
         let process = spawn
             .send()
             .promise
@@ -1353,12 +1353,10 @@ async fn stream_correlation_probe() {
             receiver.clone(),
             b"logging-probe",
         ));
-        listen
-            .get()
-            .set_executor(capnp_rpc::new_client(StreamProbe {
-                started: std::cell::RefCell::new(Some(started)),
-                release: std::cell::RefCell::new(Some(released)),
-            }));
+        listen.get().set_executor(rpc::wasm_executor(StreamProbe {
+            started: std::cell::RefCell::new(Some(started)),
+            release: std::cell::RefCell::new(Some(released)),
+        }));
         listen.send().promise.await.unwrap();
         let connection = client_control
             .open_stream(server_peer, rpc::stream_protocol(protocol).unwrap())

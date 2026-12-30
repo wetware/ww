@@ -153,12 +153,23 @@ async fn install(root: membrane::Client) -> capnp::Result<Option<process::Client
     install.get().set_policy(policy.clone());
     if matches!(mode, "general" | "limited" | "shared") {
         let mut ceiling = install.get().init_execution();
-        ceiling.set_general(());
+        ceiling.reborrow().init_runtime().init_wasm().set_any(());
+        ceiling.reborrow().init_direct().init_wasm().set_any(());
         if mode == "limited" {
-            ceiling.init_lifetime().set_restrict_to(1);
+            ceiling
+                .init_limits()
+                .init_wasm()
+                .init_lifetime()
+                .set_restrict_to(1);
         }
     } else if let Some((cid, _)) = image {
-        install.get().init_execution().init_images(1).set(0, cid);
+        install
+            .get()
+            .init_execution()
+            .init_direct()
+            .init_wasm()
+            .init_only(1)
+            .set(0, &hex::decode(cid).map_err(failed)?);
     }
     install.send().promise.await?;
 

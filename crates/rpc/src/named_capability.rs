@@ -195,8 +195,7 @@ mod tests {
                 .get()
                 .init_outcome()
                 .init_loaded()
-                .init_bytecode_cid()
-                .set_bytes(&cid);
+                .set_executable_cid(&cid);
             results
                 .get()
                 .set_executor(capnp_rpc::new_client(ExecutorStub));
@@ -576,7 +575,7 @@ mod tests {
                 client: decoded.iter().next().unwrap().capability().clone(),
             };
             executor
-                .bytecode_cid_request()
+                .executable_cid_request()
                 .send()
                 .promise
                 .await

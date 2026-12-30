@@ -9,7 +9,7 @@ const COMPONENT: &[u8] = include_bytes!("../fixtures/counted-start-component.wat
 const CORE: &[u8] = include_bytes!("abi/alembic.wat");
 
 async fn identity(tool: &executor::Client) -> capnp::Result<Cid> {
-    let reply = tool.bytecode_cid_request().send().promise.await?;
+    let reply = tool.executable_cid_request().send().promise.await?;
     parse_identity(reply.get()?.get_cid()?)
 }
 

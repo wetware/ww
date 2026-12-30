@@ -46,6 +46,44 @@ fn read_manifest<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> 
     Ok(manifest.files)
 }
 
+/// Only execution-aware roles need this ABI. Plain Wasm commands and Glia
+/// stages without a Wetware execution client keep their existing identities.
+pub fn execution_role(path: &str) -> bool {
+    matches!(
+        path,
+        KERNEL_PATH
+            | AUTH_PATH
+            | STATUS_PATH
+            | DISCOVERY_PATH
+            | "bin/glia/driver.wasm"
+            | "bin/glia/shell.wasm"
+    )
+}
+
+/// The custom section is covered by the verified component digest. Check
+/// compatibility only after authenticating the selected file. A declaration
+/// cannot authorize the file or attest to a capability supplied by its guest.
+pub fn verify_execution_generation(bytes: &[u8]) -> Result<()> {
+    ensure!(
+        wasmparser::Parser::is_component(bytes),
+        "expected an execution component"
+    );
+    let mut found = false;
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let wasmparser::Payload::CustomSection(section) = payload? {
+            if section.name() == "ww.execution" {
+                ensure!(
+                    !found && section.data() == authority::EXECUTION_GENERATION,
+                    "incompatible execution generation"
+                );
+                found = true;
+            }
+        }
+    }
+    ensure!(found, "missing execution generation");
+    Ok(())
+}
+
 /// Check file sizes and static component contracts. No guest executes here.
 pub fn validate_files(files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
     validate_paths(&files.keys().map(String::as_str).collect::<Vec<_>>())?;
@@ -60,6 +98,10 @@ pub fn validate_files(files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
     crate::proc::ValidatedKernel::compile(&runtime, kernel)
         .context("invalid packaged boot/kernel.wasm")?;
     for (path, bytes) in files {
+        if execution_role(path) {
+            verify_execution_generation(bytes)
+                .with_context(|| format!("unpaired packaged {path}"))?;
+        }
         if path != KERNEL_PATH && path.ends_with(".wasm") {
             ensure!(
                 bytes != kernel && (path == STATUS_PATH || bytes != status),
@@ -224,4 +266,23 @@ pub fn stage_fhs(sources: &Path, inventory: &Path, root: &Path) -> Result<()> {
     }
     verify_contents(root, &files)?;
     replace(inventory, &serde_json::to_vec_pretty(&manifest)?)
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+    #[test]
+    fn generation_is_unique_and_exact() {
+        let mut bytes = b"\0asm\x0d\0\x01\0".to_vec();
+        assert!(verify_execution_generation(&bytes).is_err());
+        let mut marker = b"\0\x15\x0cww.execution".to_vec();
+        marker.extend(authority::EXECUTION_GENERATION);
+        bytes.extend(&marker);
+        verify_execution_generation(&bytes).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(verify_execution_generation(&bytes).is_err());
+        *bytes.last_mut().unwrap() ^= 1;
+        bytes.extend(marker);
+        assert!(verify_execution_generation(&bytes).is_err());
+    }
 }

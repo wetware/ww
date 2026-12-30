@@ -7,7 +7,7 @@ use authority::{Epoch, ExecutionIssuer, UserId};
 use cell::engine::runtime_engine;
 use std::cell::Cell;
 use std::time::Duration;
-use system_capnp::{execution_offer, executor, process};
+use system_capnp::{execution_issuer, executor, process};
 
 pub(super) type Identity = (CellInstanceId, Option<UserId>, Option<CellInstanceId>);
 
@@ -103,9 +103,9 @@ async fn launch(
     (process, launch)
 }
 
-async fn request_image(offer: &execution_offer::Client, bytes: &[u8]) -> executor::Client {
-    let mut request = offer.executor_request();
-    request.get().set_wasm(bytes);
+async fn request_image(issuer_client: &execution_issuer::Client, bytes: &[u8]) -> executor::Client {
+    let mut request = issuer_client.executor_request();
+    request.get().init_executable().set_bytecode(bytes);
     request
         .send()
         .promise
@@ -156,11 +156,15 @@ async fn terminal_binds_each_launch_to_the_current_policy_decision() -> capnp::R
                 results.get().init_decision().set_denied(());
                 return Ok(());
             };
-            let offer = params.get()?.get_execution()?;
+            let issuer_client = params.get()?.get_execution()?;
             let session = match &self.image {
-                Some(image) => Session::Bound(request_image(&offer, image).await),
+                Some(image) => Session::Bound(request_image(&issuer_client, image).await),
                 None => {
-                    let reply = offer.runtime_request().send().promise.await?;
+                    let mut request = issuer_client.runtime_request();
+                    request
+                        .get()
+                        .set_scope(params.get()?.get_available_runtime()?)?;
+                    let reply = request.send().promise.await?;
                     Session::General(reply.get()?.get_runtime()?)
                 }
             };
@@ -349,11 +353,15 @@ async fn retained_process_keeps_attribution_across_policy_replacement_and_rotati
                 results.get().init_decision().set_denied(());
                 return Ok(());
             };
-            let offer = params.get()?.get_execution()?;
+            let issuer_client = params.get()?.get_execution()?;
             let session = match &self.image {
-                Some(image) => Session::Bound(request_image(&offer, image).await),
+                Some(image) => Session::Bound(request_image(&issuer_client, image).await),
                 None => {
-                    let reply = offer.runtime_request().send().promise.await?;
+                    let mut request = issuer_client.runtime_request();
+                    request
+                        .get()
+                        .set_scope(params.get()?.get_available_runtime()?)?;
+                    let reply = request.send().promise.await?;
                     Session::General(reply.get()?.get_runtime()?)
                 }
             };
@@ -564,7 +572,7 @@ async fn retained_process_keeps_attribution_across_policy_replacement_and_rotati
 }
 
 // Observe the actual owner Cell's decisions inside the launcher. Neither
-// administrative ownership nor the offer is visible to the login client.
+// administrative ownership nor the issuer is visible to the login client.
 #[tokio::test]
 #[ignore = "requires make owner-policy"]
 async fn owner_runtime_is_per_login_and_retires_with_the_epoch() -> capnp::Result<()> {
@@ -716,17 +724,21 @@ async fn independent_grants_share_compilation_and_preserve_attribution() {
                 // Two Runtime grants in a single attempt must still have distinct caches.
                 let general = factory(ExecutionCeiling::general(FuelLimits::default()));
                 let attempt = general.begin().unwrap();
-                let mut request = attempt.offer.runtime_request();
-                request.get().init_lifetime().set_restrict_to(0);
+                let mut request = attempt.issuer.runtime_request();
+                request.get().init_scope().init_wasm().set_any(());
+                request
+                    .get()
+                    .get_limits()
+                    .unwrap()
+                    .get_wasm()
+                    .unwrap()
+                    .init_lifetime()
+                    .set_restrict_to(0);
                 let response = request.send().promise.await.unwrap();
                 let restricted = response.get().unwrap().get_runtime().unwrap();
-                let response = attempt
-                    .offer
-                    .runtime_request()
-                    .send()
-                    .promise
-                    .await
-                    .unwrap();
+                let mut request = attempt.issuer.runtime_request();
+                request.get().init_scope().init_wasm().set_any(());
+                let response = request.send().promise.await.unwrap();
                 let full = response.get().unwrap().get_runtime().unwrap();
                 attempt.seal().commit_for_test(alice, || Ok(())).unwrap();
                 // Warm the shared compiler before issuing the same bytes to the service.
@@ -736,7 +748,7 @@ async fn independent_grants_share_compilation_and_preserve_attribution() {
                     FuelLimits::default(),
                 ));
                 let attempt = images.begin().unwrap();
-                let bound = request_image(&attempt.offer, &bytes).await;
+                let bound = request_image(&attempt.issuer, &bytes).await;
                 attempt.seal().commit_for_test(service, || Ok(())).unwrap();
                 let (other, reload) = tokio::join!(load(&full, &bytes), load(&restricted, &bytes));
                 let ptr = |e: &executor::Client| e.client.hook.get_ptr();
@@ -1039,7 +1051,7 @@ async fn generation_probe() {
                 }
                 epoch.send_modify(|e| e.seq += 1);
                 assert!(executor
-                    .bytecode_cid_request()
+                    .executable_cid_request()
                     .send()
                     .promise
                     .await
@@ -1153,8 +1165,8 @@ mod delegation {
                 let alice = factory.begin().unwrap();
                 let service = factory.begin().unwrap();
                 let (retained, own) = tokio::join!(
-                    request_image(&alice.offer, &bytes),
-                    request_image(&service.offer, &bytes)
+                    request_image(&alice.issuer, &bytes),
+                    request_image(&service.issuer, &bytes)
                 );
                 let grants = ServiceGrants {
                     delegated: retained.clone(),
@@ -1222,7 +1234,7 @@ mod delegation {
     ) -> (process::Client, CellInstanceId) {
         // Dispatch both calls before awaiting either result. For a promised
         // Executor both calls therefore target the unresolved pipeline.
-        let denied = view.bytecode_cid_request().send();
+        let denied = view.executable_cid_request().send();
         let mut request = view.spawn_request();
         request.get().set_membrane(child.clone());
         let response = tokio::time::timeout(Duration::from_secs(10), request.send().promise)
@@ -1234,7 +1246,7 @@ mod delegation {
             .promise
             .await
             .err()
-            .expect("bytecodeCid stays withheld");
+            .expect("executableCid stays withheld");
         assert_eq!(
             denied_method_key(&error),
             Some((executor::Client::TYPE_ID, 1))
@@ -1250,7 +1262,14 @@ mod delegation {
         // A larger request cannot undo the grant's per-epoch ceiling.
         let mut observed = observe_next();
         let mut request = grant.with_limits_request();
-        request.get().init_per_epoch().set_restrict_to(u64::MAX);
+        request
+            .get()
+            .get_limits()
+            .unwrap()
+            .get_wasm()
+            .unwrap()
+            .init_per_interval()
+            .set_restrict_to(u64::MAX);
         let pending = request.send();
         let (process, instance_id) = if pipelined {
             let handoff = spawn_from_view(&pending.pipeline.get_executor(), child).await;

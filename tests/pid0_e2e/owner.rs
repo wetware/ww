@@ -6,7 +6,7 @@ use libp2p::{swarm::DialError, StreamProtocol};
 use libp2p_stream::OpenStreamError;
 use std::cell::Cell;
 
-const LEGACY_PROTOCOL: &str = "/ww/0.1.0/terminal";
+const RETIRED_PROTOCOLS: [&str; 2] = ["/ww/0.1.0/terminal", "/ww/0.2.0/terminal"];
 
 // Only negative probes need a domain other than the pinned user Terminal.
 struct WrongDomainSigner {
@@ -45,7 +45,7 @@ impl signer::Server for WrongDomainSigner {
 enum Probe {
     Current,
     Execute,
-    LegacyProtocol,
+    LegacyProtocol(&'static str),
     WrongDomain(SigningDomain),
 }
 
@@ -62,11 +62,7 @@ async fn execute(runtime: authority::system_capnp::runtime::Client, pin: PeerId)
         .await?
         .parse()?;
     let mut fetch = runtime.load_request();
-    fetch
-        .get()
-        .init_executable()
-        .init_cid()
-        .set_bytes(&source.to_bytes());
+    fetch.get().init_executable().set_cid(&source.to_bytes());
     let reply = fetch.send().promise.await?;
     let cell::executable::LoadOutcome::Loaded { bytecode_cid, .. } =
         cell::executable::Executable::Cid(source).read_outcome(reply.get()?)?
@@ -76,10 +72,15 @@ async fn execute(runtime: authority::system_capnp::runtime::Client, pin: PeerId)
     ensure!(bytecode_cid == cell::routing_key::derive(&wasm));
 
     let mut limits = executor.with_limits_request();
-    limits.get().init_lifetime().set_restrict_to(1_000_000);
+    limits
+        .get()
+        .init_limits()
+        .init_wasm()
+        .init_lifetime()
+        .set_restrict_to(1_000_000);
     let restricted = limits.send().promise.await?.get()?.get_executor()?;
-    let cid = restricted.bytecode_cid_request().send().promise.await?;
-    ensure!(cid.get()?.get_cid()?.to_str()? == cell::routing_key::derive(&wasm).to_string());
+    let cid = restricted.executable_cid_request().send().promise.await?;
+    ensure!(cid.get()?.get_cid()? == cell::routing_key::derive(&wasm).to_bytes());
 
     // Give the child peer metadata only. Keep the owner session in the client.
     let (_epoch, receiver) = watch::channel(authority::Epoch::zero());
@@ -107,10 +108,10 @@ async fn probe(
     ensure!(*swarm.local_peer_id() != key.public().to_peer_id());
     let mut control = swarm.behaviour().new_control();
     let login = async {
-        let vat = if matches!(kind, Probe::LegacyProtocol) {
+        let mut vat = if let Probe::LegacyProtocol(protocol) = kind {
             connect(
                 control
-                    .open_stream(pin, StreamProtocol::new(LEGACY_PROTOCOL))
+                    .open_stream(pin, StreamProtocol::new(protocol))
                     .await?,
             )
         } else {
@@ -120,7 +121,7 @@ async fn probe(
         let run_child = matches!(kind, Probe::Execute);
         let signer = match kind {
             Probe::Current | Probe::Execute => authority::user_terminal_signer(&pin, key),
-            Probe::LegacyProtocol => bail!("Host accepted the retired protocol"),
+            Probe::LegacyProtocol(_) => bail!("Host accepted the retired protocol"),
             Probe::WrongDomain(domain) => capnp_rpc::new_client(WrongDomainSigner {
                 key: Cell::new(Some(key)),
                 domain,
@@ -155,6 +156,11 @@ async fn probe(
                 execute(grant.get_runtime()?, pin).await?;
             }
         }
+        // Keep polling the swarm through disconnect, as the CLI does. Dropping
+        // the swarm first can race the managed driver's transport flush.
+        drop(response);
+        drop(vat.bootstrap);
+        vat.driver.shutdown_and_join().await??;
         Ok(status)
     };
     tokio::select! {
@@ -184,23 +190,25 @@ async fn exercise_owner(
     let pin = ww::keys::to_libp2p(&owner)?.public().to_peer_id();
     let mut presentations = 0;
     if case == Case::BoundProof {
-        let err = probe(
-            address.clone(),
-            pin,
-            &owner,
-            Probe::LegacyProtocol,
-            &mut presentations,
-        )
-        .await
-        .unwrap_err();
-        ensure!(
-            matches!(
-                err.downcast_ref::<OpenStreamError>(),
-                Some(OpenStreamError::UnsupportedProtocol(p)) if p.as_ref() == LEGACY_PROTOCOL
-            ),
-            "{err:#}"
-        );
-        ensure!(presentations == 0);
+        for protocol in RETIRED_PROTOCOLS {
+            let err = probe(
+                address.clone(),
+                pin,
+                &owner,
+                Probe::LegacyProtocol(protocol),
+                &mut presentations,
+            )
+            .await
+            .unwrap_err();
+            ensure!(
+                matches!(
+                    err.downcast_ref::<OpenStreamError>(),
+                    Some(OpenStreamError::UnsupportedProtocol(p)) if p.as_ref() == protocol
+                ),
+                "{err:#}"
+            );
+            ensure!(presentations == 0);
+        }
 
         // Authenticate the same transport destination and present the real
         // owner's proof for a different Host, service or legacy context.
@@ -212,7 +220,14 @@ async fn exercise_owner(
             (
                 "different service",
                 SigningDomain::new(format!(
-                    "ww-user-login/ww/0.2.0/other/peer/{}",
+                    "ww-user-login/ww/0.3.0/other/peer/{}",
+                    hex::encode(pin.to_bytes())
+                )),
+            ),
+            (
+                "previous protocol",
+                SigningDomain::new(format!(
+                    "ww-user-login/ww/0.2.0/terminal/peer/{}",
                     hex::encode(pin.to_bytes())
                 )),
             ),
@@ -232,7 +247,7 @@ async fn exercise_owner(
                 "{description}: {status:?}"
             );
         }
-        ensure!(presentations == 3);
+        ensure!(presentations == 4);
         // A fresh proof for the same Host must still work on a new connection.
         ensure!(
             probe(address, pin, &owner, Probe::Current, &mut presentations).await?
