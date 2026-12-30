@@ -1,0 +1,30 @@
+let identity_hash x = x + 0
+let same_int x y = x == y
+let compare_int x y = if x < y then -1 else if x == y then 0 else 1
+let increment old = match old { case None -> Some 1 case Some v -> Some (v + 1) }
+let delete old = None
+let add k m = update_by identity_hash same_int compare_int k increment m
+let erase k m = update_by identity_hash same_int compare_int k delete m
+let read k m = match get_by identity_hash same_int compare_int k m {
+  case None -> -1
+  case Some v -> v
+}
+let equal a b = equal_by same_int same_int a b
+let step state k v = (true, state * 10 + v)
+let stop state k v = (false, k)
+
+let persistence () !pure =
+  let a = add 1 (empty ()) in
+  let alias = a in
+  let b = add 33 a in
+  let c = add 1 b in
+  let d = erase 1 c in
+  let (completed, result) = walk_while step 0 c in
+  let (more, first_key) = walk_while stop 0 (add 2 b) in
+  read 1 alias == 1 && read 33 a == -1 &&
+  read 1 b == 1 && read 1 c == 2 &&
+  read 1 d == -1 && read 33 d == 1 &&
+  completed && result == 21 && more == false && first_key == 1 &&
+  equal b (add 1 (add 33 (empty ()))) && equal b c == false &&
+  equal d (add 33 (empty ())) && equal (erase 1 d) d &&
+  equal (erase 33 d) (empty ())
