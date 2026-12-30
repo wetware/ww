@@ -416,7 +416,7 @@ impl Driver {
         .await;
         self.reject(
             "source",
-            include_bytes!("../../glia/frontend/tests/fixtures/specialize/callback.glia"),
+            include_bytes!("../../glia/frontend/tests/fixtures/specialize/computed-callback.glia"),
             "specialization Unsupported",
         )
         .await;

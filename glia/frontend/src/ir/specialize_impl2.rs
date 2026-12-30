@@ -512,12 +512,37 @@ impl<'p, 'w> Planner<'p, 'w> {
         }
     }
 
-    fn static_argument(&mut self, callable: Callable, argument: Id, span: &Span) -> Result<bool> {
+    // Return the receiving declaration when a callback can specialize it.
+    fn callback_receiver(
+        &mut self,
+        callable: Callable,
+        argument: Id,
+        span: &Span,
+    ) -> Result<Option<&'p Definition>> {
         let Callable::Named(binding) = callable else {
-            return Ok(false);
+            return Ok(None);
         };
-        if !self.definition(binding).is_some_and(|def| def.recursive) {
-            return Ok(false);
+        let Some(def) = self.definition(binding) else {
+            return Ok(None);
+        };
+        if !def.recursive {
+            // Ordinary wrappers can erase a named target or a forwarded
+            // parameter. Never skip evaluation of a computed callback.
+            let mut node = self.program.node(argument);
+            while let Op::Group(child) = node.op {
+                self.charge(1)?;
+                node = self.program.node(child);
+            }
+            let Op::Reference(instance) = node.op else {
+                return Ok(None);
+            };
+            // Avoid an extra type walk for ordinary values and parameters
+            // when no static callback has been bound.
+            match self.definition(self.program.symbol(instance.binding)) {
+                Some(target) if matches!(target.kind, DefinitionKind::Value) => return Ok(None),
+                None if self.callbacks.is_empty() => return Ok(None),
+                _ => {}
+            }
         }
         let ty = self.program.node(argument).judgment.ty;
         let (_, shape) = self
@@ -525,7 +550,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             .graph
             .resolve(ty, self.budget.work)
             .map_err(|error| self.graph_failure(error, span))?;
-        Ok(matches!(shape, Shape::Arrow { .. }))
+        Ok(matches!(shape, Shape::Arrow { .. }).then_some(def))
     }
 
     // The parser appends a literal after its body. A reference anywhere
@@ -573,6 +598,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         argument: Id,
         mut ty: Ty,
         span: &Span,
+        require_closed: bool,
     ) -> Result<Argument> {
         let callable = self.resolve_callable(argument, draft.context, span)?;
         let mut params = Vec::new();
@@ -602,6 +628,10 @@ impl<'p, 'w> Planner<'p, 'w> {
             }
             _ => self.call_target(callable, &params, result, draft.context, span)?,
         };
+        if require_closed {
+            // Transitive captures are known only after planning all bodies.
+            self.require_closed(target, span)?;
+        }
         Ok(Argument::Callback(
             u32::try_from(target).map_err(|_| Failure::BodyLimit)?,
         ))
@@ -661,7 +691,9 @@ impl<'p, 'w> Planner<'p, 'w> {
         }
         let callable = self.resolve_callable(callee, draft.context, span)?;
         self.budget.call()?;
-        if stages.len() == 1 && !self.static_argument(callable, stages[0].argument, span)? {
+        if stages.len() == 1
+            && self.callback_receiver(callable, stages[0].argument, span)?.is_none()
+        {
             // Validate representation at the application site before scheduling
             // the operand, including unsupported function-valued arguments.
             let argument = program.node(stages[0].argument).judgment.ty;
@@ -695,7 +727,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         let start = self.call_args.len() as u32;
         let mut values = Vec::new();
         for stage in stages {
-            if self.static_argument(callable, stage.argument, span)? {
+            if self.callback_receiver(callable, stage.argument, span)?.is_some() {
                 continue;
             }
             let ty = program.node(stage.argument).judgment.ty;
@@ -747,8 +779,9 @@ impl<'p, 'w> Planner<'p, 'w> {
             .map_err(|_| Failure::Allocation)?;
         for stage in stages {
             let arg_ty = program.node(stage.argument).judgment.ty;
-            let argument = if self.static_argument(callable, stage.argument, &span)? {
-                self.callback_argument(draft, stage.argument, arg_ty, &span)?
+            let receiver = self.callback_receiver(callable, stage.argument, &span)?;
+            let argument = if let Some(def) = receiver {
+                self.callback_argument(draft, stage.argument, arg_ty, &span, !def.recursive)?
             } else {
                 Argument::Value(self.kind_of_ty(arg_ty, &draft.subst, &span)?)
             };
