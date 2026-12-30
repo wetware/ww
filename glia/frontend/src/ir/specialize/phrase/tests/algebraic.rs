@@ -395,3 +395,33 @@ fn algebraic_tail_call_keeps_the_ground_result_and_pending_limit() {
         Kind::Call(_)
     ));
 }
+
+#[test]
+fn signature_pending_includes_suspended_planner_and_dependency_work() {
+    let mut s = Session::default();
+    admit(&mut s, 1, "let x = (true,true,false,true)");
+    admit(
+        &mut s,
+        2,
+        "let f t = let (a,b,c,d) = t in if a then b else if c then d else false",
+    );
+    // Checking the four fields and result takes five tasks. The dependency
+    // queue holds x while checking f. An enclosing if suspends five tasks.
+    for (revision, text, limit) in [(3, "f x", 6), (4, "if f x then 1 else 0", 10)] {
+        let parsed = parse_phrase(text).unwrap();
+        let mut work = 100000;
+        let _cancel = s
+            .prepare(&parsed, revision, &mut work, |checked, work| {
+                let limits = |pending| Limits {
+                    pending,
+                    ..Limits::default()
+                };
+                assert_eq!(
+                    plan_algebraic(checked, &mut 100000, limits(limit - 1)).unwrap_err(),
+                    Rejection::Submission(Failure::PendingLimit)
+                );
+                plan_algebraic(checked, work, limits(limit))
+            })
+            .unwrap();
+    }
+}

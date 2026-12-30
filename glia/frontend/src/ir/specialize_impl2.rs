@@ -346,7 +346,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                 {
                     let site = self.origin(&span);
                     for ty in [judgment.ty, program.node(yes).judgment.ty, program.node(no).judgment.ty] {
-                        phrase::check_function(program.graph, ty, &site, &mut self.budget)?;
+                        phrase::check_function(program.graph, ty, &site, tasks.len(), &mut self.budget)?;
                     }
                     BranchResult::Function
                 } else {
@@ -667,6 +667,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                         program.graph,
                         stages[0].call.callee.ty,
                         &site,
+                        tasks.len(),
                         &mut self.budget,
                     )?;
                 } else {
