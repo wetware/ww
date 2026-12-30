@@ -1,0 +1,39 @@
+let force k = -1
+let same x y = x == y
+let compare x y = if x < y then -1 else if x == y then 0 else 1
+let bump old = match old {case None -> Some 1 case Some v -> Some (v + 1)}
+let add k m = update_by force same compare k bump m
+let collect acc k v = (true, [(k,v), ..acc])
+let entries m = let (_, es) = walk_while collect [] m in es
+let rec cmp_seq xs ys =
+  match (xs, ys) {
+    case ([], []) -> 0
+    case ([], [_, .._]) -> -1
+    case ([_, .._], []) -> 1
+    case ([(k,v), ..xt], [(j,w), ..yt]) ->
+      let c = compare k j in
+      if c == 0 then if v == w then cmp_seq xt yt else compare v w
+      else c
+  }
+let order a b = cmp_seq (entries a) (entries b)
+let same_map a b = equal_by same same a b
+let digest h k v = (true, (h * 31 + k) * 31 + v)
+let logical_hash m = let (_, h) = walk_while digest 17 m in h
+let put k m = update_by logical_hash same_map order k bump m
+let read k m = match get_by logical_hash same_map order k m {
+  case None -> -1
+  case Some n -> n
+}
+let tie k m = update_by force same_map order k bump m
+let nested () !pure =
+  let a = add 4 (add 3 (add 2 (add 1 (empty ())))) in
+  let b = add 1 (add 2 (add 3 (add 4 (empty ())))) in
+  let c = add 3 b in
+  let x = put a (empty ()) in
+  let y = put b x in
+  let t = tie a (tie c (empty ())) in
+  let u = tie c (tie b (empty ())) in
+  same_map a b && logical_hash a == logical_hash b && order a b == 0 &&
+  same_map a c == false && order a c != 0 &&
+  read b x == 1 && read a y == 2 && read c y == -1 &&
+  equal_by same_map same t u && equal_by same_map same (tie b t) u == false

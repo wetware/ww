@@ -7,7 +7,11 @@ type node<'k,'v> {
 type rep<'k,'v> { Root node<'k,'v> }
 
 let rec at items i =
-  match items {
+  if i >= 4 then match items {
+    case [_, _, _, _, ..xs] -> at xs (i - 4)
+    case _ -> None
+  }
+  else match items {
     case [] -> None
     case [x, ..xs] -> if i == 0 then Some x else at xs (i - 1)
   }
