@@ -2,10 +2,11 @@
 //! planner decides operations, order, destinations and call metadata; this
 //! module only retains identity evidence for persistent storage.
 
-use super::{charge, modules, Failure, Handle, Store, MAX_RECORDS};
+use super::{charge, modules, types, Failure, Handle, Store, MAX_RECORDS};
 use glia_frontend::analysis::session::Checked;
 use glia_frontend::phrase::{self, Call, Declaration, Kind, Limits, Member, Plan, Reference};
-use glia_frontend::types::{BindingId, Error};
+use glia_frontend::types::{BindingId, Error, Origin};
+use glia_frontend::Comparison;
 use std::ops::Range;
 
 // Keep the existing shell record limit in force across every retained plan
@@ -38,6 +39,7 @@ pub(super) struct BodyRange {
 
 pub(super) struct Admitted {
     pub plan: Plan,
+    pub descriptors: types::TypeContext,
     pub refs: Vec<Resolved>,
     pub records: usize,
     pub retained: usize,
@@ -46,6 +48,24 @@ pub(super) struct Admitted {
 pub(super) struct PlanAdmission {
     pub admitted: Admitted,
     pub modules: modules::ModuleAdmission,
+}
+
+fn map_rejection<V>(view: &Checked<'_, V>, error: phrase::Rejection) -> Failure {
+    match error {
+        phrase::Rejection::Submission(error) => map_failure(error),
+        phrase::Rejection::UnsupportedProducer { .. } => {
+            let span = match view.parsed.root() {
+                glia_frontend::Phrase::Expression(expression) => expression.span(),
+                glia_frontend::Phrase::Definition(definition) => definition.span,
+                glia_frontend::Phrase::Group(group) => group.span(),
+                glia_frontend::Phrase::Types(types) => types[0].span.clone(),
+            };
+            Failure::Unsupported(Origin {
+                source: view.revision,
+                span,
+            })
+        }
+    }
 }
 
 fn map_failure(error: phrase::Failure) -> Failure {
@@ -86,9 +106,41 @@ pub(super) fn admit<V>(
     store: &mut Store<V>,
     work: &mut u32,
 ) -> Result<PlanAdmission, Failure> {
-    let plan = phrase::plan(view, work, LIMITS).map_err(map_failure)?;
-    let (producer_handles, module_admission) =
-        modules::admit(view, &mut store.modules, &plan, work)?;
+    let checkpoint = store.types.checkpoint();
+    let result = admit_inner(view, store, work);
+    if result.is_err() {
+        store.types.rollback(checkpoint);
+    }
+    result
+}
+
+fn admit_inner<V>(
+    view: &Checked<'_, Handle>,
+    store: &mut Store<V>,
+    work: &mut u32,
+) -> Result<PlanAdmission, Failure> {
+    let registry_before = store.types.bytes();
+    let catalog = types::Catalog::new(view, work)?;
+    let plan =
+        phrase::plan_algebraic(view, work, LIMITS).map_err(|error| map_rejection(view, error))?;
+    let descriptors = types::context(
+        &mut store.types,
+        &catalog,
+        plan.types(),
+        plan.results(),
+        plan.patterns(),
+        plan.operations(),
+        work,
+    )?;
+    let (producer_handles, module_admission) = modules::admit(
+        view,
+        &mut store.modules,
+        &mut store.types,
+        &catalog,
+        &plan,
+        work,
+    )?;
+    let _ = registry_before;
     let operation_count = plan.operations().len();
     charge(work, operation_count)?;
     let mut refs = Vec::new();
@@ -96,6 +148,13 @@ pub(super) fn admit<V>(
         .map_err(|_| Error::Allocation)?;
     let members = plan.members();
     let nonrecursive_parameter = plan.definition().and_then(|d| d.parameter);
+    let result_descriptor = |pc: usize| {
+        plan.results()
+            .get(pc)
+            .copied()
+            .flatten()
+            .and_then(|id| descriptors.descriptor(id))
+    };
     let mut member_index = 0usize;
     for (pc, operation) in plan.operations().iter().enumerate() {
         let parameter = if members.is_empty() {
@@ -152,8 +211,41 @@ pub(super) fn admit<V>(
                 }
                 Resolved::Prior(handle)
             }
+            Kind::Local(_) => Resolved::None,
+            Kind::Try {
+                start,
+                end,
+                otherwise,
+            } => {
+                if *start > *end || *end > plan.patterns().len() {
+                    return Err(Error::InvalidHandle.into());
+                }
+                if otherwise.is_some_and(|target| target > operation_count) {
+                    return Err(Error::InvalidHandle.into());
+                }
+                Resolved::None
+            }
+            Kind::Tuple(_) | Kind::Construct { .. } => {
+                if result_descriptor(pc).is_none() {
+                    return Err(Error::InvalidHandle.into());
+                }
+                Resolved::None
+            }
+            Kind::Equal {
+                operand,
+                comparison,
+            } => {
+                if !matches!(*comparison, Comparison::Equal | Comparison::NotEqual) {
+                    return Err(Failure::Unsupported(operation.origin.clone()));
+                }
+                if descriptors.descriptor(*operand).is_none() {
+                    return Err(Error::InvalidHandle.into());
+                }
+                Resolved::None
+            }
             Kind::Unit
             | Kind::I32(_)
+            | Kind::Bool(_)
             | Kind::Apply
             | Kind::Arithmetic(_)
             | Kind::Compare(_)
@@ -168,10 +260,12 @@ pub(super) fn admit<V>(
     let records = plan.operations().len();
     let retained = plan
         .retained_bytes()
-        .saturating_add(refs.capacity().saturating_mul(size_of::<Resolved>()));
+        .saturating_add(refs.capacity().saturating_mul(size_of::<Resolved>()))
+        .saturating_add(descriptors.retained());
     Ok(PlanAdmission {
         admitted: Admitted {
             plan,
+            descriptors,
             refs,
             records,
             retained,
@@ -179,7 +273,6 @@ pub(super) fn admit<V>(
         modules: module_admission,
     })
 }
-
 impl Admitted {
     pub(super) fn members(&self) -> &[Member] {
         self.plan.members()

@@ -11,11 +11,13 @@ use std::num::NonZeroU64;
 
 /// Scalar result for display. A function's executable identity remains private
 /// to the session. This profile admits only i32 -> i32 functions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scalar {
     Unit,
     I32(i32),
+    Bool(bool),
     Function,
+    Composite { ty: String, text: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +25,8 @@ pub enum ModuleErrorKind {
     Fuel,
     CallLimit,
     OperandLimit,
+    Storage,
+    Equality,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -33,6 +37,8 @@ pub enum EvalError {
     Fuel(Origin),
     CallLimit(Origin),
     OperandLimit(Origin),
+    Storage(Origin),
+    Equality(Origin),
     Module {
         kind: ModuleErrorKind,
         module: ModuleIdentity,
@@ -229,6 +235,23 @@ impl Scalars<Stored> {
             Err(Rejected::Check(e)) => return Ok(rejected(EvalError::Check(e))),
             Err(Rejected::Admission(e)) => return Ok(rejected(EvalError::Admission(e))),
         };
+        if matches!(input.parsed().root(), glia_frontend::Phrase::Types(_)) {
+            service(endpoint).await;
+            let editor = endpoint.editor().ok_or(Fault::Disconnected)?;
+            let Some(published) = prepared.publish_types(editor) else {
+                return Ok(cancelled());
+            };
+            let result = if published {
+                Ok(Scalar::Unit)
+            } else {
+                Err(EvalError::InvalidBody)
+            };
+            return Ok(Report {
+                ticket,
+                outcome: Outcome::Consumed,
+                result,
+            });
+        }
         let mut stack = match Stack::reserve(fuel) {
             Ok(stack) => stack,
             Err(e) => return Ok(rejected(EvalError::Admission(e))),
@@ -260,7 +283,7 @@ impl Scalars<Stored> {
                 }
             }
             let value = stack.execute(&running, ticket, endpoint, service).await?;
-            let display = value.display();
+            let display = running.display_value(&value)?;
             let staged = if running.revision().is_some() {
                 Some(running.stage(value)?)
             } else {

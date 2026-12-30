@@ -12,6 +12,7 @@ mod heap;
 mod modules;
 mod plan;
 mod shell;
+mod types;
 pub use shell::{EvalError, ModuleErrorKind, Report, Scalar, Shell};
 #[cfg(test)]
 mod tests;
@@ -131,6 +132,7 @@ struct Store<V> {
     records: usize,
     retained: usize,
     modules: modules::ModuleCache,
+    types: types::TypeRegistry,
 }
 
 impl<V> Store<V> {
@@ -236,6 +238,7 @@ impl<V> Scalars<V> {
                 records: 0,
                 retained: 0,
                 modules: modules::ModuleCache::default(),
+                types: types::TypeRegistry::new(),
             },
             library: FhsLibrary::from_env().ok().flatten(),
             module_sources: None,
@@ -344,6 +347,18 @@ fn admit<V>(
     input: &Submission,
     work: &mut u32,
 ) -> Result<Admission, Failure> {
+    if matches!(view.parsed.root(), glia_frontend::Phrase::Types(_)) {
+        let checkpoint = store.types.checkpoint();
+        let result = (|| {
+            let catalog = types::Catalog::new(view, work)?;
+            store.types.remember(&catalog, work)
+        })();
+        if let Err(error) = result {
+            store.types.rollback(checkpoint);
+            return Err(error);
+        }
+        return Ok(Admission::Types);
+    }
     let text = input.source();
     if store.revisions.len() >= MAX_STARTS || text.len() > SOURCE_BYTES - store.bytes {
         return Err(Failure::Limit);
@@ -409,23 +424,28 @@ fn admit<V>(
             });
         }
     }
-    Ok(Admission {
+    Ok(Admission::Value(Box::new(ValueAdmission {
         source,
         plan: admitted,
         modules,
         displaced,
         root,
         handles,
-    })
+    })))
 }
 
-struct Admission {
+struct ValueAdmission {
     source: String,
     plan: Admitted,
     modules: modules::ModuleAdmission,
     displaced: Vec<Handle>,
     root: Option<heap::Root>,
     handles: Vec<Handle>,
+}
+
+enum Admission {
+    Value(Box<ValueAdmission>),
+    Types,
 }
 
 /// Admission output stays sealed inside the frontend transaction. The caller
@@ -438,6 +458,18 @@ pub(crate) struct Prepared<'a, V> {
 }
 
 impl<'a, V> Prepared<'a, V> {
+    pub(crate) fn publish_types(self, editor: &Session) -> Option<bool> {
+        let ticket = self.input.ticket();
+        if editor.state() != State::Pending(ticket) {
+            return None;
+        }
+        let (admission, evaluation) = self.checked.begin_evaluation();
+        match admission {
+            Admission::Types => Some(evaluation.publish_types()),
+            Admission::Value { .. } => None,
+        }
+    }
+
     pub(crate) fn begin_evaluation(self, editor: &Session) -> Option<Running<'a, V>> {
         let ticket = self.input.ticket();
         if editor.state() != State::Pending(ticket) {
@@ -445,17 +477,18 @@ impl<'a, V> Prepared<'a, V> {
         }
         // Infallible from here. Commit shared refinements and diagnostic
         // source together. Dropping Running cannot undo either of them.
-        let (
-            Admission {
-                source,
-                plan,
-                modules,
-                displaced,
-                root,
-                handles,
-            },
-            evaluation,
-        ) = self.checked.begin_evaluation();
+        let (admission, evaluation) = self.checked.begin_evaluation();
+        let Admission::Value(value) = admission else {
+            return None;
+        };
+        let ValueAdmission {
+            source,
+            plan,
+            modules,
+            displaced,
+            root,
+            handles,
+        } = *value;
         let store = self.store;
         let modules::ModuleAdmission {
             pending,

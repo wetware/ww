@@ -371,7 +371,7 @@ fn check_and_admission_limits_restore_the_editor_and_previous_value() {
     );
     assert_eq!(d.shell.draft(), Some("let x = 1"));
     assert_eq!(d.shell.source(2), None);
-    let rejected = d.run("let x = (1, 2)");
+    let rejected = d.run("let x = [1]");
     assert!(matches!(
         rejected.result,
         Err(EvalError::Admission(AdmissionFailure::Unsupported(_)))
@@ -626,8 +626,6 @@ fn patterns_distinguish_incomplete_coverage_from_unsupported_execution() {
         .contains("match does not cover every case"));
     for source in [
         "Some n",
-        "match None { case Some n -> n case None -> 0 }",
-        "let (n, _) = (0, n) in n",
         "[n]",
         "match [n] { case [] -> 0 case [x, .._] -> x }",
     ] {
@@ -638,6 +636,9 @@ fn patterns_distinguish_incomplete_coverage_from_unsupported_execution() {
             Err(EvalError::Admission(AdmissionFailure::Unsupported(_)))
         ));
     }
+    let supported = d.run("let (n, _) = (0, n) in n");
+    assert_eq!(supported.outcome, Outcome::Consumed);
+    assert_eq!(supported.result, Ok(Scalar::I32(0)));
     d.succeeds("n * 2", Scalar::I32(42));
 }
 
@@ -849,4 +850,23 @@ fn replacing_both_recursive_members_reclaims_one_group_per_publication() {
         assert_eq!(d.shell.source(revision), None);
     }
     d.succeeds("a 2", Scalar::I32(42));
+}
+
+#[test]
+fn wide_tuple_1024_executes_and_display_is_bounded() {
+    let mut d = Driver::new();
+    let fields = (0..1024)
+        .map(|index| index.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let report = d.run(&format!("let wide = ({fields})"));
+    assert_eq!(report.outcome, Outcome::Consumed, "{report:?}");
+    assert!(
+        matches!(report.result, Ok(Scalar::Composite { .. })),
+        "{report:?}"
+    );
+    let display = d.client.take_display().unwrap();
+    assert!(display.truncated);
+    assert!(display.text.starts_with("- : ("), "{}", display.text);
+    assert!(display.text.len() <= 4096, "{}", display.text.len());
 }

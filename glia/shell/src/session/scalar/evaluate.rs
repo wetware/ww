@@ -1,41 +1,124 @@
 //! Direct consumption of compiler-admitted operations. No syntax, spelling or
 //! checker lookup occurs here. Calls borrow exact user plans or module bodies.
+use super::heap::{Root, RootKind};
 use super::modules::{ModuleBody, ModuleEntry};
 use super::plan::{self, Admitted, Resolved};
+use super::types::{self, TypeContext};
 use super::{EvalError, Failure, Handle, ModuleErrorKind, Running, Scalar};
 use crate::transport::Endpoint;
 use crate::{State, Ticket};
 use glia_frontend::analysis::ArithmeticOperator;
-use glia_frontend::phrase::{Call, Kind, Operation};
+use glia_frontend::phrase::equality::{
+    Equality, Failure as EqualityFailure, Header, Storage as EqualityStorageTrait,
+    Value as EqualityValue,
+};
+use glia_frontend::phrase::{Call, Kind, Operation, Pattern, Test, TypeId, TypeKey, TypeTable};
 use glia_frontend::types::{BindingId, Error, Origin};
 use glia_frontend::{Comparison, Operator};
-use std::ops::{AsyncFnMut, Range};
+use std::ops::{AsyncFnMut, ControlFlow, Range};
+use std::sync::Arc;
 
 const CALLS: usize = 128;
 const OPERANDS: usize = 1024;
 const QUANTUM: usize = 64;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Value {
     Unit,
     I32(i32, Option<Handle>),
+    Bool(bool),
     Function(Option<Handle>),
-}
-
-impl Value {
-    pub(super) fn display(self) -> Scalar {
-        match self {
-            Self::Unit => Scalar::Unit,
-            Self::I32(n, _) => Scalar::I32(n),
-            Self::Function(_) => Scalar::Function,
-        }
-    }
+    Composite(Arc<Root>),
 }
 
 pub(super) enum Stored {
     Unit,
-    Integer(super::heap::Root),
+    Bool(bool),
+    Integer(Root),
+    Composite(Arc<Root>),
     Function(Handle),
+}
+
+const EQUALITY_PAIRS: u32 = 256;
+
+enum EqualityStorageError {
+    Invalid,
+    Limit,
+}
+
+struct ShellEqualityStorage;
+
+impl EqualityStorageTrait for ShellEqualityStorage {
+    type Root = Arc<Root>;
+    type Error = EqualityStorageError;
+
+    fn same(&mut self, left: &Self::Root, right: &Self::Root) -> Result<bool, Self::Error> {
+        left.same(right).ok_or(EqualityStorageError::Invalid)
+    }
+
+    fn header(&mut self, root: &Self::Root) -> Result<Header, Self::Error> {
+        let descriptor = root
+            .tag(0)
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(EqualityStorageError::Invalid)?;
+        let constructor = match root.tag(1) {
+            Some(value) if value >= 0 => {
+                Some(u32::try_from(value).map_err(|_| EqualityStorageError::Invalid)?)
+            }
+            Some(_) => None,
+            None => return Err(EqualityStorageError::Invalid),
+        };
+        let fields = u32::try_from(root.field_count().ok_or(EqualityStorageError::Invalid)?)
+            .map_err(|_| EqualityStorageError::Invalid)?;
+        Ok(Header {
+            descriptor,
+            constructor,
+            fields,
+            hint: 0,
+            cached_hash: None,
+        })
+    }
+
+    fn field(
+        &mut self,
+        root: &Self::Root,
+        index: u32,
+    ) -> Result<EqualityValue<Self::Root>, Self::Error> {
+        let index = usize::try_from(index).map_err(|_| EqualityStorageError::Invalid)?;
+        let kind = root
+            .field_kind(index)
+            .ok_or(EqualityStorageError::Invalid)?;
+        match kind {
+            RootKind::Unit => Ok(EqualityValue::Unit),
+            RootKind::Scalar => Ok(EqualityValue::Bits(
+                root.field_i32(index).ok_or(EqualityStorageError::Invalid)?,
+            )),
+            RootKind::Record => {
+                let mut destination = Root::reserve().ok_or(EqualityStorageError::Limit)?;
+                if !root.project(index, &mut destination) {
+                    return Err(EqualityStorageError::Invalid);
+                }
+                Ok(EqualityValue::Record(Arc::new(destination)))
+            }
+            _ => Err(EqualityStorageError::Invalid),
+        }
+    }
+}
+
+struct PendingEquality {
+    state: Equality<Arc<Root>>,
+    origin: Origin,
+    body: BodyId,
+}
+
+fn equality_value(value: Value) -> Result<EqualityValue<Arc<Root>>, EvalError> {
+    Ok(match value {
+        Value::Unit => EqualityValue::Unit,
+        Value::I32(value, _) => EqualityValue::Bits(value),
+        Value::Bool(value) => EqualityValue::Bits(i32::from(value)),
+        Value::Composite(root) => EqualityValue::Record(root),
+        Value::Function(_) => return Err(EvalError::InvalidBody),
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +130,10 @@ enum BodyId {
 
 #[derive(Clone, Copy)]
 struct BodyView<'a> {
+    types: &'a TypeTable,
+    results: &'a [Option<TypeId>],
+    patterns: &'a [Pattern],
+    descriptors: &'a TypeContext,
     operations: &'a [Operation],
     calls: &'a [Call],
     refs: &'a [Resolved],
@@ -55,6 +142,10 @@ struct BodyView<'a> {
 impl<'a> BodyView<'a> {
     fn admitted(plan: &'a Admitted) -> Self {
         Self {
+            types: plan.plan.types(),
+            results: plan.plan.results(),
+            patterns: plan.plan.patterns(),
+            descriptors: &plan.descriptors,
             operations: plan.plan.operations(),
             calls: plan.calls(),
             refs: &plan.refs,
@@ -63,10 +154,19 @@ impl<'a> BodyView<'a> {
 
     fn module(body: &'a ModuleBody) -> Self {
         Self {
+            types: &body.types,
+            results: &body.results,
+            patterns: &body.patterns,
+            descriptors: &body.descriptors,
             operations: &body.operations,
             calls: &body.calls,
             refs: &body.refs,
         }
+    }
+
+    fn result_descriptor(&self, pc: usize) -> Option<u64> {
+        let id = (*self.results.get(pc)?)?;
+        self.descriptors.descriptor(id)
     }
 }
 
@@ -118,6 +218,8 @@ impl Running<'_, Stored> {
             ModuleErrorKind::Fuel => EvalError::Fuel(origin.clone()),
             ModuleErrorKind::CallLimit => EvalError::CallLimit(origin.clone()),
             ModuleErrorKind::OperandLimit => EvalError::OperandLimit(origin.clone()),
+            ModuleErrorKind::Storage => EvalError::Storage(origin.clone()),
+            ModuleErrorKind::Equality => EvalError::Equality(origin.clone()),
         }
     }
 
@@ -180,10 +282,12 @@ impl Running<'_, Stored> {
                 Ok(match value {
                     None => Value::Function(Some(handle)),
                     Some(Stored::Unit) => Value::Unit,
+                    Some(Stored::Bool(value)) => Value::Bool(*value),
                     Some(Stored::Function(target)) => Value::Function(Some(*target)),
                     Some(Stored::Integer(root)) => {
                         Value::I32(root.read().ok_or(EvalError::InvalidBody)?, Some(handle))
                     }
+                    Some(Stored::Composite(root)) => Value::Composite(Arc::clone(root)),
                 })
             }
             Handle::Module { index } => {
@@ -196,10 +300,12 @@ impl Running<'_, Stored> {
                 }
                 Ok(match entry.value.as_ref() {
                     Some(Stored::Unit) => Value::Unit,
+                    Some(Stored::Bool(value)) => Value::Bool(*value),
                     Some(Stored::Integer(root)) => {
                         Value::I32(root.read().ok_or(EvalError::InvalidBody)?, Some(handle))
                     }
                     Some(Stored::Function(target)) => Value::Function(Some(*target)),
+                    Some(Stored::Composite(root)) => Value::Composite(Arc::clone(root)),
                     None => return Err(EvalError::InvalidBody),
                 })
             }
@@ -306,6 +412,8 @@ impl Running<'_, Stored> {
                 Stored::Function(target)
             }
             Value::Function(None) => return Err(EvalError::InvalidBody),
+            Value::Bool(value) => Stored::Bool(value),
+            Value::Composite(root) => Stored::Composite(root),
             Value::I32(n, prior) => {
                 let mut root = self.root.take().ok_or(EvalError::InvalidBody)?;
                 let source = match prior {
@@ -375,6 +483,28 @@ impl Running<'_, Stored> {
                 }
             }
             Value::Function(None) => return Err(EvalError::InvalidBody),
+            Value::Bool(value) => {
+                if !discard {
+                    let entry = self
+                        .provisional
+                        .store
+                        .modules
+                        .entry_mut(index)
+                        .ok_or(EvalError::InvalidBody)?;
+                    entry.value = Some(Stored::Bool(value));
+                }
+            }
+            Value::Composite(root) => {
+                if !discard {
+                    let entry = self
+                        .provisional
+                        .store
+                        .modules
+                        .entry_mut(index)
+                        .ok_or(EvalError::InvalidBody)?;
+                    entry.value = Some(Stored::Composite(root));
+                }
+            }
             Value::I32(n, prior) => {
                 if !discard {
                     let mut root = root.take().ok_or(EvalError::InvalidBody)?;
@@ -421,7 +551,8 @@ struct Frame {
     calls: Range<usize>,
     pc: usize,
     base: usize,
-    parameter: Option<(BindingId, i32)>,
+    parameter: Option<(BindingId, Value)>,
+    locals: Vec<(BindingId, Value)>,
     owner: Option<usize>,
 }
 
@@ -431,7 +562,7 @@ impl Frame {
         operations: Range<usize>,
         calls: Range<usize>,
         base: usize,
-        parameter: Option<(BindingId, i32)>,
+        parameter: Option<(BindingId, Value)>,
         owner: Option<usize>,
     ) -> Self {
         let pc = operations.start;
@@ -442,6 +573,7 @@ impl Frame {
             pc,
             base,
             parameter,
+            locals: Vec::new(),
             owner,
         }
     }
@@ -455,9 +587,43 @@ impl Frame {
     }
 }
 
+fn set_field(root: &mut Root, index: usize, value: Value) -> bool {
+    match value {
+        Value::Unit => root.set_unit(index),
+        Value::I32(value, _) => root.set_i32(index, value),
+        Value::Bool(value) => root.set_i32(index, i32::from(value)),
+        Value::Composite(child) => root.set_alias(index, &child),
+        Value::Function(_) => false,
+    }
+}
+
+fn value_descriptor(value: &Value) -> Option<u64> {
+    match value {
+        Value::Unit => Some(types::UNIT_DESCRIPTOR),
+        Value::I32(..) => Some(types::I32_DESCRIPTOR),
+        Value::Bool(_) => Some(types::BOOL_DESCRIPTOR),
+        Value::Composite(root) => root.tag(0).and_then(|value| u64::try_from(value).ok()),
+        Value::Function(_) => None,
+    }
+}
+
+impl Running<'_, Stored> {
+    pub(super) fn display_value(&self, value: &Value) -> Result<Scalar, EvalError> {
+        Ok(match value {
+            Value::Unit => Scalar::Unit,
+            Value::I32(value, _) => Scalar::I32(*value),
+            Value::Bool(value) => Scalar::Bool(*value),
+            Value::Function(_) => Scalar::Function,
+            Value::Composite(root) => super::display::composite_scalar(&self.store().types, root)
+                .ok_or(EvalError::InvalidBody)?,
+        })
+    }
+}
+
 pub(super) struct Stack {
     callers: Vec<Frame>,
     values: Vec<Value>,
+    equality: Option<PendingEquality>,
     fuel: u32,
 }
 
@@ -475,6 +641,7 @@ impl Stack {
         Ok(Self {
             callers,
             values,
+            equality: None,
             fuel,
         })
     }
@@ -513,6 +680,187 @@ impl Stack {
             Value::I32(i, _) => Ok(i),
             _ => Err(EvalError::InvalidBody),
         }
+    }
+
+    fn project_field(
+        &mut self,
+        running: &Running<'_, Stored>,
+        view: &BodyView<'_>,
+        body: BodyId,
+        parent: &Value,
+        field: usize,
+        pattern: &Pattern,
+    ) -> Result<Value, EvalError> {
+        let Value::Composite(root) = parent else {
+            return Err(EvalError::InvalidBody);
+        };
+        if root.kind() != Some(RootKind::Record) {
+            return Err(EvalError::InvalidBody);
+        }
+        let shape = view.types.shape(pattern.ty).ok_or(EvalError::InvalidBody)?;
+        let kind = root.field_kind(field).ok_or(EvalError::InvalidBody)?;
+        match shape {
+            TypeKey::Unit => {
+                if kind != RootKind::Unit {
+                    return Err(EvalError::InvalidBody);
+                }
+                Ok(Value::Unit)
+            }
+            TypeKey::Bool => {
+                if kind != RootKind::Scalar {
+                    return Err(EvalError::InvalidBody);
+                }
+                Ok(Value::Bool(match root.field_i32(field) {
+                    Some(0) => false,
+                    Some(1) => true,
+                    _ => return Err(EvalError::InvalidBody),
+                }))
+            }
+            TypeKey::I32 => {
+                if kind != RootKind::Scalar {
+                    return Err(EvalError::InvalidBody);
+                }
+                Ok(Value::I32(
+                    root.field_i32(field).ok_or(EvalError::InvalidBody)?,
+                    None,
+                ))
+            }
+            TypeKey::Tuple(_) | TypeKey::Pair(..) | TypeKey::Nominal(_) => {
+                if kind != RootKind::Record {
+                    return Err(EvalError::InvalidBody);
+                }
+                let descriptor = view
+                    .descriptors
+                    .descriptor(pattern.ty)
+                    .ok_or(EvalError::InvalidBody)?;
+                let mut dest = Root::reserve().ok_or_else(|| {
+                    running.error(ModuleErrorKind::Storage, body, &pattern.origin)
+                })?;
+                if !root.project(field, &mut dest) {
+                    return Err(EvalError::InvalidBody);
+                }
+                if dest.tag(0) != Some(descriptor as i64) {
+                    return Err(EvalError::InvalidBody);
+                }
+                Ok(Value::Composite(Arc::new(dest)))
+            }
+            _ => Err(EvalError::InvalidBody),
+        }
+    }
+
+    fn try_pattern(
+        &mut self,
+        running: &Running<'_, Stored>,
+        view: &BodyView<'_>,
+        frame: &mut Frame,
+        kind: &Kind,
+        site: &Origin,
+    ) -> Result<(), EvalError> {
+        let Kind::Try {
+            start,
+            end,
+            otherwise,
+        } = kind
+        else {
+            return Err(EvalError::InvalidBody);
+        };
+        let (start, end, otherwise) = (*start, *end, *otherwise);
+        if start > end || end > view.patterns.len() {
+            return Err(EvalError::InvalidBody);
+        }
+        let subject = self.values.last().ok_or(EvalError::InvalidBody)?.clone();
+        let span = end - start;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(span)
+            .map_err(|_| running.error(ModuleErrorKind::Storage, frame.body, site))?;
+        for _ in 0..span {
+            values.push(None);
+        }
+        let mut bindings = Vec::new();
+        bindings
+            .try_reserve_exact(span)
+            .map_err(|_| running.error(ModuleErrorKind::Storage, frame.body, site))?;
+        let mut matched = true;
+        for index in start..end {
+            let pattern = view.patterns.get(index).ok_or(EvalError::InvalidBody)?;
+            self.charge_site(1, &pattern.origin, running, frame.body)?;
+            let value = match pattern.projection {
+                None => subject.clone(),
+                Some((parent, field)) => {
+                    if parent < start || parent >= index {
+                        return Err(EvalError::InvalidBody);
+                    }
+                    let parent = values
+                        .get(parent - start)
+                        .and_then(Option::as_ref)
+                        .ok_or(EvalError::InvalidBody)?;
+                    self.project_field(running, view, frame.body, parent, field as usize, pattern)?
+                }
+            };
+            let ok = match pattern.test {
+                Test::Bind(binder) => {
+                    if let Some(binding) = binder {
+                        bindings.push((binding, value.clone()));
+                    }
+                    true
+                }
+                Test::Bool(expected) => {
+                    matches!(&value, Value::Bool(actual) if *actual == expected)
+                }
+                Test::Tuple(arity) => {
+                    let Some(descriptor) = view.descriptors.descriptor(pattern.ty) else {
+                        return Err(EvalError::InvalidBody);
+                    };
+                    match &value {
+                        Value::Composite(root) => {
+                            root.kind() == Some(RootKind::Record)
+                                && root.tag(0) == Some(descriptor as i64)
+                                && root.tag(1) == Some(-1)
+                                && root.field_count() == Some(arity as usize)
+                        }
+                        _ => false,
+                    }
+                }
+                Test::Constructor(id) => {
+                    let Some(descriptor) = view.descriptors.descriptor(pattern.ty) else {
+                        return Err(EvalError::InvalidBody);
+                    };
+                    match &value {
+                        Value::Composite(root) => {
+                            root.kind() == Some(RootKind::Record)
+                                && root.tag(0) == Some(descriptor as i64)
+                                && root.tag(1) == Some(i64::from(id.ordinal()))
+                        }
+                        _ => false,
+                    }
+                }
+            };
+            values[index - start] = Some(value);
+            if !ok {
+                matched = false;
+                break;
+            }
+        }
+        if !matched {
+            let Some(target) = otherwise else {
+                return Err(EvalError::InvalidBody);
+            };
+            frame.jump(target)?;
+            return Ok(());
+        }
+        let _subject = self.pop(frame.base)?;
+        frame
+            .locals
+            .try_reserve_exact(bindings.len())
+            .map_err(|_| running.error(ModuleErrorKind::Storage, frame.body, site))?;
+        for (id, value) in bindings {
+            if frame.locals.iter().any(|(existing, _)| *existing == id) {
+                return Err(EvalError::InvalidBody);
+            }
+            frame.locals.push((id, value));
+        }
+        Ok(())
     }
 
     pub(super) async fn execute(
@@ -598,6 +946,55 @@ impl Stack {
         debug_assert!(self.values.is_empty());
         let mut batch = 0;
         loop {
+            if batch == QUANTUM {
+                service(endpoint).await;
+                if endpoint.editor().map(|e| e.state()) != Some(State::Pending(ticket)) {
+                    return Err(EvalError::Cancelled);
+                }
+                batch = 0;
+            }
+            if let Some(pending) = self.equality.take() {
+                batch += 1;
+                let PendingEquality {
+                    state,
+                    origin,
+                    body,
+                } = pending;
+                let mut storage = ShellEqualityStorage;
+                match state.step(&mut storage, &mut self.fuel) {
+                    Ok(ControlFlow::Continue(state)) => {
+                        self.equality = Some(PendingEquality {
+                            state,
+                            origin,
+                            body,
+                        });
+                        continue;
+                    }
+                    Ok(ControlFlow::Break(result)) => {
+                        if self.values.len() == OPERANDS {
+                            return Err(running.error(
+                                ModuleErrorKind::OperandLimit,
+                                body,
+                                &origin,
+                            ));
+                        }
+                        self.values.push(Value::Bool(result));
+                        continue;
+                    }
+                    Err(EqualityFailure::Work) => {
+                        return Err(running.error(ModuleErrorKind::Fuel, body, &origin));
+                    }
+                    Err(EqualityFailure::Scratch | EqualityFailure::Allocation) => {
+                        return Err(running.error(ModuleErrorKind::Equality, body, &origin));
+                    }
+                    Err(EqualityFailure::Storage(EqualityStorageError::Limit)) => {
+                        return Err(running.error(ModuleErrorKind::Storage, body, &origin));
+                    }
+                    Err(EqualityFailure::Storage(EqualityStorageError::Invalid)) => {
+                        return Err(EvalError::InvalidBody);
+                    }
+                }
+            }
             if frame.pc >= frame.operations.end {
                 if self.values.len() != frame.base + 1 {
                     return Err(EvalError::InvalidBody);
@@ -607,13 +1004,6 @@ impl Stack {
                 };
                 frame = caller;
                 continue;
-            }
-            if batch == QUANTUM {
-                service(endpoint).await;
-                if endpoint.editor().map(|e| e.state()) != Some(State::Pending(ticket)) {
-                    return Err(EvalError::Cancelled);
-                }
-                batch = 0;
             }
             batch += 1;
             let pc = frame.pc;
@@ -630,17 +1020,18 @@ impl Stack {
             let site = &operation.origin;
             self.charge_site(cost, site, running, frame.body)?;
             frame.pc = pc + 1;
-            let resolved = *view.refs.get(pc).ok_or(EvalError::InvalidBody)?;
+            let resolved = view.refs.get(pc).copied().ok_or(EvalError::InvalidBody)?;
             let value = match &operation.kind {
                 Kind::Unit => Value::Unit,
                 Kind::I32(value) => Value::I32(*value, None),
+                Kind::Bool(value) => Value::Bool(*value),
                 Kind::Load(reference) | Kind::ImportLoad { reference, .. } => match resolved {
                     Resolved::Formal => {
-                        let (id, arg) = frame.parameter.ok_or(EvalError::InvalidBody)?;
-                        if reference.binding != id {
+                        let (id, arg) = frame.parameter.as_ref().ok_or(EvalError::InvalidBody)?;
+                        if reference.binding != *id {
                             return Err(EvalError::InvalidBody);
                         }
-                        Value::I32(arg, None)
+                        arg.clone()
                     }
                     Resolved::Current(member) => {
                         let owner = frame.owner.ok_or(EvalError::InvalidBody)?;
@@ -665,6 +1056,17 @@ impl Stack {
                     }
                     Resolved::None => return Err(EvalError::InvalidBody),
                 },
+                Kind::Local(reference) => {
+                    let Some((_, value)) = frame
+                        .locals
+                        .iter()
+                        .rev()
+                        .find(|(id, _)| *id == reference.binding)
+                    else {
+                        return Err(EvalError::InvalidBody);
+                    };
+                    value.clone()
+                }
                 Kind::Compare(operator) => {
                     let right = self.integer(frame.base)?;
                     let left = self.integer(frame.base)?;
@@ -676,11 +1078,13 @@ impl Stack {
                         Comparison::Greater => left > right,
                         Comparison::GreaterEqual => left >= right,
                     };
-                    Value::I32(i32::from(test), None)
+                    Value::Bool(test)
                 }
                 Kind::BranchFalse(target) => {
-                    if self.integer(frame.base)? == 0 {
-                        frame.jump(*target)?;
+                    match self.pop(frame.base)? {
+                        Value::Bool(false) => frame.jump(*target)?,
+                        Value::Bool(true) => {}
+                        _ => return Err(EvalError::InvalidBody),
                     }
                     continue;
                 }
@@ -705,11 +1109,78 @@ impl Stack {
                         None,
                     )
                 }
+                Kind::Tuple(arity) => {
+                    let arity = *arity as usize;
+                    let descriptor = view.result_descriptor(pc).ok_or(EvalError::InvalidBody)?;
+                    let mut root = Root::reserve()
+                        .ok_or_else(|| running.error(ModuleErrorKind::Storage, frame.body, site))?;
+                    if !root.record([descriptor as i64, -1, 0], arity) {
+                        return Err(EvalError::InvalidBody);
+                    }
+                    for index in (0..arity).rev() {
+                        let field = self.pop(frame.base)?;
+                        if !set_field(&mut root, index, field) {
+                            return Err(EvalError::InvalidBody);
+                        }
+                    }
+                    if !root.seal() {
+                        return Err(EvalError::InvalidBody);
+                    }
+                    Value::Composite(Arc::new(root))
+                }
+                Kind::Construct { id, payload } => {
+                    let descriptor = view.result_descriptor(pc).ok_or(EvalError::InvalidBody)?;
+                    let payload_value = if *payload {
+                        Some(self.pop(frame.base)?)
+                    } else {
+                        None
+                    };
+                    let payload_descriptor = match payload_value.as_ref() {
+                        Some(value) => Some(value_descriptor(value).ok_or(EvalError::InvalidBody)?),
+                        None => None,
+                    };
+                    let tag2 = payload_descriptor.map_or(0, |value| value as i64);
+                    let arity = if *payload { 1 } else { 0 };
+                    let mut root = Root::reserve()
+                        .ok_or_else(|| running.error(ModuleErrorKind::Storage, frame.body, site))?;
+                    if !root.record([descriptor as i64, i64::from(id.ordinal()), tag2], arity) {
+                        return Err(EvalError::InvalidBody);
+                    }
+                    if let Some(value) = payload_value {
+                        if !set_field(&mut root, 0, value) {
+                            return Err(EvalError::InvalidBody);
+                        }
+                    }
+                    if !root.seal() {
+                        return Err(EvalError::InvalidBody);
+                    }
+                    Value::Composite(Arc::new(root))
+                }
+                Kind::Try { .. } => {
+                    self.try_pattern(running, &view, &mut frame, &operation.kind, site)?;
+                    continue;
+                }
+                Kind::Equal { .. } => {
+                    let right = self.pop(frame.base)?;
+                    let left = self.pop(frame.base)?;
+                    let left = equality_value(left)?;
+                    let right = equality_value(right)?;
+                    let Some(state) = Equality::start(operation.kind, left, right, EQUALITY_PAIRS)
+                    else {
+                        return Err(EvalError::InvalidBody);
+                    };
+                    self.equality = Some(PendingEquality {
+                        state,
+                        origin: site.clone(),
+                        body: frame.body,
+                    });
+                    continue;
+                }
                 Kind::Apply => {
                     let tail = plan::call_at(&view.calls[frame.calls.clone()], pc)
                         .ok_or(EvalError::InvalidBody)?
                         .tail;
-                    let arg = self.integer(frame.base)?;
+                    let arg = self.pop(frame.base)?;
                     let Value::Function(Some(handle)) = self.pop(frame.base)? else {
                         return Err(EvalError::InvalidBody);
                     };
@@ -746,7 +1217,7 @@ impl Stack {
                     let tail = plan::call_at(&view.calls[frame.calls.clone()], pc)
                         .ok_or(EvalError::InvalidBody)?
                         .tail;
-                    let arg = self.integer(frame.base)?;
+                    let arg = self.pop(frame.base)?;
                     if !tail && self.callers.len() == CALLS {
                         return Err(running.error(ModuleErrorKind::CallLimit, frame.body, site));
                     }
@@ -783,7 +1254,7 @@ impl Stack {
                         .ok_or(EvalError::InvalidBody)?
                         .tail;
                     let body = plan.body(*member).ok_or(EvalError::InvalidBody)?;
-                    let arg = self.integer(frame.base)?;
+                    let arg = self.pop(frame.base)?;
                     if !tail && self.callers.len() == CALLS {
                         return Err(running.error(ModuleErrorKind::CallLimit, frame.body, site));
                     }

@@ -257,7 +257,7 @@
     (local.set $v (call $data (local.get $dest)))
     (if (i32.eqz (call $empty (local.get $v))) (then (return (i32.const 0))))
     (if (i32.lt_s (local.get $arity) (i32.const 0)) (then (return (i32.const 0))))
-    (if (i32.gt_u (local.get $arity) (i32.const 256)) (then (return (i32.const 0))))
+    (if (i32.gt_u (local.get $arity) (i32.const 8192)) (then (return (i32.const 0))))
     (local.set $cells (array.new_default $fields (local.get $arity)))
     (struct.set $value $kind (local.get $v) (i32.const 4))
     (struct.set $value $scalar (local.get $v) (i64.const 0))

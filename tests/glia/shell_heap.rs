@@ -373,7 +373,7 @@ fn composite_roots_preserve_shared_payloads_and_transaction_boundaries() -> wasm
     // failure leaves a reserved root empty and reusable.
     let reused = heap.reserve()?;
     assert_ne!(reused, failed);
-    assert_eq!(heap.record_new(reused, 1, 2, 3, 257)?, 0);
+    assert_eq!(heap.record_new(reused, 1, 2, 3, 8193)?, 0);
     assert_eq!(heap.root_kind(reused)?, 0);
     assert_eq!(heap.put(reused, 5)?, 1);
     assert_eq!(heap.read(reused)?, 5);
@@ -474,9 +474,9 @@ fn composite_rejections_guard_empty_fields_and_reserved_destinations() -> wasmti
     assert_eq!(heap.release(zero_dest)?, 1);
     assert_eq!(heap.release(zero)?, 1);
 
-    // The arity boundary rejects 257 and leaves the reserved root reusable.
+    // The arity boundary rejects 8193 and leaves the reserved root reusable.
     let over = heap.reserve()?;
-    assert_eq!(heap.record_new(over, 0, 0, 0, 257)?, 0);
+    assert_eq!(heap.record_new(over, 0, 0, 0, 8193)?, 0);
     assert_eq!(heap.root_kind(over)?, 0);
     assert_eq!(heap.put(over, 12)?, 1);
     assert_eq!(heap.read(over)?, 12);

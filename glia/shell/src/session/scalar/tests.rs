@@ -371,7 +371,7 @@ fn operator_order_and_unsupported_checked_forms_are_explicit() {
     assert_eq!(order, [0..1, 4..5, 8..9, 4..9, 0..9, 12..13, 0..13]);
     drop(active);
     e.finish(input, Outcome::Consumed).unwrap();
-    for text in ["let id x = x", "let pair = (1, 2)", "let y = 1 in y"] {
+    for text in ["let id x = x", "let y = 1 in y"] {
         let input = submit(&mut e, text);
         assert!(
             matches!(s.prepare(&e, &input, &mut work), Err(Rejected::Admission(Failure::Unsupported(Origin { source, .. }))) if source == input.ticket().revision())
@@ -1098,5 +1098,315 @@ fn completion_uses_module_library_exports_without_evaluating_initializers() {
         before
     );
     assert_eq!(s.store.lookup(prior).unwrap().1, Some(&Token(1)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn algebraic_adt_values_tuples_patterns_and_bool_execute() {
+    let directory = module_directory();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(
+        d.run("type tree { Empty Leaf i32 Branch (tree, tree) }", 10_000)
+            .result,
+        Ok(Scalar::Unit)
+    );
+    let report = d.run("let t = Branch (Leaf 42, Empty)", 10_000);
+    assert_eq!(report.outcome, Outcome::Consumed, "{report:?}");
+    assert_eq!(
+        report.result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 42, Empty)".into(),
+        })
+    );
+    assert_eq!(
+        d.run(
+            "match t { case Branch (Leaf x, _) -> x case _ -> 0 }",
+            10_000
+        )
+        .result,
+        Ok(Scalar::I32(42))
+    );
+    assert_eq!(
+        d.run("let saved = t", 10_000).result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 42, Empty)".into(),
+        })
+    );
+    assert_eq!(
+        d.run(
+            "match t { case Leaf x -> x case Branch (Leaf x, _) -> x case _ -> 0 }",
+            10_000
+        )
+        .result,
+        Ok(Scalar::I32(42))
+    );
+    assert_eq!(
+        d.run("let eq = t == saved", 10_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    assert_eq!(
+        d.run("t == Branch (Leaf 43, Empty)", 10_000).result,
+        Ok(Scalar::Bool(false))
+    );
+    assert_eq!(
+        d.run("t == Branch (Leaf 42, Empty)", 10_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    assert_eq!(
+        d.run("let pair = (1, (2, 3))", 10_000).result,
+        Ok(Scalar::Composite {
+            ty: "(i32, (i32, i32))".into(),
+            text: "(1, (2, 3))".into(),
+        })
+    );
+    assert_eq!(
+        d.run("match pair { case (a, (b, c)) -> a + b + c }", 10_000)
+            .result,
+        Ok(Scalar::I32(6))
+    );
+    assert_eq!(
+        d.run("pair == (1, (2, 3))", 10_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    assert_eq!(
+        d.run("pair == (1, (2, 4))", 10_000).result,
+        Ok(Scalar::Bool(false))
+    );
+    assert_eq!(
+        d.run("let b = 1 == 1", 10_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    assert_eq!(
+        d.run("if b then 3 else 4", 10_000).result,
+        Ok(Scalar::I32(3))
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn imported_module_adt_values_isolate_generations_and_keep_old_aliases() {
+    let directory = module_directory();
+    let original = "pub type tree { Empty Leaf i32 Branch (tree, tree) }\npub let value = Branch (Leaf 7, Empty)\n";
+    let replaced = "pub type tree { Empty Leaf i32 Branch (tree, tree) }\npub let value = Branch (Leaf 9, Empty)\n";
+    std::fs::write(directory.join("Mod.glia"), original).unwrap();
+    let mut d = RealDriver::new(&directory);
+    let old = d.run("let old = Mod::value", 10_000);
+    assert_eq!(old.outcome, Outcome::Consumed, "{old:?}");
+    assert_eq!(
+        old.result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 7, Empty)".into(),
+        })
+    );
+    std::fs::write(directory.join("Mod.glia"), replaced).unwrap();
+    let next = d.run("let next = Mod::value", 10_000);
+    assert_eq!(next.outcome, Outcome::Consumed, "{next:?}");
+    assert_eq!(
+        next.result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 9, Empty)".into(),
+        })
+    );
+    let mixed = d.run("old == next", 10_000);
+    assert_eq!(mixed.outcome, Outcome::Rejected);
+    assert!(matches!(
+        mixed.result,
+        Err(EvalError::Check(
+            glia_frontend::analysis::Failure::Mismatch { .. }
+        ))
+    ));
+    assert_eq!(d.run("old == old", 10_000).result, Ok(Scalar::Bool(true)));
+    assert_eq!(d.run("next == next", 10_000).result, Ok(Scalar::Bool(true)));
+    assert_eq!(
+        d.run("let old_value = old", 10_000).result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 7, Empty)".into(),
+        })
+    );
+    std::fs::write(directory.join("Mod.glia"), original).unwrap();
+    assert_eq!(
+        d.run("Mod::value", 10_000).result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 7, Empty)".into(),
+        })
+    );
+    assert_eq!(
+        d.run("next", 10_000).result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 9, Empty)".into(),
+        })
+    );
+    let restored_mixed = d.run("next == Mod::value", 10_000);
+    assert_eq!(restored_mixed.outcome, Outcome::Rejected);
+    assert!(matches!(
+        restored_mixed.result,
+        Err(EvalError::Check(
+            glia_frontend::analysis::Failure::Mismatch { .. }
+        ))
+    ));
+    assert_eq!(
+        d.run("old == Mod::value", 10_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn algebraic_equality_memoizes_shared_dag_and_reports_limits() {
+    let directory = module_directory();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(
+        d.run("type tree { Empty Leaf i32 Branch (tree, tree) }", 10_000)
+            .result,
+        Ok(Scalar::Unit)
+    );
+    for name in ["a", "b"] {
+        let leaf = d.run(&format!("let {name}0 = Leaf 1"), 100_000);
+        assert_eq!(leaf.outcome, Outcome::Consumed, "{leaf:?}");
+        for level in 1..=16 {
+            let report = d.run(
+                &format!(
+                    "let {name}{level} = Branch ({name}{}, {name}{})",
+                    level - 1,
+                    level - 1
+                ),
+                100_000,
+            );
+            assert_eq!(report.outcome, Outcome::Consumed, "{report:?}");
+        }
+    }
+    assert_eq!(d.run("a16 == b16", 10_000).result, Ok(Scalar::Bool(true)));
+    assert_eq!(
+        d.run("a16 == Branch (a15, a15)", 10_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    assert_eq!(
+        d.run("a16 == Leaf 1", 10_000).result,
+        Ok(Scalar::Bool(false))
+    );
+
+    let tuple = format!("({})", vec!["Leaf 1"; 260].join(","));
+    let a = d.run(&format!("let wide_a = {tuple}"), 1_000_000);
+    assert_eq!(a.outcome, Outcome::Consumed, "{a:?}");
+    let b = d.run(&format!("let wide_b = {tuple}"), 1_000_000);
+    assert_eq!(b.outcome, Outcome::Consumed, "{b:?}");
+    let scratch = d.run("wide_a == wide_b", 1_000_000);
+    assert_eq!(scratch.outcome, Outcome::Consumed);
+    assert!(
+        matches!(scratch.result, Err(EvalError::Equality(_))),
+        "{scratch:?}"
+    );
+    assert_eq!(
+        d.run("wide_a == wide_a", 100_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    let fuel = d.run("wide_a == wide_b", 5);
+    assert_eq!(fuel.outcome, Outcome::Consumed);
+    assert!(matches!(fuel.result, Err(EvalError::Fuel(_))), "{fuel:?}");
+    assert_eq!(d.run("a16 == b16", 10_000).result, Ok(Scalar::Bool(true)));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn imported_opaque_adt_hides_its_representation() {
+    let directory = module_directory();
+    std::fs::write(
+        directory.join("Secret.glia"),
+        "pub type opaque secret { Secret i32 }\npub let value = Secret 42\n",
+    )
+    .unwrap();
+    let mut d = RealDriver::new(&directory);
+    let report = d.run("let hidden = Secret::value", 10_000);
+    assert_eq!(report.outcome, Outcome::Consumed, "{report:?}");
+    assert_eq!(
+        report.result,
+        Ok(Scalar::Composite {
+            ty: "secret".into(),
+            text: "<opaque secret>".into(),
+        })
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn algebraic_failed_construction_preserves_prior_composites() {
+    let directory = module_directory();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(
+        d.run("type tree { Empty Leaf i32 Branch (tree, tree) }", 10_000)
+            .result,
+        Ok(Scalar::Unit)
+    );
+    assert_eq!(
+        d.run("let t = Branch (Leaf 7, Empty)", 10_000).result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 7, Empty)".into(),
+        })
+    );
+    let failed = d.run("let bad = Branch (Leaf 1, Empty)", 1);
+    assert_eq!(failed.outcome, Outcome::Consumed);
+    assert!(
+        matches!(failed.result, Err(EvalError::Fuel(_))),
+        "{failed:?}"
+    );
+    assert_eq!(
+        d.run(
+            "match t { case Branch (Leaf x, _) -> x case _ -> 0 }",
+            10_000
+        )
+        .result,
+        Ok(Scalar::I32(7))
+    );
+    assert_eq!(
+        d.run("t == Branch (Leaf 7, Empty)", 10_000).result,
+        Ok(Scalar::Bool(true))
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn algebraic_cancellation_before_publication_releases_provisional_composite() {
+    let directory = module_directory();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(
+        d.run("type tree { Empty Leaf i32 Branch (tree, tree) }", 10_000)
+            .result,
+        Ok(Scalar::Unit)
+    );
+    assert_eq!(
+        d.run("let t = Branch (Leaf 7, Empty)", 10_000).result,
+        Ok(Scalar::Composite {
+            ty: "tree".into(),
+            text: "Branch (Leaf 7, Empty)".into(),
+        })
+    );
+    let baseline = crate::session::scalar::heap::Root::live_count();
+    let tuple = format!("let big = ({})", vec!["0"; 512].join(","));
+    let (report, _) = d.run_until(&tuple, 100_000, Some(2));
+    assert_eq!(report.outcome, Outcome::Consumed, "{report:?}");
+    assert_eq!(report.result, Err(EvalError::Cancelled));
+    assert_eq!(crate::session::scalar::heap::Root::live_count(), baseline);
+    let unresolved = d.run("big", 10_000);
+    assert_eq!(unresolved.outcome, Outcome::Rejected, "{unresolved:?}");
+    assert_eq!(
+        d.run(
+            "match t { case Branch (Leaf x, _) -> x case _ -> 0 }",
+            10_000
+        )
+        .result,
+        Ok(Scalar::I32(7))
+    );
+    assert_eq!(
+        d.run("t != Branch (Leaf 8, Empty)", 10_000).result,
+        Ok(Scalar::Bool(true))
+    );
     let _ = std::fs::remove_dir_all(&directory);
 }
