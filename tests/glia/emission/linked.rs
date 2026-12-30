@@ -10,6 +10,8 @@ use glia_frontend::{
 };
 use wasmtime::{Config, Engine, Instance, Store};
 
+mod champ;
+
 fn compile(source: &str, modules: &[(&str, &str)]) -> String {
     let mut baseline = None;
     for planning in [Full, Guarded] {
