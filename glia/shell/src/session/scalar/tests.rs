@@ -1554,13 +1554,13 @@ fn module_storage_exhaustion_reports_module_origin_and_recovers() {
     let directory = module_directory();
     std::fs::write(
         directory.join("Mod.glia"),
-        "pub type tree { Empty Leaf i32 Branch (tree, tree) }\npub let make n = Branch (Leaf n, Empty)\n",
+        "pub type tree { Empty Leaf i32 Branch (tree, tree) }\npub let make n = Leaf n\n",
     )
     .unwrap();
     let mut d = RealDriver::new(&directory);
     let baseline = crate::session::scalar::heap::retained_bytes();
     let live = crate::session::scalar::heap::Root::live_count();
-    let limit = RetainedLimitGuard::set(baseline + 180);
+    let limit = RetainedLimitGuard::set(baseline + 128);
     let failed = d.run("Mod::make 3", 10_000);
     assert_eq!(failed.outcome, Outcome::Consumed, "{failed:?}");
     assert!(

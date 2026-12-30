@@ -196,6 +196,14 @@ mod storage {
 // contract for immediate payloads and composite graphs. Root reservation is
 // allocation-free so the frontend allocation-fault protocol stays valid; only
 // composite construction allocates a shared record.
+// Native protocol tests have no component instance. Composite graphs share
+// `Arc` records with the same weighted retained-byte accounting as WasmGC.
+// Scalar roots copy their `i32` bits and keep their own reservation/field
+// charge, so a scalar alias or projection can temporarily retain a second
+// 64-byte charge while WasmGC shares one node. This test-only emulation is
+// conservative and refunds each copy independently; exact node-sharing and
+// budget boundary behavior is exercised against the authoritative WasmGC
+// helper in `tests/glia/shell_heap.rs`.
 #[cfg(not(target_arch = "wasm32"))]
 mod storage {
     use super::{RootKind, WriteError};
