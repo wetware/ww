@@ -52,6 +52,7 @@ reqwest = { version = "0.12.24", default-features = false }
 routing-key = { path = "crates/guest/routing-key" }
 serde = "1.0.228"
 serde_json = "1.0.145"
+sha2 = "0.11"
 tempfile = "3.23.0"
 tokio = "1.48.0"
 tokio-util = "0.7.17"
@@ -114,7 +115,7 @@ blake3 = { workspace = true }
 cid = { workspace = true }
 hex = { workspace = true }
 ed25519-dalek = { workspace = true, features = ["rand_core"] }
-sha2 = "0.10"
+sha2 = { workspace = true }
 axum = "0.8"
 dirs = { workspace = true }
 indicatif = "0.17"
@@ -129,7 +130,7 @@ rcgen = { version = "0.13", default-features = false, features = ["ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 ipfs = { path = "crates/ipfs", features = ["test-support"] }
 walkdir = "2"
-sha2 = "0.10"
+sha2 = { workspace = true }
 membrane = { package = "wetware-membrane", path = "crates/membrane" }
 system = { path = "std/system" }
 cell = { path = "crates/cell", features = ["test-support"] }
