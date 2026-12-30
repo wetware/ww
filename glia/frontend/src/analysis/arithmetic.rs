@@ -1,7 +1,8 @@
 //! Read checked arithmetic in evaluation order. The syntax owns operand and
 //! operator spans. The graph owns each ordered join, including identity folds.
 use super::{Analysis, Detail, Fact, Tables};
-use crate::types::{Join, JoinOperand, Judgment};
+use crate::numeric::{ArithmeticOp, IntegerKind};
+use crate::types::{Error, Graph, Join, JoinOperand, Judgment, Shape};
 use crate::{Expr, Expression, Operator, Span};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +29,27 @@ pub struct ArithmeticStep<'a> {
     pub right: Option<Expr<'a>>,
     pub result: Judgment,
     pub effect: JoinOperand,
+}
+
+impl ArithmeticStep<'_> {
+    /// Resolve the source kind in the graph that produced this step. Both
+    /// command and phrase consumers retain operand order and operator spans.
+    pub fn integer_operation(
+        &self,
+        graph: &Graph,
+        work: &mut u32,
+    ) -> Result<(IntegerKind, ArithmeticOp), Error> {
+        let Shape::Integer(kind) = graph.resolve(self.result.ty, work)?.1 else {
+            return Err(Error::InvalidHandle);
+        };
+        let op = match self.operator {
+            ArithmeticOperator::Negate => ArithmeticOp::Neg,
+            ArithmeticOperator::Infix(Operator::Add) => ArithmeticOp::Add,
+            ArithmeticOperator::Infix(Operator::Subtract) => ArithmeticOp::Sub,
+            ArithmeticOperator::Infix(Operator::Multiply) => ArithmeticOp::Mul,
+        };
+        Ok((kind, op))
+    }
 }
 
 /// One flat precedence level, or a run of prefix signs. Nested arithmetic
@@ -106,7 +128,7 @@ impl<'a> ArithmeticSteps<'a> {
             }
             _ => unreachable!(),
         };
-        // All steps at this level were constrained to the same i32 handle.
+        // All steps at this level were constrained to the same checked integer type.
         Some(ArithmeticStep {
             operator,
             operator_span,

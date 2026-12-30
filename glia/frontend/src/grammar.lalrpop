@@ -121,7 +121,7 @@ TypeHeader: () =
         Ok(())
     };
 
-Variant: () = <l:@L> <name:Constructor> <payload:TypeTerm?> <r:@R> =>? {
+Variant: () = <l:@L> <name:Constructor> <payload:VariantPayload?> <r:@R> =>? {
     let variants = &mut arena.types.last_mut().unwrap().constructors;
     variants.try_reserve(1).map_err(|_| Failure::Allocation(l))?;
     variants.push(ConstructorSyntax {
@@ -135,7 +135,24 @@ Variant: () = <l:@L> <name:Constructor> <payload:TypeTerm?> <r:@R> =>? {
     Ok(())
 };
 
+// A bare uppercase name after a constructor still introduces a variant.
+// Parentheses, generic arguments and arrow results require a type.
 TypeTerm: () = {
+    VariantPayload,
+    ByteAlias,
+    <l:@L> ByteAlias "->" TypeTerm <r:@R> =>?
+        parser::type_node(&mut arena.terms, l..r, TypeExprKind::Arrow).map_err(Into::into),
+};
+
+ByteAlias: () = <name:Upper> =>? {
+    if name.value != "Byte" {
+        return Err(Failure::Syntax(name.span, "a type name").into());
+    }
+    parser::type_node(&mut arena.terms, name.span.clone(),
+        TypeExprKind::Named(parser::name(name,None),0)).map_err(Into::into)
+};
+
+VariantPayload: () = {
     TypeAtom,
     <l:@L> TypeAtom "->" TypeTerm <r:@R> =>?
         parser::type_node(&mut arena.terms, l..r, TypeExprKind::Arrow).map_err(Into::into),

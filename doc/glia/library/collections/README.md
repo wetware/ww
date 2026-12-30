@@ -7,9 +7,9 @@ This checkpoint adds fixture data, reference expectations and qualification
 records only. Checker, lowering, runtime and installation code remain outside
 this directory.
 
-The checkpoint is stacked on the `0.1.0-draft.2` inventory proposal. Every
-existing inventory file, program and ordinary corpus file remains byte
-identical; [manifest.json](manifest.json) records their baseline digests and
+The checkpoint is stacked on the `0.1.0-draft.2` inventory proposal. The
+inventory programs remain byte identical. The ordinary corpus
+tracks the contextual integer rules below. [manifest.json](manifest.json) records the digests and
 [validate.py](validate.py) checks them. The five ordinary entries stay
 `Pair::first`, `Pair::second`, `Byte::of_i32`, `Byte::to_i32` and
 `Option::fold`.
@@ -132,9 +132,14 @@ landed integration tree.
 
 ## Preservation and reproduction
 
-The existing `doc/glia/library` inventory, its 54 programs, its validator and
-the five-file ordinary fixture corpus are unchanged. The new files do not
-modify `ordinary.prelude`, `ordinary.tsv` or `glia/byte_prelude.rs`.
+The inventory data, its 54 programs and its validator are unchanged.
+The inventory README pin includes the earlier documentation changes for
+byte conversion lowering and FHS library selection. Contextual integer checking updates two ordinary fixture pins.
+In `ordinary.tsv`, B07 now reports `IntegerRange` during checking and B09
+binds the argument first so the mismatch still tests a typed `i32`.
+A bare `255` now infers `u8` in that position. The rejection oracle in
+`ordinary_checks.rs` verifies the range error, source span and integer kind.
+The bootstrap prelude and its five schemes are unchanged.
 
 Run the dependency-free structural check from the repository root:
 

@@ -863,7 +863,7 @@ fn commit_state<E>(state: ResolveState<'_>) -> Result<ModuleGraph, ResolveError<
 }
 
 fn collect_qualified_names(text: &str) -> Result<BTreeSet<String>, crate::Diagnostic> {
-    let parsed = crate::parse_file(text)?;
+    let parsed = crate::parser::parse_file_for_check(text)?;
     let mut names = BTreeSet::new();
     let mut record = |name: &crate::Name| {
         if let Some(module) = &name.module {
@@ -979,6 +979,7 @@ fn collect_expr(expr: crate::Expr<'_>, record: &mut impl FnMut(&crate::Name)) {
                 stack.push(body);
             }
             crate::Expression::Integer(_)
+            | crate::Expression::Magnitude { .. }
             | crate::Expression::Bool(_)
             | crate::Expression::String(_)
             | crate::Expression::Unit => {}

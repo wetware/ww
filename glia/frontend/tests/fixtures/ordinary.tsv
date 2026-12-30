@@ -5,9 +5,9 @@ B03	Of	checked	let main () !pure = let _ = Byte::of_i32 0 in ()	Option Byte. Run
 B04	Of	checked	let main () !pure = let _ = Byte::of_i32 255 in ()	Option Byte. Runtime Some 255.
 B05	Of	checked	let main () !pure = let _ = Byte::of_i32 256 in ()	Option Byte. Runtime None. No truncation or failure.
 B06	Of	checked	let main () !pure = let _ = Byte::of_i32 2147483647 in ()	Option Byte. Runtime None.
-B07	Of	Parse	let main () = let _ = Byte::of_i32 2147483648 in ()	Out-of-range i32 literal fails before conversion.
+B07	Of	IntegerRange	let main () = let _ = Byte::of_i32 2147483648 in ()	Out-of-range i32 literal fails before conversion.
 B08	Of	Mismatch	let main () = let _ = Byte::of_i32 () in ()	Argument must be i32.
-B09	To	Mismatch	let main () = let _ = Byte::to_i32 255 in ()	No implicit Byte from an in-range i32.
+B09	To	Mismatch	let n = 255 let main () = let _ = Byte::to_i32 n in ()	No implicit Byte from an in-range i32.
 B10	Of+To	Mismatch	let main () = let _ = Byte::to_i32 (Byte::of_i32 0) in ()	Option Byte is not Byte.
 B11	To	checked	let convert b !pure = Byte::to_i32 b + 1 let main () = ()	Input Byte, result i32, empty latent row. Unused declaration still checked.
 B12	Of+To+Fold	checked	let round n !pure = Option::fold (-1) Byte::to_i32 (Byte::of_i32 n) let main () = let _ = round 255 in ()	i32 to i32 with no effects. Exercise all three ordinary declarations.

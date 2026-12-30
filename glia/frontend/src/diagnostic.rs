@@ -46,6 +46,8 @@ pub struct Observation<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Detail<'a> {
     Parse(&'a Diagnostic),
+    IntegerRange(crate::numeric::IntegerKind),
+    UnsignedNegation(crate::numeric::IntegerKind),
     Entry,
     DuplicateOperation,
     Unresolved,
@@ -116,6 +118,10 @@ impl analysis::Failure {
                 }),
                 Detail::Parse(diagnostic),
             ),
+            IntegerRange { site, kind } => (Some(site.clone()), Detail::IntegerRange(*kind)),
+            UnsignedNegation { site, kind } => {
+                (Some(site.clone()), Detail::UnsignedNegation(*kind))
+            }
             Entry(o) => (Some(o.clone()), Detail::Entry),
             DuplicateOperation(o) => (Some(o.clone()), Detail::DuplicateOperation),
             NonExhaustive(o) => (Some(o.clone()), Detail::NonExhaustive),

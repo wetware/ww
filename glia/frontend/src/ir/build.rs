@@ -780,6 +780,11 @@ impl<'a, 's: 'a, 'w> Builder<'a, 's, 'w> {
                 }
                 Expression::Unit => Op::Unit,
                 Expression::Integer(i) => Op::Integer(i),
+                Expression::Magnitude {
+                    negative: true,
+                    magnitude: Some(0),
+                } => Op::Integer(0),
+                Expression::Magnitude { .. } => return Err(unsupported()),
                 Expression::Bool(value) => Op::Bool(value),
                 Expression::String(s) => Op::String(s),
                 Expression::Negate(_, first) | Expression::Infix(first, _) => {

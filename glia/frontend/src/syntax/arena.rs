@@ -70,6 +70,10 @@ pub(crate) enum Node {
     Destructure(PatId, ExprId, ExprId),
     Name(NameId),
     Integer(i32),
+    Magnitude {
+        negative: bool,
+        magnitude: Option<u64>,
+    },
     Bool(bool),
     Compare(ExprId, Comparison, usize, ExprId),
     ShortCircuit(ExprId, ShortCircuitOperator, Span, ExprId),
@@ -107,6 +111,8 @@ pub(crate) struct Arena {
     pub(crate) terms: Vec<Spanned<super::TypeExprKind>>,
     // Include local declarations, even those checked after an earlier RHS.
     pub(crate) has_pure: bool,
+    // Check parsing retains out-of-i32 decimals and direct negative zero.
+    pub(crate) contextual: bool,
     pub(super) expressions: Vec<Spanned<Node>>,
     auxiliary: Vec<Auxiliary>,
     pub(crate) pattern_count: u32,

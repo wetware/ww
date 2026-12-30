@@ -4,7 +4,7 @@
 use super::modules::LinkedModule;
 use super::pinned::{self, PinnedDeclaration};
 use super::{Analysis, Binding, Problem, Tables};
-use crate::numeric::BitOp;
+use crate::numeric::{BitOp, IntegerKind};
 use crate::types::{BindingId, Error, Initializer, Judgment, Origin, Row, Shape, Transaction, Ty};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +20,7 @@ pub enum OrdinaryKind {
     ByteToI32,
     OptionFold,
     I32Bit(BitOp),
+    U32Bit(BitOp),
 }
 
 impl OrdinaryKind {
@@ -31,6 +32,7 @@ impl OrdinaryKind {
             Self::ByteToI32 => ("Byte", "to_i32"),
             Self::OptionFold => ("Option", "fold"),
             Self::I32Bit(op) => ("I32", op.name()),
+            Self::U32Bit(op) => ("U32", op.name()),
         }
     }
 
@@ -80,21 +82,38 @@ impl OrdinaryKind {
                     })?,
                 )
             }
-            Self::I32Bit(op) => {
-                // Binary operations are curried i32 -> i32 -> i32. Shifts
-                // take the count first; Popcount takes one i32 argument.
-                let i32_ty = tx.alloc(Shape::I32)?;
-                let result = match op {
-                    BitOp::Popcount => i32_ty,
-                    BitOp::And | BitOp::Or | BitOp::Xor | BitOp::Shl | BitOp::Shr => {
-                        tx.alloc(Shape::Arrow {
-                            argument: i32_ty,
-                            latent: empty,
-                            result: i32_ty,
-                        })?
-                    }
+            Self::I32Bit(op) | Self::U32Bit(op) => {
+                let kind = if matches!(self, Self::I32Bit(_)) {
+                    IntegerKind::I32
+                } else {
+                    IntegerKind::U32
                 };
-                (i32_ty, result)
+                let word = tx.alloc(Shape::Integer(kind))?;
+                let count = if kind == IntegerKind::I32
+                    || matches!(op, BitOp::And | BitOp::Or | BitOp::Xor)
+                {
+                    word
+                } else {
+                    tx.alloc(Shape::I32)?
+                };
+                match op {
+                    BitOp::Popcount => (word, count),
+                    BitOp::And | BitOp::Or | BitOp::Xor | BitOp::Shl | BitOp::Shr => {
+                        let first = if matches!(op, BitOp::Shl | BitOp::Shr) {
+                            count
+                        } else {
+                            word
+                        };
+                        (
+                            first,
+                            tx.alloc(Shape::Arrow {
+                                argument: word,
+                                latent: empty,
+                                result: word,
+                            })?,
+                        )
+                    }
+                }
             }
         };
         tx.alloc(Shape::Arrow {
@@ -236,7 +255,7 @@ impl Tables {
         }
         // Compare each module name once, including on misses. The Pair path
         // keeps the original module check followed by one check per member.
-        for namespace in ["Pair", "Byte", "Option", "I32"] {
+        for namespace in ["Pair", "Byte", "Option", "I32", "U32"] {
             tx.charge(1)?;
             if namespace.len() != module.len() {
                 continue;
@@ -324,7 +343,7 @@ impl Selection<'_> {
             });
         }
         tx.charge(1)?;
-        if len > 11 || (matches!(self, Self::Projections(_)) && len > 2) {
+        if len > 17 || (matches!(self, Self::Projections(_)) && len > 2) {
             return Err(Error::InvalidHandle);
         }
         // Prepay validation, every pair comparison and all registry slots
