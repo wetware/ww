@@ -352,7 +352,7 @@ impl SchemeTraversal {
                         push(&mut self.types, result)?;
                         push(&mut self.rows, latent)?;
                     }
-                    Shape::Unit | Shape::I32 | Shape::Bool | Shape::Byte | Shape::String => {}
+                    Shape::Unit | Shape::Integer(_) | Shape::Bool | Shape::String => {}
                 }
                 continue;
             }
@@ -1289,7 +1289,7 @@ fn precopy_ty(
                 depth + 1,
             )?;
         }
-        Shape::Variable | Shape::Unit | Shape::I32 | Shape::Bool | Shape::Byte | Shape::String => {}
+        Shape::Variable | Shape::Unit | Shape::Integer(_) | Shape::Bool | Shape::String => {}
     }
     Ok(())
 }
@@ -1337,9 +1337,8 @@ fn import_shared_ty(
     let shape = match shape {
         Shape::Variable => Shape::Variable,
         Shape::Unit => Shape::Unit,
-        Shape::I32 => Shape::I32,
+        Shape::Integer(kind) => Shape::Integer(kind),
         Shape::Bool => Shape::Bool,
-        Shape::Byte => Shape::Byte,
         Shape::String => Shape::String,
         Shape::Option(t) => Shape::Option(import_shared_ty(tx, source, shared, t, depth + 1)?),
         Shape::Map(t) => Shape::Map(import_shared_ty(tx, source, shared, t, depth + 1)?),
@@ -1433,9 +1432,8 @@ fn import_local_ty(
     let shape = match shape {
         Shape::Variable => Shape::Variable,
         Shape::Unit => Shape::Unit,
-        Shape::I32 => Shape::I32,
+        Shape::Integer(kind) => Shape::Integer(kind),
         Shape::Bool => Shape::Bool,
-        Shape::Byte => Shape::Byte,
         Shape::String => Shape::String,
         Shape::Option(t) => Shape::Option(import_local_ty(
             tx,

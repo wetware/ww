@@ -254,7 +254,7 @@ fn byte_is_u8_and_shifts_use_eight_count_residues() {
             BitOp::Popcount.eval(v, None),
             Some(I32(b.count_ones() as i32))
         );
-        for n in [-1, 0, 1, 7, 8, 9, 31, 32] {
+        for n in [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 31, 32] {
             assert_eq!(
                 BitOp::Shl.eval(I32(n), Some(v)),
                 Some(U8(b.wrapping_shl(n as u32)))

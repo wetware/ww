@@ -59,7 +59,7 @@ fn planning(
     family: Family,
     depth: &mut usize,
 ) -> Result<(), Error> {
-    let int = tx.alloc(I32)?;
+    let int = tx.alloc(Shape::I32)?;
     let empty = tx.concrete([], 0..1)?;
     let mut reverse = false;
     for level in 0..count {
@@ -199,7 +199,7 @@ pub fn unary(
     depth: &mut usize,
     identities: bool,
 ) -> Result<BindingId, Error> {
-    let int = tx.alloc(I32)?;
+    let int = tx.alloc(Shape::I32)?;
     let unit = tx.alloc(Unit)?;
     let empty = tx.concrete([], 0..0)?;
     let mut previous = None;

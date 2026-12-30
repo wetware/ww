@@ -608,7 +608,7 @@ fn not_callable_reports_the_resolved_constructor_and_exact_callee() {
 
     let (items, _) = checks::inventory("All");
     for (source, callee, actual) in [
-        ("let main () = (1 + 2) ()", "(1 + 2)", I32),
+        ("let main () = (1 + 2) ()", "(1 + 2)", Constructor::I32),
         ("let f () = () let main () = f () 1 missing", "f ()", Unit),
         (
             "let n x = x let main () = let n = ((), 1) in n ()",
@@ -619,19 +619,19 @@ fn not_callable_reports_the_resolved_constructor_and_exact_callee() {
         (
             "let main () = (perform get ()) ()",
             "(perform get ())",
-            Byte,
+            Constructor::Byte,
         ),
         // The fresh integer wins against x. The alias still names x.
         (
             "let f x = let alias = x in let _ = x + 1 in alias () let main () = ()",
             "alias",
-            I32,
+            Constructor::I32,
         ),
         // Unifying y with x first gives their variable root higher rank.
         (
             "let f x = let _ = (func y -> y) x in let _ = x + 1 in x () let main () = ()",
             "x",
-            I32,
+            Constructor::I32,
         ),
     ] {
         for planner in [Planning::Guarded, Planning::Full] {

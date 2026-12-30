@@ -249,8 +249,8 @@ impl fmt::Display for Site<'_> {
 fn name(c: Constructor) -> &'static str {
     match c {
         Constructor::Unit => "unit",
-        Constructor::I32 => "i32",
         Constructor::Byte => "byte",
+        Constructor::Integer(kind) => kind.name(),
         Constructor::String => "string",
         Constructor::Bool => "bool",
         Constructor::Option => "option",

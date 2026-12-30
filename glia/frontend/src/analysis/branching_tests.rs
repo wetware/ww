@@ -150,16 +150,36 @@ fn inference_weak_sharing_and_diagnostic_spans() {
         }
         use Constructor::*;
         for (expr, site, expected, actual) in [
-            ("if 1 then missing else ()", "1", Bool, I32),
+            ("if 1 then missing else ()", "1", Bool, Constructor::I32),
             ("if true then () else false", "false", Unit, Bool),
-            ("if true then 1 else \"é\"", "\"é\"", I32, String),
-            ("if \"/\" == 1 then () else ()", "1", String, I32),
-            ("if \"/\" < missing then () else ()", "\"/\"", I32, String),
-            ("if true + 1 == 0 then () else ()", "true", I32, Bool),
+            (
+                "if true then 1 else \"é\"",
+                "\"é\"",
+                Constructor::I32,
+                String,
+            ),
+            (
+                "if \"/\" == 1 then () else ()",
+                "1",
+                String,
+                Constructor::I32,
+            ),
+            (
+                "if \"/\" < missing then () else ()",
+                "\"/\"",
+                Constructor::I32,
+                String,
+            ),
+            (
+                "if true + 1 == 0 then () else ()",
+                "true",
+                Constructor::I32,
+                Bool,
+            ),
             (
                 "let f = if true then (func x -> x) else (func x -> x) in let _ = f 1 in f ()",
                 "()",
-                I32,
+                Constructor::I32,
                 Unit,
             ),
         ] {

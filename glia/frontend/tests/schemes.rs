@@ -50,13 +50,13 @@ fn direct_alias_inherits_frozen_shape_and_stage_sharing() -> Result<(), Error> {
     let copy = tx.alias(alias, site(3))?;
     assert_ne!(id, alias);
     // Mutating a declaration handle later cannot change its frozen recipe.
-    let byte = tx.alloc(Byte)?;
+    let byte = tx.alloc(Shape::Byte)?;
     tx.unify(x, byte, 2..3)?;
     tx.commit()?;
     assert_eq!(graph.initializer(copy)?.2, Some(alias));
     let mut tx = graph.begin(&mut work)?;
     let mut previous = None;
-    for (binding, shape) in [(id, Unit), (copy, I32)] {
+    for (binding, shape) in [(id, Unit), (copy, Shape::I32)] {
         let instance = tx.instantiate(binding, site(4))?;
         let (a, r, b) = parts(&mut tx, instance.ty)?;
         assert_eq!(a, b);
@@ -168,7 +168,7 @@ fn restricted_bindings_and_their_aliases_share_weak_handles() -> Result<(), Erro
         assert_eq!(copy.ty, ty);
         let (arg, r, _) = parts(&mut tx, copy.ty)?;
         assert_eq!(r, row);
-        let n = tx.alloc(I32)?;
+        let n = tx.alloc(Shape::I32)?;
         assert!(matches!(
             tx.unify(arg, n, 3..4),
             Err(Error::Mismatch { .. })
@@ -258,7 +258,7 @@ fn latent_pin_retains_origins_across_failed_instance_and_retry() -> Result<(), E
     let mut tx = graph.begin(&mut work)?;
     assert_eq!(tx.resolve(weak)?.1, Variable);
     let good = tx.instantiate(alias, site(8))?;
-    let n = tx.alloc(I32)?;
+    let n = tx.alloc(Shape::I32)?;
     tx.unify(weak, n, site(8))?;
     tx.commit()?;
     assert_eq!(graph.instance(good.id)?, &good);
@@ -278,7 +278,7 @@ fn every_freeze_and_replay_cutoff_aborts_without_refund() -> Result<(), Error> {
         let mut attempt = || {
             let weak = tx.alloc(Variable)?;
             let (_, alias) = pinned(&mut tx, weak)?;
-            let x = tx.alloc(Byte)?;
+            let x = tx.alloc(Shape::Byte)?;
             tx.unify(weak, x, site(5))?;
             tx.instantiate(alias, site(6))?;
             let label = tx.concrete([("input", None)], site(7))?;

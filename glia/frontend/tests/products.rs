@@ -1,6 +1,6 @@
 //! Binary product types at the graph boundary. No source expressions required.
 use glia_frontend::types::{
-    Shape::{Arrow, Pair, Unit, Variable, I32},
+    Shape::{Arrow, Pair, Unit, Variable},
     *,
 };
 
@@ -90,7 +90,7 @@ fn ordered_fields_preserve_sharing_within_each_alias_instance() -> Result<(), Er
             tx.unify(x, y, 3..4)?;
             let a = tx.instantiate(alias, 4..5)?;
             let b = tx.instantiate(id, 5..6)?;
-            let i = tx.alloc(I32)?;
+            let i = tx.alloc(Shape::I32)?;
             let u = tx.alloc(Unit)?;
             for (instance, first, second) in [(&a, i, u), (&b, u, i)] {
                 let (distinct, shared) = fields(&mut tx, instance.ty)?;
@@ -144,7 +144,7 @@ fn left_refinement_and_latent_equation_rollback_on_right_mismatch() -> Result<()
     let mut work = 1024;
     let mut tx = g.begin(&mut work)?;
     let x = tx.alloc(Variable)?;
-    let i = tx.alloc(I32)?;
+    let i = tx.alloc(Shape::I32)?;
     let u = tx.alloc(Unit)?;
     let a = tx.unknown()?;
     let b = tx.unknown()?;
@@ -304,7 +304,7 @@ fn shared_and_independent_latent_rows_admit_exactly_the_expected_assignments() -
                 let mut work = 100_000;
                 let mut tx = g.begin_with_planning(&mut work, planner)?;
                 let unit = tx.alloc(Unit)?;
-                let i = tx.alloc(I32)?;
+                let i = tx.alloc(Shape::I32)?;
                 let evaluation = tx.concrete([], 0..1)?;
                 let ambient = tx.unknown()?;
                 let start = tx.declaration()?;
