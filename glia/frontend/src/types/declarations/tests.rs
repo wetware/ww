@@ -369,3 +369,22 @@ fn public_map_allocation_and_template_substitution_require_eligible_keys() {
         assert_eq!(tx.commit(), Err(Error::InvalidHandle));
     }
 }
+
+#[test]
+fn substitution_rechecks_a_merged_parameter_under_client_visibility() {
+    let group = resolve("pub type opaque t { T } type table<'k> { Table map<'k, i32> }").unwrap();
+    let owner = &group[0];
+    let template = group[1].constructors[0].payload.as_ref().unwrap();
+    let mut graph = Graph::default();
+    let mut work = 10_000;
+    let mut tx = graph.begin(&mut work).unwrap();
+    let opaque = tx.alloc_nominal(owner.id, &[]).unwrap();
+    let key = tx.fresh_key().unwrap();
+    tx.unify(opaque, key, 0..1).unwrap();
+    assert!(tx.check_equality(|_, _| Ok(Some(&owner.equality))).unwrap());
+    template.instantiate(&mut tx, &[key]).unwrap();
+    assert!(!tx
+        .check_equality(|_, _| Ok(Some(&owner.public_equality)))
+        .unwrap());
+    assert_eq!(tx.commit(), Err(Error::InvalidHandle));
+}

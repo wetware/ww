@@ -1451,7 +1451,9 @@ impl<'f> Checker<'_, 'f, '_> {
                     self.tx.require_equality(x.judgment.ty)?;
                     self.equality()?;
                 }
-                let y = self.operand(right, x.judgment.ty)?;
+                // Type mismatches belong to the right operand. A failure
+                // of structural equality belongs to the operator.
+                let y = self.unify_operand(right, x.judgment.ty)?;
                 if op.value.is_equality() {
                     *self.span = op.span;
                     self.equality()?;
@@ -1902,11 +1904,16 @@ impl<'f> Checker<'_, 'f, '_> {
         Ok(start)
     }
 
-    fn operand(&mut self, expr: Expr<'_>, ty: Ty) -> Result<Fact> {
+    fn unify_operand(&mut self, expr: Expr<'_>, ty: Ty) -> Result<Fact> {
         let fact = self.fact(expr);
         *self.span = expr.span();
         self.tx
             .unify(ty, fact.judgment.ty, self.origin(expr.span()))?;
+        Ok(fact)
+    }
+
+    fn operand(&mut self, expr: Expr<'_>, ty: Ty) -> Result<Fact> {
+        let fact = self.unify_operand(expr, ty)?;
         // A refinement can expose a forbidden key under a function type.
         // Check before the enclosing branch, arm or list widens the span.
         self.equality()?;

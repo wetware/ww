@@ -157,9 +157,14 @@ impl TypeTemplate {
                     K::String => tx.alloc(Shape::String)?,
                     K::Variable(i) => {
                         let ty = *parameters.get(i as usize).ok_or(Error::InvalidHandle)?;
-                        let argument = tx.node(ty)?;
-                        if node.key_parameter && argument.requirement != Requirement::Key {
-                            tx.require_key(ty)?;
+                        if node.key_parameter {
+                            // A losing handle can still carry its old constraint.
+                            let (root, argument) = tx.find(ty)?;
+                            if argument.requirement != Requirement::Key {
+                                tx.require_key(root)?;
+                            }
+                        } else {
+                            tx.node(ty)?;
                         }
                         ty
                     }

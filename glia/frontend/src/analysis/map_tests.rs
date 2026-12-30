@@ -252,3 +252,17 @@ fn deferred_key_rejection_points_to_the_refining_operand() {
         }
     }
 }
+
+#[test]
+fn comparing_maps_attributes_ineligible_values_to_the_operator_in_either_order() {
+    for expression in ["{} == {1: id}", "{1: id} == {}"] {
+        let source = format!("let id x = x let main () = let _ = {expression} in ()");
+        for planner in [Planning::Guarded, Planning::Full] {
+            let error = analyze_with_planning(&source, 1, &mut (1 << 21), planner).err();
+            let Some(Failure::Unsupported(site)) = error else {
+                panic!("{expression}: {error:?}");
+            };
+            assert_eq!(&source[site.span], "==");
+        }
+    }
+}
