@@ -14,6 +14,8 @@ pub use algebraic::{Pattern, Test};
 mod bindings;
 pub mod descriptors;
 mod imports;
+mod numeric;
+pub use numeric::{NumericOp, NumericResult};
 mod input;
 use crate::{Comparison, Expression, Phrase, Span};
 pub(super) use bindings::function as check_function;
@@ -31,6 +33,12 @@ mod tests;
 pub enum Kind {
     Unit,
     I32(i32),
+    /// Saturated, registered I32 primitive. The reference is checker evidence,
+    /// not a persistent value handle. Shifts consume count then data.
+    I32Bit {
+        op: crate::numeric::BitOp,
+        reference: Reference,
+    },
     Bool(bool),
     /// Pop fields last to first and preserve source order.
     Tuple(u32),
@@ -86,7 +94,8 @@ pub struct Operation {
     pub kind: Kind,
     pub origin: Origin,
     pub result: Judgment,
-    /// Exact checker occurrence and token span for an arithmetic step.
+    /// Exact checker occurrence and operator span for arithmetic. A registered
+    /// bit call records the final application and full qualified callee span.
     pub arithmetic: Option<(JoinOperand, Span)>,
 }
 
@@ -383,6 +392,7 @@ fn lower<V>(
 ) -> Result<Block, Failure> {
     let mut planner = Planner::new(program, budget.work, budget.limits);
     planner.budget.algebraic = budget.algebraic;
+    planner.budget.phrase_bits = true;
     planner.budget.usage = std::mem::take(&mut budget.usage);
     let mut draft = planner.root_draft()?;
     let mut tasks = Vec::new();
@@ -587,6 +597,36 @@ impl Output {
                     arithmetic: None,
                 }
             }
+            Action::Session {
+                reference,
+                call: Some((node, false)),
+            } if matches!(reference.op, Op::Ordinary { .. }) => {
+                let Op::Ordinary {
+                    instance,
+                    declaration,
+                    kind: crate::analysis::OrdinaryKind::I32Bit(op),
+                } = reference.op
+                else {
+                    return Err(Failure::InconsistentAnalysis);
+                };
+                let Op::Apply { start, len, .. } = node.op else {
+                    return Err(Failure::InconsistentAnalysis);
+                };
+                let stage = program.stage(start + len - 1).call;
+                Operation {
+                    kind: Kind::I32Bit {
+                        op,
+                        reference: Reference {
+                            binding: declaration,
+                            original: declaration,
+                            instance: instance.id,
+                        },
+                    },
+                    origin: planner.origin(&node.span),
+                    result: node.judgment,
+                    arithmetic: Some((stage.effect, instance.origin.span.clone())),
+                }
+            }
             Action::Session { reference, call } => {
                 let operand = |instance: &crate::types::Instance| -> Result<Reference, Failure> {
                     Ok(Reference {
@@ -761,7 +801,18 @@ fn build<'a, V>(
                 {
                     return Err(Failure::InconsistentAnalysis);
                 }
-                if budget.algebraic && checked.is_local(instance.binding) {
+                if let Some(ordinary) = checked.ordinary(instance.binding) {
+                    if name.module.is_none()
+                        || checked.graph.initializer(instance.binding)?.1 != ordinary.origin
+                    {
+                        return Err(Failure::InconsistentAnalysis);
+                    }
+                    Op::Ordinary {
+                        instance,
+                        declaration: ordinary.id,
+                        kind: ordinary.kind,
+                    }
+                } else if budget.algebraic && checked.is_local(instance.binding) {
                     Op::Session(instance, None)
                 } else {
                     checked.reference(
@@ -772,6 +823,56 @@ fn build<'a, V>(
                         queue,
                         budget,
                     )?
+                }
+            }
+            Expression::Apply(callee, args)
+                if matches!(
+                    nodes.get(callee.index()).map(|n: &Node| n.op),
+                    Some(Op::Ordinary { .. })
+                ) =>
+            {
+                let calls = checked.stages(expr).ok_or(Failure::InconsistentAnalysis)?;
+                let start = u32::try_from(stages.len()).map_err(|_| Failure::StorageLimit)?;
+                if calls.len() != args.iter().len() || calls.len() == 0 || calls.len() > 2 {
+                    return Err(unsupported(expr.span()));
+                }
+                let mut expected = checked
+                    .fact(callee)
+                    .ok_or(Failure::InconsistentAnalysis)?
+                    .judgment;
+                let mut effect = None;
+                for (arg, call) in calls {
+                    let origin = Origin {
+                        source: revision,
+                        span: call.span.clone(),
+                    };
+                    let join =
+                        checked_join(checked.graph, call.effect, &origin, call.result.evaluation)
+                            .ok_or(Failure::InconsistentAnalysis)?;
+                    if call.callee != expected
+                        || arg.index() >= expr.index()
+                        || checked.fact(arg).map(|f| f.judgment) != Some(call.argument)
+                        || join.right.row() != call.latent
+                    {
+                        return Err(Failure::InconsistentAnalysis);
+                    }
+                    expected = call.result;
+                    effect = Some(call.effect);
+                    budget.push(
+                        &mut stages,
+                        Stage {
+                            argument: Id(arg.index()),
+                            call,
+                        },
+                    )?;
+                }
+                if expected != fact.judgment || effect != checked.effect(expr) {
+                    return Err(Failure::InconsistentAnalysis);
+                }
+                Op::Apply {
+                    callee: Id(callee.index()),
+                    start,
+                    len: args.iter().len() as u32,
                 }
             }
             Expression::Apply(callee, args) => {
