@@ -1297,3 +1297,115 @@ pub(super) async fn test(p: &Pipeline<'_>) {
     async_suspension_and_cancellation().await;
     exhaustion_and_limits().await;
 }
+
+#[test]
+fn algebraic_commands_preserve_field_order_and_first_match() {
+    let engine = wasm_engine().unwrap();
+    let source = r#"type tree<'a> { Empty Leaf 'a Branch (tree<'a>, tree<'a>) }
+        let choose t = match t {
+            case Branch (Leaf (x,_,_,_), Empty) -> x
+            case Branch (_,_) -> 0
+            case _ -> 1
+        }
+        let mark text = perform IO::write_string text
+        let main () =
+          let t = Branch (Leaf (42, mark "a", mark "b", true), Empty) in
+          if choose t == 42 then mark "Y" else mark "N""#;
+    let text = ordinary_wat(source);
+    let (mut store, instance) = instantiate_core(
+        &engine,
+        &text,
+        CoreState {
+            force_gc: true,
+            ..CoreState::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+    assert_eq!(store.data().output, b"abY");
+    store.data_mut().fail_write = true;
+    store.data_mut().write_calls = 0;
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 1);
+    assert_eq!(store.data().write_calls, 1);
+    store.data_mut().fail_write = false;
+    store.data_mut().output.clear();
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+    assert_eq!(store.data().output, b"abY");
+}
+
+#[test]
+fn algebraic_commands_project_wide_fields_and_skip_inactive_payloads() {
+    let engine = wasm_engine().unwrap();
+    let values = "0,".repeat(1023);
+    let binders = "_,".repeat(1023);
+    let source = format!(
+        r#"type flag {{ Off On i32 }}
+        let select v = match v {{ case On n -> n case Off -> 42 }}
+        let main () =
+          let ({binders}last) = ({values}"ok") in
+          if select Off == 42 then perform IO::write_string last else ()"#
+    );
+    let text = ordinary_wat(&source);
+    let (mut store, instance) = instantiate_core(&engine, &text, CoreState::default()).unwrap();
+    assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+    assert_eq!(store.data().output, b"ok");
+}
+
+#[test]
+fn algebraic_commands_share_each_ground_fork() {
+    let engine = wasm_engine().unwrap();
+    for local in [false, true] {
+        let measure = |depth: usize| {
+            let mut source =
+                String::from("type tree<'a> { Empty Leaf 'a Fork (tree<'a>, tree<'a>) } ");
+            if local {
+                source.push_str("let main () = ");
+            }
+            let sep = if local { " in " } else { " " };
+            source.push_str("let t0 = Empty");
+            source.push_str(sep);
+            for n in 1..=depth {
+                let prev = n - 1;
+                source.push_str(&format!("let t{n} = Fork (t{prev}, t{prev}){sep}"));
+            }
+            if !local {
+                source.push_str("let main () = ");
+            }
+            source.push_str(&format!("let _ = Fork (Leaf 1, t{depth}) in ()"));
+            let text = ordinary_wat(&source);
+            let (mut store, instance) =
+                instantiate_core(&engine, &text, CoreState::default()).unwrap();
+            let initial = store.get_fuel().unwrap();
+            assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+            let fuel = initial - store.get_fuel().unwrap();
+            eprintln!("depth={depth} local={local} fuel={fuel}");
+            fuel
+        };
+        assert!(measure(24) < 3 * measure(12));
+    }
+}
+
+#[test]
+fn algebraic_commands_share_pairs_of_forks() {
+    let engine = wasm_engine().unwrap();
+    let measure = |depth: usize| {
+        let mut source = String::from(
+            "type tree<'a> { Empty Leaf 'a Fork (tree<'a>, tree<'a>) } let p0 = (Empty, Empty) ",
+        );
+        for n in 1..=depth {
+            let prev = n - 1;
+            source.push_str(&format!("let p{n} = (Fork p{prev}, Fork p{prev}) "));
+        }
+        source.push_str(&format!(
+            "let main () = let _ = Fork (Leaf 1, Fork p{depth}) in ()"
+        ));
+        let text = ordinary_wat(&source);
+        let (mut store, instance) = instantiate_core(&engine, &text, CoreState::default()).unwrap();
+        let initial = store.get_fuel().unwrap();
+        assert_eq!(call_main(&mut store, &instance).unwrap(), 0);
+        let fuel = initial - store.get_fuel().unwrap();
+        eprintln!("pair depth={depth} fuel={fuel}");
+        fuel
+    };
+    assert!(measure(24) < 3 * measure(12));
+}

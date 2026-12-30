@@ -38,6 +38,14 @@ using type-directed layouts selected from compact program-local `TypeId`s:
   remains unboxed rather than using a managed option. List tails share cons
   references; spread tails preserve identity. Patterns extract matching
   fields once and select the first matching arm.
+- A tuple with three or more fields uses a private WasmGC array. Each
+  position holds one logical field, including unit. The compiler evaluates
+  fields in source order before it fills the array from the operand stack.
+  The array becomes visible only after initialization. A nominal variant
+  stores its constructor ordinal and at most one payload. The planner
+  distinguishes nominal applications by declaration identity and ordered
+  arguments. A pattern tests the tag before projecting a refutable payload.
+  The emitter retains the original layouts for pairs, options and lists.
 - Named functions, local functions and literal/referenced callbacks compile
   to shared private Wasm function bodies keyed by origin, concrete
   parameter/result representations and lexical parent. Captures are hidden

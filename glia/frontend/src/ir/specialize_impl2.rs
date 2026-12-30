@@ -397,7 +397,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                                 return Err(self.unsupported(&def.span));
                             }
                             if !def.discard {
+                                self.value_order += 1;
                                 let poly = PolyDef {
+                                    site: draft.value_site(self.value_order),
                                     binding: program.symbol(def.binding),
                                     body: def.body,
                                     declared_ty: body.judgment.ty,

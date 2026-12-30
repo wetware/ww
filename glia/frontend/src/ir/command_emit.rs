@@ -1,5 +1,11 @@
 #[derive(Clone, Copy)]
 enum PatternWork {
+    Project {
+        storage: Storage,
+        field: usize,
+        child: super::specialize::PatternId,
+        fail: Option<usize>,
+    },
     Match {
         pattern: super::specialize::PatternId,
         storage: Storage,
@@ -41,7 +47,9 @@ impl<'p, 'w> Emitter<'p, 'w> {
 
     fn emit_action(&mut self, ctx: &mut FunctionCtx, action: &Action<'p>) -> EmitResult<()> {
         match action {
-            Action::Tuple(..) | Action::Constructor(..) | Action::Session { .. } => Err(self.invalid(ctx)),
+            Action::Tuple(_, kind) => self.tuple(ctx, *kind),
+            Action::Constructor(_, kind, id, payload) => self.construct(ctx, *kind, **id, *payload),
+            Action::Session { .. } => Err(self.invalid(ctx)),
             Action::Value(node, kind) => self.emit_value(ctx, node, *kind),
             Action::Reference { binding, kind } => {
                 let storage = self.lookup_binding_storage(ctx, *binding)?;
@@ -1228,6 +1236,9 @@ impl<'p, 'w> Emitter<'p, 'w> {
         while let Some(work) = tasks.pop() {
             ctx.release(1);
             match work {
+                PatternWork::Project { storage, field, child, fail } => {
+                    self.project(ctx, &mut tasks, storage, Some(field), child, fail)?;
+                }
                 PatternWork::Match {
                     pattern,
                     storage,
@@ -1245,7 +1256,53 @@ impl<'p, 'w> Emitter<'p, 'w> {
                         return Err(self.invalid(ctx));
                     }
                     match kind {
-                        PatternPlanKind::Tuple { .. } | PatternPlanKind::Constructor(..) => return Err(self.invalid(ctx)),
+                        PatternPlanKind::Tuple { start, len } => {
+                            let TypeKey::Tuple(seq) = value.key(&self.plan.types) else {
+                                return Err(self.invalid(ctx));
+                            };
+                            let fields = self.plan.types.sequence(seq);
+                            if fields.len() != len as usize {
+                                return Err(self.invalid(ctx));
+                            }
+                            for (i, &ty) in fields.iter().enumerate().rev() {
+                                let child = *self.plan.pattern_fields.get(start as usize + i)
+                                    .ok_or_else(|| self.invalid(ctx))?;
+                                if child.0 >= pattern.0 || self.plan.patterns[child.0 as usize].value
+                                    != self.plan.types.kind_of_id(ty) {
+                                    return Err(self.invalid(ctx));
+                                }
+                                self.charge(1)?;
+                                if !matches!(self.plan.patterns[child.0 as usize].kind,
+                                    PatternPlanKind::Bind { named: false }) {
+                                    self.push_pattern_work(ctx, &mut tasks, PatternWork::Project {
+                                        storage, field: i, child, fail,
+                                    })?;
+                                }
+                            }
+                        }
+                        PatternPlanKind::Constructor(id, payload) => {
+                            let ValueKind::Managed(ty) = value else {
+                                return Err(self.invalid(ctx));
+                            };
+                            let TypeKey::Nominal(seq) = self.plan.types.key(ty) else {
+                                return Err(self.invalid(ctx));
+                            };
+                            if self.plan.types.declaration(seq) != Some(id.declaration()) {
+                                return Err(self.invalid(ctx));
+                            }
+                            if let Some(label) = fail {
+                                self.load_storage(ctx, storage)?;
+                                self.instr(ctx, format_args!("struct.get $t{} 1", ty.0))?;
+                                self.instr(ctx, format_args!("i32.const {}", id.ordinal()))?;
+                                self.instr(ctx, format_args!("i32.ne br_if $a{label}"))?;
+                            }
+                            if let Some(child) = payload {
+                                if child.0 >= pattern.0 {
+                                    return Err(self.invalid(ctx));
+                                }
+                                self.project(ctx, &mut tasks, storage, None, child, fail)?;
+                            }
+                        }
                         PatternPlanKind::Bind { named } => {
                             if named {
                                 let Some(binding) = binding else {
