@@ -25,6 +25,7 @@ mod map_tests;
 mod modules;
 mod operations;
 mod ordinary;
+mod ordinary_integer;
 #[cfg(test)]
 mod pattern_tests;
 mod pinned;
@@ -56,6 +57,7 @@ pub use operations::{OperationDeclaration, OperationId, OperationKind, Operation
 pub use ordinary::{
     Ordinary, OrdinaryDeclaration, OrdinaryKind, Projection, ProjectionDeclaration, ProjectionField,
 };
+pub use ordinary_integer::IntegerFunction;
 pub use pinned::{Pinned, PinnedDeclaration, PinnedKind};
 pub use pipe::{PipeOperand, PipeStep, PipeSteps};
 pub use short_circuit::{ShortCircuitStep, ShortCircuitSteps};
@@ -966,12 +968,16 @@ pub fn analyze_with_projections<'s>(
     )
 }
 
-/// Select up to five original bootstrap declarations and six pure bit
-/// declarations each for `I32` and `U32`. No declarations are implicit.
-/// For word type `T`, binary bit operations take two words and return a word.
-/// Shifts take an `i32` count first and then a word. Population count returns
-/// `i32`. Duplicate kinds, duplicate sites and reversed spans return
-/// `Failure::InvalidHandle`.
+/// Select up to five original bootstrap declarations, six pure bit
+/// declarations each for `I32` and `U32`, and caller-chosen lossless
+/// conversion or explicit wrapping conversion declarations within the same
+/// 17-entry bound. No declarations are implicit. For word type `T`, binary
+/// bit operations take two words and return a word. Shifts take an `i32`
+/// count first and then a word. Population count returns `i32`. Conversion
+/// declarations are pure `from_*` or `wrapping_from_*` functions between
+/// distinct integer kinds; non-lossless `from_*` declarations are rejected,
+/// and `u8` uses the `U8` module. Duplicate kinds, duplicate sites and
+/// reversed spans return `Failure::InvalidHandle`.
 pub fn analyze_with_ordinary<'s>(
     source: &'s str,
     revision: u32,

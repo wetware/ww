@@ -3,7 +3,7 @@
 //! the spelling and type, never the binding identity or runtime authority.
 use super::modules::LinkedModule;
 use super::pinned::{self, PinnedDeclaration};
-use super::{Analysis, Binding, Problem, Tables};
+use super::{Analysis, Binding, IntegerFunction, Problem, Tables};
 use crate::numeric::{BitOp, IntegerKind};
 use crate::types::{BindingId, Error, Initializer, Judgment, Origin, Row, Shape, Transaction, Ty};
 
@@ -21,6 +21,7 @@ pub enum OrdinaryKind {
     OptionFold,
     I32Bit(BitOp),
     U32Bit(BitOp),
+    Integer(IntegerKind, IntegerFunction),
 }
 
 impl OrdinaryKind {
@@ -33,11 +34,13 @@ impl OrdinaryKind {
             Self::OptionFold => ("Option", "fold"),
             Self::I32Bit(op) => ("I32", op.name()),
             Self::U32Bit(op) => ("U32", op.name()),
+            Self::Integer(kind, op) => op.name(kind),
         }
     }
 
     fn signature(self, tx: &mut Transaction<'_>, empty: Row) -> Result<Ty, Error> {
         let (argument, result) = match self {
+            Self::Integer(kind, op) => return op.signature(kind, tx, empty),
             Self::Projection(field) => {
                 let left = tx.alloc(Shape::Variable)?;
                 let right = tx.alloc(Shape::Variable)?;
@@ -256,7 +259,7 @@ impl Tables {
         }
         // Compare each module name once, including on misses. The Pair path
         // keeps the original module check followed by one check per member.
-        for namespace in ["Pair", "Byte", "Option", "I32", "U32"] {
+        for namespace in ["Pair", "Byte", "Option", "I32", "U32", "I64", "U64", "U8"] {
             tx.charge(1)?;
             if namespace.len() != module.len() {
                 continue;
