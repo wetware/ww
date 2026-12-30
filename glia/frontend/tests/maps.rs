@@ -5,7 +5,8 @@
 
 use glia_frontend::{
     analysis::{
-        analyze_with_planning, analyze_with_prelude_and_planning, Analysis, Failure, Prelude,
+        analyze_with_pinned, analyze_with_planning, analyze_with_prelude_and_planning, Analysis,
+        Failure, PinnedDeclaration, PinnedKind, Prelude, Retention,
     },
     parse_phrase,
     types::{Constructor, Join, JoinOperand, JoinSource, Origin, Planning, RowExpr, Shape},
@@ -404,5 +405,63 @@ fn public_constructor_instantiation_commits_fresh_key_parameters() {
         tx.unify(key, integer, 0..1).unwrap();
         assert!(tx.check_equality(|_, _| Ok(None)).unwrap());
         tx.commit().unwrap();
+    }
+}
+
+#[test]
+fn byte_u8_keys_in_both_directions() {
+    let get = PinnedDeclaration {
+        kind: PinnedKind::MapGet,
+        origin: Origin {
+            source: 3,
+            span: 0..8,
+        },
+    };
+    for planner in PLANNERS {
+        let run = |program: &str| {
+            analyze_with_pinned(
+                program,
+                1,
+                Some(Prelude {
+                    source: "operation a : unit -> Byte !{input} operation b : unit -> u8 !{input} operation w : unit -> i32 !{input}",
+                    revision: 2,
+                    contracts: &[],
+                }),
+                std::slice::from_ref(&get),
+                &mut 1_000_000,
+                planner,
+                Retention::Conservative,
+            )
+            .map(|_| ())
+        };
+        for (x, y) in [("a", "b"), ("b", "a")] {
+            let program = format!(
+                "type box<'a> {{ Box 'a }}
+                type table<'k> {{ Table map<'k, i32> }}
+                type both {{ Both (table<box<byte>>, table<box<u8>>) }}
+                let store k = {{k: 1}}
+                let main () = let x = perform {x} () in let y = perform {y} () in
+                let _ = Map::get x (store y) in
+                let _ = Map::get (Box x, y) (store (Box y, x)) in
+                let _ = Both (Table (store (Box y)), Table (store (Box x))) in
+                let _ = store x == store y in ()"
+            );
+            run(&program).unwrap();
+        }
+        // A bare literal now adopts the key kind under contextual numeric
+        // inference, so rejection needs an explicit i32 against the Byte key.
+        let err = run("let main () = let _ = Map::get (perform w ()) {perform b (): true} in ()")
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Failure::Mismatch {
+                    expected: Constructor::I32,
+                    actual: Constructor::Byte,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 }
