@@ -105,8 +105,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         let result_kind = self.kind_of_ty(node.judgment.ty, &draft.subst, &span)?;
         let subject_temp = self.alloc_temp(subject_kind)?;
         let mut arms: Vec<(u32, PatternId, Id)> = Vec::new();
-        arms.try_reserve_exact(arms_len as usize)
-            .map_err(|_| Failure::Allocation)?;
+
         for (index, arm) in program.match_arms(arms_start, arms_len).iter().enumerate() {
             let pattern = self.build_pattern_plan(arm.pattern, &draft.subst, draft.context)?;
             if self.patterns[pattern.0 as usize].value != subject_kind {
@@ -121,7 +120,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             if body_kind != result_kind {
                 return Err(self.unsupported(&arm_body_span));
             }
-            arms.push((index as u32, pattern, arm.body));
+            self.budget.push(&mut arms, (index as u32, pattern, arm.body))?;
         }
         self.schedule(
             tasks,
@@ -188,6 +187,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         self.schedule(
             tasks,
             Task::Emit(Action::PatternBind {
+                node,
                 pattern: pattern_id,
                 subject,
                 kind: value_kind,
@@ -199,7 +199,7 @@ impl<'p, 'w> Planner<'p, 'w> {
 
     fn irrefutable(&mut self, pattern: PatternId) -> Result<bool> {
         let mut pending: Vec<PatternId> = Vec::new();
-        self.budget.push(&mut pending, pattern)?;
+        self.budget.enqueue(&mut pending, pattern)?;
         while let Some(pattern) = pending.pop() {
             self.charge(1)?;
             let plan = self
@@ -209,8 +209,20 @@ impl<'p, 'w> Planner<'p, 'w> {
             match plan.kind {
                 PatternPlanKind::Bind { .. } => {}
                 PatternPlanKind::Pair(left, right) => {
-                    self.budget.push(&mut pending, right)?;
-                    self.budget.push(&mut pending, left)?;
+                    self.budget.enqueue(&mut pending, right)?;
+                    self.budget.enqueue(&mut pending, left)?;
+                }
+                PatternPlanKind::Tuple { start, len } => {
+                    for &child in &self.pattern_fields[start as usize..][..len as usize] {
+                        self.budget.enqueue(&mut pending, child)?;
+                    }
+                }
+                // The checker admits constructor destructuring only for a
+                // single-constructor family. Nested tests still need checking.
+                PatternPlanKind::Constructor(_, child) => {
+                    if let Some(child) = child {
+                        self.budget.enqueue(&mut pending, child)?;
+                    }
                 }
                 _ => return Ok(false),
             }
@@ -232,7 +244,7 @@ impl<'p, 'w> Planner<'p, 'w> {
         let program = self.program;
         let mut tasks: Vec<PatternTask> = Vec::new();
         let mut results: Vec<PatternId> = Vec::new();
-        self.budget.push(&mut tasks, PatternTask::Visit(pattern))?;
+        self.budget.enqueue(&mut tasks, PatternTask::Visit(pattern))?;
         while let Some(task) = tasks.pop() {
             self.charge(1)?;
             match task {
@@ -240,9 +252,25 @@ impl<'p, 'w> Planner<'p, 'w> {
                     let ir = program.pattern(pattern).clone();
                     let value = self.kind_of_ty(ir.ty, subst, &ir.span)?;
                     let leaf = match ir.kind {
-                        super::PatternKindIr::Tuple { .. } | super::PatternKindIr::Constructor { .. } => return Err(self.unsupported(&ir.span)),
+                        super::PatternKindIr::Tuple { start, len } => {
+                            self.budget.enqueue(&mut tasks, PatternTask::Finish(pattern, value))?;
+                            for &child in program.algebraic.patterns[start as usize..][..len as usize].iter().rev() {
+                                self.budget.enqueue(&mut tasks, PatternTask::Visit(child))?;
+                            }
+                            None
+                        }
+                        super::PatternKindIr::Constructor { site, payload } => {
+                            let id = self.checked_constructor(site, value)?;
+                            if let Some(child) = payload {
+                                self.budget.enqueue(&mut tasks, PatternTask::Finish(pattern, value))?;
+                                self.budget.enqueue(&mut tasks, PatternTask::Visit(child))?;
+                                None
+                            } else {
+                                Some(PatternPlanKind::Constructor(id, None))
+                            }
+                        }
                         super::PatternKindIr::Bind { named } => {
-                            if named {
+                            if named && self.root.entry.is_some() {
                                 if let Some(binding) = ir.binding {
                                     self.bind_context(context, program.symbol(binding), value)?;
                                 }
@@ -273,25 +301,26 @@ impl<'p, 'w> Planner<'p, 'w> {
                             Some(PatternPlanKind::EmptyList)
                         }
                         super::PatternKindIr::Some(child) => {
-                            self.budget.push(&mut tasks, PatternTask::Finish(pattern, value))?;
-                            self.budget.push(&mut tasks, PatternTask::Visit(child))?;
+                            self.budget.enqueue(&mut tasks, PatternTask::Finish(pattern, value))?;
+                            self.budget.enqueue(&mut tasks, PatternTask::Visit(child))?;
                             None
                         }
                         super::PatternKindIr::Pair(left, right) => {
-                            self.budget.push(&mut tasks, PatternTask::Finish(pattern, value))?;
-                            self.budget.push(&mut tasks, PatternTask::Visit(right))?;
-                            self.budget.push(&mut tasks, PatternTask::Visit(left))?;
+                            self.budget.enqueue(&mut tasks, PatternTask::Finish(pattern, value))?;
+                            self.budget.enqueue(&mut tasks, PatternTask::Visit(right))?;
+                            self.budget.enqueue(&mut tasks, PatternTask::Visit(left))?;
                             None
                         }
                         super::PatternKindIr::Cons(head, tail) => {
-                            self.budget.push(&mut tasks, PatternTask::Finish(pattern, value))?;
-                            self.budget.push(&mut tasks, PatternTask::Visit(tail))?;
-                            self.budget.push(&mut tasks, PatternTask::Visit(head))?;
+                            self.budget.enqueue(&mut tasks, PatternTask::Finish(pattern, value))?;
+                            self.budget.enqueue(&mut tasks, PatternTask::Visit(tail))?;
+                            self.budget.enqueue(&mut tasks, PatternTask::Visit(head))?;
                             None
                         }
                     };
                     if let Some(kind) = leaf {
                         let plan = PatternPlan {
+                            source: pattern,
                             kind,
                             value,
                             binding: ir.binding.map(|id| program.symbol(id)),
@@ -303,6 +332,29 @@ impl<'p, 'w> Planner<'p, 'w> {
                 PatternTask::Finish(pattern, value) => {
                     let ir = program.pattern(pattern).clone();
                     let kind = match ir.kind {
+                        super::PatternKindIr::Constructor { site, payload: Some(_) } => {
+                            let id = self.checked_constructor(site, value)?;
+                            let child = results.pop().ok_or(Failure::InconsistentAnalysis)?;
+                            PatternPlanKind::Constructor(id, Some(child))
+                        }
+                        super::PatternKindIr::Tuple { len, .. } => {
+                            let TypeKey::Tuple(seq) = value.key(&self.types) else {
+                                return Err(Failure::InconsistentAnalysis);
+                            };
+                            let ids = self.types.sequence(seq);
+                            if ids.len() != len as usize {
+                                return Err(Failure::InconsistentAnalysis);
+                            }
+                            let start = u32::try_from(self.pattern_fields.len()).map_err(|_| Failure::StorageLimit)?;
+                            let first = results.len().checked_sub(ids.len()).ok_or(Failure::InconsistentAnalysis)?;
+                            for (child, &id) in results.drain(first..).zip(ids) {
+                                if self.patterns[child.0 as usize].value != self.types.kind_of_id(id) {
+                                    return Err(Failure::InconsistentAnalysis);
+                                }
+                                self.budget.push(&mut self.pattern_fields, child)?;
+                            }
+                            PatternPlanKind::Tuple { start, len }
+                        }
                         super::PatternKindIr::Some(_) => {
                             let child_id = results.pop().ok_or(Failure::InconsistentAnalysis)?;
                             let expected = match value {
@@ -382,6 +434,7 @@ impl<'p, 'w> Planner<'p, 'w> {
                         _ => return Err(Failure::InconsistentAnalysis),
                     };
                     let plan = PatternPlan {
+                            source: pattern,
                         kind,
                         value,
                         binding: ir.binding.map(|id| program.symbol(id)),

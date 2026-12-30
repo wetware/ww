@@ -62,6 +62,8 @@ pub(crate) struct Capture {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PatternPlanKind {
+    Tuple { start: u32, len: u32 },
+    Constructor(crate::types::ConstructorId, Option<PatternId>),
     Bind { named: bool },
     Bool(bool),
     None,
@@ -73,6 +75,7 @@ pub(crate) enum PatternPlanKind {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PatternPlan {
+    pub source: u32,
     pub kind: PatternPlanKind,
     pub value: ValueKind,
     pub binding: Option<Symbol>,
@@ -108,6 +111,13 @@ pub(crate) enum Action<'p> {
     Bind(Option<Symbol>, ValueKind),
     Discard(ValueKind),
     SaveLeft(&'p Node<'p>),
+    Tuple(&'p Node<'p>, ValueKind),
+    Constructor(
+        &'p Node<'p>,
+        ValueKind,
+        &'p crate::types::ConstructorId,
+        Option<ValueKind>,
+    ),
     FinishPair(&'p Node<'p>, ValueKind),
     OptionSome(ValueKind),
     OptionNone(ValueKind),
@@ -120,6 +130,7 @@ pub(crate) enum Action<'p> {
         kind: ValueKind,
     },
     PatternBind {
+        node: &'p Node<'p>,
         pattern: PatternId,
         subject: TempId,
         kind: ValueKind,
@@ -374,6 +385,7 @@ struct Planner<'p, 'w> {
     budget: Budget<'w>,
     types: TypeTable,
     patterns: Vec<PatternPlan>,
+    pattern_fields: Vec<PatternId>,
     temps: Vec<ValueKind>,
     bodies: Vec<Body<'p>>,
     body_cache: std::collections::HashMap<Key, usize>,

@@ -5,10 +5,14 @@
 use super::{Action, Budget, Id, IfAction, Node, Op, Planner, Program, Scalar, Task, ValueKind};
 pub use super::{Failure, Limits};
 use crate::analysis::{session::Checked, ArithmeticOperator};
+pub use crate::ir::value::{SequenceId, TypeId, TypeKey, TypeTable};
 use crate::ir::{build::checked_join, Stage};
 use crate::types::{BindingId, Graph, InstanceId, JoinOperand, Judgment, Origin, Ty};
+mod algebraic;
+pub use algebraic::{Pattern, Test};
 mod bindings;
 mod imports;
+mod input;
 use crate::{Comparison, Expression, Phrase, Span};
 pub(super) use bindings::function as check_function;
 pub use bindings::{Call, Declaration, Dependency, Reference};
@@ -25,6 +29,30 @@ mod tests;
 pub enum Kind {
     Unit,
     I32(i32),
+    Bool(bool),
+    /// Pop fields last to first and preserve source order.
+    Tuple(u32),
+    /// Pop one payload iff payload is true. The result owns the type arguments.
+    Construct {
+        id: crate::types::ConstructorId,
+        payload: bool,
+    },
+    /// Compare both evaluated values exactly, in the operand's graph type.
+    Equal {
+        operand: TypeId,
+        comparison: Comparison,
+    },
+    /// Read a successful pattern binding from the current frame.
+    Local(Reference),
+    /// Inspect the top operand using this block's pattern range. On success
+    /// consume the subject and commit bindings. On failure keep the subject,
+    /// discard tentative bindings and jump. A missing target means that
+    /// failure contradicts the checked exhaustive or irrefutable pattern.
+    Try {
+        start: usize,
+        end: usize,
+        otherwise: Option<usize>,
+    },
     Load(Reference),
     Call(Reference),
     /// Pop the i32 argument, then the selected unary function handle.
@@ -81,6 +109,9 @@ pub struct Control {
 
 #[derive(Debug)]
 pub struct Plan {
+    types: TypeTable,
+    results: Vec<Option<TypeId>>,
+    patterns: Vec<Pattern>,
     producers: Vec<Producer>,
     producer_bytes: usize,
     initializers: Vec<usize>,
@@ -96,6 +127,17 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Logical types for this submission. Producer IDs index their own block.
+    pub fn types(&self) -> &TypeTable {
+        &self.types
+    }
+
+    /// Indexed by operation in algebraic plans. Callable handles have no
+    /// ground data type. Scalar-only plans omit this table.
+    pub fn results(&self) -> &[Option<TypeId>] {
+        &self.results
+    }
+
     /// One reachable declaration per producer binding, shared across the diamond.
     pub fn producers(&self) -> &[Producer] {
         &self.producers
@@ -105,6 +147,11 @@ impl Plan {
     /// before the submission. Callable bodies never appear in this list.
     pub fn initializers(&self) -> &[usize] {
         &self.initializers
+    }
+
+    /// Ordered tests and projections for this submission only.
+    pub fn patterns(&self) -> &[Pattern] {
+        &self.patterns
     }
 
     pub fn operations(&self) -> &[Operation] {
@@ -148,7 +195,10 @@ impl Plan {
     /// Heap capacity held by this plan, excluding the inline Plan and the
     /// session graph. The caller accounts for the containing storage.
     pub fn retained_bytes(&self) -> usize {
-        self.producers.capacity() * size_of::<Producer>()
+        self.types.retained_bytes()
+            + self.results.capacity() * size_of::<Option<TypeId>>()
+            + self.patterns.capacity() * size_of::<Pattern>()
+            + self.producers.capacity() * size_of::<Producer>()
             + self.initializers.capacity() * size_of::<usize>()
             + self.producer_bytes
             + self.operations.capacity() * size_of::<Operation>()
@@ -203,7 +253,27 @@ pub fn plan_with_imports<V>(
     work: &mut u32,
     limits: Limits,
 ) -> Result<Plan, Rejection> {
+    admit(checked, work, limits, false)
+}
+
+/// Opt in to owned algebraic operations. Scalar consumers keep their current
+/// admission boundary until they implement every additional operation.
+pub fn plan_algebraic<V>(
+    checked: &Checked<'_, V>,
+    work: &mut u32,
+    limits: Limits,
+) -> Result<Plan, Rejection> {
+    admit(checked, work, limits, true)
+}
+
+fn admit<V>(
+    checked: &Checked<'_, V>,
+    work: &mut u32,
+    limits: Limits,
+    algebraic: bool,
+) -> Result<Plan, Rejection> {
     let mut budget = Budget::new(work, limits);
+    budget.algebraic = algebraic;
     let unsupported = |span| {
         Failure::Unsupported(Origin {
             source: checked.revision,
@@ -271,12 +341,18 @@ pub fn plan_with_imports<V>(
     let producer_bytes = producers
         .iter()
         .map(|p| {
-            p.body.operations.capacity() * size_of::<Operation>()
+            p.body.types.retained_bytes()
+                + p.body.results.capacity() * size_of::<Option<TypeId>>()
+                + p.body.patterns.capacity() * size_of::<Pattern>()
+                + p.body.operations.capacity() * size_of::<Operation>()
                 + p.body.calls.capacity() * size_of::<Call>()
                 + p.body.controls.capacity() * size_of::<Control>()
         })
         .sum();
     Ok(Plan {
+        types: output.types,
+        results: output.results,
+        patterns: output.patterns,
         members,
         producers,
         producer_bytes,
@@ -301,6 +377,7 @@ fn lower<V>(
     budget: &mut Budget<'_>,
 ) -> Result<Block, Failure> {
     let mut planner = Planner::new(program, budget.work, budget.limits);
+    planner.budget.algebraic = budget.algebraic;
     planner.budget.usage = std::mem::take(&mut budget.usage);
     let mut draft = planner.root_draft()?;
     let mut tasks = Vec::new();
@@ -318,7 +395,7 @@ fn lower<V>(
         for action in draft.actions.drain(..) {
             output.append(input, &mut planner, action)?;
         }
-        if !output.pending.is_empty() {
+        if !output.pending.is_empty() || !output.matches.is_empty() {
             return Err(Failure::InconsistentAnalysis);
         }
         if let Some(m) = member {
@@ -328,7 +405,8 @@ fn lower<V>(
     }
     // Comparisons may drive control flow. This profile does not publish
     // persistent Boolean values, even through parenthesized expressions.
-    if !output.controls.is_empty()
+    if !budget.algebraic
+        && !output.controls.is_empty()
         && matches!(
             program
                 .graph
@@ -339,10 +417,28 @@ fn lower<V>(
     {
         return Err(planner.unsupported(&program.node(root).span));
     }
+    let mut results = Vec::new();
+    if budget.algebraic {
+        for op in &output.operations {
+            let ty = op.result.ty;
+            let id = if matches!(
+                program.graph.resolve(ty, planner.budget.work)?.1,
+                crate::types::Shape::Arrow { .. }
+            ) {
+                None
+            } else {
+                Some(planner.type_id(ty, &[], &op.origin.span)?)
+            };
+            planner.budget.push(&mut results, id)?;
+        }
+    }
     budget.usage = planner.budget.usage;
     budget.limits = planner.budget.limits;
     budget.limits.operations -= planner.action_count;
     Ok(Block {
+        types: planner.types,
+        results,
+        patterns: output.patterns,
         operations: output.operations,
         calls: output.calls,
         controls: output.controls,
@@ -351,6 +447,8 @@ fn lower<V>(
 
 #[derive(Default)]
 struct Output {
+    patterns: Vec<Pattern>,
+    matches: Vec<algebraic::Arms>,
     operations: Vec<Operation>,
     calls: Vec<Call>,
     controls: Vec<Control>,
@@ -365,17 +463,33 @@ impl Output {
         action: Action<'p>,
     ) -> Result<(), Failure> {
         let program = planner.program;
+        if matches!(
+            action,
+            Action::Tuple(..)
+                | Action::Constructor(..)
+                | Action::FinishPair(..)
+                | Action::SaveLeft(_)
+                | Action::MatchStart { .. }
+                | Action::MatchArmStart { .. }
+                | Action::MatchArmEnd { .. }
+                | Action::MatchEnd { .. }
+                | Action::TempStore(_)
+                | Action::PatternBind { .. }
+        ) {
+            return self.algebraic(planner, action);
+        }
         let operations = &mut self.operations;
         let pc = operations.len();
         let op = match action {
             // The owned operand stack already preserves the left value.
             Action::BeginRhs(_) | Action::CompareLeft(..) => return Ok(()),
             Action::Compare(node, kind) => {
-                if kind != ValueKind::Scalar(Scalar::I32) {
+                if !planner.budget.algebraic && kind != ValueKind::Scalar(Scalar::I32) {
                     return Err(planner.unsupported(&node.span));
                 }
                 let Op::Compare {
                     comparison,
+                    left,
                     operator_start,
                     operator_end,
                     join,
@@ -394,7 +508,18 @@ impl Output {
                     },
                 )?;
                 Operation {
-                    kind: Kind::Compare(comparison),
+                    kind: if kind == ValueKind::Scalar(Scalar::I32) {
+                        Kind::Compare(comparison)
+                    } else {
+                        Kind::Equal {
+                            operand: planner.type_id(
+                                program.node(left).judgment.ty,
+                                &[],
+                                &node.span,
+                            )?,
+                            comparison,
+                        }
+                    },
                     origin: planner.origin(&node.span),
                     result: node.judgment,
                     arithmetic: None,
@@ -444,6 +569,9 @@ impl Output {
             Action::Value(node, kind) => {
                 let kind = match (node.op, kind) {
                     (Op::Integer(value), ValueKind::Scalar(Scalar::I32)) => Kind::I32(value),
+                    (Op::Bool(b), ValueKind::Scalar(Scalar::Bool)) if planner.budget.algebraic => {
+                        Kind::Bool(b)
+                    }
                     (Op::Unit, ValueKind::UNIT) => Kind::Unit,
                     _ => return Err(Failure::InconsistentAnalysis),
                 };
@@ -487,6 +615,12 @@ impl Output {
                                 },
                                 None => Kind::Call(operand),
                             },
+                            (false, None)
+                                if planner.budget.algebraic
+                                    && checked.is_local(operand.binding) =>
+                            {
+                                Kind::Local(operand)
+                            }
                             (false, None) => Kind::Load(operand),
                         };
                         (kind, instance.origin.clone())
@@ -560,6 +694,7 @@ fn build<'a, V>(
             span,
         })
     };
+    let mut arena = input::Arena::default();
     let mut nodes = Vec::new();
     let mut stages = Vec::new();
     let mut steps = Vec::new();
@@ -575,10 +710,29 @@ fn build<'a, V>(
         let parameter = bodies.peek().map_or(parameter, |m| m.declaration.parameter);
         budget.charge(1)?;
         let fact = checked.fact(expr).ok_or(Failure::InconsistentAnalysis)?;
-        if fact.constructor.is_some() {
-            return Err(unsupported(expr.span()));
-        }
         let op = match expr.kind() {
+            _ if (fact.constructor.is_some()
+                && matches!(
+                    expr.kind(),
+                    Expression::Name(_)
+                        | Expression::OptionSome(_)
+                        | Expression::OptionNone
+                        | Expression::Let(..)
+                ))
+                || matches!(
+                    expr.kind(),
+                    Expression::Tuple(_)
+                        | Expression::Pair(..)
+                        | Expression::Bool(_)
+                        | Expression::Match(..)
+                        | Expression::Destructure(..)
+                ) =>
+            {
+                if !budget.algebraic {
+                    return Err(unsupported(expr.span()));
+                }
+                arena.operation(checked, expr, budget)?
+            }
             Expression::Unit => Op::Unit,
             Expression::Integer(value) => Op::Integer(value),
             Expression::Compare(..) | Expression::If(..) => {
@@ -597,14 +751,18 @@ fn build<'a, V>(
                 {
                     return Err(Failure::InconsistentAnalysis);
                 }
-                checked.reference(
-                    instance,
-                    name.module.is_some(),
-                    parameter,
-                    prior,
-                    queue,
-                    budget,
-                )?
+                if budget.algebraic && checked.is_local(instance.binding) {
+                    Op::Session(instance, None)
+                } else {
+                    checked.reference(
+                        instance,
+                        name.module.is_some(),
+                        parameter,
+                        prior,
+                        queue,
+                        budget,
+                    )?
+                }
             }
             Expression::Apply(callee, args) => {
                 if args.iter().len() != 1 {
@@ -671,7 +829,7 @@ fn build<'a, V>(
         )?;
     }
     let program = Program {
-        algebraic: Default::default(),
+        algebraic: arena.data,
         owner: 0,
         modules: Vec::new(),
         imports: std::collections::HashMap::new(),
@@ -689,8 +847,8 @@ fn build<'a, V>(
         pipes: Vec::new(),
         parameters: Vec::new(),
         callbacks: Vec::new(),
-        patterns: Vec::new(),
-        match_arms: Vec::new(),
+        patterns: arena.patterns,
+        match_arms: arena.arms,
         list_items: Vec::new(),
         collections: Vec::new(),
         ordinary_bindings: Vec::new(),

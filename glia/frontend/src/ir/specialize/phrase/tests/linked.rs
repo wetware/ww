@@ -478,3 +478,62 @@ fn selected_module_function_is_initialized_once_before_its_uses() {
     assert_eq!(target(&p.operations()[2]), h);
     assert_eq!(p.calls().len(), 2);
 }
+
+#[test]
+fn imported_constructor_matches_the_consumer_pattern() {
+    for planning in [Planning::Full, Planning::Guarded] {
+        let p = prepare(
+            &mut Session::default(),
+            1,
+            "match Lib::sample { case Lib::Item (x,_,_) -> x }",
+            &[(
+                "Lib",
+                "pub type item { Item (i32,i32,i32) } pub let sample = Item (42,2,3)",
+            )],
+            planning,
+            |checked, work| Ok(plan_algebraic(checked, work, Limits::default()).unwrap()),
+        );
+        let producer = &p.producers()[target(&p.operations()[0])];
+        let Kind::Construct { id, .. } = producer.body.operations.last().unwrap().kind else {
+            panic!()
+        };
+        assert_eq!(p.patterns()[0].test, Test::Constructor(id));
+        assert_eq!(p.patterns()[0].origin.source, 1);
+    }
+}
+
+#[test]
+fn producer_keeps_ordered_arguments_after_source_release() {
+    let p = prepare(
+        &mut Session::default(),
+        1,
+        "Lib::items",
+        &[(
+            "Lib",
+            "pub type box<'a> { Box 'a } pub let items = (Box true, Box 1)",
+        )],
+        Planning::Full,
+        |v, w| Ok(plan_algebraic(v, w, Limits::default()).unwrap()),
+    );
+    let block = &p.producers()[target(&p.operations()[0])].body;
+    let mut types = block
+        .operations
+        .iter()
+        .zip(&block.results)
+        .filter_map(|(op, ty)| {
+            let Kind::Construct { id, .. } = op.kind else {
+                return None;
+            };
+            let TypeKey::Nominal(seq) = block.types.shape(ty.unwrap()).unwrap() else {
+                panic!()
+            };
+            assert_eq!(block.types.declaration(seq), Some(id.declaration()));
+            let [arg] = block.types.arguments(seq).unwrap() else {
+                panic!()
+            };
+            block.types.shape(*arg)
+        });
+    assert_eq!(types.next(), Some(TypeKey::Bool));
+    assert_eq!(types.next(), Some(TypeKey::I32));
+    assert_eq!(types.next(), None);
+}

@@ -1,4 +1,39 @@
 impl<'p, 'w> Planner<'p, 'w> {
+    fn construct(
+        &mut self,
+        draft: &Draft<'p>,
+        tasks: &mut Vec<Task<'p>>,
+        node: &'p Node<'p>,
+        site: u32,
+        payload: Option<Id>,
+    ) -> Result<()> {
+        let kind = self.kind_of_ty(node.judgment.ty, &draft.subst, &node.span)?;
+        self.checked_constructor(site, kind)?;
+        let constructor = &self.program.algebraic.constructors[site as usize].id;
+        let child = payload.map(|id| {
+            let child = self.program.node(id);
+            self.kind_of_ty(child.judgment.ty, &draft.subst, &child.span)
+        }).transpose()?;
+        self.schedule(tasks, Task::Emit(Action::Constructor(node, kind, constructor, child)))?;
+        if let Some(id) = payload {
+            self.schedule(tasks, Task::Eval(id, false))?;
+        }
+        Ok(())
+    }
+
+    fn checked_constructor(&self, site: u32, kind: ValueKind) -> Result<crate::types::ConstructorId> {
+        let usage = self.program.algebraic.constructors.get(site as usize)
+            .ok_or(Failure::InconsistentAnalysis)?;
+        let TypeKey::Nominal(args) = kind.key(&self.types) else {
+            return Err(Failure::InconsistentAnalysis);
+        };
+        if self.types.declaration(args) != Some(usage.id.declaration()) ||
+            self.program.graph.arguments(usage.arguments).map(<[_]>::len) != Some(self.types.sequence(args).len()) {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        Ok(usage.id)
+    }
+
     fn plan_eval(
         &mut self,
         draft: &mut Draft<'p>,
@@ -12,7 +47,25 @@ impl<'p, 'w> Planner<'p, 'w> {
         let op = node.op;
         let judgment = node.judgment;
         match op {
-            Op::Constructor { .. } | Op::Tuple { .. } => Err(self.unsupported(&span)),
+            Op::Constructor { site, payload } => self.construct(draft, tasks, node, site, payload),
+            Op::Tuple { start, len } => {
+                let kind = self.kind_of_ty(judgment.ty, &draft.subst, &span)?;
+                let TypeKey::Tuple(seq) = kind.key(&self.types) else {
+                    return Err(Failure::InconsistentAnalysis);
+                };
+                if self.types.sequence(seq).len() != len as usize {
+                    return Err(Failure::InconsistentAnalysis);
+                }
+                self.schedule(tasks, Task::Emit(Action::Tuple(node, kind)))?;
+                let fields = &program.algebraic.fields[start as usize..][..len as usize];
+                for (i, field) in fields.iter().enumerate().rev() {
+                    let child = program.node(field.expr);
+                    let expected = self.types.kind_of_id(self.types.sequence(seq)[i]);
+                    self.verify_kind(child.judgment.ty, expected, &draft.subst, &child.span)?;
+                    self.schedule(tasks, Task::Eval(field.expr, false))?;
+                }
+                Ok(())
+            }
             Op::Unit => {
                 self.verify_kind(judgment.ty, ValueKind::UNIT, &draft.subst, &span)?;
                 self.push_action(draft, Action::Value(node, ValueKind::UNIT))
@@ -205,6 +258,8 @@ impl<'p, 'w> Planner<'p, 'w> {
                     ValueKind::Scalar(Scalar::I32) => true,
                     ValueKind::Byte | ValueKind::Scalar(Scalar::Bool) => comparison.is_equality(),
                     ValueKind::Scalar(Scalar::Text) => comparison.is_equality(),
+                    ValueKind::Managed(_) | ValueKind::Scalar(Scalar::Unit)
+                        if self.budget.algebraic => comparison.is_equality(),
                     _ => false,
                 };
                 if !valid {
@@ -588,6 +643,15 @@ impl<'p, 'w> Planner<'p, 'w> {
             .stages()
             .get(start as usize..(start + len) as usize)
             .ok_or(Failure::InconsistentAnalysis)?;
+        let mut head = program.node(callee);
+        while let Op::Group(child) = head.op {
+            self.charge(1)?;
+            head = program.node(child);
+        }
+        if let Op::Constructor { site, payload: None } = head.op {
+            let [stage] = stages else { return Err(self.unsupported(span)) };
+            return self.construct(draft, tasks, node, site, Some(stage.argument));
+        }
         let callable = self.resolve_callable(callee, draft.context, span)?;
         self.budget.call()?;
         if stages.len() == 1 && !self.static_argument(callable, stages[0].argument, span)? {

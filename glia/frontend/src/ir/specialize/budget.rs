@@ -18,6 +18,7 @@ pub(crate) struct Usage {
 }
 
 pub(super) struct Budget<'w> {
+    pub algebraic: bool,
     pub work: &'w mut u32,
     pub limits: Limits,
     pub usage: Usage,
@@ -26,6 +27,7 @@ pub(super) struct Budget<'w> {
 impl<'w> Budget<'w> {
     pub fn new(work: &'w mut u32, limits: Limits) -> Self {
         Self {
+            algebraic: false,
             work,
             limits,
             usage: Usage::default(),
@@ -79,6 +81,11 @@ impl<'w> Budget<'w> {
         self.usage.requested += bytes;
         v.try_reserve_exact(count - v.len())
             .map_err(|_| Failure::Allocation)
+    }
+
+    pub fn enqueue<T>(&mut self, v: &mut Vec<T>, item: T) -> Result<()> {
+        self.pending(0, v.len())?;
+        self.push(v, item)
     }
 
     pub fn push<T>(&mut self, v: &mut Vec<T>, item: T) -> Result<()> {
