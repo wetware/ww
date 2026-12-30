@@ -122,8 +122,12 @@ answer. These are service semantics under [#873](https://github.com/wetware/ww/i
   evaluation order and failure sites. At i32, `(2147483647 + 1) / 2` yields
   `-1073741824`. Reject `2147483648 - 1` at the first literal in that type.
   Preserve bootstrap conversion behavior. For example, `Byte::of_i32`
-  returns an option.
-- Use fixed-width `i32`, `u32`, `i64` and `u64`. Keep `Byte` distinct.
+  returns an option. Keep this bootstrap binding during migration.
+  The new exact `from_i32` conversion to `u8` raises `Overflow` outside
+  0 through 255. An explicitly wrapping conversion retains the low eight bits.
+- Use fixed-width `u8`, `i32`, `u32`, `i64` and `u64`. The name `Byte`
+  aliases `u8`, including in composite types and generic arguments.
+  Both spellings share arithmetic, equality, hashing and conversions.
   Integer addition, subtraction, multiplication and signed negation wrap
   at the selected width. Division truncates toward zero. The minimum signed
   integer divided by −1 wraps to itself with remainder zero. Integer division
@@ -174,6 +178,18 @@ Keep normalization local to comparison and hashing. A map constructed with
 `-0.0` as its sole key accepts a lookup by `0.0` and enumerates `-0.0`.
 An equal map constructed with `0.0` enumerates `0.0`. Taking reciprocals
 of those keys distinguishes the maps' stored representations.
+
+Replacing an equal key stores the latest supplied key representation even
+when the associated value is unchanged. Earlier maps retain their own keys.
+The following cases each start with one entry. Lookup by either key finds
+the replacement at the same logical position in the new map.
+
+| Original key | Supplied key | Earlier map enumerates | New map enumerates |
+|---|---|---|---|
+| `-0.0` | `0.0` | `-0.0` | `0.0` |
+| `0.0` | `-0.0` | `0.0` | `-0.0` |
+| `f32` NaN bits `0x7fc00001` | `0xffc00002` | `0x7fc00001` | `0xffc00002` |
+| `f64` NaN bits `0x7ff8000000000001` | `0xfff8000000000002` | `0x7ff8000000000001` | `0xfff8000000000002` |
 
 ### Persistent collections
 

@@ -100,6 +100,7 @@ impl ArithmeticOp {
                 let (result, overflow) = value.overflowing_neg();
                 finish(Integer::I64(result), overflow, mode)
             }
+            (op, Integer::U8(left), Some(Integer::U8(right))) => binary!(op, U8, left, right),
             (op, Integer::I32(left), Some(Integer::I32(right))) => binary!(op, I32, left, right),
             (op, Integer::U32(left), Some(Integer::U32(right))) => binary!(op, U32, left, right),
             (op, Integer::I64(left), Some(Integer::I64(right))) => binary!(op, I64, left, right),

@@ -232,3 +232,51 @@ fn rank_below_bit_31_excludes_the_sign_bit() {
     assert_eq!(BitOp::Popcount.eval(below, None), Some(I32(4)));
     assert_eq!(BitOp::Popcount.eval(I32(0), None), Some(I32(0)));
 }
+
+#[test]
+fn byte_is_u8_and_shifts_use_eight_count_residues() {
+    use glia_frontend::numeric::{ArithmeticError, ArithmeticOp, NumericKind, OverflowMode};
+    use Integer::U8;
+    let kind = IntegerKind::U8;
+    assert_eq!(NumericKind::Byte, NumericKind::Integer(kind));
+    assert_eq!(Integer::from_bits(kind, 256), None);
+    assert_eq!(Integer::from_magnitude(kind, true, 0), None);
+    assert_eq!(I32(-1).convert(kind), None);
+    assert_eq!(I32(256).convert(kind), None);
+    for b in 0..=u8::MAX {
+        let v = U8(b);
+        assert_eq!(v.kind(), kind);
+        assert_eq!(v.bits(), u64::from(b));
+        assert_eq!(Integer::from_bits(kind, v.bits()), Some(v));
+        assert_eq!(v.convert(IntegerKind::I32), Some(I32(i32::from(b))));
+        assert_eq!(I32(i32::from(b)).convert(kind), Some(v));
+        assert_eq!(
+            BitOp::Popcount.eval(v, None),
+            Some(I32(b.count_ones() as i32))
+        );
+        for n in [-1, 0, 1, 7, 8, 9, 31, 32] {
+            assert_eq!(
+                BitOp::Shl.eval(I32(n), Some(v)),
+                Some(U8(b.wrapping_shl(n as u32)))
+            );
+            assert_eq!(
+                BitOp::Shr.eval(I32(n), Some(v)),
+                Some(U8(b.wrapping_shr(n as u32)))
+            );
+        }
+    }
+    for (op, a, b, wrap) in [
+        (ArithmeticOp::Add, 255, 1, 0),
+        (ArithmeticOp::Sub, 0, 1, 255),
+        (ArithmeticOp::Mul, 128, 2, 0),
+    ] {
+        assert_eq!(
+            op.eval(OverflowMode::Wrap, U8(a), Some(U8(b))),
+            Ok(U8(wrap))
+        );
+        assert_eq!(
+            op.eval(OverflowMode::Checked, U8(a), Some(U8(b))),
+            Err(ArithmeticError::Overflow)
+        );
+    }
+}

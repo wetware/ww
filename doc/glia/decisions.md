@@ -223,8 +223,11 @@ Before choosing production parameters, qualify the following under
 
 ## Fixed-width numbers, December 30, 2026
 
-R3 uses a closed primitive family of `Byte`, `i32`, `u32`, `i64`, `u64`,
-`f32` and `f64`. The defaults are `i32` for integers and `f64` for
+R3 uses a closed primitive family of `u8`, `i32`, `u32`, `i64`, `u64`,
+`f32` and `f64`. The alias `Byte` denotes `u8` in every position.
+Keep one specialization and hash domain for both spellings. Preserve
+`Byte::of_i32` and its optional result during the bootstrap migration.
+The defaults are `i32` for integers and `f64` for
 floating-point literals. Preserve typed conversions and integer wrapping
 with explicit checked alternatives. Keep resident lengths and indices
 at `i32` and report capacity exhaustion before growth can wrap. The
@@ -237,7 +240,10 @@ equality. IEEE equality alone would make lookup fail for a NaN key even
 when the caller supplied the same key. Structural equality groups same-type
 NaNs and equates both zeros. Normalize the corresponding hash inputs
 recursively. Qualify equality and hashing together before admitting float
-keys. Do not normalize the stored key or change its sign during enumeration.
+keys. Each replacement stores the latest supplied key bits in the new map.
+Preserve the previous representative in every retained predecessor. An
+implementation that skips updates based on structural equality alone can
+return the wrong sign or NaN payload during enumeration.
 
 Structural equality does not imply representation-level substitutability.
 For example, substituting one zero for the other changes the sign of its
