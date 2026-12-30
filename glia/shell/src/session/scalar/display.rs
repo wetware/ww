@@ -545,6 +545,30 @@ mod tests {
     }
 
     #[test]
+    fn storage_and_equality_limits_render_distinctly() {
+        let origin = Origin {
+            source: 2,
+            span: 3..7,
+        };
+        for (error, reason) in [
+            (
+                EvalError::Storage(origin.clone()),
+                "shell storage limit reached",
+            ),
+            (
+                EvalError::Equality(origin.clone()),
+                "equality comparison limit reached",
+            ),
+        ] {
+            let report = report(Err(error));
+            assert_eq!(
+                render(&report, 2, "source", |_| None).unwrap().text,
+                format!("revision 2, bytes 3..7: {reason}")
+            );
+        }
+    }
+
+    #[test]
     fn typed_values_and_shell_failures_keep_line_display() {
         let mut report = report(Ok(Scalar::I32(42)));
         report.outcome = Outcome::Consumed;

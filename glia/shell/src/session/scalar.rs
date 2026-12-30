@@ -351,16 +351,19 @@ fn admit<V>(
     work: &mut u32,
 ) -> Result<Admission, Failure> {
     if matches!(view.parsed.root(), glia_frontend::Phrase::Types(_)) {
-        let checkpoint = store.types.checkpoint();
-        let result = (|| {
-            let catalog = types::Catalog::new(view, work)?;
-            store.types.remember(&catalog, work)
-        })();
-        if let Err(error) = result {
-            store.types.rollback(checkpoint);
-            return Err(error);
+        let catalog = types::Catalog::new(view, work)?;
+        let mut next_types = store.types.begin(work)?;
+        next_types.remember(&catalog, work)?;
+        if store
+            .retained
+            .saturating_add(store.descriptors.retained_bytes())
+            .saturating_add(store.types.retained_bytes())
+            .saturating_add(next_types.retained_bytes())
+            > MAX_RETAINED_BYTES
+        {
+            return Err(Failure::Limit);
         }
-        return Ok(Admission::Types);
+        return Ok(Admission::Types { next_types });
     }
     let text = input.source();
     if store.revisions.len() >= MAX_STARTS || text.len() > SOURCE_BYTES - store.bytes {
@@ -378,6 +381,7 @@ fn admit<V>(
         admitted,
         modules,
         next_descriptors,
+        next_types,
     } = plan::admit(view, store, work)?;
     let retained = view.target.is_some();
     if retained && admitted.first_target() != view.target {
@@ -439,6 +443,7 @@ fn admit<V>(
         root,
         handles,
         next_descriptors,
+        next_types,
     })
 }
 
@@ -455,8 +460,11 @@ enum Admission {
         root: Option<heap::Root>,
         handles: Vec<Handle>,
         next_descriptors: descriptors::Registry,
+        next_types: types::TypeRegistry,
     },
-    Types,
+    Types {
+        next_types: types::TypeRegistry,
+    },
 }
 
 /// Admission output stays sealed inside the frontend transaction. The caller
@@ -476,7 +484,13 @@ impl<'a, V> Prepared<'a, V> {
         }
         let (admission, evaluation) = self.checked.begin_evaluation();
         match admission {
-            Admission::Types => Some(evaluation.publish_types()),
+            Admission::Types { next_types } => {
+                let published = evaluation.publish_types();
+                if published {
+                    self.store.types = next_types;
+                }
+                Some(published)
+            }
             Admission::Value { .. } => None,
         }
     }
@@ -497,12 +511,14 @@ impl<'a, V> Prepared<'a, V> {
             root,
             handles,
             next_descriptors,
+            next_types,
         } = admission
         else {
             return None;
         };
         let store = self.store;
         store.descriptors = next_descriptors;
+        store.types = next_types;
         let modules::ModuleAdmission {
             pending,
             initializers,

@@ -40,6 +40,7 @@ pub(super) struct ModuleBody {
 impl ModuleBody {
     pub(super) fn retained(&self) -> usize {
         size_of::<TypeTable>()
+            .saturating_add(self.types.retained_bytes())
             .saturating_add(
                 self.results
                     .capacity()

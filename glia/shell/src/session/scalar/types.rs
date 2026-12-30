@@ -10,14 +10,7 @@ use glia_frontend::types::{DeclarationId, Error, TypeDeclaration, TypeVisibility
 
 const MAX_REGISTRY_BYTES: usize = 1 << 20;
 
-#[derive(Clone, Copy)]
-pub(super) struct Checkpoint {
-    display: usize,
-    declarations: usize,
-    bytes: usize,
-}
-
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) enum TypeDisplay {
     Unit,
     I32,
@@ -29,6 +22,30 @@ pub(super) enum TypeDisplay {
     List(u64),
     Tuple(Vec<u64>),
     Nominal(DeclarationId, Vec<u64>),
+}
+
+fn clone_vec(items: &[u64]) -> Result<Vec<u64>, Failure> {
+    let mut cloned = Vec::new();
+    cloned
+        .try_reserve_exact(items.len())
+        .map_err(|_| Error::Allocation)?;
+    cloned.extend_from_slice(items);
+    Ok(cloned)
+}
+
+fn clone_display(display: &TypeDisplay) -> Result<TypeDisplay, Failure> {
+    Ok(match display {
+        TypeDisplay::Unit => TypeDisplay::Unit,
+        TypeDisplay::I32 => TypeDisplay::I32,
+        TypeDisplay::Bool => TypeDisplay::Bool,
+        TypeDisplay::Byte => TypeDisplay::Byte,
+        TypeDisplay::OptionByte => TypeDisplay::OptionByte,
+        TypeDisplay::String => TypeDisplay::String,
+        TypeDisplay::Option(inner) => TypeDisplay::Option(*inner),
+        TypeDisplay::List(inner) => TypeDisplay::List(*inner),
+        TypeDisplay::Tuple(items) => TypeDisplay::Tuple(clone_vec(items)?),
+        TypeDisplay::Nominal(id, items) => TypeDisplay::Nominal(*id, clone_vec(items)?),
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -82,20 +99,46 @@ impl TypeRegistry {
         Self::default()
     }
 
-    pub(super) fn checkpoint(&self) -> Checkpoint {
-        Checkpoint {
-            display: self.display.len(),
-            declarations: self.declarations.len(),
-            bytes: self.bytes,
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(super) fn begin(&self, work: &mut u32) -> Result<Self, Failure> {
+        let mut next = Self::default();
+        for (descriptor, display) in &self.display {
+            let display = clone_display(display)?;
+            next.insert_display(*descriptor, display, work)?;
         }
+        for (id, declaration) in &self.declarations {
+            next.insert_declaration(*id, declaration, work)?;
+        }
+        Ok(next)
     }
 
-    pub(super) fn rollback(&mut self, checkpoint: Checkpoint) {
-        self.display.truncate(checkpoint.display);
-        self.declarations.truncate(checkpoint.declarations);
-        self.bytes = checkpoint.bytes;
+    fn insert_display(
+        &mut self,
+        descriptor: u64,
+        display: TypeDisplay,
+        work: &mut u32,
+    ) -> Result<(), Failure> {
+        charge(work, 1)?;
+        if self.entry(descriptor).is_some() {
+            return Ok(());
+        }
+        let added = size_of::<(u64, TypeDisplay)>().saturating_add(match &display {
+            TypeDisplay::Tuple(items) | TypeDisplay::Nominal(_, items) => {
+                items.capacity().saturating_mul(size_of::<u64>())
+            }
+            _ => 0,
+        });
+        if self.bytes.saturating_add(added) > MAX_REGISTRY_BYTES {
+            return Err(Failure::Limit);
+        }
+        self.display.try_reserve(1).map_err(|_| Error::Allocation)?;
+        self.bytes = self.bytes.saturating_add(added);
+        self.display.push((descriptor, display));
+        Ok(())
     }
-
     pub(super) fn entry(&self, descriptor: u64) -> Option<&TypeDisplay> {
         self.display
             .iter()
@@ -237,7 +280,13 @@ impl TypeRegistry {
                 self.register_type(types, translation, right, catalog, work)?;
                 let left = translation.descriptor(left).ok_or(Error::InvalidHandle)?;
                 let right = translation.descriptor(right).ok_or(Error::InvalidHandle)?;
-                TypeDisplay::Tuple(vec![left, right])
+                let mut children = Vec::new();
+                children
+                    .try_reserve_exact(2)
+                    .map_err(|_| Error::Allocation)?;
+                children.push(left);
+                children.push(right);
+                TypeDisplay::Tuple(children)
             }
             TypeKey::Tuple(seq) => {
                 let arguments = types.arguments(seq).ok_or(Error::InvalidHandle)?;
@@ -276,19 +325,7 @@ impl TypeRegistry {
                 TypeDisplay::Nominal(declaration, children)
             }
         };
-        let added = size_of::<(u64, TypeDisplay)>().saturating_add(match &display {
-            TypeDisplay::Tuple(items) | TypeDisplay::Nominal(_, items) => {
-                items.capacity().saturating_mul(size_of::<u64>())
-            }
-            _ => 0,
-        });
-        if self.bytes.saturating_add(added) > MAX_REGISTRY_BYTES {
-            return Err(Failure::Limit);
-        }
-        self.display.try_reserve(1).map_err(|_| Error::Allocation)?;
-        self.bytes = self.bytes.saturating_add(added);
-        self.display.push((descriptor, display));
-        Ok(())
+        self.insert_display(descriptor, display, work)
     }
 }
 

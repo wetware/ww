@@ -1143,6 +1143,15 @@ fn algebraic_adt_values_tuples_patterns_and_bool_execute() {
         Ok(Scalar::I32(42))
     );
     assert_eq!(
+        d.run(
+            "let rec sum t = match t { case Empty -> 0 case Leaf n -> n case Branch (l, r) -> sum l + sum r }",
+            10_000
+        )
+        .result,
+        Ok(Scalar::Function)
+    );
+    assert_eq!(d.run("sum saved", 10_000).result, Ok(Scalar::I32(42)));
+    assert_eq!(
         d.run("let eq = t == saved", 10_000).result,
         Ok(Scalar::Bool(true))
     );
@@ -1188,8 +1197,8 @@ fn algebraic_adt_values_tuples_patterns_and_bool_execute() {
 #[test]
 fn imported_module_adt_values_isolate_generations_and_keep_old_aliases() {
     let directory = module_directory();
-    let original = "pub type tree { Empty Leaf i32 Branch (tree, tree) }\npub let value = Branch (Leaf 7, Empty)\n";
-    let replaced = "pub type tree { Empty Leaf i32 Branch (tree, tree) }\npub let value = Branch (Leaf 9, Empty)\n";
+    let original = "pub type tree { Empty Leaf i32 Branch (tree, tree) }\npub let value = Branch (Leaf 7, Empty)\npub let unwrap t = match t { case Branch (Leaf x, _) -> x case _ -> 0 }\n";
+    let replaced = "pub type tree { Empty Leaf i32 Branch (tree, tree) }\npub let value = Branch (Leaf 9, Empty)\npub let unwrap t = match t { case Branch (Leaf x, _) -> x case _ -> 0 }\n";
     std::fs::write(directory.join("Mod.glia"), original).unwrap();
     let mut d = RealDriver::new(&directory);
     let old = d.run("let old = Mod::value", 10_000);
@@ -1201,9 +1210,17 @@ fn imported_module_adt_values_isolate_generations_and_keep_old_aliases() {
             text: "Branch (Leaf 7, Empty)".into(),
         })
     );
+    assert_eq!(
+        d.run("let old_unwrapped = Mod::unwrap old", 10_000).result,
+        Ok(Scalar::I32(7))
+    );
     std::fs::write(directory.join("Mod.glia"), replaced).unwrap();
     let next = d.run("let next = Mod::value", 10_000);
     assert_eq!(next.outcome, Outcome::Consumed, "{next:?}");
+    assert_eq!(
+        d.run("Mod::unwrap Mod::value", 10_000).result,
+        Ok(Scalar::I32(9))
+    );
     assert_eq!(
         next.result,
         Ok(Scalar::Composite {
@@ -1255,6 +1272,8 @@ fn imported_module_adt_values_isolate_generations_and_keep_old_aliases() {
         d.run("old == Mod::value", 10_000).result,
         Ok(Scalar::Bool(true))
     );
+    assert_eq!(d.run("Mod::unwrap old", 10_000).result, Ok(Scalar::I32(7)));
+    assert_eq!(d.run("old_unwrapped", 10_000).result, Ok(Scalar::I32(7)));
     let _ = std::fs::remove_dir_all(&directory);
 }
 
@@ -1408,5 +1427,37 @@ fn algebraic_cancellation_before_publication_releases_provisional_composite() {
         d.run("t != Branch (Leaf 8, Empty)", 10_000).result,
         Ok(Scalar::Bool(true))
     );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn algebraic_equality_cancellation_releases_scratch_and_preserves_bindings() {
+    let directory = module_directory();
+    let mut d = RealDriver::new(&directory);
+    assert_eq!(
+        d.run("type tree { Empty Leaf i32 Branch (tree, tree) }", 10_000)
+            .result,
+        Ok(Scalar::Unit)
+    );
+    for name in ["a", "b"] {
+        d.run(&format!("let {name}0 = Leaf 1"), 100_000);
+        for level in 1..=16 {
+            let report = d.run(
+                &format!(
+                    "let {name}{level} = Branch ({name}{}, {name}{})",
+                    level - 1,
+                    level - 1
+                ),
+                100_000,
+            );
+            assert_eq!(report.outcome, Outcome::Consumed, "{report:?}");
+        }
+    }
+    let baseline = crate::session::scalar::heap::Root::live_count();
+    let (report, _) = d.run_until("a16 == b16", 100_000, Some(2));
+    assert_eq!(report.outcome, Outcome::Consumed, "{report:?}");
+    assert_eq!(report.result, Err(EvalError::Cancelled));
+    assert_eq!(crate::session::scalar::heap::Root::live_count(), baseline);
+    assert_eq!(d.run("a16 == b16", 10_000).result, Ok(Scalar::Bool(true)));
     let _ = std::fs::remove_dir_all(&directory);
 }

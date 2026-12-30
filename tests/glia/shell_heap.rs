@@ -758,10 +758,10 @@ fn composite_dag_measures_shared_records_edges_roots_and_rollback() -> wasmtime:
     assert_eq!(heap.record_seal(new_leaf)?, 1);
     assert_eq!(heap.release(old_scalar)?, 1);
     let mut new_current = new_leaf;
-    let mut peak_roots = heap.live_roots()?;
+    let mut rebuild_peak_roots = heap.live_roots()?;
     for level in 1..=20usize {
         let next = heap.reserve()?;
-        peak_roots = peak_roots.max(heap.live_roots()?);
+        rebuild_peak_roots = rebuild_peak_roots.max(heap.live_roots()?);
         assert_eq!(heap.record_new(next, 2, 0, 0, 2)?, 1);
         assert_eq!(heap.record_set_alias(next, 0, new_current)?, 1);
         assert_eq!(heap.record_set_alias(next, 1, old_path[level - 1])?, 1);
@@ -769,7 +769,7 @@ fn composite_dag_measures_shared_records_edges_roots_and_rollback() -> wasmtime:
         assert_eq!(heap.release(new_current)?, 1);
         new_current = next;
     }
-    assert_eq!(peak_roots, 25);
+    assert_eq!(rebuild_peak_roots, 25);
     assert_eq!(heap.live_roots()?, 24);
     assert_eq!(heap.retained_arrays()?, 42);
     assert_eq!(heap.retained_fields()?, 84);
@@ -815,8 +815,11 @@ fn composite_dag_measures_shared_records_edges_roots_and_rollback() -> wasmtime:
 
     // Generation tags stay on their defining values and old aliases retain
     // the shared predecessor identity after the new version is built.
+    assert_eq!(heap.tag_word_valid(history, 0)?, 1);
     assert_eq!(heap.tag_word(history, 0)?, 1);
+    assert_eq!(heap.tag_word_valid(new_current, 0)?, 1);
     assert_eq!(heap.tag_word(new_current, 0)?, 2);
+    assert_eq!(heap.tag_word_valid(predecessor, 0)?, 1);
     assert_eq!(heap.tag_word(predecessor, 0)?, 1);
     let sibling = heap.reserve()?;
     assert_eq!(heap.field_alias(sibling, new_current, 1)?, 1);
@@ -828,10 +831,10 @@ fn composite_dag_measures_shared_records_edges_roots_and_rollback() -> wasmtime:
     let baseline_fields = heap.retained_fields()?;
     let baseline_arrays = heap.retained_arrays()?;
 
-    // Budget failure: the 257-field builder is rejected before any field
+    // Budget failure: the 8193-field builder is rejected before any field
     // array exists and leaves the reserved root reusable and prior graph whole.
     let failed = heap.reserve()?;
-    assert_eq!(heap.record_new(failed, 2, 0, 0, 257)?, 0);
+    assert_eq!(heap.record_new(failed, 2, 0, 0, 8193)?, 0);
     assert_eq!(heap.root_kind(failed)?, 0);
     assert_eq!(heap.release(failed)?, 1);
     assert_eq!(heap.live_roots()?, baseline_live);

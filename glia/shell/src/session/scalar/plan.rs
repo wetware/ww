@@ -50,6 +50,7 @@ pub(super) struct PlanAdmission {
     pub admitted: Admitted,
     pub modules: modules::ModuleAdmission,
     pub next_descriptors: descriptors::Registry,
+    pub next_types: types::TypeRegistry,
 }
 
 fn map_rejection<V>(view: &Checked<'_, V>, error: phrase::Rejection) -> Failure {
@@ -108,21 +109,7 @@ pub(super) fn admit<V>(
     store: &mut Store<V>,
     work: &mut u32,
 ) -> Result<PlanAdmission, Failure> {
-    let checkpoint = store.types.checkpoint();
-    let result = admit_inner(view, store, work);
-    if result.is_err() {
-        store.types.rollback(checkpoint);
-    }
-    result
-}
-
-fn admit_inner<V>(
-    view: &Checked<'_, Handle>,
-    store: &mut Store<V>,
-    work: &mut u32,
-) -> Result<PlanAdmission, Failure> {
     let catalog = types::Catalog::new(view, work)?;
-    store.types.remember(&catalog, work)?;
     let plan =
         phrase::plan_algebraic(view, work, LIMITS).map_err(|error| map_rejection(view, error))?;
     let prepared = store
@@ -130,25 +117,24 @@ fn admit_inner<V>(
         .prepare(&plan, work, LIMITS)
         .map_err(map_failure)?;
     let descriptor_retained = prepared.retained_bytes();
-    if store.retained.saturating_add(descriptor_retained) > super::MAX_RETAINED_BYTES {
-        return Err(Failure::Limit);
-    }
     let descriptors::Prepared {
         next,
         submission,
         producers,
         ..
     } = prepared;
+    let mut next_types = store.types.begin(work)?;
+    next_types.remember(&catalog, work)?;
     let (producer_handles, module_admission) = modules::admit(
         view,
         &mut store.modules,
-        &mut store.types,
+        &mut next_types,
         &catalog,
         producers,
         &plan,
         work,
     )?;
-    store.types.register_block(
+    next_types.register_block(
         plan.types(),
         &submission,
         plan.results(),
@@ -157,6 +143,16 @@ fn admit_inner<V>(
         &catalog,
         work,
     )?;
+    if store
+        .retained
+        .saturating_add(store.descriptors.retained_bytes())
+        .saturating_add(store.types.retained_bytes())
+        .saturating_add(descriptor_retained)
+        .saturating_add(next_types.retained_bytes())
+        > super::MAX_RETAINED_BYTES
+    {
+        return Err(Failure::Limit);
+    }
     let operation_count = plan.operations().len();
     charge(work, operation_count)?;
     let mut refs = Vec::new();
@@ -288,6 +284,7 @@ fn admit_inner<V>(
         },
         modules: module_admission,
         next_descriptors: next,
+        next_types,
     })
 }
 impl Admitted {
