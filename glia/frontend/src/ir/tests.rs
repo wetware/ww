@@ -1478,7 +1478,11 @@ fn closed_callback_callers_propagate_failure_and_reject_captures() {
 
 #[test]
 fn alias_membership_scales_linearly_with_calls() {
-    fn measure(n: usize, calls: usize) -> (u32, u32, u32, u32, usize) {
+    fn measure(
+        n: usize,
+        calls: usize,
+        sites: &[OrdinaryDeclaration],
+    ) -> (u32, u32, u32, u32, usize) {
         let mut source = String::from("let f0 = Byte::of_i32 ");
         for index in 1..n {
             source.push_str(&format!("let f{index} = f{} ", index - 1));
@@ -1494,7 +1498,7 @@ fn alias_membership_scales_linearly_with_calls() {
             &source,
             1,
             Some(super::sites::OPERATIONS),
-            &super::sites::declarations(),
+            sites,
             &mut work,
             Planning::Guarded,
             Retention::Conservative,
@@ -1556,8 +1560,21 @@ fn alias_membership_scales_linearly_with_calls() {
         let _ = wat;
         (check, ir, plan_work, emit_work, requested)
     }
-    assert_eq!(measure(2048, 1), (40048, 26124, 4165, 598, 100740));
-    assert_eq!(measure(2048, 64), (43072, 285177, 136213, 23089, 123924));
+    let sites = super::sites::declarations();
+    assert_eq!(
+        measure(2048, 1, &sites[..3]),
+        (40048, 26124, 4165, 598, 100740)
+    );
+    assert_eq!(
+        measure(2048, 64, &sites[..3]),
+        (43072, 285177, 136213, 23089, 123924)
+    );
+    // The seven range declarations add fixed checker work, independent of calls.
+    assert_eq!(measure(2048, 1, &sites), (40260, 26124, 4165, 598, 100740));
+    assert_eq!(
+        measure(2048, 64, &sites),
+        (43284, 285177, 136213, 23089, 123924)
+    );
 }
 
 #[test]
@@ -1894,4 +1911,54 @@ let main () =
         )
         .is_err());
     }
+}
+
+#[test]
+fn range_helpers_respect_local_and_function_limits() {
+    for (expression, slots) in [
+        (r#"Bytes::get b"" 0"#, 3),
+        (r#"String::rune_count """#, 3),
+        (r#"Bytes::is_utf8 b"""#, 6),
+    ] {
+        let source = format!("let main () = let _ = {expression} in ()");
+        let analysis = analyze(&source, Profile::Byte, Planning::Guarded);
+        let mut work = 1_000_000;
+        let program = Program::build(&analysis, &mut work).unwrap();
+        let plan = Plan::build(&program, &mut work, PLAN).unwrap();
+        let limits = EmitLimits {
+            locals: slots,
+            functions: plan.bodies.len() + 2,
+            ..EMIT
+        };
+        let wat = emit_unlimited(&plan, limits).unwrap();
+        assert!(wat.contains("(memory 1)"));
+        assert!(!wat.contains("(import"));
+        assert_eq!(
+            emit_unlimited(
+                &plan,
+                EmitLimits {
+                    locals: slots - 1,
+                    ..limits
+                }
+            ),
+            Err(EmitFailure::LocalLimit)
+        );
+        assert_eq!(
+            emit_unlimited(
+                &plan,
+                EmitLimits {
+                    functions: limits.functions - 1,
+                    ..limits
+                }
+            ),
+            Err(EmitFailure::FunctionLimit)
+        );
+    }
+    let wat = compile(
+        r#"let main () = let _ = Bytes::len (String::bytes "λ") in ()"#,
+        Profile::Byte,
+    )
+    .unwrap();
+    assert!(!wat.contains("(memory"));
+    assert!(!wat.contains("(data"));
 }

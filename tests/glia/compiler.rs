@@ -1,9 +1,8 @@
 use cell::engine::wasm_engine;
 use glia_frontend::{
     analysis::{
-        analyze_with_ordinary, analyze_with_pinned, analyze_with_planning, OperationDeclaration,
-        OperationKind, OrdinaryDeclaration, OrdinaryKind, PinnedDeclaration, PinnedKind, Prelude,
-        Retention,
+        analyze_with_pinned, analyze_with_planning, OperationDeclaration, OperationKind,
+        PinnedDeclaration, PinnedKind, Prelude, Retention,
     },
     command::{core_wat, Limits, SpecializationLimits, STAGE_LIMIT},
     types::{Origin, Planning},
@@ -26,8 +25,9 @@ const EMIT: Limits = Limits {
     output_bytes: STAGE_LIMIT,
 };
 
-const IO: &str = "operation IO::read_byte : unit -> Option Byte !{input,suspend,fail(ReadError)}\noperation IO::write_byte : Byte -> unit !{output,suspend,fail(WriteError)}\noperation IO::write_string : string -> unit !{output,suspend,fail(WriteError)}";
-const ORD: &str = "Byte::of_i32\nByte::to_i32\nOption::fold";
+#[path = "../../glia/frontend-cell/src/prelude.rs"]
+mod prelude;
+
 const LIST_PRELUDE: &str = concat!(
     include_str!("../../glia/frontend/tests/fixtures/collections/preludes/collections.prelude"),
     "operation IO::read_byte : unit -> Option Byte !{input,suspend,fail(ReadError)}\n",
@@ -60,57 +60,6 @@ fn list_contracts() -> &'static [OperationDeclaration] {
     })
 }
 
-fn byte_profile() -> (Prelude<'static>, Vec<OrdinaryDeclaration>) {
-    static CONTRACTS: [OperationDeclaration; 3] = [
-        OperationDeclaration {
-            kind: OperationKind::ReadByte,
-            origin: Origin {
-                source: 4,
-                span: 10..23,
-            },
-        },
-        OperationDeclaration {
-            kind: OperationKind::WriteByte,
-            origin: Origin {
-                source: 4,
-                span: 89..103,
-            },
-        },
-        OperationDeclaration {
-            kind: OperationKind::WriteString,
-            origin: Origin {
-                source: 4,
-                span: 164..180,
-            },
-        },
-    ];
-    let declarations = [
-        ("Byte::of_i32", OrdinaryKind::ByteOfI32),
-        ("Byte::to_i32", OrdinaryKind::ByteToI32),
-        ("Option::fold", OrdinaryKind::OptionFold),
-    ]
-    .into_iter()
-    .map(|(name, kind)| {
-        let start = ORD.find(name).unwrap();
-        OrdinaryDeclaration {
-            kind,
-            origin: Origin {
-                source: 3,
-                span: start..start + name.len(),
-            },
-        }
-    })
-    .collect();
-    (
-        Prelude {
-            source: IO,
-            revision: 4,
-            contracts: &CONTRACTS,
-        },
-        declarations,
-    )
-}
-
 fn list_declarations() -> Vec<PinnedDeclaration> {
     [
         (PinnedKind::ListMap, "List::map"),
@@ -134,19 +83,7 @@ fn compile(source: &str, profile: &str) -> String {
     let mut work = 10_000_000;
     let analysis = match profile {
         "plain" => analyze_with_planning(source, 1, &mut work, Planning::Guarded).unwrap(),
-        "byte" => {
-            let (prelude, ordinary) = byte_profile();
-            analyze_with_ordinary(
-                source,
-                1,
-                Some(prelude),
-                &ordinary,
-                &mut work,
-                Planning::Guarded,
-                Retention::Conservative,
-            )
-            .unwrap()
-        }
+        "byte" => prelude::analyze(source, 1, &mut work, Planning::Guarded).unwrap(),
         "list" => {
             let declarations = list_declarations();
             analyze_with_pinned(
@@ -294,6 +231,7 @@ fn executes_scalar_byte_string_and_managed_programs() {
     let engine = wasm_engine().unwrap();
     type Case<'a> = (&'a str, &'a str, &'a str, &'a [u8], &'a [u8]);
     let cases: &[Case<'_>] = &[
+        ("byte_access", include_str!("../../glia/frontend/tests/fixtures/emission/byte-access.glia"), "byte", b"", b"ok"),
         ("unit", "let main () = ()", "plain", b"", b""),
         (
             "scalar_call",
@@ -974,4 +912,46 @@ fn recursive_traversal_specializes_each_callback_and_retains_managed_values() {
     assert_eq!((status, out.as_slice(), gc), (0, b"abend".as_slice(), 3));
     let (status, out, gc, _) = run(&engine, &text, b"", true, false, true);
     assert_eq!((status, out.len(), gc), (1, 0, 1));
+}
+
+#[test]
+fn utf8_helper_matches_rust_at_the_memory_boundary() {
+    // Expose the private helper in this test only. Place each input against
+    // the end of memory so a speculative read past a truncated prefix traps.
+    let engine = wasm_engine().unwrap();
+    let wat = compile(
+        r#"let main () = if Bytes::is_utf8 b"" then perform IO::write_string "ok" else ()"#,
+        "byte",
+    )
+    .replace("(func $is_utf8 ", r#"(func $is_utf8 (export "validate") "#);
+    let (mut store, instance, _) = instantiate(&engine, &wat, State::default());
+    let validate = instance
+        .get_typed_func::<(i32, i32), i32>(&mut store, "validate")
+        .unwrap();
+    let memory = store.data().memory.unwrap();
+    let mut check = |input: &[u8]| {
+        let start = memory.data_size(&store) - input.len();
+        memory.write(&mut store, start, input).unwrap();
+        let actual = validate
+            .call(&mut store, (start as i32, input.len() as i32))
+            .unwrap();
+        assert_eq!(
+            actual,
+            i32::from(std::str::from_utf8(input).is_ok()),
+            "{input:02x?}"
+        );
+    };
+    check(&[]);
+    for lead in 0..=255u8 {
+        check(&[lead]);
+        for second in 0..=255u8 {
+            check(&[lead, second]);
+            if (0xe0..=0xf4).contains(&lead) {
+                check(&[lead, second, 0x80]);
+                check(&[lead, second, 0xbf, 0x80]);
+            }
+        }
+        check(&[0xe1, 0x80, lead]);
+        check(&[0xf1, 0x80, 0x80, lead]);
+    }
 }

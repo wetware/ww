@@ -175,6 +175,7 @@ pub(crate) enum Action<'p> {
         input: ValueKind,
         result: ValueKind,
     },
+    Range(crate::analysis::RangeOp),
     Byte(ByteAction),
     OptionFold {
         target: usize,

@@ -54,7 +54,8 @@ pub use modules::{
 };
 pub use operations::{OperationDeclaration, OperationId, OperationKind, OperationUse, Prelude};
 pub use ordinary::{
-    Ordinary, OrdinaryDeclaration, OrdinaryKind, Projection, ProjectionDeclaration, ProjectionField,
+    Ordinary, OrdinaryDeclaration, OrdinaryKind, Projection, ProjectionDeclaration,
+    ProjectionField, RangeOp,
 };
 pub use pinned::{Pinned, PinnedDeclaration, PinnedKind};
 pub use pipe::{PipeOperand, PipeStep, PipeSteps};

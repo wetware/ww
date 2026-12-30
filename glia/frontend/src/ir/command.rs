@@ -17,6 +17,7 @@ use std::fmt;
 
 mod adt;
 mod equal;
+mod ranges;
 mod read;
 
 /// Match the command stage ceiling without a dependency on WASI stdio.
@@ -216,6 +217,7 @@ struct Emitter<'p, 'w> {
     uses_read: bool,
     uses_write: bool,
     uses_equal: bool,
+    ranges: ranges::Helpers,
     uses_memory: bool,
 }
 
@@ -229,6 +231,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
             uses_read: false,
             uses_write: false,
             uses_equal: false,
+            ranges: ranges::Helpers::default(),
             uses_memory: false,
         }
     }
@@ -299,6 +302,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
     fn function_offset(&self) -> usize {
         usize::from(self.uses_write)
             + 2 * usize::from(self.uses_read)
+            + self.ranges.count()
             + usize::from(self.uses_equal)
     }
 
@@ -671,6 +675,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
             {
                 self.uses_memory = true;
             }
+            Action::Range(op) => self.ranges.require(*op),
             Action::Byte(ByteAction::ReadOrFail) => {
                 self.uses_read = true;
                 self.uses_memory = true;
@@ -738,16 +743,13 @@ impl<'p, 'w> Emitter<'p, 'w> {
         }
         let wrapper = self.emit_wrapper()?;
 
-        let functions = 1
-            + self.plan.bodies.len()
-            + usize::from(self.uses_write)
-            + 2 * usize::from(self.uses_read)
-            + usize::from(self.uses_equal);
+        let functions = 1 + self.plan.bodies.len() + self.function_offset();
         if functions > self.limits.functions {
             return Err(FunctionLimit);
         }
         let pages = ((STRING_START + self.data.len()).div_ceil(65536)).max(1);
-        let memory = self.uses_read || self.uses_write || self.uses_equal;
+        let memory =
+            self.uses_read || self.uses_write || self.uses_equal || self.ranges.count() != 0;
         let mut out = String::new();
         self.append_str(&mut out, "(module\n")?;
         if self.uses_write {
@@ -854,6 +856,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
         if self.uses_equal {
             self.append_str(&mut out, equal::HELPER)?;
         }
+        self.range_helpers(&mut out)?;
         for text in bodies {
             self.append_str(&mut out, &text)?;
         }

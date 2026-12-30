@@ -69,7 +69,7 @@ fn command_inventory_has_exact_sites_and_analysis_local_handles() {
         analysis::{Failure, OrdinaryKind::*},
         types::Planning::*,
     };
-    for revision in [2, 3, 4] {
+    for revision in [2, 3, 4, 5] {
         assert_eq!(
             prelude::analyze(ECHO, revision, &mut { WORK }, Guarded).err(),
             Some(Failure::InvalidHandle)
@@ -78,7 +78,19 @@ fn command_inventory_has_exact_sites_and_analysis_local_handles() {
     let previous = prelude::analyze(ECHO, REVISION, &mut { WORK }, Full).unwrap();
     let a = prelude::analyze(ECHO, REVISION, &mut { WORK }, Guarded).unwrap();
     assert_eq!(a.projections().len(), 0);
-    assert_eq!(a.ordinaries().len(), 3);
+    assert_eq!(a.ordinaries().len(), 10);
+    for (d, name) in a.ordinaries().skip(3).zip([
+        "String::bytes",
+        "String::len",
+        "Bytes::len",
+        "String::get",
+        "Bytes::get",
+        "Bytes::is_utf8",
+        "String::rune_count",
+    ]) {
+        assert_eq!(d.origin.source, 5);
+        assert_eq!(&prelude::ORDINARY_SOURCE[d.origin.span.clone()], name);
+    }
     for (d, (kind, span)) in a.ordinaries().zip([
         (ByteOfI32, 0..12),
         (ByteToI32, 13..25),

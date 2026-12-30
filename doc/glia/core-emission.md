@@ -102,6 +102,15 @@ saved operands, local slots, emitted text and literal bytes. Function
 captures, string fields in managed products and effectful named helpers are
 supported by the same plan; interpolation remains deferred.
 
+Binary values use the same private range layout. The checker keeps
+`bytes` distinct from `string`. `String::bytes` reuses both operands.
+The two length operations discard the offset. The emitter includes
+[range helpers](../../glia/frontend/src/ir/command/ranges.rs) only when
+the command uses them. The shared byte lookup checks the index with
+unsigned comparison before `i32.load8_u`. The UTF-8 validator checks
+remaining length before loading continuation bytes. Scalar counting
+uses the existing string invariant and counts non-continuation bytes.
+
 In [the binding example](../../glia/frontend/tests/fixtures/emission/string-bindings.glia),
 initializing `path` writes the prefix once. Each use writes the same seven
 bytes. An unused initializer still runs. Failure skips later operations.
@@ -116,9 +125,8 @@ when their bytes match.
 
 The emitter consumes typed actions without re-inferring types; plan actions
 carry checked nodes, layouts and target body indices, so each static binding
-and write is validated at planning time. Programs without observable string
-data (no read/write operation and no string equality) emit neither memory nor
-a data segment; pure string constants may flow through calls and discards as
+and write is validated at planning time. Programs without I/O, range comparison or range helpers
+emit neither memory nor a data segment. Pure constants can flow through calls and discards as
 range operands. Strings always consume one logical operand and two machine
 operands. The emitter charges plan work, literal bytes, data growth and WAT
 output growth. It rechecks action node identity/operators, control-marker

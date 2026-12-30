@@ -39,7 +39,7 @@ pub fn library_sources() -> Result<(SourceTable, LibraryPrelude), SourceError> {
 /// allocated by [`library_sources`].
 pub struct LibraryPrelude {
     operations: u32,
-    declarations: [OrdinaryDeclaration; 3],
+    declarations: [OrdinaryDeclaration; crate::ir::SITE_COUNT],
     contracts: [OperationDeclaration; 3],
 }
 
