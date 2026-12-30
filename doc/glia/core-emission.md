@@ -159,7 +159,9 @@ cover both planners and ordered occurrences.
 The shared planner specializes functions by origin, concrete parameter/result
 representations and lexical parent across scalar, byte, string and ground
 managed types. Comparisons evaluate left, then right, once. i32 comparisons emit signed
-Wasm comparisons. String `==` and `!=` call one private `$bytes_equal`
+Wasm comparisons. Unit equality and inequality produce constants after both
+operands run. Optional bytes compare as i32 values because each byte has
+its own encoding and only 256 denotes absence. String `==` and `!=` call one private `$bytes_equal`
 helper, added only when string equality is reachable. The helper compares
 the exact decoded UTF-8 bytes, including empty and multibyte values. It
 reads command data memory. Commands with I/O and string equality use the

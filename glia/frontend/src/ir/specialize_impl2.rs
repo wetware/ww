@@ -263,8 +263,10 @@ impl<'p, 'w> Planner<'p, 'w> {
                     ValueKind::Scalar(Scalar::I32) => true,
                     ValueKind::Byte | ValueKind::Scalar(Scalar::Bool) => comparison.is_equality(),
                     ValueKind::Scalar(Scalar::Text | Scalar::Bytes) => comparison.is_equality(),
-                    ValueKind::Managed(_) | ValueKind::Scalar(Scalar::Unit)
-                        if self.budget.algebraic => comparison.is_equality(),
+                    ValueKind::Scalar(Scalar::Unit)
+                        if self.budget.algebraic || self.root.entry.is_some() => comparison.is_equality(),
+                    ValueKind::OptionByte if self.root.entry.is_some() => comparison.is_equality(),
+                    ValueKind::Managed(_) if self.budget.algebraic => comparison.is_equality(),
                     _ => false,
                 };
                 if !valid {
