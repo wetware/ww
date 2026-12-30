@@ -1061,6 +1061,10 @@ impl<'f> Checker<'_, 'f, '_> {
                 self.tx.charge(expr.span().len())?;
                 Fact::new(scope, self.tx.alloc(Shape::String)?, self.empty)
             }
+            Expression::Bytes(_) => {
+                self.tx.charge(expr.span().len())?;
+                Fact::new(scope, self.tx.alloc(Shape::Bytes)?, self.empty)
+            }
             Expression::Integer(value) => {
                 let negative = value < 0;
                 let magnitude = Some(u64::from(value.unsigned_abs()));

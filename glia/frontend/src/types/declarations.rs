@@ -118,6 +118,7 @@ pub enum TypeTemplateKind {
     Integer(IntegerKind),
     Bool,
     String,
+    Bytes,
     Variable(u32),
     Option,
     List,
@@ -155,6 +156,7 @@ impl TypeTemplate {
                     K::Integer(kind) => tx.alloc(Shape::Integer(kind))?,
                     K::Bool => tx.alloc(Shape::Bool)?,
                     K::String => tx.alloc(Shape::String)?,
+                    K::Bytes => tx.alloc(Shape::Bytes)?,
                     K::Variable(i) => {
                         let ty = *parameters.get(i as usize).ok_or(Error::InvalidHandle)?;
                         if node.key_parameter {

@@ -10,7 +10,7 @@ pub(super) const FIELD: &str = "
 ";
 
 impl Emitter<'_, '_> {
-    // Field discriminator -1 denotes a scalar, -2 a byte-exact string.
+    // Field discriminator -1 denotes a scalar, -2 a byte range.
     // A nonnegative discriminator is the ground managed type index.
     fn pack(&mut self, ctx: &mut FunctionCtx, slot: Storage) -> EmitResult<()> {
         match slot.kind {
@@ -27,7 +27,7 @@ impl Emitter<'_, '_> {
                 for _ in self.width(kind)..2 {
                     self.instr(ctx, format_args!("i32.const 0"))?;
                 }
-                let code = if kind == ValueKind::TEXT { -2 } else { -1 };
+                let code = if kind.is_byte_range() { -2 } else { -1 };
                 self.instr(ctx, format_args!("i32.const {code}"))?;
             }
         }

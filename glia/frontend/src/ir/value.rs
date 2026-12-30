@@ -27,6 +27,7 @@ pub enum TypeKey {
     Byte,
     OptionByte,
     String,
+    Bytes,
     Option(TypeId),
     List(TypeId),
     Pair(TypeId, TypeId),
@@ -124,6 +125,7 @@ impl TypeTable {
             TypeKey::Byte => ValueKind::Byte,
             TypeKey::OptionByte => ValueKind::OptionByte,
             TypeKey::String => ValueKind::Scalar(Scalar::Text),
+            TypeKey::Bytes => ValueKind::Scalar(Scalar::Bytes),
             TypeKey::Option(_)
             | TypeKey::List(_)
             | TypeKey::Pair(..)
@@ -135,7 +137,7 @@ impl TypeTable {
     pub(crate) fn key_field_count_id(&self, id: TypeId) -> usize {
         match self.key(id) {
             TypeKey::Unit => 0,
-            TypeKey::String => 2,
+            TypeKey::String | TypeKey::Bytes => 2,
             _ => 1,
         }
     }
@@ -143,7 +145,7 @@ impl TypeTable {
     pub(crate) fn key_field_machine_id(&self, id: TypeId, index: usize) -> Machine {
         match self.key(id) {
             TypeKey::Unit => unreachable!("unit has no fields"),
-            TypeKey::String => {
+            TypeKey::String | TypeKey::Bytes => {
                 debug_assert!(index < 2);
                 Machine::I32
             }
@@ -203,6 +205,7 @@ pub(crate) enum Scalar {
     Unit,
     I32,
     Text,
+    Bytes,
     Bool,
 }
 
@@ -218,12 +221,15 @@ pub(crate) enum ValueKind {
 
 impl ValueKind {
     pub(crate) const UNIT: Self = Self::Scalar(Scalar::Unit);
+    pub(crate) fn is_byte_range(self) -> bool {
+        matches!(self, Self::Scalar(Scalar::Text | Scalar::Bytes))
+    }
     pub(crate) const TEXT: Self = Self::Scalar(Scalar::Text);
 
     pub(crate) fn width(self, _types: &TypeTable) -> usize {
         match self {
             Self::Scalar(Scalar::Unit) => 0,
-            Self::Scalar(Scalar::Text) => 2,
+            Self::Scalar(Scalar::Text | Scalar::Bytes) => 2,
             _ => 1,
         }
     }
@@ -234,6 +240,7 @@ impl ValueKind {
             Self::Scalar(Scalar::I32) => TypeKey::I32,
             Self::Scalar(Scalar::Bool) => TypeKey::Bool,
             Self::Scalar(Scalar::Text) => TypeKey::String,
+            Self::Scalar(Scalar::Bytes) => TypeKey::Bytes,
             Self::Byte => TypeKey::Byte,
             Self::OptionByte => TypeKey::OptionByte,
             Self::Managed(id) => types.key(id),

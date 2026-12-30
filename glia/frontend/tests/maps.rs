@@ -483,3 +483,29 @@ fn deeply_nested_literal_keys_check_each_level_once() {
         ));
     }
 }
+
+#[test]
+fn immutable_bytes_are_structural_keys_distinct_from_strings() {
+    let source = r#"
+        type key { Key (bytes, i32) }
+        type table { Table map<bytes, bool> }
+        let store k = {k: true}
+        let main () =
+          let _ = Table (store b"\x00\xff") in
+          let _ = store (Key (b"\x00", 1)) == store (Key (b"x", 2)) in
+          let _ = {store b"k": 1} in ()
+    "#;
+    for planner in PLANNERS {
+        check(source, planner).unwrap();
+        let mixed = r#"let main () = let _ = {b"k": true, "k": false} in ()"#;
+        let Some(Failure::Mismatch {
+            site,
+            expected: Constructor::Bytes,
+            actual: Constructor::String,
+        }) = check(mixed, planner).err()
+        else {
+            panic!("bytes and string keys must remain distinct")
+        };
+        assert_eq!(&mixed[site.span], r#""k""#);
+    }
+}

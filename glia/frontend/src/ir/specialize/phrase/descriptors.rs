@@ -149,7 +149,8 @@ impl Registry {
                 | TypeKey::Bool
                 | TypeKey::Byte
                 | TypeKey::OptionByte
-                | TypeKey::String => Shape::Scalar(key),
+                | TypeKey::String
+                | TypeKey::Bytes => Shape::Scalar(key),
             };
             let id = self.intern(shape, start, budget)?;
             budget.push(&mut map.0, id)?;

@@ -371,11 +371,13 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 ctx.push_stack(kind)?;
                 Ok(())
             }
-            Op::String(text) => {
-                if kind != ValueKind::Scalar(crate::ir::Scalar::Text) {
-                    return Err(self.invalid(ctx));
-                }
-                let (offset, len) = self.string_range(text)?;
+            Op::String(_) | Op::Bytes(_) => {
+                let bytes = match node.op {
+                    Op::String(text) if kind == ValueKind::TEXT => text.as_bytes(),
+                    Op::Bytes(bytes) if kind == ValueKind::Scalar(crate::ir::Scalar::Bytes) => bytes,
+                    _ => return Err(self.invalid(ctx)),
+                };
+                let (offset, len) = self.literal_range(bytes)?;
                 self.instr(ctx, format_args!("i32.const {offset}"))?;
                 self.instr(ctx, format_args!("i32.const {len}"))?;
                 ctx.push_stack(kind)?;
@@ -608,7 +610,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 };
                 self.instr(ctx, format_args!("{instruction}"))?;
             }
-            ValueKind::Scalar(crate::ir::Scalar::Text) => {
+            ValueKind::Scalar(crate::ir::Scalar::Text | crate::ir::Scalar::Bytes) => {
                 if !matches!(comparison, Comparison::Equal | Comparison::NotEqual) {
                     return Err(self.invalid(ctx));
                 }
@@ -841,11 +843,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 self.load_storage(ctx, temp)?;
                 self.instr(ctx, format_args!("i32.const -1"))?;
                 self.instr(ctx, format_args!("i32.eq"))?;
-                self.instr(ctx, format_args!("if"))?;
-                self.instr(ctx, format_args!("i32.const 1"))?;
-                self.instr(ctx, format_args!("global.set $failed"))?;
-                self.instr(ctx, format_args!("end"))?;
-                self.failure_check(ctx)?;
+                self.fail_if(ctx, action)?;
                 self.load_storage(ctx, temp)?;
                 ctx.push_stack(ValueKind::OptionByte)?;
                 Ok(())
@@ -862,11 +860,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 self.instr(ctx, format_args!("i32.const 16"))?;
                 self.instr(ctx, format_args!("i32.const 1"))?;
                 self.instr(ctx, format_args!("call 0"))?;
-                self.instr(ctx, format_args!("if"))?;
-                self.instr(ctx, format_args!("i32.const 1"))?;
-                self.instr(ctx, format_args!("global.set $failed"))?;
-                self.instr(ctx, format_args!("end"))?;
-                self.failure_check(ctx)?;
+                self.fail_if(ctx, action)?;
                 ctx.push_stack(ValueKind::UNIT)?;
                 Ok(())
             }
@@ -875,11 +869,7 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 self.uses_write = true;
                 self.uses_memory = true;
                 self.instr(ctx, format_args!("call 0"))?;
-                self.instr(ctx, format_args!("if"))?;
-                self.instr(ctx, format_args!("i32.const 1"))?;
-                self.instr(ctx, format_args!("global.set $failed"))?;
-                self.instr(ctx, format_args!("end"))?;
-                self.failure_check(ctx)?;
+                self.fail_if(ctx, action)?;
                 ctx.push_stack(ValueKind::UNIT)?;
                 Ok(())
             }

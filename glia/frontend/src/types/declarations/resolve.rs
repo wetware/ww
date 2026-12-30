@@ -214,6 +214,7 @@ fn builtin(name: &str) -> Option<(K, usize)> {
         "i64" => (K::Integer(IntegerKind::I64), 0),
         "u64" => (K::Integer(IntegerKind::U64), 0),
         "string" => (K::String, 0),
+        "bytes" => (K::Bytes, 0),
         "Byte" | "byte" | "u8" => (K::Integer(IntegerKind::U8), 0),
         "list" => (K::List, 1),
         "option" => (K::Option, 1),
@@ -606,7 +607,7 @@ fn key_requirements<'a>(
                         }
                     }
                 }
-                K::Unit | K::Bool | K::Integer(_) | K::String => {}
+                K::Unit | K::Bool | K::Integer(_) | K::String | K::Bytes => {}
             }
         }
     }

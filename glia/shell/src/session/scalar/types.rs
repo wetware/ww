@@ -20,6 +20,7 @@ pub(super) enum TypeDisplay {
     Byte,
     OptionByte,
     String,
+    Bytes,
     Option(u64),
     List(u64),
     Tuple(Vec<u64>),
@@ -45,6 +46,7 @@ fn clone_display(display: &TypeDisplay, work: &mut u32) -> Result<TypeDisplay, F
         TypeDisplay::Byte => TypeDisplay::Byte,
         TypeDisplay::OptionByte => TypeDisplay::OptionByte,
         TypeDisplay::String => TypeDisplay::String,
+        TypeDisplay::Bytes => TypeDisplay::Bytes,
         TypeDisplay::Option(inner) => TypeDisplay::Option(*inner),
         TypeDisplay::List(inner) => TypeDisplay::List(*inner),
         TypeDisplay::Tuple(items) => TypeDisplay::Tuple(clone_vec(items, work)?),
@@ -317,6 +319,7 @@ impl TypeRegistry {
             TypeKey::Byte => TypeDisplay::Byte,
             TypeKey::OptionByte => TypeDisplay::OptionByte,
             TypeKey::String => TypeDisplay::String,
+            TypeKey::Bytes => TypeDisplay::Bytes,
             TypeKey::Option(inner) => {
                 self.register_type(types, translation, inner, catalog, work)?;
                 TypeDisplay::Option(translation.descriptor(inner).ok_or(Error::InvalidHandle)?)
@@ -401,6 +404,7 @@ fn write_shape(
         Shape::Integer(kind) => push_text(out, kind.name(), work),
         Shape::Bool => push_text(out, "bool", work),
         Shape::String => push_text(out, "string", work),
+        Shape::Bytes => push_text(out, "bytes", work),
         Shape::Option(inner) => {
             push_text(out, "option<", work)?;
             write_shape(graph, inner, names, catalog, work, out)?;

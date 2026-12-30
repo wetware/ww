@@ -1,4 +1,4 @@
-//! Private byte-exact UTF-8 range comparison. Both ranges point into the
+//! Private byte-exact comparison of string or binary ranges. Both ranges point into the
 //! command's immutable data segment. The helper never allocates or copies.
 pub(super) const HELPER: &str = r#"  (func $bytes_equal (param i32 i32 i32 i32) (result i32)
     local.get 1

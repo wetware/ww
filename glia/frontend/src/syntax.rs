@@ -355,6 +355,7 @@ impl<'a> Expr<'a> {
             ),
             Node::If(c, t, f) => If(arena.expr(*c), arena.expr(*t), arena.expr(*f)),
             Node::String(s) => String(s),
+            Node::Bytes(s) => Bytes(s),
             Node::Unit => Unit,
             Node::Group(e) => Group(arena.expr(*e)),
             Node::Tuple(args) => Tuple(Arguments { arena, args }),
@@ -398,6 +399,7 @@ pub enum Expression<'a> {
     If(Expr<'a>, Expr<'a>, Expr<'a>),
     /// Decoded UTF-8 content. The expression span includes both quotes.
     String(&'a str),
+    Bytes(&'a [u8]),
     Unit,
     Group(Expr<'a>),
     Pair(Expr<'a>, Expr<'a>),

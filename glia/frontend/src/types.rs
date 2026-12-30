@@ -58,6 +58,7 @@ pub enum Shape {
     Integer(IntegerKind),
     Bool,
     String,
+    Bytes,
     Option(Ty),
     /// Immutable resident map from keys to values.
     Map(Ty, Ty),
@@ -91,6 +92,7 @@ pub enum Constructor {
     Integer(IntegerKind),
     Bool,
     String,
+    Bytes,
     Option,
     Map,
     List,
@@ -135,6 +137,7 @@ impl Shape {
             Self::Integer(kind) => Constructor::Integer(kind),
             Self::Bool => Constructor::Bool,
             Self::String => Constructor::String,
+            Self::Bytes => Constructor::Bytes,
             Self::Option(_) => Constructor::Option,
             Self::Map(..) => Constructor::Map,
             Self::List(_) => Constructor::List,
@@ -817,7 +820,11 @@ impl<'a> Transaction<'a> {
                             tx.graph.nodes[root.index as usize].requirement = requirement;
                         }
                     }
-                    Shape::Unit | Shape::Integer(_) | Shape::Bool | Shape::String => {}
+                    Shape::Unit
+                    | Shape::Integer(_)
+                    | Shape::Bool
+                    | Shape::String
+                    | Shape::Bytes => {}
                     Shape::Arrow { .. } => {
                         tx.pending.push((root, requirement));
                         return Ok(false);
@@ -914,7 +921,12 @@ impl<'a> Transaction<'a> {
                 });
             }
             match (left.shape, right.shape) {
-                (Variable, _) | (_, Variable) | (Unit, Unit) | (Bool, Bool) | (String, String) => {}
+                (Variable, _)
+                | (_, Variable)
+                | (Unit, Unit)
+                | (Bool, Bool)
+                | (String, String)
+                | (Bytes, Bytes) => {}
                 (Integer(left_kind), Integer(right_kind)) if left_kind == right_kind => {}
                 (Option(x), Option(y)) | (List(x), List(y)) => push(&mut self.equations, (x, y))?,
                 (Tuple(x), Tuple(y))
