@@ -5,11 +5,13 @@ ordinary Glia module fixtures for the ratified R3 codecs: `Hex`, `Base64`,
 `BigEndian`, `LittleEndian`, and `Varint`.
 
 The public standard-library modules are not yet packaged. The sources under
-`source/` are qualification fixtures for ordinary imported modules selected
-through the effective FHS. They exercise scalar helpers and generated command
-behavior; they do not freeze public names or authoritatively represent the
-final `Bytes`, `String`, or `Buffer` interfaces owned by Monrovia, Minsk, and
-Djibouti.
+`source/` are qualification fixtures. The scalar and algorithm tests link them
+as ordinary in-memory modules through the emission harness; only the ignored
+installed test compiles `Hex` from the effective FHS library. The fixtures do
+not freeze public names or authoritatively represent the final `Bytes`,
+`String`, or `Buffer` interfaces owned by Monrovia, Minsk, and Djibouti.
+`Hex.glia` and `Base64.glia` also carry complete encode/decode algorithm
+fixtures over byte lists, executed by `algorithms.rs`.
 
 ## Reference models
 
@@ -25,7 +27,34 @@ python3 tests/glia/codecs/text/test_text.py
 go run tests/glia/codecs/binary/check.go < tests/glia/codecs/binary/vectors.tsv
 cargo test --locked -p ww --test glia_stage \
   core_commands::emission::echo::codecs -- --nocapture
+cargo test --locked -p ww --test glia_stage \
+  core_commands::emission::echo::algorithms -- --nocapture
 ```
+
+## Executed algorithm fixtures
+
+`Hex.glia` and `Base64.glia` implement complete encode and decode algorithms
+over `list<i32>` byte values. The tests compile ordinary imported modules,
+read arbitrary input through `IO::read_byte`, execute both planners, and
+compare lower/upper Hex and all four Base64 configurations against the
+independent models. The four immutable Base64 configurations are exported
+constructors (`Base64::Standard`, `RawStandard`, `Url`, `RawUrl`); no
+top-level encoding values are emitted that would allocate in scalar commands.
+Decode cases cover empty input, every single byte, deterministic randomized
+payloads up to 4 KiB, mixed alphabets, whitespace, padding, noncanonical
+trailing bits, exact offsets, and malformed input beyond 256 and 4,096 valid
+bytes across a refill boundary. Write-failure propagation is checked
+separately.
+
+These fixtures return lists, so their WasmGC list construction allocates.
+They are not the production `Bytes`/`Buffer` output path and are not packaged
+in the FHS inventory. The tests report generated core module bytes for the
+complete test command, including the module and its read/emit wrappers, and
+whole-command fuel for the payload corpus plus the listed malformed cases.
+The exhaustive byte and mutation checks run separately and are not included
+in that fuel sum. Encoder and decoder tests also report the largest payload
+or input and its whole-command fuel. These figures include wrappers and list
+allocation; they are not isolated codec cost.
 
 The Glia probe tests execute both planners, compare generated core WAT,
 check that the scalar helpers allocate no heap values, verify each byte value

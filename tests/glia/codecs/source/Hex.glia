@@ -14,3 +14,43 @@ pub let value x =
   else if x >= 65 && x <= 70 then x - 55
   else if x >= 97 && x <= 102 then x - 87
   else -1
+
+pub type result {
+  Decoded (list<i32>)
+  Invalid i32
+}
+
+let rec reverse acc xs =
+  match xs {
+    case [] -> acc
+    case [x, ..rest] -> reverse [x, ..acc] rest
+  }
+
+let rec encode base acc xs =
+  match xs {
+    case [] -> reverse [] acc
+    case [x, ..rest] ->
+      let h = high x in
+      let l = x - 16 * h in
+      encode base [digit base l, .. [digit base h, .. acc]] rest
+  }
+
+pub let encode_lower xs = encode 97 [] xs
+pub let encode_upper xs = encode 65 [] xs
+
+let rec decode acc index xs =
+  match xs {
+    case [] -> Decoded (reverse [] acc)
+    case [a] ->
+      let va = value a in
+      if va < 0 then Invalid index else Invalid (index + 1)
+    case [a, b, ..rest] ->
+      let va = value a in
+      if va < 0 then Invalid index
+      else
+        let vb = value b in
+        if vb < 0 then Invalid (index + 1)
+        else decode [va * 16 + vb, ..acc] (index + 2) rest
+  }
+
+pub let decode_list xs = decode [] 0 xs
