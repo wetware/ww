@@ -62,7 +62,7 @@ impl Float {
     }
 
     // Only arithmetic results use this path. Do not lose the sign of zero.
-    fn canonical_result(self) -> Self {
+    pub(super) fn canonical_result(self) -> Self {
         match self {
             Self::F32(_) if self.is_nan() => Self::F32(F32_CANONICAL_NAN),
             Self::F64(_) if self.is_nan() => Self::F64(F64_CANONICAL_NAN),
