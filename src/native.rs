@@ -2,6 +2,7 @@
 //! One private supervisor can enforce limits for one process tree at a time.
 mod control;
 mod operator;
+mod output;
 mod receipt;
 pub use operator::Operator;
 use receipt::Receipt;
@@ -601,28 +602,6 @@ thread_local! {
     pub(crate) static CLEANED_IDENTITY: Cell<Option<(UserId, Option<CellInstanceId>)>> = const { Cell::new(None) };
 }
 
-// Keep bounded public output readable after a short-lived supervisor exits.
-// The Host's ordinary ByteStream server serializes readers and enforces EOF.
-fn buffer_output(
-    remote: crate::system_capnp::byte_stream::Client,
-    drains: &mut Vec<tokio::task::JoinHandle<capnp::Result<()>>>,
-) -> crate::system_capnp::byte_stream::Client {
-    use tokio::io::AsyncWriteExt;
-    let (reader, mut writer) = tokio::io::duplex(64 << 10);
-    drains.push(tokio::task::spawn_local(async move {
-        loop {
-            let mut read = remote.read_request();
-            read.get().set_max_bytes(64 << 10);
-            let reply = read.send().promise.await?;
-            let data = reply.get()?.get_data()?;
-            if data.is_empty() || writer.write_all(data).await.is_err() {
-                return Ok(());
-            }
-        }
-    }));
-    capnp_rpc::new_client(rpc::ByteStreamImpl::new(reader, rpc::StreamMode::ReadOnly))
-}
-
 impl Admission {
     async fn start(
         self,
@@ -677,8 +656,8 @@ impl Admission {
             let stderr = stderr.get()?.get_stream()?;
             let (stdout, stderr) = if deferred.is_some() {
                 (
-                    buffer_output(stdout, &mut drains),
-                    buffer_output(stderr, &mut drains),
+                    output::buffer(stdout, &mut drains),
+                    output::buffer(stderr, &mut drains),
                 )
             } else {
                 (stdout, stderr)
@@ -707,19 +686,25 @@ impl Admission {
         let lifecycle = async move {
             // Keep the private driver alive independently of the granting epoch.
             let _allocation = allocation;
-            let result = tokio::select! {
-                result = &mut wait => result,
-                _ = terminate.changed() => {
-                    if let Some(log) = &receipt { log.note("termination-request", json!(id.to_string())); }
-                    let kill = process.kill_request().send().promise;
-                    tokio::select! { result = &mut wait => result, _ = kill => wait.await }
-                }
-            };
-            match result.and_then(|r| Ok(r.get()?.get_exit_code())) {
-                Ok(code) => {
-                    if let Some(log) = &receipt {
-                        log.note("private-wait", json!(code));
+            let observe = async {
+                let result = tokio::select! {
+                    result = &mut wait => result,
+                    _ = terminate.changed() => {
+                        if let Some(log) = &receipt { log.note("termination-request", json!(id.to_string())); }
+                        let kill = process.kill_request().send().promise;
+                        tokio::select! { result = &mut wait => result, _ = kill => wait.await }
                     }
+                };
+                let code = result?.get()?.get_exit_code();
+                if let Some(log) = &receipt {
+                    log.note("private-wait", json!(code));
+                }
+                Ok(code)
+            };
+            let (result, delivered) =
+                output::observe(observe, drains, Duration::from_secs(5)).await;
+            match result {
+                Ok(code) => {
                     tracing::debug!(%id,?owner,?parent,code,"native Cell cleaned");
                     #[cfg(test)]
                     CLEANED_IDENTITY.set(Some((owner, parent)));
@@ -730,20 +715,10 @@ impl Admission {
                         events.exit = Some(code);
                     });
                     if let Some(deferred) = deferred {
-                        // Drain the final private bytes before closing the transport.
-                        // A stalled reader cannot retain a launcher indefinitely.
-                        let drained = tokio::time::timeout(Duration::from_secs(5), async {
-                            for drain in drains {
-                                drain.await.map_err(failed)??;
-                            }
-                            capnp::Result::Ok(())
-                        })
-                        .await;
-                        if matches!(drained, Ok(Ok(()))) {
-                            let _ = deferred.send((publish, code));
-                        } else {
-                            tracing::warn!(%id, "native output drain unconfirmed");
+                        if let Some(log) = &receipt {
+                            log.note("output-complete", json!(delivered));
                         }
+                        let _ = deferred.send((publish, code));
                         permit.release();
                     } else {
                         permit.release();
