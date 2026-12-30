@@ -22,24 +22,59 @@ impl From<Span> for Origin {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The defining declaration, independent of the consumer's vocabulary,
+/// diagnostic revision, classification or runtime dispatch tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AbortId(pub super::DeclarationId);
+
+#[derive(Clone, Debug, Eq)]
 pub struct Label {
-    // One bounded allocation. Keep the split so (ab,c), (a,bc) and
-    // (abc,None) remain distinct without relying on a separator.
+    // Keep the ordinary path and its single fallible allocation. For a
+    // nominal label the text is diagnostic only.
     text: String,
-    argument_start: Option<usize>,
+    key: StoredKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StoredKey {
+    Named(Option<u16>),
+    Abort(Box<[AbortId; 1]>),
+}
+
+impl PartialEq for Label {
+    fn eq(&self, other: &Self) -> bool {
+        self.matches(other.name(), other.argument(), other.abort_id())
+    }
 }
 
 impl Label {
+    fn matches(&self, name: &str, argument: Option<&str>, id: Option<AbortId>) -> bool {
+        self.abort_id() == id
+            && (id.is_some() || (self.name() == name && self.argument() == argument))
+    }
+
     pub fn name(&self) -> &str {
-        &self.text[..self.argument_start.unwrap_or(self.text.len())]
+        match self.key {
+            StoredKey::Named(Some(split)) => &self.text[..usize::from(split)],
+            _ => &self.text,
+        }
     }
 
     pub fn argument(&self) -> Option<&str> {
-        self.argument_start.map(|i| &self.text[i..])
+        match self.key {
+            StoredKey::Named(Some(split)) => Some(&self.text[usize::from(split)..]),
+            _ => None,
+        }
     }
 
-    fn copy(name: &str, argument: Option<&str>) -> Result<Self, Error> {
+    pub fn abort_id(&self) -> Option<AbortId> {
+        match &self.key {
+            StoredKey::Abort(id) => Some(id[0]),
+            StoredKey::Named(_) => None,
+        }
+    }
+
+    fn copy(name: &str, argument: Option<&str>, id: Option<AbortId>) -> Result<Self, Error> {
         let mut text = String::new();
         text.try_reserve_exact(name.len() + argument.map_or(0, str::len))
             .map_err(|_| Error::Allocation)?;
@@ -47,10 +82,35 @@ impl Label {
         if let Some(arg) = argument {
             text.push_str(arg);
         }
+        let mut slot = Vec::new();
+        if id.is_some() {
+            slot.try_reserve_exact(1).map_err(|_| Error::Allocation)?;
+        }
         Ok(Self {
             text,
-            argument_start: argument.map(|_| name.len()),
+            key: StoredKey::from_reserved(id, argument.map(|_| name.len()), slot),
         })
+    }
+}
+
+impl StoredKey {
+    // A separate 16-byte allocation only for nominal keys keeps Conflict
+    // within its inline error budget. The caller reserves exactly one
+    // element before propagation so boxing cannot require another allocation.
+    fn from_reserved(id: Option<AbortId>, split: Option<usize>, mut slot: Vec<AbortId>) -> Self {
+        match id {
+            None => {
+                const {
+                    assert!(MAX_LABEL_BYTES <= u16::MAX as usize);
+                }
+                Self::Named(split.map(|i| i as u16))
+            }
+            Some(id) => {
+                debug_assert_eq!(slot.capacity(), 1);
+                slot.push(id);
+                Self::Abort(slot.into_boxed_slice().try_into().expect("one abort ID"))
+            }
+        }
     }
 }
 
@@ -293,7 +353,12 @@ impl Transaction<'_> {
 
     /// The graph owns the complete label vocabulary, including declarations
     /// and constants introduced by later refinements.
-    fn intern(&mut self, name: &str, argument: Option<&str>) -> Result<u32, Error> {
+    fn intern(
+        &mut self,
+        name: &str,
+        argument: Option<&str>,
+        id: Option<AbortId>,
+    ) -> Result<u32, Error> {
         self.step()?;
         if name.len().saturating_add(argument.map_or(0, str::len)) > MAX_LABEL_BYTES {
             return Err(Error::LabelSizeLimit);
@@ -301,7 +366,7 @@ impl Transaction<'_> {
         let labels = &self.graph.labels;
         for (i, label) in labels.iter().enumerate() {
             charge(self.work, 1)?;
-            if label.name() == name && label.argument() == argument {
+            if label.matches(name, argument, id) {
                 return Ok(1 << i);
             }
         }
@@ -309,7 +374,7 @@ impl Transaction<'_> {
         if i == MAX_LABELS {
             return Err(Error::LabelLimit);
         }
-        push(&mut self.graph.labels, Label::copy(name, argument)?)?;
+        push(&mut self.graph.labels, Label::copy(name, argument, id)?)?;
         Ok(1 << i)
     }
 
@@ -321,10 +386,34 @@ impl Transaction<'_> {
         self.attempt(|tx| {
             let mut set = 0;
             for (name, argument) in labels {
-                set |= tx.intern(name, argument)?;
+                set |= tx.intern(name, argument, None)?;
             }
             tx.add_row(Kind::Fixed(set, origin.into()))
         })
+    }
+
+    /// Construct a fixed row from resolved abort declarations. An alias
+    /// keeps its defining key even if the use site spells it differently.
+    pub fn aborts<'a>(
+        &mut self,
+        declarations: impl IntoIterator<Item = (AbortId, &'a str)>,
+        origin: impl Into<Origin>,
+    ) -> Result<Row, Error> {
+        self.attempt(|tx| {
+            let mut set = 0;
+            for (id, name) in declarations {
+                set |= tx.intern(name, None, Some(id))?;
+            }
+            tx.add_row(Kind::Fixed(set, origin.into()))
+        })
+    }
+
+    pub(super) fn import_fixed(&mut self, labels: Labels<'_>, site: Origin) -> Result<Row, Error> {
+        let mut set = 0;
+        for label in labels {
+            set |= self.intern(label.name(), label.argument(), label.abort_id())?;
+        }
+        self.add_row(Kind::Fixed(set, site))
     }
 
     pub(crate) fn union_derived(
@@ -535,6 +624,7 @@ struct Solver<'a> {
     links: Vec<Link>,
     pending: Vec<u32>,
     label_text: String,
+    label_id: Vec<AbortId>,
     steps: Vec<Step>,
 }
 
@@ -551,10 +641,18 @@ impl<'a> Solver<'a> {
             links: Vec::new(),
             pending: Vec::new(),
             label_text: String::new(),
+            label_id: Vec::new(),
             steps: Vec::new(),
         };
         // Admit the largest typed label and the mandatory proof root before
         // propagation. Its conflicting pop pays for both bounded copies.
+        if graph.labels.iter().any(|label| label.abort_id().is_some()) {
+            charge(solver.work, 1)?;
+            solver
+                .label_id
+                .try_reserve_exact(1)
+                .map_err(|_| Error::Allocation)?;
+        }
         solver
             .label_text
             .try_reserve_exact(MAX_LABEL_BYTES)
@@ -732,7 +830,11 @@ impl<'a> Solver<'a> {
                 .map_or_else(|| origin.clone(), |e| e.usage),
             label: Label {
                 text,
-                argument_start: label.argument_start,
+                key: StoredKey::from_reserved(
+                    label.abort_id(),
+                    label.argument().map(|_| label.name().len()),
+                    std::mem::take(&mut self.label_id),
+                ),
             },
             required: required.clone(),
             absence: std::mem::take(&mut self.steps),

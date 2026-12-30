@@ -15,7 +15,13 @@ A difference denotes its first operand minus its fixed second operand.
 Repetitions have no multiplicity. A `RowEquality` can relate any two rows,
 including a variable and a union containing that variable.
 
-The graph interns complete pairs of name and optional argument. For each
+The graph interns ordinary labels by name and optional argument.
+For aborts, `Transaction::aborts` interns an `AbortId` containing the
+defining `DeclarationId`. The caller supplies the declaration key.
+The first spelling supplies diagnostic text only. Scheme imports preserve
+the key when remapping label bits and diagnostic sites. Neither an ordinary
+label nor a different declaration can match by spelling. The primitive
+contract checker rejects nominal labels. For each
 selected [prelude declaration](frontend-contract.md#first-command-grammar-866),
 `Transaction::declared` imports the parsed `Operation::effects`. The byte
 profile uses `input`, `output`, `suspend`, `fail(ReadError)` and
@@ -165,7 +171,9 @@ one pin count once. When either of two pins suffices, the selected proof
 may use only one. A false flag makes no claim of uniqueness.
 
 Before propagation, the solver reserves the maximum label text and one
-step alongside its three scratch buffers. Insufficient work or capacity
+step alongside its three scratch buffers. A vocabulary with any nominal
+label requires one extra work unit and a reserved identity slot.
+Insufficient work or capacity
 stops admission with `WorkLimit` or `Allocation`. The prepaid conflicting
 pop covers copying the label, sites and first step. No fallible operation
 remains on the path to the mandatory verdict.
@@ -205,7 +213,9 @@ at most 3.5 MiB. Solver scratch exists only after growth stops and
 reserves its three buffers once. Single pushes use the pinned Rust vector
 growth policy. A 32-bit mask admits 32 distinct labels. Each owns a
 20-byte header and at most 256 bytes of identifier text including the
-argument. With [projection evidence](#derived-inclusions-2c5a) the mandatory
+argument. A nominal label adds a separately allocated 16-byte identity.
+A graph containing nominal labels also reserves one 16-byte identity
+for conflict evidence before propagation. With [projection evidence](#derived-inclusions-2c5a) the mandatory
 label and first step reserve 256 + 208 bytes. At most 16 steps occupy
 3,328 bytes, plus up to 1,664 bytes of old storage
 during growth. Rollback may retain the 16 KiB pin table capacity. The
@@ -217,8 +227,9 @@ retained diagnostics and the rest of the compiler require separate space.
 
 Charge the [type operations](unification.md) plus each row allocation,
 equality attempt, input label and bounded interner comparison. With r rows,
-e equalities and l labels, precharge r + e + 2 for adjacency construction and
-evidence reservation, then r for each label initialization. Charge each worklist pop, link visit
+e equalities and l labels, precharge r + e + 2 for adjacency construction,
+the bounded vocabulary scan and ordinary evidence reservation. Add one
+unit for the identity slot if needed, then r for each label initialization. Charge each worklist pop, link visit
 and additional explanation step. Each union, difference or equality creates two
 reverse links. Charge one extra step per difference per label to read the
 fixed mask during initialization. The hard caps bound index conversions and twice the sum

@@ -857,3 +857,36 @@ fn purity_conflicts_survive_optional_failures_and_exact_retry() {
         );
     }
 }
+
+#[test]
+fn nominal_conflict_reserves_identity_before_propagation() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = 100_000;
+    let id = AbortId(DeclarationId::new(1, 0));
+    let mut tx = graph.begin(&mut work)?;
+    let row = tx.aborts([(id, "Found")], 1..2)?;
+    tx.commit()?;
+    // The nominal key adds one mandatory allocation. The second proof
+    // step remains optional and may fail without losing the key.
+    let mandatory = REQUIRED + 1;
+    for fail in (1..=mandatory + 1).chain([0]) {
+        let mut tx = graph.begin(&mut work)?;
+        tx.pure(row, 2..3)?;
+        TRIAL.set(Some((0, fail)));
+        let result = tx.commit();
+        let (count, _) = TRIAL.take().unwrap();
+        if (1..=mandatory).contains(&fail) {
+            assert_eq!(count, fail);
+            assert_eq!(result, Err(Error::Allocation));
+        } else {
+            let Err(Error::Conflict(proof)) = result else {
+                panic!("expected conflict")
+            };
+            assert_eq!(proof.label.abort_id(), Some(id));
+            assert_eq!(proof.label.name(), "Found");
+            assert_eq!(count, mandatory + 1);
+            assert_eq!(proof.truncated, fail != 0);
+        }
+    }
+    Ok(())
+}
