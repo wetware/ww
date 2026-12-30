@@ -3,11 +3,11 @@
 use super::heap::{Root, RootKind};
 use super::modules::{ModuleBody, ModuleEntry};
 use super::plan::{self, Admitted, Resolved};
-use super::types::{self, TypeContext};
 use super::{EvalError, Failure, Handle, ModuleErrorKind, Running, Scalar};
 use crate::transport::Endpoint;
 use crate::{State, Ticket};
 use glia_frontend::analysis::ArithmeticOperator;
+use glia_frontend::phrase::descriptors::Translation;
 use glia_frontend::phrase::equality::{
     Equality, Failure as EqualityFailure, Header, Storage as EqualityStorageTrait,
     Value as EqualityValue,
@@ -133,7 +133,7 @@ struct BodyView<'a> {
     types: &'a TypeTable,
     results: &'a [Option<TypeId>],
     patterns: &'a [Pattern],
-    descriptors: &'a TypeContext,
+    descriptors: &'a Translation,
     operations: &'a [Operation],
     calls: &'a [Call],
     refs: &'a [Resolved],
@@ -597,16 +597,15 @@ fn set_field(root: &mut Root, index: usize, value: Value) -> bool {
     }
 }
 
-fn value_descriptor(value: &Value) -> Option<u64> {
+fn payload_tag(value: &Value) -> Option<i64> {
     match value {
-        Value::Unit => Some(types::UNIT_DESCRIPTOR),
-        Value::I32(..) => Some(types::I32_DESCRIPTOR),
-        Value::Bool(_) => Some(types::BOOL_DESCRIPTOR),
-        Value::Composite(root) => root.tag(0).and_then(|value| u64::try_from(value).ok()),
+        Value::Unit => Some(-1),
+        Value::I32(..) => Some(-2),
+        Value::Bool(_) => Some(-3),
+        Value::Composite(root) => root.tag(0),
         Value::Function(_) => None,
     }
 }
-
 impl Running<'_, Stored> {
     pub(super) fn display_value(&self, value: &Value) -> Result<Scalar, EvalError> {
         Ok(match value {
@@ -1136,10 +1135,10 @@ impl Stack {
                         None
                     };
                     let payload_descriptor = match payload_value.as_ref() {
-                        Some(value) => Some(value_descriptor(value).ok_or(EvalError::InvalidBody)?),
+                        Some(value) => Some(payload_tag(value).ok_or(EvalError::InvalidBody)?),
                         None => None,
                     };
-                    let tag2 = payload_descriptor.map_or(0, |value| value as i64);
+                    let tag2 = payload_descriptor.unwrap_or(0);
                     let arity = if *payload { 1 } else { 0 };
                     let mut root = Root::reserve()
                         .ok_or_else(|| running.error(ModuleErrorKind::Storage, frame.body, site))?;

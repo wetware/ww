@@ -5,9 +5,10 @@
 use super::evaluate::Stored;
 use super::heap;
 use super::plan::Resolved;
-use super::types::{self, Catalog, TypeContext, TypeRegistry};
+use super::types::{Catalog, TypeRegistry};
 use super::{charge, Failure, Handle};
 use glia_frontend::analysis::session::Checked;
+use glia_frontend::phrase::descriptors::Translation;
 use glia_frontend::phrase::{Call, Kind, Operation, Pattern, Producer, TypeId, TypeTable};
 use glia_frontend::source::{ModuleGeneration, ModuleIdentity};
 use glia_frontend::types::{BindingId, Error, Graph, Origin, Shape, Ty};
@@ -30,7 +31,7 @@ pub(super) struct ModuleBody {
     pub types: TypeTable,
     pub results: Vec<Option<TypeId>>,
     pub patterns: Vec<Pattern>,
-    pub descriptors: TypeContext,
+    pub descriptors: Translation,
     pub operations: Vec<Operation>,
     pub calls: Vec<Call>,
     pub refs: Vec<Resolved>,
@@ -49,7 +50,7 @@ impl ModuleBody {
                     .capacity()
                     .saturating_mul(size_of::<Pattern>()),
             )
-            .saturating_add(self.descriptors.retained())
+            .saturating_add(self.descriptors.retained_bytes())
             .saturating_add(
                 self.operations
                     .capacity()
@@ -201,6 +202,7 @@ fn copy_block(
     handles: &[Handle],
     registry: &mut TypeRegistry,
     catalog: &Catalog,
+    translation: Translation,
     work: &mut u32,
 ) -> Result<ModuleBody, Failure> {
     let block = &producer.body;
@@ -215,13 +217,13 @@ fn copy_block(
             .saturating_add(block.patterns.len())
             .saturating_add(1),
     )?;
-    let descriptors = types::context(
-        registry,
-        catalog,
+    registry.register_block(
         &block.types,
+        &translation,
         &block.results,
         &block.patterns,
         operations,
+        catalog,
         work,
     )?;
     let copied_types = block.types.clone();
@@ -255,7 +257,7 @@ fn copy_block(
             .get(pc)
             .copied()
             .flatten()
-            .and_then(|id| descriptors.descriptor(id))
+            .and_then(|id| translation.descriptor(id))
     };
     for (pc, operation) in operations.iter().enumerate() {
         let resolved = match &operation.kind {
@@ -300,7 +302,7 @@ fn copy_block(
                 if !matches!(*comparison, Comparison::Equal | Comparison::NotEqual) {
                     return Err(Failure::Unsupported(operation.origin.clone()));
                 }
-                if descriptors.descriptor(*operand).is_none() {
+                if translation.descriptor(*operand).is_none() {
                     return Err(Error::InvalidHandle.into());
                 }
                 Resolved::None
@@ -339,7 +341,7 @@ fn copy_block(
         types: copied_types,
         results: copied_results,
         patterns: copied_patterns,
-        descriptors,
+        descriptors: translation,
         operations: copied_operations,
         calls: copied_calls,
         refs,
@@ -351,9 +353,11 @@ pub(super) fn admit(
     modules: &mut ModuleCache,
     registry: &mut TypeRegistry,
     catalog: &Catalog,
+    translations: Vec<Translation>,
     plan: &glia_frontend::phrase::Plan,
     work: &mut u32,
 ) -> Result<(Vec<Handle>, ModuleAdmission), Failure> {
+    let mut translations = translations.into_iter().map(Some).collect::<Vec<_>>();
     let producers = plan.producers();
     if producers.is_empty() {
         return Ok((
@@ -427,7 +431,11 @@ pub(super) fn admit(
         let parameter = producer.declaration.parameter;
         let initialized = parameter.is_some();
         let needs_root = parameter.is_none() && !producer.discard && *shape == Shape::I32;
-        let body = copy_block(producer, &handles, registry, catalog, work)?;
+        let translation = translations
+            .get_mut(*producer_index)
+            .and_then(Option::take)
+            .ok_or(Error::InvalidHandle)?;
+        let body = copy_block(producer, &handles, registry, catalog, translation, work)?;
         pending.push(ModuleEntry {
             key: *key,
             identity: infos[*producer_index].identity.clone(),

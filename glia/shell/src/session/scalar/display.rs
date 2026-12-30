@@ -2,7 +2,7 @@
 //! use the shared presentation crate; shell-owned values and failures keep the
 //! compact scalar display without fabricating compiler observations.
 use super::heap::{Root, RootKind};
-use super::types::{DescriptorKey, TypeRegistry};
+use super::types::{TypeDisplay, TypeRegistry};
 use super::{EvalError, Failure, ModuleErrorKind, Report, Scalar};
 use crate::transport::{Display, Fault, DISPLAY_BYTES, FRAME_BYTES};
 use glia_diagnostic::{Limits, Source};
@@ -196,30 +196,23 @@ fn write_type(
         return out.write_str("?");
     };
     match key {
-        DescriptorKey::Unit => out.write_str("unit"),
-        DescriptorKey::I32 => out.write_str("i32"),
-        DescriptorKey::Bool => out.write_str("bool"),
-        DescriptorKey::Byte => out.write_str("byte"),
-        DescriptorKey::OptionByte => out.write_str("option<byte>"),
-        DescriptorKey::String => out.write_str("string"),
-        DescriptorKey::Option(inner) => {
+        TypeDisplay::Unit => out.write_str("unit"),
+        TypeDisplay::I32 => out.write_str("i32"),
+        TypeDisplay::Bool => out.write_str("bool"),
+        TypeDisplay::Byte => out.write_str("byte"),
+        TypeDisplay::OptionByte => out.write_str("option<byte>"),
+        TypeDisplay::String => out.write_str("string"),
+        TypeDisplay::Option(inner) => {
             out.write_str("option<")?;
             write_type(registry, *inner, out, depth + 1)?;
             out.write_char('>')
         }
-        DescriptorKey::List(inner) => {
+        TypeDisplay::List(inner) => {
             out.write_str("list<")?;
             write_type(registry, *inner, out, depth + 1)?;
             out.write_char('>')
         }
-        DescriptorKey::Pair(left, right) => {
-            out.write_char('(')?;
-            write_type(registry, *left, out, depth + 1)?;
-            out.write_str(", ")?;
-            write_type(registry, *right, out, depth + 1)?;
-            out.write_char(')')
-        }
-        DescriptorKey::Tuple(items) => {
+        TypeDisplay::Tuple(items) => {
             out.write_char('(')?;
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
@@ -229,7 +222,7 @@ fn write_type(
             }
             out.write_char(')')
         }
-        DescriptorKey::Nominal(id, arguments) => {
+        TypeDisplay::Nominal(id, arguments) => {
             let name = registry
                 .declaration(*id)
                 .map_or("declared type", |declaration| declaration.name.as_str());
@@ -270,12 +263,12 @@ fn write_field(
                 return out.write_str("<value>");
             };
             match registry.entry(descriptor) {
-                Some(DescriptorKey::Bool) => match bits {
+                Some(TypeDisplay::Bool) => match bits {
                     0 => out.write_str("false"),
                     1 => out.write_str("true"),
                     _ => out.write_str("<value>"),
                 },
-                Some(DescriptorKey::I32 | DescriptorKey::Byte) => write!(out, "{bits}"),
+                Some(TypeDisplay::I32 | TypeDisplay::Byte) => write!(out, "{bits}"),
                 _ => write!(out, "{bits}"),
             }
         }
@@ -306,7 +299,7 @@ fn write_root_value(
         return out.write_str("<value>");
     };
     match key {
-        DescriptorKey::Tuple(items) => {
+        TypeDisplay::Tuple(items) => {
             let Some(count) = root.field_count() else {
                 return out.write_str("<value>");
             };
@@ -322,17 +315,7 @@ fn write_root_value(
             }
             out.write_char(')')
         }
-        DescriptorKey::Pair(left, right) => {
-            if root.field_count() != Some(2) {
-                return out.write_str("<value>");
-            }
-            out.write_char('(')?;
-            write_field(registry, root, 0, *left, out, depth + 1)?;
-            out.write_str(", ")?;
-            write_field(registry, root, 1, *right, out, depth + 1)?;
-            out.write_char(')')
-        }
-        DescriptorKey::Nominal(id, _) => {
+        TypeDisplay::Nominal(id, _) => {
             let info = registry.declaration(*id);
             if info.is_some_and(|info| info.visibility == TypeVisibility::Opaque) {
                 let name = info.map_or("declared type", |info| info.name.as_str());
@@ -349,14 +332,23 @@ fn write_root_value(
                 Some(0) => Ok(()),
                 Some(1) => {
                     out.write_char(' ')?;
-                    let payload = root
-                        .tag(2)
-                        .and_then(|value| u64::try_from(value).ok())
-                        .unwrap_or(0);
-                    if payload == 0 {
-                        out.write_str("<value>")
-                    } else {
-                        write_field(registry, root, 0, payload, out, depth + 1)
+                    match root.tag(2).unwrap_or(0) {
+                        -1 => out.write_str("()"),
+                        -2 => {
+                            let Some(bits) = root.field_i32(0) else {
+                                return out.write_str("<value>");
+                            };
+                            write!(out, "{bits}")
+                        }
+                        -3 => match root.field_i32(0) {
+                            Some(0) => out.write_str("false"),
+                            Some(1) => out.write_str("true"),
+                            _ => out.write_str("<value>"),
+                        },
+                        payload if payload > 0 => {
+                            write_field(registry, root, 0, payload as u64, out, depth + 1)
+                        }
+                        _ => out.write_str("<value>"),
                     }
                 }
                 _ => out.write_str(" <value>"),

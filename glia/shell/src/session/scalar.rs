@@ -22,6 +22,7 @@ use crate::transport::{Candidate, CompletionReply};
 use glia_frontend::analysis::session::CompletionLimits;
 use glia_frontend::analysis::session::{self, Rejected};
 use glia_frontend::lookup::library_sources;
+use glia_frontend::phrase::descriptors;
 use glia_frontend::source::{
     resolve_phrase, FhsLibrary, ParseOrigin, ResolveError, SourceError, SourceTable,
 };
@@ -133,6 +134,7 @@ struct Store<V> {
     retained: usize,
     modules: modules::ModuleCache,
     types: types::TypeRegistry,
+    descriptors: descriptors::Registry,
 }
 
 impl<V> Store<V> {
@@ -239,6 +241,7 @@ impl<V> Scalars<V> {
                 retained: 0,
                 modules: modules::ModuleCache::default(),
                 types: types::TypeRegistry::new(),
+                descriptors: descriptors::Registry::default(),
             },
             library: FhsLibrary::from_env().ok().flatten(),
             module_sources: None,
@@ -371,7 +374,11 @@ fn admit<V>(
         .map_err(|_| Error::Allocation)?;
     source.push_str(text);
     let mut handles = Vec::new();
-    let plan::PlanAdmission { admitted, modules } = plan::admit(view, store, work)?;
+    let plan::PlanAdmission {
+        admitted,
+        modules,
+        next_descriptors,
+    } = plan::admit(view, store, work)?;
     let retained = view.target.is_some();
     if retained && admitted.first_target() != view.target {
         return Err(Error::InvalidHandle.into());
@@ -424,27 +431,31 @@ fn admit<V>(
             });
         }
     }
-    Ok(Admission::Value(Box::new(ValueAdmission {
+    Ok(Admission::Value {
         source,
         plan: admitted,
         modules,
         displaced,
         root,
         handles,
-    })))
+        next_descriptors,
+    })
 }
 
-struct ValueAdmission {
-    source: String,
-    plan: Admitted,
-    modules: modules::ModuleAdmission,
-    displaced: Vec<Handle>,
-    root: Option<heap::Root>,
-    handles: Vec<Handle>,
-}
-
+#[allow(
+    clippy::large_enum_variant,
+    reason = "avoid allocating the admission guard during fallible preparation"
+)]
 enum Admission {
-    Value(Box<ValueAdmission>),
+    Value {
+        source: String,
+        plan: Admitted,
+        modules: modules::ModuleAdmission,
+        displaced: Vec<Handle>,
+        root: Option<heap::Root>,
+        handles: Vec<Handle>,
+        next_descriptors: descriptors::Registry,
+    },
     Types,
 }
 
@@ -478,18 +489,20 @@ impl<'a, V> Prepared<'a, V> {
         // Infallible from here. Commit shared refinements and diagnostic
         // source together. Dropping Running cannot undo either of them.
         let (admission, evaluation) = self.checked.begin_evaluation();
-        let Admission::Value(value) = admission else {
-            return None;
-        };
-        let ValueAdmission {
+        let Admission::Value {
             source,
             plan,
             modules,
             displaced,
             root,
             handles,
-        } = *value;
+            next_descriptors,
+        } = admission
+        else {
+            return None;
+        };
         let store = self.store;
+        store.descriptors = next_descriptors;
         let modules::ModuleAdmission {
             pending,
             initializers,

@@ -4,6 +4,7 @@
 
 use super::{charge, modules, types, Failure, Handle, Store, MAX_RECORDS};
 use glia_frontend::analysis::session::Checked;
+use glia_frontend::phrase::descriptors::{self, Translation};
 use glia_frontend::phrase::{self, Call, Declaration, Kind, Limits, Member, Plan, Reference};
 use glia_frontend::types::{BindingId, Error, Origin};
 use glia_frontend::Comparison;
@@ -39,7 +40,7 @@ pub(super) struct BodyRange {
 
 pub(super) struct Admitted {
     pub plan: Plan,
-    pub descriptors: types::TypeContext,
+    pub descriptors: Translation,
     pub refs: Vec<Resolved>,
     pub records: usize,
     pub retained: usize,
@@ -48,6 +49,7 @@ pub(super) struct Admitted {
 pub(super) struct PlanAdmission {
     pub admitted: Admitted,
     pub modules: modules::ModuleAdmission,
+    pub next_descriptors: descriptors::Registry,
 }
 
 fn map_rejection<V>(view: &Checked<'_, V>, error: phrase::Rejection) -> Failure {
@@ -119,28 +121,42 @@ fn admit_inner<V>(
     store: &mut Store<V>,
     work: &mut u32,
 ) -> Result<PlanAdmission, Failure> {
-    let registry_before = store.types.bytes();
     let catalog = types::Catalog::new(view, work)?;
+    store.types.remember(&catalog, work)?;
     let plan =
         phrase::plan_algebraic(view, work, LIMITS).map_err(|error| map_rejection(view, error))?;
-    let descriptors = types::context(
-        &mut store.types,
-        &catalog,
-        plan.types(),
-        plan.results(),
-        plan.patterns(),
-        plan.operations(),
-        work,
-    )?;
+    let prepared = store
+        .descriptors
+        .prepare(&plan, work, LIMITS)
+        .map_err(map_failure)?;
+    let descriptor_retained = prepared.retained_bytes();
+    if store.retained.saturating_add(descriptor_retained) > super::MAX_RETAINED_BYTES {
+        return Err(Failure::Limit);
+    }
+    let descriptors::Prepared {
+        next,
+        submission,
+        producers,
+        ..
+    } = prepared;
     let (producer_handles, module_admission) = modules::admit(
         view,
         &mut store.modules,
         &mut store.types,
         &catalog,
+        producers,
         &plan,
         work,
     )?;
-    let _ = registry_before;
+    store.types.register_block(
+        plan.types(),
+        &submission,
+        plan.results(),
+        plan.patterns(),
+        plan.operations(),
+        &catalog,
+        work,
+    )?;
     let operation_count = plan.operations().len();
     charge(work, operation_count)?;
     let mut refs = Vec::new();
@@ -153,7 +169,7 @@ fn admit_inner<V>(
             .get(pc)
             .copied()
             .flatten()
-            .and_then(|id| descriptors.descriptor(id))
+            .and_then(|id| submission.descriptor(id))
     };
     let mut member_index = 0usize;
     for (pc, operation) in plan.operations().iter().enumerate() {
@@ -238,7 +254,7 @@ fn admit_inner<V>(
                 if !matches!(*comparison, Comparison::Equal | Comparison::NotEqual) {
                     return Err(Failure::Unsupported(operation.origin.clone()));
                 }
-                if descriptors.descriptor(*operand).is_none() {
+                if submission.descriptor(*operand).is_none() {
                     return Err(Error::InvalidHandle.into());
                 }
                 Resolved::None
@@ -261,16 +277,17 @@ fn admit_inner<V>(
     let retained = plan
         .retained_bytes()
         .saturating_add(refs.capacity().saturating_mul(size_of::<Resolved>()))
-        .saturating_add(descriptors.retained());
+        .saturating_add(submission.retained_bytes());
     Ok(PlanAdmission {
         admitted: Admitted {
             plan,
-            descriptors,
+            descriptors: submission,
             refs,
             records,
             retained,
         },
         modules: module_admission,
+        next_descriptors: next,
     })
 }
 impl Admitted {
