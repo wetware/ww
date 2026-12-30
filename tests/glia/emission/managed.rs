@@ -1342,7 +1342,7 @@ fn algebraic_commands_project_wide_fields_and_skip_inactive_payloads() {
         r#"type flag {{ Off On i32 }}
         let select v = match v {{ case On n -> n case Off -> 42 }}
         let main () =
-          let ({binders}last) = ({values},"ok") in
+          let ({binders}last) = ({values}"ok") in
           if select Off == 42 then perform IO::write_string last else ()"#
     );
     let text = ordinary_wat(&source);
