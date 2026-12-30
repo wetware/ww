@@ -177,6 +177,7 @@ impl Job {
         ensure!(config.image == self.reference, "native profile mismatch");
         self.limits.check()?;
         let adapter_sha256 = self.adapter_sha256.clone();
+        let receipt = self.receipt.clone();
         with_launcher(
             move || {
                 for (file, pin) in [
@@ -191,11 +192,27 @@ impl Job {
                     let hash = Sha256::digest(std::fs::read(file)?);
                     ensure!(hex::encode(hash) == pin, "native executable pin mismatch");
                 }
-                let mut child = super::launcher::launch_prepared(&config, &archive_sha256)?;
+                let (mut child, diagnostics) = if receipt.is_some() {
+                    let (rx, tx) = std::os::unix::net::UnixDatagram::pair()?;
+                    rx.set_nonblocking(true)?;
+                    (
+                        super::launcher::launch_prepared_observed(&config, &archive_sha256, tx)?,
+                        Some(rx),
+                    )
+                } else {
+                    (
+                        super::launcher::launch_prepared(&config, &archive_sha256)?,
+                        None,
+                    )
+                };
                 let stream = child.take_stream()?;
                 stream.set_nonblocking(true)?;
                 Ok((stream, move || {
-                    let exit = child.shutdown()?;
+                    let exit = child.shutdown();
+                    if let (Some(log), Some(socket)) = (receipt, diagnostics) {
+                        log.observe(socket);
+                    }
+                    let exit = exit?;
                     ensure!(exit.success(), "native supervisor cleanup unconfirmed");
                     Ok(())
                 }))

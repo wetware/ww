@@ -36,6 +36,11 @@ impl super::BootArgs {
     /// Persist the same arguments accepted by `boot`, with invocation-local paths
     /// frozen. This validates metadata and identity, but imports no content.
     pub(super) fn service_argv(mut self, home: &Path) -> Result<Vec<String>> {
+        #[cfg(native_cells)]
+        ensure!(
+            self.native_profile.is_none(),
+            "native profiles require explicit foreground ww boot"
+        );
         ensure!(!self.insecure_ephemeral, "daemon registration requires an existing persistent identity; use ww keygen --output PATH first");
         let cwd = std::env::current_dir().context("read daemon registration CWD")?;
         let identity = absolute(

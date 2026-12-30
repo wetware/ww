@@ -1,0 +1,304 @@
+//! An operator profile lives outside the mounted FHS. Its only guest-visible
+//! fields are the policy route and the selected binary manifest identity.
+use super::{sha256, Job, Limits};
+use anyhow::{ensure, Context, Result};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::Read,
+    os::unix::{fs::MetadataExt, fs::OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::sync::Semaphore;
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Route {
+    Runtime,
+    Direct,
+    Once,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    route: Route,
+    kernel_sha256: String,
+    policy_sha256: String,
+    reference: String,
+    manifest_digest: String,
+    config_digest: String,
+    argv: Vec<String>,
+    limits: Limits,
+    state: PathBuf,
+    store: PathBuf,
+    fhs: PathBuf,
+    cache: PathBuf,
+    inventory_sha256: String,
+    supervisor_sha256: String,
+    adapter_sha256: String,
+    archive_sha256: String,
+    #[cfg(target_os = "linux")]
+    cgroup_base: String,
+    #[cfg(target_os = "macos")]
+    domain: String,
+}
+
+/// Immutable approval and one reservation shared by every generation.
+pub struct Operator {
+    profile: Profile,
+    pub(crate) job: Job,
+    pub(super) slot: Arc<Semaphore>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    assets: ww_native_macos_assets::LinuxAssets,
+}
+
+fn private(meta: &std::fs::Metadata, mode: u32) -> bool {
+    // SAFETY: geteuid has no arguments.
+    meta.mode() & 0o7777 == mode && meta.uid() == unsafe { libc::geteuid() }
+}
+
+fn pin(s: &str) -> Result<[u8; 32]> {
+    ensure!(sha256(s), "expected 64 lowercase SHA-256 digits");
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(s, &mut bytes)?;
+    Ok(bytes)
+}
+
+impl Profile {
+    fn read(path: &Path) -> Result<Self> {
+        ensure!(path.is_absolute(), "use an absolute native profile path");
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .context("open native profile")?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && private(&meta, 0o600) && meta.len() <= 65536,
+            "native profile must be an owned mode 0600 regular file up to 64 KiB"
+        );
+        let mut bytes = Vec::new();
+        file.take(65537).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 65536, "oversized native profile");
+        serde_json::from_slice(&bytes).context("parse native profile")
+    }
+
+    fn validate(&self) -> Result<Job> {
+        for s in [
+            &self.kernel_sha256,
+            &self.policy_sha256,
+            &self.inventory_sha256,
+            &self.supervisor_sha256,
+            &self.archive_sha256,
+            &self.adapter_sha256,
+        ] {
+            pin(s)?;
+        }
+        #[cfg(target_os = "macos")]
+        pin(&self.domain).context("invalid trust domain")?;
+        for dir in [&self.state, &self.cache, &self.store, &self.fhs] {
+            ensure!(
+                dir.is_absolute() && dir.symlink_metadata()?.is_dir(),
+                "expected absolute directory {}",
+                dir.display()
+            );
+        }
+        for dir in [&self.state, &self.cache] {
+            ensure!(
+                private(&dir.symlink_metadata()?, 0o700),
+                "expected owned mode 0700 directory {}",
+                dir.display()
+            );
+        }
+        let job = Job::fixed(
+            self.reference.clone(),
+            self.manifest_digest.clone(),
+            self.config_digest.clone(),
+            self.adapter_sha256.clone(),
+            self.argv.clone(),
+            self.limits,
+        );
+        job.validate()?;
+        Ok(job)
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn guest(&self) -> Result<ww_native_macos_assets::Guest> {
+        Ok(ww_native_macos_assets::Guest {
+            fhs: self.fhs.clone(),
+            cache: self.cache.clone(),
+            state: self.state.clone(),
+            store: self.store.clone(),
+            console: self
+                .state
+                .join(format!("console-{}.log", rand::random::<u128>())),
+            image: self.reference.clone(),
+            domain: self.domain.clone(),
+            inventory: pin(&self.inventory_sha256)?,
+            supervisor: pin(&self.supervisor_sha256)?,
+            adapter: pin(&self.adapter_sha256)?,
+            archive: pin(&self.archive_sha256)?,
+        })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn linux(&self) -> Result<ww_native_macos_assets::LinuxAssets> {
+        let findings = native_protocol::doctor::check(&self.cgroup_base, false);
+        ensure!(
+            findings.is_empty(),
+            "native prerequisites failed: {}",
+            findings
+                .iter()
+                .map(|f| format!("{} {}", f.code, f.message))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let mut archive = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.store.join("store.tar"))?;
+        let meta = archive.metadata()?;
+        ensure!(
+            meta.is_file() && (1..=1792 << 20).contains(&meta.len()),
+            "invalid native archive"
+        );
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0; 128 << 10];
+        loop {
+            let count = archive.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&buffer[..count]);
+        }
+        ensure!(
+            hex::encode(hash.finalize()) == self.archive_sha256,
+            "archive pin mismatch"
+        );
+        Ok(ww_native_macos_assets::install_linux(
+            &self.fhs,
+            &self.cache,
+            pin(&self.inventory_sha256)?,
+            pin(&self.supervisor_sha256)?,
+            pin(&self.adapter_sha256)?,
+        )?)
+    }
+}
+
+impl Operator {
+    pub(super) fn state(&self) -> &Path {
+        &self.profile.state
+    }
+
+    /// Verify private operator inputs on a blocking worker, without launching.
+    pub async fn load(path: PathBuf) -> Result<Arc<Self>> {
+        tokio::task::spawn_blocking(move || Self::open(&path)).await?
+    }
+
+    fn open(path: &Path) -> Result<Arc<Self>> {
+        ensure!(
+            cfg!(target_arch = "aarch64"),
+            "native lending requires ARM64"
+        );
+        let profile = Profile::read(path)?;
+        let job = profile.validate()?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        ww_native_macos_assets::verify_guest(&profile.guest()?)
+            .context("verify native guest assets")?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let assets = profile.linux().context("verify native Linux inputs")?;
+        Ok(Arc::new(Self {
+            profile,
+            job,
+            slot: Arc::new(Semaphore::new(1)),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            assets,
+        }))
+    }
+
+    pub(crate) fn check_generation(&self, kernel: &[u8], policy: &[u8]) -> Result<()> {
+        ensure!(
+            hex::encode(Sha256::digest(kernel)) == self.profile.kernel_sha256,
+            "native profile kernel pin mismatch"
+        );
+        ensure!(
+            hex::encode(Sha256::digest(policy)) == self.profile.policy_sha256,
+            "native profile policy pin mismatch"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn selection(&self) -> Result<String> {
+        let route = match self.profile.route {
+            Route::Runtime => "runtime",
+            Route::Direct => "direct",
+            Route::Once => "once",
+        };
+        Ok(format!(
+            "WW_NATIVE_PROFILE={route}:{}",
+            hex::encode(self.job.identity()?.to_bytes())
+        ))
+    }
+
+    pub(crate) fn runtime(&self) -> bool {
+        self.profile.route == Route::Runtime
+    }
+
+    pub(super) fn once(&self) -> bool {
+        self.profile.route == Route::Once
+    }
+
+    pub(super) async fn run<F: std::future::Future<Output = Result<()>>>(
+        self: Arc<Self>,
+        job: Job,
+        run: impl FnOnce(super::Allocation) -> F,
+    ) -> Result<()> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use tokio_util::compat::TokioAsyncReadCompatExt;
+            let mut guest = self.profile.guest()?;
+            if let Some(log) = &job.receipt {
+                guest.console = guest.state.join(format!("console-{}.log", log.id));
+            }
+            ww_native_macos_assets::run_guest(&guest, move |rpc, control| {
+                job.run_controlled(rpc.compat(), control, run)
+            })
+            .await?
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let state = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .prefix("cell-")
+                .tempdir_in(&self.profile.state)?
+                .keep();
+            let config = super::launcher::Config {
+                supervisor: self.assets.supervisor.clone(),
+                cell_binary: self.assets.cell_binary.clone(),
+                store: self.profile.store.clone(),
+                state_dir: state.clone(),
+                image: job.reference.clone(),
+                cgroup_base: self.profile.cgroup_base.clone(),
+            };
+            job.run_linux(
+                config,
+                self.profile.supervisor_sha256.clone(),
+                self.profile.archive_sha256.clone(),
+                run,
+            )
+            .await?;
+            // Never recursively delete an uncertain execution tree.
+            std::fs::remove_dir(state).context("native state directory not empty")?;
+            Ok(())
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = (job, run);
+            anyhow::bail!("native lending requires ARM64")
+        }
+    }
+}

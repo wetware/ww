@@ -95,7 +95,68 @@ impl ExecutionCeiling {
     pub fn decode(wire: execution_ceiling::Reader<'_>) -> capnp::Result<Self> {
         let runtime = scope::read_scope(wire.get_runtime()?)?;
         let direct = scope::read_scope(wire.get_direct()?)?;
-        let limits = read_limits(wire.get_limits()?)?;
+        #[cfg(native_cells)]
+        if !matches!(runtime.request().native, scope::Selection::None)
+            || !matches!(direct.request().native, scope::Selection::None)
+        {
+            return Err(capnp::Error::failed("container execution withheld".into()));
+        }
+        Self::wasm(
+            &runtime,
+            &direct,
+            read_limits(wire.get_limits()?)?,
+            wire.get_limits()?.has_wasm(),
+        )
+    }
+
+    #[cfg(native_cells)]
+    pub(crate) fn registration(
+        wire: execution_ceiling::Reader<'_>,
+        operator: Option<&Arc<crate::native::Operator>>,
+    ) -> capnp::Result<(Self, Option<(bool, Allocation)>)> {
+        let Some(operator) = operator else {
+            return Ok((Self::decode(wire)?, None));
+        };
+        let runtime = scope::read_scope(wire.get_runtime()?)?;
+        let direct = scope::read_scope(wire.get_direct()?)?;
+        let limits = wire.get_limits()?;
+        let wasm = Self::wasm(
+            &runtime,
+            &direct,
+            read_wasm_limits(limits)?,
+            limits.has_wasm(),
+        )?;
+        // Never translate a request on the other route into this profile.
+        let route = operator.runtime();
+        let selection = if route { &runtime } else { &direct };
+        let prepared = match selection.request().native {
+            scope::Selection::None => None,
+            selection => {
+                let ceiling = operator
+                    .job
+                    .limits
+                    .restrict(crate::native::Restrictions::read(limits)?)?;
+                let profile = Allocation::prepared(operator.clone(), ceiling);
+                if let scope::Selection::Only([(cid, platform)]) = selection {
+                    scope::check_profile(&profile, *cid, platform)?;
+                }
+                Some((route, profile))
+            }
+        };
+        if limits.has_native() && prepared.is_none() {
+            return Err(capnp::Error::failed(
+                "native limits without execution".into(),
+            ));
+        }
+        Ok((wasm, prepared))
+    }
+
+    fn wasm(
+        runtime: &scope::WireScope,
+        direct: &scope::WireScope,
+        limits: FuelLimits,
+        restricted: bool,
+    ) -> capnp::Result<Self> {
         let ceiling = Self {
             runtime: runtime.images()?,
             direct: direct.images()?,
@@ -107,7 +168,7 @@ impl ExecutionCeiling {
             },
             limits,
         };
-        if ceiling.is_disabled() && wire.get_limits()?.has_wasm() {
+        if ceiling.is_disabled() && restricted {
             return Err(capnp::Error::failed("Wasm limits without execution".into()));
         }
         Ok(ceiling)
@@ -556,7 +617,7 @@ impl execution_issuer::Server for LoginIssuer {
                 let charge = cid.to_bytes().len();
                 let limits = ceiling.intersect(params.get_limits()?)?;
                 self.check_capacity(charge)?;
-                let single_use = params.get_single_use();
+                let single_use = params.get_single_use() || profile.single_use();
                 let guard = self.resources.guard.clone();
                 let registry = self.resources.registry.clone();
                 let _current = current_epoch(&self.resources.guard)?;

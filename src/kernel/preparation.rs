@@ -42,6 +42,7 @@ impl PreparedKernel {
         client: &ipfs::HttpClient,
         http: bool,
         discovery: bool,
+        #[cfg(native_cells)] operator: Option<&crate::native::Operator>,
     ) -> Result<()> {
         use anyhow::Context;
         use cell::image::{select_executable, ExecutableSelection};
@@ -50,6 +51,11 @@ impl PreparedKernel {
         };
         use cell::proc::KernelStartupFailure;
 
+        #[cfg(native_cells)]
+        anyhow::ensure!(
+            operator.is_none() || self.auth_required(),
+            "native profile requires an auth policy"
+        );
         verify_execution_generation(self.file.bytes())
             .context(KernelStartupFailure::unpaired(cell::packaging::KERNEL_PATH))?;
         for (path, selected) in [
@@ -62,8 +68,14 @@ impl PreparedKernel {
             }
             let parts = path.split('/').map(str::to_owned).collect::<Vec<_>>();
             match select_executable(client, self.effective_root(), &parts).await? {
-                ExecutableSelection::File { bytes, .. } => verify_execution_generation(&bytes)
-                    .with_context(|| KernelStartupFailure::unpaired(path))?,
+                ExecutableSelection::File { bytes, .. } => {
+                    verify_execution_generation(&bytes)
+                        .with_context(|| KernelStartupFailure::unpaired(path))?;
+                    #[cfg(native_cells)]
+                    if let (AUTH_PATH, Some(op)) = (path, operator) {
+                        op.check_generation(self.file.bytes(), &bytes)?;
+                    }
+                }
                 ExecutableSelection::Missing if path != AUTH_PATH => (),
                 _ => anyhow::bail!("invalid execution service {path}"),
             }

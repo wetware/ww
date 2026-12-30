@@ -65,6 +65,7 @@ impl TrialImage {
             adapter_sha256: Trial::ADAPTER_SHA256.into(),
             default_argv: vec![self.program.into()],
             fixed_command: false,
+            receipt: None,
             limits: self.limits,
         }
     }

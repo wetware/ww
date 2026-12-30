@@ -1,6 +1,11 @@
 //! Native grants use Terminal's committed owner and the Host's Process facade.
 //! One private supervisor can enforce limits for one process tree at a time.
 mod control;
+mod operator;
+mod receipt;
+pub use operator::Operator;
+use receipt::Receipt;
+use serde_json::json;
 #[cfg(test)]
 mod driver;
 #[cfg(test)]
@@ -23,7 +28,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 #[cfg(all(feature = "native-cells", target_os = "linux"))]
 pub use native_protocol::launcher;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Limits {
     pub memory_bytes: u64,
     pub pids_max: u64,
@@ -122,6 +128,7 @@ pub(crate) struct Restrictions {
 }
 
 /// Operator-selected prepared linux/arm64 profile. Prepared archives never receive a Membrane.
+#[derive(Clone)]
 pub struct Job {
     pub reference: String,
     pub manifest_digest: String,
@@ -129,6 +136,7 @@ pub struct Job {
     pub adapter_sha256: String,
     pub default_argv: Vec<String>,
     pub(crate) fixed_command: bool,
+    receipt: Option<Arc<Receipt>>,
     pub limits: Limits,
 }
 
@@ -147,6 +155,21 @@ fn digest(value: &str) -> bool {
 pub struct Allocation(Rc<Binding>);
 
 impl Allocation {
+    pub(crate) fn prepared(operator: Arc<Operator>, limits: Limits) -> Self {
+        let mut job = operator.job.clone();
+        job.limits = limits;
+        Self(Rc::new(Binding {
+            job,
+            permit: operator.slot.clone(),
+            endpoint: Endpoint::Prepared(operator),
+            _driver: None,
+        }))
+    }
+
+    pub(crate) fn single_use(&self) -> bool {
+        matches!(&self.0.endpoint, Endpoint::Prepared(op) if op.once())
+    }
+
     pub(crate) fn limits(&self) -> Limits {
         self.0.job.limits
     }
@@ -156,11 +179,16 @@ impl Allocation {
     }
 }
 
+enum Endpoint {
+    Prepared(Arc<Operator>),
+    Connected(supervisor::Client),
+}
+
 struct Binding {
     job: Job,
     // All grants and their descendants share this reservation and endpoint.
     permit: Arc<Semaphore>,
-    bootstrap: supervisor::Client,
+    endpoint: Endpoint,
     // A controlled transaction owns the driver outside the grant.
     _driver: Option<rpc::managed_rpc::ManagedRpc>,
 }
@@ -184,6 +212,7 @@ impl Job {
             default_argv,
             limits,
             fixed_command: true,
+            receipt: None,
         }
     }
 
@@ -195,10 +224,7 @@ impl Job {
         )
     }
 
-    async fn verify(
-        &self,
-        stream: impl futures::AsyncRead + futures::AsyncWrite + 'static,
-    ) -> Result<rpc::vat_dial::VatDial<supervisor::Client>> {
+    fn validate(&self) -> Result<&str> {
         let (_, index) = native_oci::pinned(&self.reference)?;
         ensure!(
             digest(&self.manifest_digest)
@@ -214,6 +240,15 @@ impl Job {
             "invalid prepared command"
         );
         self.limits.check()?;
+        self.identity()?;
+        Ok(index)
+    }
+
+    async fn verify(
+        &self,
+        stream: impl futures::AsyncRead + futures::AsyncWrite + 'static,
+    ) -> Result<rpc::vat_dial::VatDial<supervisor::Client>> {
+        let index = self.validate()?;
         let vat = rpc::vat_dial::connect::<_, supervisor::Client>(stream);
         let reply = tokio::time::timeout(
             Duration::from_secs(10),
@@ -251,7 +286,7 @@ impl Job {
         Allocation(Rc::new(Binding {
             job: self,
             permit: Arc::new(Semaphore::new(1)),
-            bootstrap,
+            endpoint: Endpoint::Connected(bootstrap),
             _driver: driver,
         }))
     }
@@ -361,51 +396,163 @@ impl executor::Server for Grant {
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| capnp::Error::overloaded("native capacity exhausted".into()))?;
-            let mut request = binding.bootstrap.spawn_request();
-            {
-                let mut out = request.get();
-                let mut argv = out.reborrow().init_args(args.len() as u32);
-                for (i, s) in args.into_iter().enumerate() {
-                    argv.set(i as u32, s);
-                }
-                let mut overrides = out.reborrow().init_env(env.len() as u32);
-                for (i, s) in env.into_iter().enumerate() {
-                    overrides.set(i as u32, s);
-                }
-                out.set_cwd("/");
-                out.set_accept_clean_refusal(true);
-                out.set_pipe_stderr(p.get_pipe_stderr());
-                let mut limits = out.init_limits();
-                limits.set_memory_bytes(self.limits.memory_bytes);
-                limits.set_pids_max(self.limits.pids_max);
-                limits.set_cpu_quota_micros(self.limits.cpu_quota_micros);
-                limits.set_cpu_period_micros(self.limits.cpu_period_micros);
-                limits.set_nofile(self.limits.nofile);
-                limits.set_wall_millis(self.limits.wall_millis);
-            }
-            let pending = {
-                let _current = current_epoch(&self.guard)?;
-                self.dispatch.consume()?;
-                #[cfg(test)]
-                EVENTS.with(|events| events.borrow_mut().dispatches += 1);
-                request.send().promise
-            };
-            // Keep driving the private handoff even if the caller disconnects.
-            // Dropping an unpublished ProcessImpl requests tree termination.
-            let admission = Admission {
-                allocation: self.allocation.clone(),
-                permit: Reservation(Some(permit)),
-                owner: self.owner,
+            let call = Invocation {
+                args,
+                env,
                 parent,
+                pipe_stderr: p.get_pipe_stderr(),
             };
-            let (id, host) = tokio::task::spawn_local(admission.start(pending))
-                .await
-                .map_err(failed)??;
+            let (id, host) = match &binding.endpoint {
+                Endpoint::Connected(bootstrap) => self.send(bootstrap, call, permit, None).await?,
+                Endpoint::Prepared(operator) => self.launch(operator.clone(), call, permit).await?,
+            };
             let _current = current_epoch(&self.guard)?;
             results.get().init_instance_id().set_bytes(id.as_bytes());
             results.get().set_process(capnp_rpc::new_client(host));
             Ok(())
         })
+    }
+}
+
+struct Invocation {
+    args: Vec<String>,
+    env: Vec<String>,
+    parent: Option<CellInstanceId>,
+    pipe_stderr: bool,
+}
+
+type Spawned = (CellInstanceId, rpc::ProcessImpl);
+type Deferred = tokio::sync::oneshot::Sender<(rpc::CleanupPublisher, i32)>;
+
+impl Grant {
+    // An owning task spans private dispatch through launcher reap. Abandoning
+    // the public spawn cannot abandon the transaction or release its slot.
+    async fn launch(
+        self: &Rc<Self>,
+        op: Arc<Operator>,
+        call: Invocation,
+        permit: OwnedSemaphorePermit,
+    ) -> capnp::Result<Spawned> {
+        let reservation = Reservation(Some(permit));
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let mut grant = (**self).clone();
+        let mut job = grant.allocation.0.job.clone();
+        let owner = hex::encode(self.owner.to_bytes());
+        let task = tokio::task::spawn_local(async move {
+            if reply.is_closed() || grant.guard.check().is_err() {
+                reservation.release();
+                return;
+            }
+            let receipt = Receipt::new(op.clone());
+            receipt.note(
+                "reserved",
+                json!({"owner":owner,"manifest":job.manifest_digest}),
+            );
+            job.receipt = Some(receipt.clone());
+            let (finish, mut deferred) = tokio::sync::oneshot::channel();
+            let outcome = op
+                .run(job, move |allocation| async move {
+                    if reply.is_closed() {
+                        return Ok(());
+                    }
+                    grant.allocation = allocation;
+                    let binding = &grant.allocation.0;
+                    let Endpoint::Connected(bootstrap) = &binding.endpoint else {
+                        anyhow::bail!("missing supervisor");
+                    };
+                    let inner = binding.permit.clone().try_acquire_owned()?;
+                    let spawned = grant.send(bootstrap, call, inner, Some(finish)).await;
+                    // An unpublished Process requests termination on drop.
+                    let _ = reply.send(spawned);
+                    Ok(())
+                })
+                .await;
+            match outcome {
+                Ok(()) => {
+                    receipt.note("reaped", json!(null));
+                    reservation.release();
+                    receipt.note("released", json!(null));
+                    receipt.save().await;
+                    if let Ok((publish, code)) = deferred.try_recv() {
+                        publish.cleaned(code);
+                    }
+                    tracing::debug!("native launcher reaped, capacity released");
+                }
+                Err(error) => {
+                    drop(reservation);
+                    receipt.note("quarantined", json!(null));
+                    receipt.save().await;
+                    tracing::warn!(%error, "native launcher unconfirmed, capacity quarantined");
+                }
+            }
+        });
+        let result = result
+            .await
+            .unwrap_or_else(|_| Err(failed("native launcher unavailable")));
+        if result.is_err() {
+            // Complete a typed refusal's launcher teardown before allowing a retry.
+            task.await.map_err(failed)?;
+        }
+        result
+    }
+
+    async fn send(
+        &self,
+        bootstrap: &supervisor::Client,
+        call: Invocation,
+        permit: OwnedSemaphorePermit,
+        deferred: Option<Deferred>,
+    ) -> capnp::Result<Spawned> {
+        let Invocation {
+            args,
+            env,
+            parent,
+            pipe_stderr,
+        } = call;
+        let mut request = bootstrap.spawn_request();
+        {
+            let mut out = request.get();
+            let mut argv = out.reborrow().init_args(args.len() as u32);
+            for (i, s) in args.into_iter().enumerate() {
+                argv.set(i as u32, s);
+            }
+            let mut overrides = out.reborrow().init_env(env.len() as u32);
+            for (i, s) in env.into_iter().enumerate() {
+                overrides.set(i as u32, s);
+            }
+            out.set_cwd("/");
+            out.set_accept_clean_refusal(true);
+            out.set_pipe_stderr(pipe_stderr);
+            let mut limits = out.init_limits();
+            limits.set_memory_bytes(self.limits.memory_bytes);
+            limits.set_pids_max(self.limits.pids_max);
+            limits.set_cpu_quota_micros(self.limits.cpu_quota_micros);
+            limits.set_cpu_period_micros(self.limits.cpu_period_micros);
+            limits.set_nofile(self.limits.nofile);
+            limits.set_wall_millis(self.limits.wall_millis);
+        }
+        let pending = {
+            let _current = current_epoch(&self.guard)?;
+            self.dispatch.consume()?;
+            if let Some(log) = &self.allocation.0.job.receipt {
+                log.note("dispatch", json!({"parent":parent.map(|p| p.to_string()),"wall_millis":self.limits.wall_millis}));
+            }
+            #[cfg(test)]
+            EVENTS.with(|events| events.borrow_mut().dispatches += 1);
+            request.send().promise
+        };
+        // Keep driving the private handoff even if the caller disconnects.
+        // Dropping an unpublished ProcessImpl requests tree termination.
+        let admission = Admission {
+            allocation: self.allocation.clone(),
+            permit: Reservation(Some(permit)),
+            owner: self.owner,
+            parent,
+            deferred,
+        };
+        tokio::task::spawn_local(admission.start(pending))
+            .await
+            .map_err(failed)?
     }
 }
 
@@ -429,6 +576,7 @@ impl Drop for Reservation {
 }
 
 struct Admission {
+    deferred: Option<Deferred>,
     allocation: Allocation,
     permit: Reservation,
     owner: UserId,
@@ -453,6 +601,28 @@ thread_local! {
     pub(crate) static CLEANED_IDENTITY: Cell<Option<(UserId, Option<CellInstanceId>)>> = const { Cell::new(None) };
 }
 
+// Keep bounded public output readable after a short-lived supervisor exits.
+// The Host's ordinary ByteStream server serializes readers and enforces EOF.
+fn buffer_output(
+    remote: crate::system_capnp::byte_stream::Client,
+    drains: &mut Vec<tokio::task::JoinHandle<capnp::Result<()>>>,
+) -> crate::system_capnp::byte_stream::Client {
+    use tokio::io::AsyncWriteExt;
+    let (reader, mut writer) = tokio::io::duplex(64 << 10);
+    drains.push(tokio::task::spawn_local(async move {
+        loop {
+            let mut read = remote.read_request();
+            read.get().set_max_bytes(64 << 10);
+            let reply = read.send().promise.await?;
+            let data = reply.get()?.get_data()?;
+            if data.is_empty() || writer.write_all(data).await.is_err() {
+                return Ok(());
+            }
+        }
+    }));
+    capnp_rpc::new_client(rpc::ByteStreamImpl::new(reader, rpc::StreamMode::ReadOnly))
+}
+
 impl Admission {
     async fn start(
         self,
@@ -462,11 +632,13 @@ impl Admission {
         >,
     ) -> capnp::Result<(CellInstanceId, rpc::ProcessImpl)> {
         let Self {
+            deferred,
             allocation,
             permit,
             owner,
             parent,
         } = self;
+        let receipt = allocation.0.job.receipt.clone();
         let reply = pending.await?;
         let child = reply.get()?;
         if child.has_clean_refusal() {
@@ -478,15 +650,22 @@ impl Admission {
             child.get_clean_refusal()?.get_reason()?.to_str()?;
             #[cfg(test)]
             EVENTS.with(|events| events.borrow_mut().refusals += 1);
+            if let Some(log) = &receipt {
+                log.note("clean-refusal", json!(null));
+            }
             permit.release();
             return Err(failed("native supervisor refused startup"));
         }
         let id =
             CellInstanceId::from_bytes(child.get_instance_id()?.get_bytes()?).map_err(failed)?;
         let process = child.get_process()?;
+        if let Some(log) = &receipt {
+            log.note("admitted", json!(id.to_string()));
+        }
         let (publish, cleanup) = rpc::cleanup_channel();
         let (tx, mut terminate) = tokio::sync::watch::channel(false);
         let terminate_handle = rpc::TerminationHandle::new(tx);
+        let mut drains = Vec::new();
         let handoff = async {
             let (stdin, stdout, stderr) = tokio::try_join!(
                 process.stdin_request().send().promise,
@@ -496,6 +675,14 @@ impl Admission {
             let stdin = stdin.get()?.get_stream()?;
             let stdout = stdout.get()?.get_stream()?;
             let stderr = stderr.get()?.get_stream()?;
+            let (stdout, stderr) = if deferred.is_some() {
+                (
+                    buffer_output(stdout, &mut drains),
+                    buffer_output(stderr, &mut drains),
+                )
+            } else {
+                (stdout, stderr)
+            };
             capnp::Result::Ok(rpc::ProcessImpl::new(
                 stdin,
                 stdout,
@@ -523,12 +710,16 @@ impl Admission {
             let result = tokio::select! {
                 result = &mut wait => result,
                 _ = terminate.changed() => {
+                    if let Some(log) = &receipt { log.note("termination-request", json!(id.to_string())); }
                     let kill = process.kill_request().send().promise;
                     tokio::select! { result = &mut wait => result, _ = kill => wait.await }
                 }
             };
             match result.and_then(|r| Ok(r.get()?.get_exit_code())) {
                 Ok(code) => {
+                    if let Some(log) = &receipt {
+                        log.note("private-wait", json!(code));
+                    }
                     tracing::debug!(%id,?owner,?parent,code,"native Cell cleaned");
                     #[cfg(test)]
                     CLEANED_IDENTITY.set(Some((owner, parent)));
@@ -538,8 +729,26 @@ impl Admission {
                         events.waits += 1;
                         events.exit = Some(code);
                     });
-                    permit.release();
-                    publish.cleaned(code);
+                    if let Some(deferred) = deferred {
+                        // Drain the final private bytes before closing the transport.
+                        // A stalled reader cannot retain a launcher indefinitely.
+                        let drained = tokio::time::timeout(Duration::from_secs(5), async {
+                            for drain in drains {
+                                drain.await.map_err(failed)??;
+                            }
+                            capnp::Result::Ok(())
+                        })
+                        .await;
+                        if matches!(drained, Ok(Ok(()))) {
+                            let _ = deferred.send((publish, code));
+                        } else {
+                            tracing::warn!(%id, "native output drain unconfirmed");
+                        }
+                        permit.release();
+                    } else {
+                        permit.release();
+                        publish.cleaned(code);
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(%id,?owner,?parent,%error,"native cleanup unconfirmed")
