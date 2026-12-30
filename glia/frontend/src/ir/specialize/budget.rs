@@ -19,6 +19,7 @@ pub(crate) struct Usage {
 
 pub(super) struct Budget<'w> {
     pub algebraic: bool,
+    pub phrase_bits: bool,
     pub work: &'w mut u32,
     pub limits: Limits,
     pub usage: Usage,
@@ -28,6 +29,7 @@ impl<'w> Budget<'w> {
     pub fn new(work: &'w mut u32, limits: Limits) -> Self {
         Self {
             algebraic: false,
+            phrase_bits: false,
             work,
             limits,
             usage: Usage::default(),

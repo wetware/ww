@@ -42,13 +42,18 @@ impl ArithmeticStep<'_> {
         let Shape::Integer(kind) = graph.resolve(self.result.ty, work)?.1 else {
             return Err(Error::InvalidHandle);
         };
-        let op = match self.operator {
-            ArithmeticOperator::Negate => ArithmeticOp::Neg,
-            ArithmeticOperator::Infix(Operator::Add) => ArithmeticOp::Add,
-            ArithmeticOperator::Infix(Operator::Subtract) => ArithmeticOp::Sub,
-            ArithmeticOperator::Infix(Operator::Multiply) => ArithmeticOp::Mul,
-        };
-        Ok((kind, op))
+        Ok((kind, self.operator.integer_op()))
+    }
+}
+
+impl ArithmeticOperator {
+    pub(crate) fn integer_op(self) -> ArithmeticOp {
+        match self {
+            Self::Negate => ArithmeticOp::Neg,
+            Self::Infix(Operator::Add) => ArithmeticOp::Add,
+            Self::Infix(Operator::Subtract) => ArithmeticOp::Sub,
+            Self::Infix(Operator::Multiply) => ArithmeticOp::Mul,
+        }
     }
 }
 
