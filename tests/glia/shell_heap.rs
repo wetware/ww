@@ -696,6 +696,200 @@ fn composite_released_capacity_is_restored_after_scalar_and_field_churn() -> was
     Ok(())
 }
 
+#[test]
+fn composite_dag_measures_shared_records_edges_roots_and_rollback() -> wasmtime::Result<()> {
+    let mut heap = TestHeap::new()?;
+
+    // D0 leaf; D(n+1) = Pair(Dn, Dn) for depth 20.
+    let d0 = heap.reserve()?;
+    assert_eq!(heap.record_new(d0, 1, 0, 0, 2)?, 1);
+    assert_eq!(heap.record_set_i32(d0, 0, 10)?, 1);
+    assert_eq!(heap.record_set_i32(d0, 1, 11)?, 1);
+    assert_eq!(heap.record_seal(d0)?, 1);
+    let mut current = d0;
+    let mut predecessor = 0;
+    for depth in 1..=20i32 {
+        if depth == 20 {
+            predecessor = heap.reserve()?;
+            assert_eq!(heap.alias(predecessor, current)?, 1);
+        }
+        let next = heap.reserve()?;
+        assert_eq!(heap.record_new(next, 1, 0, 0, 2)?, 1);
+        assert_eq!(heap.record_set_alias(next, 0, current)?, 1);
+        assert_eq!(heap.record_set_alias(next, 1, current)?, 1);
+        assert_eq!(heap.record_seal(next)?, 1);
+        assert_eq!(heap.release(current)?, 1);
+        current = next;
+    }
+    assert_eq!(heap.live_roots()?, 2);
+    assert_eq!(heap.retained_arrays()?, 21);
+    assert_eq!(heap.retained_fields()?, 42);
+    assert_eq!(heap.retained_nodes()?, 23);
+
+    let history = heap.reserve()?;
+    assert_eq!(heap.alias(history, current)?, 1);
+    assert_eq!(heap.live_roots()?, 3);
+
+    // Traverse the old D20 to keep temporary roots to D0..D19 for shared
+    // sibling reuse while editing one leaf.
+    let mut old_path = Vec::new();
+    let mut cursor = heap.reserve()?;
+    assert_eq!(heap.field_alias(cursor, current, 0)?, 1);
+    for _ in 0..20 {
+        old_path.push(cursor);
+        if old_path.len() < 20 {
+            let next = heap.reserve()?;
+            assert_eq!(heap.field_alias(next, cursor, 0)?, 1);
+            cursor = next;
+        }
+    }
+    old_path.reverse();
+    assert_eq!(heap.field_i32(old_path[0], 0)?, 10);
+    assert_eq!(heap.field_i32(old_path[0], 1)?, 11);
+    assert_eq!(heap.live_roots()?, 23);
+
+    let old_scalar = heap.reserve()?;
+    assert_eq!(heap.field_alias(old_scalar, old_path[0], 0)?, 1);
+    assert_eq!(heap.read(old_scalar)?, 10);
+    let new_leaf = heap.reserve()?;
+    assert_eq!(heap.record_new(new_leaf, 2, 0, 0, 2)?, 1);
+    assert_eq!(heap.record_set_alias(new_leaf, 0, old_scalar)?, 1);
+    assert_eq!(heap.record_set_i32(new_leaf, 1, 99)?, 1);
+    assert_eq!(heap.record_seal(new_leaf)?, 1);
+    assert_eq!(heap.release(old_scalar)?, 1);
+    let mut new_current = new_leaf;
+    let mut peak_roots = heap.live_roots()?;
+    for level in 1..=20usize {
+        let next = heap.reserve()?;
+        peak_roots = peak_roots.max(heap.live_roots()?);
+        assert_eq!(heap.record_new(next, 2, 0, 0, 2)?, 1);
+        assert_eq!(heap.record_set_alias(next, 0, new_current)?, 1);
+        assert_eq!(heap.record_set_alias(next, 1, old_path[level - 1])?, 1);
+        assert_eq!(heap.record_seal(next)?, 1);
+        assert_eq!(heap.release(new_current)?, 1);
+        new_current = next;
+    }
+    assert_eq!(peak_roots, 25);
+    assert_eq!(heap.live_roots()?, 24);
+    assert_eq!(heap.retained_arrays()?, 42);
+    assert_eq!(heap.retained_fields()?, 84);
+    assert_eq!(heap.retained_nodes()?, 45);
+
+    // Check edited leaf vs old leaf before releasing the temporary path.
+    let mut leaf_cursor = heap.reserve()?;
+    assert_eq!(heap.alias(leaf_cursor, new_current)?, 1);
+    for _ in 0..20 {
+        let next = heap.reserve()?;
+        assert_eq!(heap.field_alias(next, leaf_cursor, 0)?, 1);
+        assert_eq!(heap.release(leaf_cursor)?, 1);
+        leaf_cursor = next;
+    }
+    assert_eq!(heap.field_i32(leaf_cursor, 0)?, 10);
+    assert_eq!(heap.field_i32(leaf_cursor, 1)?, 99);
+    assert_eq!(heap.release(leaf_cursor)?, 1);
+
+    for root in old_path.drain(..) {
+        assert_eq!(heap.release(root)?, 1);
+    }
+    assert_eq!(heap.live_roots()?, 4);
+    assert_eq!(heap.retained_arrays()?, 42);
+    assert_eq!(heap.retained_fields()?, 84);
+    assert_eq!(heap.retained_nodes()?, 45);
+
+    // 32-child array root sharing the edited D20.
+    let wide = heap.reserve()?;
+    assert_eq!(heap.record_new(wide, 2, 0, 0, 32)?, 1);
+    for index in 0..32 {
+        assert_eq!(heap.record_set_alias(wide, index, new_current)?, 1);
+    }
+    assert_eq!(heap.record_seal(wide)?, 1);
+    assert_eq!(heap.field_count(wide)?, 32);
+    assert_eq!(heap.retained_arrays()?, 43);
+    assert_eq!(heap.retained_fields()?, 116);
+    assert_eq!(heap.retained_nodes()?, 46);
+    assert_eq!(heap.release(wide)?, 1);
+    assert_eq!(heap.live_roots()?, 4);
+    assert_eq!(heap.retained_arrays()?, 42);
+    assert_eq!(heap.retained_fields()?, 84);
+    assert_eq!(heap.retained_nodes()?, 45);
+
+    // Generation tags stay on their defining values and old aliases retain
+    // the shared predecessor identity after the new version is built.
+    assert_eq!(heap.tag_word(history, 0)?, 1);
+    assert_eq!(heap.tag_word(new_current, 0)?, 2);
+    assert_eq!(heap.tag_word(predecessor, 0)?, 1);
+    let sibling = heap.reserve()?;
+    assert_eq!(heap.field_alias(sibling, new_current, 1)?, 1);
+    assert_eq!(heap.same(sibling, predecessor)?, 1);
+    assert_eq!(heap.release(sibling)?, 1);
+
+    let baseline_live = heap.live_roots()?;
+    let baseline_nodes = heap.retained_nodes()?;
+    let baseline_fields = heap.retained_fields()?;
+    let baseline_arrays = heap.retained_arrays()?;
+
+    // Budget failure: the 257-field builder is rejected before any field
+    // array exists and leaves the reserved root reusable and prior graph whole.
+    let failed = heap.reserve()?;
+    assert_eq!(heap.record_new(failed, 2, 0, 0, 257)?, 0);
+    assert_eq!(heap.root_kind(failed)?, 0);
+    assert_eq!(heap.release(failed)?, 1);
+    assert_eq!(heap.live_roots()?, baseline_live);
+    assert_eq!(heap.retained_nodes()?, baseline_nodes);
+    assert_eq!(heap.retained_fields()?, baseline_fields);
+    assert_eq!(heap.retained_arrays()?, baseline_arrays);
+
+    // Cancellation before publish: abandon a partially filled builder and
+    // verify no charge or visible value remains.
+    let cancelled = heap.reserve()?;
+    assert_eq!(heap.record_new(cancelled, 2, 0, 0, 32)?, 1);
+    assert_eq!(heap.record_set_alias(cancelled, 0, new_current)?, 1);
+    assert_eq!(heap.record_set_i32(cancelled, 1, 5)?, 1);
+    assert_eq!(heap.record_set_i32(cancelled, 2, 6)?, 1);
+    assert_eq!(heap.root_kind(cancelled)?, 4);
+    assert_eq!(heap.field_count(cancelled)?, -1);
+    assert_eq!(heap.retained_nodes()?, baseline_nodes + 3);
+    assert_eq!(heap.retained_fields()?, baseline_fields + 32);
+    assert_eq!(heap.retained_arrays()?, baseline_arrays + 1);
+    assert_eq!(heap.release(cancelled)?, 1);
+    assert_eq!(heap.live_roots()?, baseline_live);
+    assert_eq!(heap.retained_nodes()?, baseline_nodes);
+    assert_eq!(heap.retained_fields()?, baseline_fields);
+    assert_eq!(heap.retained_arrays()?, baseline_arrays);
+
+    // Releasing the old version root keeps it through history alias, then
+    // releasing history removes only that old version; predecessor and the
+    // shared old subtrees remain for the current version.
+    assert_eq!(heap.release(current)?, 1);
+    assert_eq!(heap.live_roots()?, 3);
+    assert_eq!(heap.field_count(history)?, 2);
+    assert_eq!(heap.retained_arrays()?, 42);
+    assert_eq!(heap.release(history)?, 1);
+    assert_eq!(heap.live_roots()?, 2);
+    assert_eq!(heap.retained_arrays()?, 41);
+    assert_eq!(heap.retained_fields()?, 82);
+    assert_eq!(heap.retained_nodes()?, 44);
+    let after = heap.reserve()?;
+    assert_eq!(heap.field_alias(after, new_current, 1)?, 1);
+    assert_eq!(heap.same(after, predecessor)?, 1);
+    assert_eq!(heap.release(after)?, 1);
+
+    assert_eq!(heap.release(new_current)?, 1);
+    assert_eq!(heap.live_roots()?, 1);
+    assert_eq!(heap.field_count(predecessor)?, 2);
+    assert_eq!(heap.retained_arrays()?, 20);
+    assert_eq!(heap.retained_fields()?, 40);
+    assert_eq!(heap.retained_nodes()?, 22);
+    assert_eq!(heap.release(predecessor)?, 1);
+    assert_eq!(heap.live_roots()?, 0);
+    assert_eq!(heap.retained_nodes()?, 0);
+    assert_eq!(heap.retained_fields()?, 0);
+    assert_eq!(heap.retained_arrays()?, 0);
+    heap.gc()?;
+    assert_eq!(heap.retained_nodes()?, 0);
+    Ok(())
+}
+
 struct Probe {
     client: Client,
     stdin: byte_stream::Client,
