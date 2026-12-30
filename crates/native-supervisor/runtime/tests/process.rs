@@ -371,6 +371,115 @@ async fn trees(host: &Host) -> Result<()> {
     Ok(())
 }
 
+fn event(events: &std::os::unix::net::UnixDatagram, verified: bool) -> Result<serde_json::Value> {
+    let mut bytes = [0; 4097];
+    let len = events.recv(&mut bytes)?;
+    ensure!(len <= 4096);
+    let value: serde_json::Value = serde_json::from_slice(&bytes[..len])?;
+    eprintln!("termination {value}");
+    ensure!(value["version"] == 1 && value["cleanup_verified"] == verified);
+    ensure!(value["trace"]["exit"]["raw"].is_i64());
+    Ok(value)
+}
+
+// A backend-only stress test. Ordinary Host transactions always disconnect.
+// A stream and its outstanding operations must not keep the Process alive.
+async fn release_without_wait(
+    host: &Host,
+    events: &std::os::unix::net::UnixDatagram,
+    pid: u32,
+) -> Result<()> {
+    let count = || -> Result<usize> {
+        Ok(fs::read_dir(format!("/proc/{pid}/fd"))?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .len())
+    };
+    host.executor.image_request().send().promise.await?;
+    let baseline = count()?;
+    let mut ids = std::collections::BTreeSet::new();
+    for round in 0..6 {
+        let p = host.spawn(TREE, NORMAL_MS, false).await?;
+        let out = ready(&p).await?;
+        let live = host.observe()?;
+        ensure!(live.pids.len() >= 2);
+        let err = p
+            .stderr_request()
+            .send()
+            .promise
+            .await?
+            .get()?
+            .get_stream()?;
+        let input = p
+            .stdin_request()
+            .send()
+            .promise
+            .await?
+            .get()?
+            .get_stream()?;
+        let mut write = input.write_request();
+        write.get().set_data(&vec![1; 512 * 1024]);
+        // Dispatch all three requests before the image barrier. Constructing
+        // an async block alone would defer send() until after the barrier.
+        let request = |stream: &Stream| {
+            let mut req = stream.read_request();
+            req.get().set_max_bytes(64);
+            req.send().promise
+        };
+        let stdout = request(&out);
+        let stderr = request(&err);
+        let stdin = write.send().promise;
+        let mut pending = Box::pin(async move {
+            tokio::select! {
+                _ = stdout => (),
+                _ = stderr => (),
+                _ = stdin => (),
+            }
+        });
+        tokio::select! {
+            biased;
+            _ = &mut pending => anyhow::bail!("unexpected I/O completion"),
+            result = host.executor.image_request().send().promise => { result?; }
+        }
+        if round % 2 == 0 {
+            drop(pending);
+            drop(p);
+        } else {
+            drop(p);
+            drop(pending);
+        }
+        timeout(Duration::from_secs(3), async {
+            while live.group.exists() || host.clean().is_err() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        live.gone(host)?;
+        host.executor.image_request().send().promise.await?;
+        let report = event(events, true)?;
+        ensure!(report["trace"]["first_kill"]["trigger"] == "last_owner");
+        ensure!(report["trace"]["exit"]["signal"] == 9);
+        ensure!(ids.insert(
+            report["instance"]
+                .as_str()
+                .context("missing instance")?
+                .to_owned()
+        ));
+        drop((out, err, input));
+        timeout(Duration::from_secs(2), async {
+            loop {
+                host.executor.image_request().send().promise.await?;
+                if count()? == baseline {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await??;
+        eprintln!("released without wait round={round} supervisor_fds={baseline}");
+    }
+    Ok(())
+}
+
 /// Runs only with the instrumented binary from tests/startup.patch.
 async fn startup_faults(
     host: &Host,
@@ -489,7 +598,7 @@ async fn startup_faults(
     Ok(())
 }
 
-async fn run(fault: Option<&str>) -> Result<()> {
+async fn run(fault: Option<&str>, interrupt: bool) -> Result<()> {
     let state = env::temp_dir().join(format!("ww-native-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&state)?;
     let config = Config {
@@ -526,7 +635,7 @@ async fn run(fault: Option<&str>) -> Result<()> {
         groups: Path::new("/sys/fs/cgroup").join(config.cgroup_base.trim_start_matches('/')),
         state,
     };
-    tokio::task::spawn_local(rpc);
+    let driver = tokio::task::spawn_local(rpc);
     let response = host.executor.image_request().send().promise.await?;
     let image = response.get()?;
     ensure!(image.get_digest()?.to_str()? == IMAGE.split_once('@').unwrap().1);
@@ -546,9 +655,26 @@ async fn run(fault: Option<&str>) -> Result<()> {
     );
     eprintln!("setup {:?}", start.elapsed());
     if let Some(scenario) = fault {
-        return startup_faults(&host, &mut supervisor, disconnect, scenario).await;
+        startup_faults(&host, &mut supervisor, disconnect, scenario).await?;
+        let _disconnected = timeout(Duration::from_secs(2), driver).await??;
+        let count = match scenario {
+            "failed-delete" => 5,
+            "cancel" => 2,
+            "disconnect" => 1,
+            "partial" => 0, // No tracked init, hence no fabricated wait status.
+            _ => unreachable!(),
+        };
+        for index in 0..count {
+            let report = event(&events, scenario != "failed-delete" || index != 4)?;
+            eprintln!(
+                "startup {scenario} record={index} verified={}",
+                report["cleanup_verified"]
+            );
+        }
+        ensure!(events.recv(&mut [0]).unwrap_err().kind() == std::io::ErrorKind::WouldBlock);
+        return Ok(());
     }
-    {
+    if !interrupt {
         let mut forbidden = host.executor.spawn_request();
         forbidden.get().set_membrane(host.membrane.clone());
         ensure!(forbidden
@@ -561,14 +687,12 @@ async fn run(fault: Option<&str>) -> Result<()> {
             .contains("Membrane"));
         let normal = host.spawn("exit 137", NORMAL_MS, false).await?;
         ensure!(wait(&normal).await? == 137);
-        let mut buf = [0; 4096];
-        let n = events.recv(&mut buf)?;
-        let event: serde_json::Value = serde_json::from_slice(&buf[..n])?;
-        ensure!(event["trace"]["exit"]["raw"] == 137 << 8);
-        ensure!(event["trace"]["exit"]["code"] == 137);
-        ensure!(event["trace"]["exit"]["signal"].is_null());
-        ensure!(event["trace"]["first_kill"].is_null());
-        eprintln!("diagnostic {event}");
+        let event_137 = event(&events, true)?;
+        ensure!(event_137["trace"]["exit"]["raw"] == 137 << 8);
+        ensure!(event_137["trace"]["exit"]["code"] == 137);
+        ensure!(event_137["trace"]["exit"]["signal"].is_null());
+        ensure!(event_137["trace"]["first_kill"].is_null());
+        drop(normal);
         // A separate workload exhausts its own cgroup without a kill RPC.
         let pressure = host
             .spawn(
@@ -578,22 +702,29 @@ async fn run(fault: Option<&str>) -> Result<()> {
             )
             .await?;
         ensure!(wait(&pressure).await? == 137);
-        let n = events.recv(&mut buf)?;
-        let event: serde_json::Value = serde_json::from_slice(&buf[..n])?;
-        eprintln!("diagnostic {event}");
-        ensure!(event["trace"]["exit"]["signal"] == 9);
-        ensure!(event["trace"]["first_kill"].is_null());
-        ensure!(event["before_delete"]["events_local"]
+        let oom = event(&events, true)?;
+        ensure!(oom["trace"]["exit"]["signal"] == 9);
+        ensure!(oom["trace"]["first_kill"].is_null());
+        ensure!(oom["before_delete"]["events_local"]
             .as_str()
             .is_some_and(|s| s.lines().any(|l| l == "oom_kill 1")));
+        drop(pressure);
         stdio(&host).await.context("stdio")?;
         limits(&host).await.context("limits")?;
         trees(&host).await.context("trees")?;
         let mut triggers = std::collections::BTreeSet::new();
         let mut oom_seen = false;
-        while let Ok(n) = events.recv(&mut buf) {
-            let event: serde_json::Value = serde_json::from_slice(&buf[..n])?;
-            eprintln!("diagnostic {event}");
+        // Two tracked stdio jobs, four limit probes and three trees.
+        // Preflight refusals have no tracked init or termination record.
+        let mut ids = std::collections::BTreeSet::new();
+        for _ in 0..9 {
+            let event = event(&events, true)?;
+            ensure!(ids.insert(
+                event["instance"]
+                    .as_str()
+                    .context("missing instance")?
+                    .to_owned()
+            ));
             let trace = &event["trace"];
             ensure!(event["instance"].as_str().is_some_and(|id| id.len() == 64));
             ensure!(trace["cleanup_kill"][1]["ok"] == true);
@@ -615,13 +746,19 @@ async fn run(fault: Option<&str>) -> Result<()> {
         for t in ["explicit", "last_owner", "deadline"] {
             ensure!(triggers.contains(t), "missing {t}");
         }
+        release_without_wait(&host, &events, supervisor.id()).await?;
     }
     ensure!(!graft.get(), "wrong Membrane delivery");
     let p = host.spawn(TREE, NORMAL_MS, false).await?;
     ready(&p).await?;
     let live = host.observe()?;
     ensure!(live.pids.len() >= 2);
-    disconnect.shutdown(std::net::Shutdown::Both)?;
+    if interrupt {
+        // SAFETY: this test owns the unreaped supervisor.
+        ensure!(unsafe { libc::kill(supervisor.id() as i32, libc::SIGTERM) } == 0);
+    } else {
+        disconnect.shutdown(std::net::Shutdown::Both)?;
+    }
     let status = loop {
         if let Some(status) = supervisor.try_wait()? {
             break status;
@@ -629,18 +766,16 @@ async fn run(fault: Option<&str>) -> Result<()> {
         sleep(Duration::from_millis(10)).await;
     };
     ensure!(status.success(), "supervisor {status}");
+    let _disconnected = timeout(Duration::from_secs(2), driver).await??;
     live.gone(&host)?;
     {
-        let mut buf = [0; 4096];
-        let n = events.recv(&mut buf)?;
-        let event: serde_json::Value = serde_json::from_slice(&buf[..n])?;
-        eprintln!("after disconnect {event}");
+        let event = event(&events, true)?;
+        eprintln!("after stop interrupt={interrupt}");
         ensure!(event["trace"]["exit"]["signal"] == 9);
         // Transport teardown may drop the exported Process first.
-        ensure!(matches!(
-            event["trace"]["first_kill"]["trigger"].as_str(),
-            Some("last_owner" | "disconnect")
-        ));
+        let trigger = event["trace"]["first_kill"]["trigger"].as_str();
+        let reason = if interrupt { "shutdown" } else { "disconnect" };
+        ensure!(trigger == Some(reason) || trigger == Some("last_owner"));
     }
     fs::remove_dir(&host.state)?;
     Ok(())
@@ -655,10 +790,11 @@ fn process_contract() -> Result<()> {
     runtime.block_on(tokio::task::LocalSet::new().run_until(async {
         if env::var_os("WW_TEST_STARTUP_FAULTS").is_some() {
             for scenario in ["failed-delete", "partial", "cancel", "disconnect"] {
-                timeout(Duration::from_secs(20), run(Some(scenario))).await??;
+                timeout(Duration::from_secs(20), run(Some(scenario), false)).await??;
             }
         } else {
-            timeout(Duration::from_secs(45), run(None)).await??;
+            timeout(Duration::from_secs(45), run(None, false)).await??;
+            timeout(Duration::from_secs(15), run(None, true)).await??;
         }
         Ok(())
     }))
