@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/native-oci",
     ".",
     "crates/atom",
     "crates/cache",
