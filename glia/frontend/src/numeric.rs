@@ -4,6 +4,9 @@
 //! allocation. `F32` and `F64` identify kinds only; no float equality semantics
 //! exist.
 
+mod arithmetic;
+pub use arithmetic::{ArithmeticError, ArithmeticOp, OverflowMode};
+
 /// Compiler-owned numeric kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NumericKind {
@@ -81,6 +84,19 @@ impl Integer {
         }
     }
 
+    /// Builds an integer of `kind` from a sign and magnitude.
+    ///
+    /// Signed kinds accept magnitudes through their minimum value when
+    /// `negative` is true. Unsigned kinds reject every negative value,
+    /// including negative zero.
+    pub fn from_magnitude(kind: IntegerKind, negative: bool, magnitude: u64) -> Option<Self> {
+        if negative && matches!(kind, IntegerKind::U32 | IntegerKind::U64) {
+            return None;
+        }
+        let magnitude = i128::from(magnitude);
+        from_i128(kind, if negative { -magnitude } else { magnitude })
+    }
+
     /// Converts this integer to `target` when `target` represents its
     /// mathematical value.
     ///
@@ -94,12 +110,17 @@ impl Integer {
             Self::I64(value) => i128::from(value),
             Self::U64(value) => i128::from(value),
         };
-        match target {
-            IntegerKind::I32 => i32::try_from(value).ok().map(Self::I32),
-            IntegerKind::U32 => u32::try_from(value).ok().map(Self::U32),
-            IntegerKind::I64 => i64::try_from(value).ok().map(Self::I64),
-            IntegerKind::U64 => u64::try_from(value).ok().map(Self::U64),
-        }
+        from_i128(target, value)
+    }
+}
+
+/// Builds an integer of `kind` when `value` is in range.
+fn from_i128(kind: IntegerKind, value: i128) -> Option<Integer> {
+    match kind {
+        IntegerKind::I32 => i32::try_from(value).ok().map(Integer::I32),
+        IntegerKind::U32 => u32::try_from(value).ok().map(Integer::U32),
+        IntegerKind::I64 => i64::try_from(value).ok().map(Integer::I64),
+        IntegerKind::U64 => u64::try_from(value).ok().map(Integer::U64),
     }
 }
 
