@@ -123,17 +123,19 @@ fn schemes_match_the_pinned_collection_signatures() {
                 assert_eq!(apply_latent, e);
             }
             PinnedKind::MapGet => {
-                assert_eq!(shape(&mut work, first), Shape::String);
+                // The key is the first argument's variable; no string default.
+                assert_eq!(shape(&mut work, first), Shape::Variable);
                 let (map, lookup_latent, option) = arrow(g, rest, &mut work);
                 assert_eq!(lookup_latent, judgment.evaluation);
-                let Shape::Map(v) = shape(&mut work, map) else {
+                let Shape::Map(k, v) = shape(&mut work, map) else {
                     panic!()
                 };
+                assert_eq!(k, first);
                 assert_eq!(shape(&mut work, v), Shape::Variable);
                 assert_eq!(shape(&mut work, option), Shape::Option(v));
             }
             PinnedKind::MapUpdate => {
-                assert_eq!(shape(&mut work, first), Shape::String);
+                assert_eq!(shape(&mut work, first), Shape::Variable);
                 let (callback, update_latent, apply) = arrow(g, rest, &mut work);
                 assert_eq!(update_latent, judgment.evaluation);
                 let (arg, e, result) = arrow(g, callback, &mut work);
@@ -144,7 +146,11 @@ fn schemes_match_the_pinned_collection_signatures() {
                 assert_eq!(result, arg);
                 assert!(matches!(g.inspect(e, &mut work).unwrap(), RowExpr::Unknown));
                 let (map, apply_latent, result_map) = arrow(g, apply, &mut work);
-                assert_eq!(shape(&mut work, map), Shape::Map(v));
+                let Shape::Map(k, value) = shape(&mut work, map) else {
+                    panic!()
+                };
+                assert_eq!(k, first);
+                assert_eq!(value, v);
                 assert_eq!(result_map, map);
                 assert_eq!(apply_latent, e);
             }

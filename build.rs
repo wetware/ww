@@ -31,6 +31,23 @@ fn main() {
     println!("cargo:rustc-env=WW_BUILD_GIT_SHA={git_sha}");
     emit_git_commit(manifest_path);
 
+    println!("cargo:rustc-check-cfg=cfg(native_cells)");
+    if env::var_os("CARGO_FEATURE_NATIVE_CELLS").is_some()
+        && matches!(
+            env::var("CARGO_CFG_TARGET_OS").as_deref(),
+            Ok("linux" | "macos")
+        )
+    {
+        println!("cargo:rustc-cfg=native_cells");
+        println!("cargo:rerun-if-changed=capnp/native.capnp");
+        capnpc::CompilerCommand::new()
+            .src_prefix("capnp")
+            .crate_provides("authority", [0xbf5147b78c0e6a2f])
+            .file("capnp/native.capnp")
+            .run()
+            .expect("compile private native supervisor schema");
+    }
+
     // Compile example schemas so integration tests get typed access.
     let greeter_schema = manifest_path.join("examples/discovery/greeter.capnp");
     if greeter_schema.exists() {

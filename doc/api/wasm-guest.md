@@ -236,7 +236,7 @@ executable CIDs. An empty effective scope or an unauthorized request fails.
 | `bytecode` | Exact component bytes. |
 | `cid` | A raw block or DAG-PB UnixFS object. |
 | `unixfs` | A directory CID and a nonempty relative UTF-8 path. |
-| `container` | Reserved. The Host rejects container loads and acquisition. |
+| `container` | Exact selected manifest CID and explicit `linux/arm64` within a [prepared grant](../native-cells.md). Acquisition is unavailable. |
 
 `CID` is a `Data` alias for one canonical binary CID. Preserve CIDv0 and CIDv1
 without converting between versions. Reject trailing bytes. Split paths
@@ -267,7 +267,7 @@ Each grant retains its own Executors, administrative owner and fuel limits.
 
 | `LoadOutcome` arm | Meaning |
 |---|---|
-| `loaded` | The provider sets `executor`. `executableCid` identifies the exact bytes with CIDv1/raw/BLAKE3-256. `sourceFile` identifies the selected raw block or UnixFS file and is absent for supplied bytes. |
+| `loaded` | The provider sets `executor`. `executableCid` identifies Wasm bytes with CIDv1/raw/BLAKE3-256 or the selected manifest with CIDv1/raw/SHA2-256. `sourceFile` identifies the selected raw block or UnixFS file and is absent for supplied bytes and containers. |
 | `missing` | A verified directory lacks a requested path component. Only this result permits trying another search directory. |
 | `directory` | The selected immutable directory CID. The caller chooses any entry point. |
 | `invalid` | Uninitialized result. Reject the reply. |
@@ -289,7 +289,7 @@ Use `Process.kill()` to request termination and `Process.wait()` to observe clea
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `spawn @0` | `(args: List(Text), env: List(Text), membrane: Membrane, pipeStderr: Bool = false) -> (process: Process, instanceId: CellInstanceId)` | Start one Cell using the bound executable and limits. |
-| `executableCid @1` | `() -> (cid: CID)` | Return the binary CIDv1/raw/BLAKE3-256 of the exact Wasm component bytes. |
+| `executableCid @1` | `() -> (cid: CID)` | Return the binary executable identity described by `loaded`. |
 | `withLimits @2` | `(limits: ResourceLimits, singleUse: Bool = false) -> (executor: Executor)` | Derive an Executor for the same executable under the existing guards. |
 
 Grant each method separately. A spawn-only borrower needs a preselected
@@ -316,8 +316,12 @@ For both derivation methods, `ResourceLimits.wasm` carries `lifetime` and
 `perInterval` fuel limits per Cell. Omission and `inherit` preserve a ceiling.
 `restrictTo(n)` takes the smaller of the ceiling and `n`. A zero lifetime
 permits preparation but runs no guest code. A zero interval limit is invalid.
-The Host rejects unsupported limits, including a present, empty `native`
-field. Only the Host [schedules fuel](../designs/fuel-scheduling.md#desired-quantum).
+A Wasm-only grant rejects even an empty `native` field. A container-only
+grant rejects `wasm`. A mixed Runtime accepts both. Each backend validates
+its units before intersecting limits. Native CPU quota can decrease at
+the fixed period. Memory bytes, PID count, open files and wall milliseconds
+can decrease independently. `containers.any` preserves an authorized profile.
+The current `containers.only` scope selects exactly one prepared profile. Only the Host [schedules fuel](../designs/fuel-scheduling.md#desired-quantum).
 
 `singleUse = true` restricts the derived grant to one dispatch across all
 aliases and descendants. False inherits the existing restriction, including

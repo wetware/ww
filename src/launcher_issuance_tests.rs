@@ -555,6 +555,10 @@ async fn source_permissions_precede_provider_cache_directory_and_compilation() {
         let request = scope::Request {
             wasm: scope::Selection::Only(&[id]),
             acquire_wasm: true,
+            #[cfg(native_cells)]
+            native: scope::Selection::None,
+            #[cfg(native_cells)]
+            acquire_native: false,
         };
         let (attempt, issuer_client) = internal_attempt(&issuer);
         let pending = issuer_client
@@ -674,6 +678,8 @@ fn direct_images_withhold_runtime_and_wasm_limits_only_narrow() {
                     lifetime: Some(0),
                     per_epoch: NonZeroU64::new(1),
                 }),
+                #[cfg(native_cells)]
+                native: None,
             },
         )
         .unwrap();
@@ -1223,4 +1229,426 @@ async fn application_images_require_direct_scope_and_retain_intersected_fuel() {
             }
         })
         .await;
+}
+
+#[cfg(native_cells)]
+#[tokio::test]
+async fn native_retirement_preserves_running_owner_and_invocation_parent() {
+    use crate::native::{Trial, CLEANED_IDENTITY};
+    use crate::native_capnp::native_executor as backend;
+    use capnp_rpc::{rpc_twoparty_capnp::Side, twoparty::VatNetwork};
+    use rpc::managed_rpc::{ManagedRpc, ManagedRpcSystem};
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    struct Supervisor(rpc::CleanupObserver, watch::Sender<bool>);
+    impl backend::Server for Supervisor {
+        async fn image(
+            self: Rc<Self>,
+            _: backend::ImageParams,
+            mut out: backend::ImageResults,
+        ) -> capnp::Result<()> {
+            let job = Trial::job();
+            let mut image = out.get();
+            image.set_digest(job.reference.split_once('@').unwrap().1);
+            image.set_platform("linux/arm64");
+            image.set_manifest_digest(job.manifest_digest);
+            image.set_config_digest(job.config_digest);
+            image.set_cell_sha256(job.adapter_sha256);
+            image.set_supports_wall_limit(true);
+            Ok(())
+        }
+        async fn spawn(
+            self: Rc<Self>,
+            _: backend::SpawnParams,
+            mut out: backend::SpawnResults,
+        ) -> capnp::Result<()> {
+            let stream = || {
+                capnp_rpc::new_client(rpc::ByteStreamImpl::new(
+                    tokio::io::duplex(16).0,
+                    rpc::StreamMode::ReadOnly,
+                ))
+            };
+            let process = rpc::ProcessImpl::new(
+                stream(),
+                stream(),
+                stream(),
+                self.0.clone(),
+                rpc::TerminationHandle::new(self.1.clone()),
+            );
+            out.get().set_process(capnp_rpc::new_client(process));
+            out.get().init_instance_id().set_bytes(&[2; 32]);
+            Ok(())
+        }
+    }
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (epochs, receiver) = watch::channel(Epoch::zero());
+            let guard = EpochGuard {
+                issued_seq: 0,
+                receiver,
+            };
+            let (publish, cleanup) = rpc::cleanup_channel();
+            let (terminate, requested) = watch::channel(false);
+            let (client, server) = tokio::io::duplex(8192);
+            let backend: backend::Client = capnp_rpc::new_client(Supervisor(cleanup, terminate));
+            let (read, write) = futures::AsyncReadExt::split(server.compat());
+            let network = VatNetwork::new(read, write, Side::Server, Default::default());
+            let _server = ManagedRpc::spawn(ManagedRpcSystem::new(
+                Box::new(network),
+                Some(backend.client),
+            ));
+            let job = Trial::job();
+
+            let allocation = job.connect(client.compat()).await.unwrap();
+            // Exercise the private server directly.
+            let registry = OutboundRegistry::default();
+            let caller = registry.register().unwrap();
+            let grant: executor::Client = capnp_rpc::new_client(crate::native::Grant::new(
+                allocation.clone(),
+                allocation.limits(),
+                guard,
+                owner(),
+                registry,
+            ));
+            let derived = grant
+                .with_limits_request()
+                .send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_executor()
+                .unwrap();
+            let mut spawn = derived.spawn_request();
+
+            spawn.hook.set_invocation_origin(caller.origin()).unwrap();
+            let process = spawn
+                .send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_process()
+                .unwrap();
+            // The same targeted guard applies to delegated grants and Process
+            // views. Revoking a view cannot terminate an independently held owner.
+            use capnp::traits::HasTypeId;
+            use membrane::{
+                membrane_with_guarded_handoff, Allowlist, GuardedPolicy, RevocationGuard,
+            };
+            let revoke = RevocationGuard::new();
+            let methods = Allowlist::new()
+                .allow(executor::Client::TYPE_ID, 2)
+                .allow(system_capnp::process::Client::TYPE_ID, 3);
+            let policy = Rc::new(GuardedPolicy::new(Box::new(methods)).with_guard(revoke.clone()));
+            let delegate = membrane_with_guarded_handoff(derived.clone(), policy.clone());
+            let view = membrane_with_guarded_handoff(process.clone(), policy);
+            delegate.with_limits_request().send().promise.await.unwrap();
+            revoke.revoke();
+            for error in [
+                delegate
+                    .with_limits_request()
+                    .send()
+                    .promise
+                    .await
+                    .err()
+                    .unwrap(),
+                view.wait_request().send().promise.await.err().unwrap(),
+            ] {
+                assert_eq!(
+                    authority::call_failure_code(&error),
+                    Some(authority::CallFailureCode::TargetRevoked)
+                );
+            }
+            drop(view);
+            derived.with_limits_request().send().promise.await.unwrap();
+            epochs.send_modify(|e| e.seq += 1);
+            for view in [grant, derived] {
+                for error in [
+                    view.spawn_request().send().promise.await.err().unwrap(),
+                    view.with_limits_request()
+                        .send()
+                        .promise
+                        .await
+                        .err()
+                        .unwrap(),
+                ] {
+                    assert_eq!(
+                        authority::call_failure_code(&error),
+                        Some(authority::CallFailureCode::StaleEpoch)
+                    );
+                }
+            }
+            assert!(!*requested.borrow());
+            publish.cleaned(37);
+            for _ in 0..2 {
+                assert_eq!(
+                    process
+                        .wait_request()
+                        .send()
+                        .promise
+                        .await
+                        .unwrap()
+                        .get()
+                        .unwrap()
+                        .get_exit_code(),
+                    37
+                );
+            }
+            assert_eq!(
+                CLEANED_IDENTITY.take(),
+                Some((owner(), Some(caller.instance_id())))
+            );
+        })
+        .await;
+}
+
+#[cfg(native_cells)]
+#[tokio::test]
+async fn runtime_template_and_independent_backend_limits_never_expand_rights() {
+    use crate::native::{Restrictions, Trial};
+    use scope::{Request, RestrictionsByBackend};
+    let allocation = Trial::allocation();
+    let id = allocation.identity().unwrap();
+    assert_eq!(&id.to_bytes()[..4], &[1, 0x55, 0x12, 32]);
+    assert_eq!(
+        hex::encode(id.hash().digest()),
+        "e233f2058b0628266762f745a2c17e623b418e0090f47d223909d1f9a7d4367e"
+    );
+    let build = |ceiling| factory(EpochGuard::fixed(Epoch::zero()), ceiling, None);
+    let direct = build(ExecutionCeiling::images(
+        [cell::routing_key::derive(b"a")],
+        Default::default(),
+    ));
+    assert!(direct.0.rights().template().is_none());
+    let native = direct.with_native_runtime(allocation.clone()).0.rights();
+    let template = native.template().unwrap();
+    assert!(matches!(template.wasm, scope::Selection::None));
+    for selection in [
+        vec![],
+        vec![(id, "linux/arm64"); 2],
+        vec![(id, "linux/amd64")],
+    ] {
+        assert!(native
+            .restrict(
+                Some(&Request {
+                    native: scope::Selection::Only(&selection),
+                    ..Default::default()
+                }),
+                Default::default()
+            )
+            .is_err());
+    }
+    assert!(matches!(template.native, scope::Selection::Any) && !template.acquire_native);
+    assert!(native.prepared(id, "linux/amd64").is_err());
+    assert!(native
+        .prepared(cell::routing_key::derive(b"a"), "linux/arm64")
+        .is_err());
+    let wasm = build(ExecutionCeiling::general(FuelLimits {
+        lifetime: Some(12),
+        per_epoch: None,
+    }));
+    let wrong = RestrictionsByBackend {
+        native: Some(Default::default()),
+        ..Default::default()
+    };
+    assert!(wasm.0.rights().restrict(None, wrong).is_err());
+    let both = wasm.with_native_runtime(allocation).0.rights();
+    let mixed = both
+        .restrict(
+            None,
+            RestrictionsByBackend {
+                wasm: Some(FuelLimits {
+                    lifetime: Some(0),
+                    per_epoch: NonZeroU64::new(1),
+                }),
+                native: Some(Restrictions {
+                    rate: Some((25_000, 100_000)),
+                    nofile: Some(64),
+                    ..Default::default()
+                }),
+            },
+        )
+        .unwrap();
+    assert_eq!(mixed.fuel.lifetime, Some(0));
+    let child = mixed.restrict(Some(&template), Default::default()).unwrap();
+    let (_, limits) = child.prepared(id, "linux/arm64").unwrap();
+    assert_eq!((limits.nofile, limits.cpu_quota_micros), (64, 25_000));
+    assert!(child
+        .restrict(
+            None,
+            RestrictionsByBackend {
+                wasm: Some(Default::default()),
+                native: None
+            }
+        )
+        .is_err());
+    assert!(child
+        .restrict(Some(&both.template().unwrap()), Default::default())
+        .is_err());
+    assert!(both
+        .restrict(Some(&Request::default()), Default::default())
+        .is_err());
+    for invalid in [
+        Restrictions {
+            rate: Some((25_000, 99_999)),
+            ..Default::default()
+        },
+        Restrictions {
+            rate: Some((0, 100_000)),
+            ..Default::default()
+        },
+        Restrictions {
+            nofile: Some(u64::MAX),
+            ..Default::default()
+        },
+        Restrictions {
+            wall_millis: Some(0),
+            ..Default::default()
+        },
+        Restrictions {
+            memory_bytes: Some(0),
+            ..Default::default()
+        },
+        Restrictions {
+            pids_max: Some(0),
+            ..Default::default()
+        },
+    ] {
+        assert!(mixed
+            .restrict(
+                None,
+                RestrictionsByBackend {
+                    native: Some(invalid),
+                    wasm: None
+                }
+            )
+            .is_err());
+    }
+}
+
+#[cfg(native_cells)]
+#[tokio::test]
+async fn mixed_runtime_narrows_each_backend_and_retires_loaded_containers() {
+    let allocation = crate::native::Trial::allocation();
+    let cid = allocation.identity().unwrap().to_bytes();
+    let (epoch, receiver) = watch::channel(Epoch::zero());
+    let f = factory(
+        EpochGuard {
+            issued_seq: 0,
+            receiver,
+        },
+        ExecutionCeiling::general(Default::default()),
+        None,
+    )
+    .with_native_runtime(allocation);
+    let attempt = f.begin().unwrap();
+    assert!(attempt.container_runtime);
+    assert_eq!(attempt.wasm_runtime, Some(false));
+    let mut direct = attempt.issuer.executor_request();
+    let mut c = direct.get().init_executable().init_container();
+    c.set_platform("linux/arm64");
+    c.set_manifest(&cid);
+    assert!(direct.send().promise.await.is_err());
+    for invalid in [true, false] {
+        let mut q = attempt.issuer.runtime_request();
+        let mut s = q.get().init_scope();
+        s.reborrow().init_containers().set_any(());
+        s.reborrow().init_wasm().set_any(());
+        s.set_acquire_containers(invalid);
+        s.set_acquire_wasm(!invalid);
+        assert!(q.send().promise.await.is_err());
+    }
+    let mut q = attempt.issuer.runtime_request();
+    let mut s = q.get().init_scope();
+    s.reborrow().init_containers().set_any(());
+    s.init_wasm().set_any(());
+    let r = q
+        .send()
+        .promise
+        .await
+        .unwrap()
+        .get()
+        .unwrap()
+        .get_runtime()
+        .unwrap();
+    let load = |r: &runtime::Client, b: &[u8]| {
+        let mut q = r.load_request();
+        let mut c = q.get().init_executable().init_container();
+        c.set_manifest(b);
+        c.set_platform("linux/arm64");
+        q.send().promise
+    };
+    assert!(load(&r, &cid).await.is_err());
+    attempt.seal().commit_for_test(owner(), || Ok(())).unwrap();
+    let mut q = r.with_limits_request();
+    q.get().init_scope().init_wasm().set_any(());
+    let w = q
+        .send()
+        .promise
+        .await
+        .unwrap()
+        .get()
+        .unwrap()
+        .get_runtime()
+        .unwrap();
+    assert!(load(&w, &cid).await.is_err());
+    let mut q = w.with_limits_request();
+    q.get().init_scope().init_containers().set_any(());
+    assert!(q.send().promise.await.is_err());
+    let mut q = r.with_limits_request();
+    let mut image = q.get().init_scope().init_containers().init_only(1).get(0);
+    image.set_manifest(&cid);
+    image.set_platform("linux/arm64");
+    q.get()
+        .init_limits()
+        .init_native()
+        .init_pids_max()
+        .set_restrict_to(4);
+    let n = q
+        .send()
+        .promise
+        .await
+        .unwrap()
+        .get()
+        .unwrap()
+        .get_runtime()
+        .unwrap();
+    let mut q = n.with_limits_request();
+    q.get().init_limits().init_wasm();
+    assert!(q.send().promise.await.is_err());
+    let mut q = n.with_limits_request();
+    q.get().init_scope().init_wasm().set_any(());
+    assert!(q.send().promise.await.is_err());
+    let mut wrong = cid.clone();
+    wrong[7] ^= 1;
+    assert!(load(&n, &wrong).await.is_err());
+    let res = load(&n, &cid).await.unwrap();
+    let reply = res.get().unwrap();
+    let crate::system_capnp::load_outcome::Loaded(loaded) =
+        reply.get_outcome().unwrap().which().unwrap()
+    else {
+        panic!()
+    };
+    assert!(!loaded.has_source_file());
+    assert_eq!(loaded.get_executable_cid().unwrap(), cid);
+    let e = reply.get_executor().unwrap();
+    assert_eq!(
+        e.executable_cid_request()
+            .send()
+            .promise
+            .await
+            .unwrap()
+            .get()
+            .unwrap()
+            .get_cid()
+            .unwrap(),
+        cid
+    );
+    epoch.send_modify(|e| e.seq += 1);
+    assert!(load(&n, &cid).await.is_err());
+    assert!(e.executable_cid_request().send().promise.await.is_err());
 }

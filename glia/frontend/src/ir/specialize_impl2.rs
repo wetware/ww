@@ -816,7 +816,7 @@ impl<'p, 'w> Planner<'p, 'w> {
             .get(start as usize..(start + len) as usize)
             .ok_or(Failure::InconsistentAnalysis)?;
         match kind {
-            OrdinaryKind::I32Bit(op) if self.budget.phrase_bits => {
+            OrdinaryKind::I32Bit(op) if self.budget.phrase_bits || self.root.entry.is_some() => {
                 let Op::Apply { callee, .. } = node.op else {
                     return Err(Failure::InconsistentAnalysis);
                 };
@@ -827,13 +827,15 @@ impl<'p, 'w> Planner<'p, 'w> {
                 }
                 let word = ValueKind::Scalar(Scalar::I32);
                 self.verify_kind(node.judgment.ty, word, &draft.subst, span)?;
-                self.schedule(
-                    tasks,
-                    Task::Emit(Action::Session {
+                let action = if self.budget.phrase_bits {
+                    Action::Session {
                         reference,
                         call: Some((node, false)),
-                    }),
-                )?;
+                    }
+                } else {
+                    Action::I32Bit(op)
+                };
+                self.schedule(tasks, Task::Emit(action))?;
                 for stage in stages.iter().rev() {
                     self.verify_kind(
                         program.node(stage.argument).judgment.ty,
@@ -845,7 +847,9 @@ impl<'p, 'w> Planner<'p, 'w> {
                 }
                 Ok(())
             }
-            OrdinaryKind::I32Bit(_) | OrdinaryKind::U32Bit(_) => Err(self.unsupported(span)),
+            OrdinaryKind::I32Bit(_) | OrdinaryKind::U32Bit(_) | OrdinaryKind::Integer(..) => {
+                Err(self.unsupported(span))
+            }
             OrdinaryKind::OptionFold => {
                 if stages.len() != 3 {
                     return Err(self.unsupported(span));
@@ -882,6 +886,20 @@ impl<'p, 'w> Planner<'p, 'w> {
                     }),
                 )?;
                 self.schedule(tasks, Task::Eval(arg, false))
+            }
+            OrdinaryKind::Range(op) => {
+                let (input, indexed, output) = op.layout();
+                if stages.len() != 1 + usize::from(indexed) {
+                    return Err(self.unsupported(span));
+                }
+                self.verify_kind(node.judgment.ty, output, &draft.subst, span)?;
+                self.schedule(tasks, Task::Emit(Action::Range(op)))?;
+                for (i, stage) in stages.iter().enumerate().rev() {
+                    let expected = if i == 0 { input } else { ValueKind::Scalar(Scalar::I32) };
+                    self.verify_kind(program.node(stage.argument).judgment.ty, expected, &draft.subst, span)?;
+                    self.schedule(tasks, Task::Eval(stage.argument, false))?;
+                }
+                Ok(())
             }
             OrdinaryKind::ByteOfI32 => {
                 if stages.len() != 1 {

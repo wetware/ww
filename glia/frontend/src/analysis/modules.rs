@@ -628,7 +628,7 @@ fn analyze_module_with_purity<'s>(
         }
         None => None,
     };
-    validate_source_selection(sources, config.selection)?;
+    validate_source_selection(sources, config.selection, work)?;
     let links = build_link_specs(sources, imports, enforce_purity, work)?;
     let parsed =
         crate::parser::parse_file_for_check(source).map_err(|diagnostic| Failure::Parse {

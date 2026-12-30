@@ -308,6 +308,7 @@ fn linked_declaration_charges_the_selected_closure_and_hides_owner_only_layouts(
                 type secret { Secret }
                 pub type opaque key { Key }
                 pub type wrap { Wrap key }
+                pub type opaque(eq) token { Token secret }
                 pub let x = Wrap Key
             "
             }
@@ -353,8 +354,17 @@ fn linked_declaration_charges_the_selected_closure_and_hides_owner_only_layouts(
         sources.generation_of(graph.module("Other").unwrap().slot()),
         0,
     );
+    let token = DeclarationId::in_module(sources.generation_of(core), 3);
+    assert!(
+        linked_type(links, token, &mut 100)
+            .unwrap()
+            .unwrap()
+            .public_equality
+            .comparable
+    );
     for id in [
         wrap,
+        token,
         DeclarationId::in_module(sources.generation_of(core), 0),
         DeclarationId::in_module(sources.generation_of(core), 1),
         other,

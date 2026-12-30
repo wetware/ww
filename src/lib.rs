@@ -20,6 +20,15 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Git revision embedded by the root build, including `+dirty` when applicable.
 pub const GIT_COMMIT: &str = env!("GIT_COMMIT");
 
+#[cfg(native_cells)]
+#[allow(dead_code)]
+mod native_capnp {
+    include!(concat!(env!("OUT_DIR"), "/native_capnp.rs"));
+}
+
+#[cfg(native_cells)]
+pub mod native;
+
 // Host-only modules (not available for WASM guests)
 #[cfg(not(target_arch = "wasm32"))]
 pub use cell;

@@ -3,9 +3,12 @@
 //! the spelling and type, never the binding identity or runtime authority.
 use super::modules::LinkedModule;
 use super::pinned::{self, PinnedDeclaration};
-use super::{Analysis, Binding, Problem, Tables};
+use super::{Analysis, Binding, IntegerFunction, Problem, Tables};
 use crate::numeric::{BitOp, IntegerKind};
 use crate::types::{BindingId, Error, Initializer, Judgment, Origin, Row, Shape, Transaction, Ty};
+
+// The caller selects a bounded subset of the available declarations.
+pub(super) const MAX_ORDINARY: usize = 17;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProjectionField {
@@ -14,13 +17,26 @@ pub enum ProjectionField {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeOp {
+    StringBytes,
+    StringLen,
+    BytesLen,
+    StringGet,
+    BytesGet,
+    IsUtf8,
+    RuneCount,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrdinaryKind {
+    Range(RangeOp),
     Projection(ProjectionField),
     ByteOfI32,
     ByteToI32,
     OptionFold,
     I32Bit(BitOp),
     U32Bit(BitOp),
+    Integer(IntegerKind, IntegerFunction),
 }
 
 impl OrdinaryKind {
@@ -28,16 +44,27 @@ impl OrdinaryKind {
         match self {
             Self::Projection(ProjectionField::First) => ("Pair", "first"),
             Self::Projection(ProjectionField::Second) => ("Pair", "second"),
+            Self::Range(op) => match op {
+                RangeOp::StringBytes => ("String", "bytes"),
+                RangeOp::StringLen => ("String", "len"),
+                RangeOp::BytesLen => ("Bytes", "len"),
+                RangeOp::StringGet => ("String", "get"),
+                RangeOp::BytesGet => ("Bytes", "get"),
+                RangeOp::IsUtf8 => ("Bytes", "is_utf8"),
+                RangeOp::RuneCount => ("String", "rune_count"),
+            },
             Self::ByteOfI32 => ("Byte", "of_i32"),
             Self::ByteToI32 => ("Byte", "to_i32"),
             Self::OptionFold => ("Option", "fold"),
             Self::I32Bit(op) => ("I32", op.name()),
             Self::U32Bit(op) => ("U32", op.name()),
+            Self::Integer(kind, op) => op.name(kind),
         }
     }
 
     fn signature(self, tx: &mut Transaction<'_>, empty: Row) -> Result<Ty, Error> {
         let (argument, result) = match self {
+            Self::Integer(kind, op) => return op.signature(kind, tx, empty),
             Self::Projection(field) => {
                 let left = tx.alloc(Shape::Variable)?;
                 let right = tx.alloc(Shape::Variable)?;
@@ -49,6 +76,29 @@ impl OrdinaryKind {
                         ProjectionField::Second => right,
                     },
                 )
+            }
+            Self::Range(op) => {
+                use RangeOp::*;
+                let input = match op {
+                    StringBytes | StringLen | StringGet | RuneCount => Shape::String,
+                    BytesLen | BytesGet | IsUtf8 => Shape::Bytes,
+                };
+                let result = match op {
+                    StringBytes => tx.alloc(Shape::Bytes)?,
+                    StringLen | BytesLen | RuneCount => tx.alloc(Shape::I32)?,
+                    IsUtf8 => tx.alloc(Shape::Bool)?,
+                    StringGet | BytesGet => {
+                        let argument = tx.alloc(Shape::I32)?;
+                        let byte = tx.alloc(Shape::Byte)?;
+                        let result = tx.alloc(Shape::Option(byte))?;
+                        tx.alloc(Shape::Arrow {
+                            argument,
+                            latent: empty,
+                            result,
+                        })?
+                    }
+                };
+                (tx.alloc(input)?, result)
             }
             Self::ByteOfI32 => {
                 let byte = tx.alloc(Shape::Byte)?;
@@ -256,7 +306,16 @@ impl Tables {
         }
         // Compare each module name once, including on misses. The Pair path
         // keeps the original module check followed by one check per member.
-        for namespace in ["Pair", "Byte", "Option", "I32", "U32"] {
+        // Preserve the work of unselected List and Map calls. Only matching
+        // integer or range namespaces need an additional registry lookup.
+        let extra = match module {
+            "I64" | "U64" | "U8" | "String" | "Bytes" if !ordinary.is_empty() => Some(module),
+            _ => None,
+        };
+        for namespace in ["Pair", "Byte", "Option", "I32", "U32"]
+            .into_iter()
+            .chain(extra)
+        {
             tx.charge(1)?;
             if namespace.len() != module.len() {
                 continue;
@@ -344,7 +403,7 @@ impl Selection<'_> {
             });
         }
         tx.charge(1)?;
-        if len > 17 || (matches!(self, Self::Projections(_)) && len > 2) {
+        if len > MAX_ORDINARY || (matches!(self, Self::Projections(_)) && len > 2) {
             return Err(Error::InvalidHandle);
         }
         // Prepay validation, every pair comparison and all registry slots

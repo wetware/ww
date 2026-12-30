@@ -1,0 +1,37 @@
+let byte s i = match String::get s i {
+  case None -> -1
+  case Some b -> Byte::to_i32 b
+}
+let rec order_at a b i =
+  let x = byte a i in
+  let y = byte b i in
+  if x < y then -1 else if x > y then 1
+  else if x == -1 then 0 else order_at a b (i + 1)
+let order a b = order_at a b 0
+let same a b = a == b
+let rec mix s i h =
+  let x = byte s i in
+  if x == -1 then h else mix s (i + 1) ((I32::bit_xor h x) * 16777619)
+let hash s = mix s 0 (-2128831035)
+let next v = match v { case None -> Some 1 case Some n -> Some (n + 1) }
+let put k m = update_by hash same order k next m
+let lookup k m = match get_by hash same order k m {
+  case Some n -> n
+  case None -> 0
+}
+let force k = 1
+let collision k m = update_by force same order k next m
+let step n k v =
+  (if n == 0 then k == "" else if n == 1 then k == "é" else k == "é", n + 1)
+let utf8 () !pure =
+  let a = put "é" (empty ()) in
+  let b = put "é" a in
+  let c = put "é" (put "🎉" b) in
+  let d = put "costarring" c in
+  let e = put "liquid" (put "liquid" d) in
+  let ties = collision "é" (collision "é" (collision "" (empty ()))) in
+  let (ok, size) = walk_while step 0 ties in
+  ok && size == 3 && hash "costarring" == hash "liquid" &&
+  lookup "costarring" e == 1 && lookup "liquid" e == 2 && lookup "liquid" d == 0 &&
+  lookup "é" a == 1 && lookup "é" a == 0 &&
+  lookup "é" c == 2 && lookup "é" c == 1 && lookup "🎉" c == 1

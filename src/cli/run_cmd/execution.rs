@@ -25,7 +25,7 @@ pub(super) struct CommandIo<'a> {
 
 enum Grant {
     Image(executor::Client),
-    Bytes(runtime::Client),
+    Runtime(runtime::Client),
 }
 
 pub(super) struct Execution<'a> {
@@ -52,7 +52,7 @@ impl<'a> TryFrom<UserSession<'a>> for Execution<'a> {
         }
         let grant = match (image, session.grant.has_runtime()) {
             (Some(executor), false) => Grant::Image(executor),
-            (None, true) => Grant::Bytes(session.grant.get_runtime()?),
+            (None, true) => Grant::Runtime(session.grant.get_runtime()?),
             (None, false) => anyhow::bail!("launch denied: session lacks execution authority"),
             (Some(_), true) => anyhow::bail!("launch denied: ambiguous execution authority"),
         };
@@ -65,6 +65,47 @@ impl<'a> TryFrom<UserSession<'a>> for Execution<'a> {
 }
 
 impl<'a> Execution<'a> {
+    #[cfg(native_cells)]
+    pub(super) async fn run_container(
+        self,
+        manifest: Cid,
+        mut command: RunArgs,
+        io: CommandIo<'_>,
+    ) -> Result<ExitCode> {
+        let mut interrupt = self.interrupt;
+        let executor = match self.grant {
+            Grant::Image(executor) => executor,
+            Grant::Runtime(runtime) => interruptible(interrupt.as_mut(), async {
+                let mut load = runtime.load_request();
+                let mut image = load.get().init_executable().init_container();
+                image.set_manifest(&manifest.to_bytes());
+                image.set_platform("linux/arm64");
+                let response = timeout(SETUP_TIMEOUT, load.send().promise)
+                    .await
+                    .context("Host timed out loading prepared container")?
+                    .context("Host refused to load prepared container")?;
+                let reply = response.get()?;
+                let ww::system_capnp::load_outcome::Loaded(loaded) =
+                    reply.get_outcome()?.which()?
+                else {
+                    bail!("expected a loaded container");
+                };
+                ensure!(
+                    reply.has_executor()
+                        && !loaded.has_source_file()
+                        && loaded.get_executable_cid()? == manifest.to_bytes(),
+                    "invalid container load outcome"
+                );
+                Ok(reply.get_executor()?)
+            })
+            .await
+            .context("command not dispatched")?,
+        };
+        // The reference selects a grant. Empty argv uses the Host-approved command.
+        command.argv.remove(0);
+        run_selected(self.peer, executor, manifest, command, io, interrupt).await
+    }
+
     /// Borrow the original buffer once the source reader or compiler has
     /// accepted it. Do not resolve argv[0] again or select another grant.
     pub(super) async fn run_exact(
@@ -81,7 +122,7 @@ impl<'a> Execution<'a> {
         let mut interrupt = self.interrupt;
         let executor = match self.grant {
             Grant::Image(executor) => executor,
-            Grant::Bytes(runtime) => interruptible(interrupt.as_mut(), async {
+            Grant::Runtime(runtime) => interruptible(interrupt.as_mut(), async {
                 let mut load = runtime.load_request();
                 load.get().init_executable().set_bytecode(bytes);
                 let response = timeout(SETUP_TIMEOUT, load.send().promise)
@@ -99,7 +140,7 @@ impl<'a> Execution<'a> {
 
 impl<'a> Execution<'a> {
     pub(super) fn has_runtime(&self) -> bool {
-        matches!(self.grant, Grant::Bytes(_))
+        matches!(self.grant, Grant::Runtime(_))
     }
 
     pub(super) fn interrupt(&mut self) -> Interrupt<'_> {
@@ -112,7 +153,7 @@ impl<'a> Execution<'a> {
         deadline: Instant,
     ) -> Result<LoadOutcome> {
         match &self.grant {
-            Grant::Bytes(runtime) => {
+            Grant::Runtime(runtime) => {
                 load_runtime_input(runtime, input, deadline, self.interrupt.as_mut()).await
             }
             Grant::Image(_) => {
@@ -145,7 +186,7 @@ impl<'a> Execution<'a> {
             mut interrupt,
         } = self;
         let runtime = match grant {
-            Grant::Bytes(runtime) => runtime,
+            Grant::Runtime(runtime) => runtime,
             Grant::Image(_) => {
                 bail!("launch denied: session lacks Runtime for immutable command source")
             }
@@ -235,12 +276,15 @@ pub(super) async fn run_selected(
     io: CommandIo<'_>,
     mut interrupt: Interrupt<'_>,
 ) -> Result<ExitCode> {
-    let granted = interruptible(interrupt.as_mut(), executor_info(&executor))
-        .await
-        .context("command not dispatched")?;
+    let granted = interruptible(
+        interrupt.as_mut(),
+        executor_info(&executor, command.container),
+    )
+    .await
+    .context("command not dispatched")?;
     ensure!(
         granted == selected,
-        "launch denied: granted Executor does not match the selected component ({selected})"
+        "launch denied: granted Executor does not match the selected executable ({selected})"
     );
 
     let process = spawn(peer, &executor, command, io.terminal, interrupt.as_mut()).await?;
@@ -293,15 +337,17 @@ async fn spawn(
     terminal: bool,
     mut interrupt: Interrupt<'_>,
 ) -> Result<process::Client> {
-    // The child receives only peer metadata. Never pass the caller's graft.
-    let (_, epoch) = tokio::sync::watch::channel(authority::Epoch::zero());
-    let child = authority::membrane_client(epoch, peer.to_bytes());
     let mut spawn = executor.spawn_request();
     let mut params = spawn.get();
-    params.set_membrane(child);
+    // Ordinary containers receive neither a bootstrap capability nor terminal
+    // overrides. A Wasm child receives only peer metadata.
+    if !command.container {
+        let (_, epoch) = tokio::sync::watch::channel(authority::Epoch::zero());
+        params.set_membrane(authority::membrane_client(epoch, peer.to_bytes()));
+    }
     params.set_pipe_stderr(true);
     // Only the client sees the final output stream. The Cell writes to a pipe.
-    if terminal {
+    if terminal && !command.container {
         let no_color = !crate::color_allowed();
         let mut env = params.reborrow().init_env(1 + u32::from(no_color));
         env.set(0, "WW_STDOUT_TTY=1");
@@ -337,7 +383,7 @@ async fn finish_spawn(
     }
 }
 
-async fn executor_info(executor: &executor::Client) -> Result<Cid> {
+async fn executor_info(executor: &executor::Client, container: bool) -> Result<Cid> {
     let response = timeout(
         SETUP_TIMEOUT,
         executor.executable_cid_request().send().promise,
@@ -346,6 +392,14 @@ async fn executor_info(executor: &executor::Client) -> Result<Cid> {
     .context("Host timed out during Executor lookup")?
     .context("cannot inspect granted Executor")?;
     let info = response.get()?;
+    if container {
+        #[cfg(native_cells)]
+        return Ok(
+            native_oci::ContainerImage::from_wire(info.get_cid()?, "linux/arm64")?.manifest(),
+        );
+        #[cfg(not(native_cells))]
+        bail!("container execution is unavailable in this build");
+    }
     let id = ipfs::cid_identity::decode_cid(info.get_cid()?)?;
     ensure!(
         cell::routing_key::is_canonical(&id),

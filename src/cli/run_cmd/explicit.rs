@@ -14,9 +14,16 @@ pub(super) fn kubo_client(ipfs_url: &str) -> ipfs::BootClient {
 pub(super) async fn run(
     session: UserSession<'_>,
     mut command: RunArgs,
+    manifest: Option<cid::Cid>,
     io: CommandIo<'_>,
 ) -> Result<ExitCode> {
     let mut execution = Execution::try_from(session)?;
+    if let Some(manifest) = manifest {
+        #[cfg(native_cells)]
+        return execution.run_container(manifest, command, io).await;
+        #[cfg(not(native_cells))]
+        anyhow::bail!("container execution is unavailable for {manifest}");
+    }
     let ipfs_url = command.host.ipfs_url.clone();
     let source = command
         .argv

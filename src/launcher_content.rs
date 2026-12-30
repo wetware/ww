@@ -197,8 +197,34 @@ impl runtime::Server for RuntimeImpl {
         results: runtime::LoadResults,
     ) -> capnp::Result<()> {
         self.check_epoch()?;
-        let input = Executable::read(params.get()?.get_executable()?)
-            .map_err(|error| capnp::Error::failed(error.to_string()))?;
+        let wire = params.get()?.get_executable()?;
+        #[cfg(native_cells)]
+        if let crate::system_capnp::executable::Container(image) = wire.which()? {
+            let (cid, platform) = super::scope::read_container(image?)?;
+            let (profile, limits) = self.rights.prepared(cid, platform)?;
+            let owner = self
+                .owner
+                .ok_or_else(|| capnp::Error::failed("missing native owner".into()))?;
+            let grant = crate::native::Grant::new(
+                profile,
+                limits,
+                self.guard.clone(),
+                owner,
+                self.outbound_registry.clone(),
+            );
+            let _current = current_epoch(&self.guard)?;
+            let mut results = results;
+            let mut reply = results.get();
+            reply
+                .reborrow()
+                .init_outcome()
+                .init_loaded()
+                .set_executable_cid(&cid.to_bytes());
+            reply.set_executor(capnp_rpc::new_client(grant));
+            return Ok(());
+        }
+        let input =
+            Executable::read(wire).map_err(|error| capnp::Error::failed(error.to_string()))?;
         let guard = &self.guard;
         let mut epoch = guard.receiver.clone();
         tokio::select! {

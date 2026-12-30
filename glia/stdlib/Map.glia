@@ -1,0 +1,283 @@
+type entry<'k,'v> { Entry (i32, 'k, 'v) }
+type tree<'k,'v> { Nil Fork (i32, tree<'k,'v>, entry<'k,'v>, tree<'k,'v>) }
+type node<'k,'v> {
+  Branch (i32, i32, list<entry<'k,'v>>, list<node<'k,'v>>)
+  Tie tree<'k,'v>
+}
+type rep<'k,'v> { Root node<'k,'v> }
+
+let rec at items i =
+  if i >= 4 then match items {
+    case [_, _, _, _, ..xs] -> at xs (i - 4)
+    case _ -> None
+  }
+  else match items {
+    case [] -> None
+    case [x, ..xs] -> if i == 0 then Some x else at xs (i - 1)
+  }
+
+let rec splice items i drop next =
+  if i == 0 then
+    let tail = if drop then match items { case [] -> [] case [_, ..xs] -> xs } else items in
+    match next { case None -> tail case Some v -> [v, ..tail] }
+  else match items {
+    case [] -> []
+    case [x, ..xs] -> [x, ..splice xs (i - 1) drop next]
+  }
+
+let bit h shift = I32::shl (I32::bit_and (I32::shr shift h) 31) 1
+let rank mask b = I32::popcount (I32::bit_and mask (b - 1))
+let has mask b = I32::bit_and mask b != 0
+let insert a mask b x = splice a (rank mask b) false (Some x)
+let replace a mask b x = splice a (rank mask b) true (Some x)
+let remove a mask b = splice a (rank mask b) true None
+
+let height t = match t { case Nil -> 0 case Fork (h, _, _, _) -> h }
+let fork l e r =
+  let a = height l in
+  let b = height r in
+  Fork (1 + (if a > b then a else b), l, e, r)
+
+let rotate_left t =
+  match t {
+    case Fork (_, a, x, Fork (_, b, y, c)) -> fork (fork a x b) y c
+    case _ -> t
+  }
+
+let rotate_right t =
+  match t {
+    case Fork (_, Fork (_, a, x, b), y, c) -> fork a x (fork b y c)
+    case _ -> t
+  }
+
+let balance l e r =
+  if height l > height r + 1 then
+    let a = match l {
+      case Fork (_, x, _, y) -> if height y > height x then rotate_left l else l
+      case Nil -> l
+    } in rotate_right (fork a e r)
+  else if height r > height l + 1 then
+    let a = match r {
+      case Fork (_, x, _, y) -> if height x > height y then rotate_right r else r
+      case Nil -> r
+    } in rotate_left (fork l e a)
+  else fork l e r
+
+let rec take_first t =
+  match t {
+    case Nil -> None
+    case Fork (_, Nil, e, r) -> Some (e, r)
+    case Fork (_, l, e, r) -> match take_first l {
+      case None -> None
+      case Some (first, rest) -> Some (first, balance rest e r)
+    }
+  }
+
+let rec tree_edit compare t h k next =
+  match t {
+    case Nil -> match next {
+      case None -> Nil
+      case Some v -> fork Nil (Entry (h, k, v)) Nil
+    }
+    case Fork (_, l, e, r) ->
+      let Entry (_, key, _) = e in
+      let order = compare k key in
+      if order < 0 then balance (tree_edit compare l h k next) e r
+      else if order > 0 then balance l e (tree_edit compare r h k next)
+      else match next {
+        case Some v -> fork l (Entry (h, k, v)) r
+        case None -> match take_first r {
+          case None -> l
+          case Some (successor, rest) -> balance l successor rest
+        }
+      }
+  }
+
+let rec tree_get compare t k =
+  match t {
+    case Nil -> None
+    case Fork (_, l, Entry (_, key, v), r) ->
+      let order = compare k key in
+      if order == 0 then Some v
+      else if order < 0 then tree_get compare l k else tree_get compare r k
+  }
+
+let unroot root = match root { case Root n -> n }
+let empty () = Root (Branch (0, 0, [], []))
+
+let rec find samekey compare n h k shift =
+  match n {
+    case Tie t -> tree_get compare t k
+    case Branch (dm, cm, data, kids) ->
+      let b = bit h shift in
+      if has dm b then
+        match at data (rank dm b) {
+          case None -> None
+          case Some (Entry (_, key, v)) -> if samekey key k then Some v else None
+        }
+      else if has cm b then
+        match at kids (rank cm b) {
+          case None -> None
+          case Some child -> find samekey compare child h k (shift + 5)
+        }
+      else None
+  }
+
+let get_by hash samekey compare key root =
+  let n = unroot root in find samekey compare n (hash key) key 0
+
+let singleton child =
+  match child {
+    case Tie (Fork (_, Nil, e, Nil)) -> Some e
+    case Branch (_, _, [e], []) -> Some e
+    case _ -> None
+  }
+
+let rec split compare e f shift =
+  let Entry (h, _, _) = e in
+  let Entry (g, key, w) = f in
+  if shift >= 32 then Tie (tree_edit compare (fork Nil e Nil) g key (Some w))
+  else
+    let a = bit h shift in
+    let b = bit g shift in
+    if a == b then Branch (0, a, [], [split compare e f (shift + 5)])
+    else Branch (I32::bit_or a b, 0, insert [e] a b f, [])
+
+let rec edit compare n h k shift present next =
+  match n {
+    case Tie t -> Tie (tree_edit compare t h k next)
+    case Branch (dm, cm, data, kids) ->
+      let b = bit h shift in
+      if has cm b then
+        match at kids (rank cm b) {
+          case None -> n
+          case Some old ->
+            let child = edit compare old h k (shift + 5) present next in
+            match singleton child {
+              case Some e -> Branch (I32::bit_or dm b, I32::bit_xor cm b, insert data dm b e, remove kids cm b)
+              case None -> Branch (dm, cm, data, replace kids cm b child)
+            }
+        }
+      else if has dm b then
+        match at data (rank dm b) {
+          case None -> n
+          case Some e ->
+            match next {
+              case None -> Branch (I32::bit_xor dm b, cm, remove data dm b, kids)
+              case Some v ->
+                let fresh = Entry (h, k, v) in
+                if present then Branch (dm, cm, replace data dm b fresh, kids)
+                else
+                  let child = split compare e fresh (shift + 5) in
+                  Branch (I32::bit_xor dm b, I32::bit_or cm b, remove data dm b, insert kids cm b child)
+            }
+        }
+      else match next {
+        case None -> n
+        case Some v -> Branch (I32::bit_or dm b, cm, insert data dm b (Entry (h, k, v)), kids)
+      }
+  }
+
+let update_by hash samekey compare key change root =
+  let n = unroot root in
+  let h = hash key in
+  let old = find samekey compare n h key 0 in
+  let next = change old in
+  match old {
+    case Some _ -> Root (edit compare n h key 0 true next)
+    case None -> match next {
+      case None -> root
+      case Some _ -> Root (edit compare n h key 0 false next)
+    }
+  }
+
+let rec walk_tree visit state t =
+  match t {
+    case Nil -> (true, state)
+    case Fork (_, l, Entry (_, k, v), r) ->
+      let (more, a) = walk_tree visit state l in
+      if more then
+        let (again, b) = visit a k v in
+        if again then walk_tree visit b r else (false, b)
+      else (false, a)
+  }
+
+let rec walk visit state n =
+  match n {
+    case Tie t -> walk_tree visit state t
+    case Branch (dm, cm, data, kids) ->
+      slots visit state dm (I32::bit_or dm cm) data kids
+  }
+and slots visit state dm todo data kids =
+  if todo == 0 then (true, state)
+  else
+    let b = I32::bit_and todo (0 - todo) in
+    let rest = I32::bit_xor todo b in
+    if has dm b then match data {
+      case [] -> (false, state)
+      case [Entry (_, k, v), ..tail] ->
+        let (more, a) = visit state k v in
+        if more then slots visit a dm rest tail kids else (false, a)
+    }
+    else match kids {
+      case [] -> (false, state)
+      case [child, ..tail] ->
+        let (more, a) = walk visit state child in
+        if more then slots visit a dm rest data tail else (false, a)
+    }
+
+let walk_while visit seed root = walk visit seed (unroot root)
+
+let rec push_left t stack =
+  match t {
+    case Nil -> stack
+    case Fork (_, l, _, _) -> push_left l [t, ..stack]
+  }
+
+let equal_entry samekey same a b =
+  let Entry (h, k, v) = a in
+  let Entry (g, key, value) = b in
+  h == g && samekey k key && same v value
+
+let rec match_tree samekey same t pending =
+  match t {
+    case Nil -> Some pending
+    case Fork (_, l, a, r) -> match match_tree samekey same l pending {
+      case Some [Fork (_, _, b, right), ..rest] ->
+        if equal_entry samekey same a b then
+          match_tree samekey same r (push_left right rest)
+        else None
+      case _ -> None
+    }
+  }
+
+let rec equal_entries samekey same xs ys =
+  match (xs, ys) {
+    case ([], []) -> true
+    case ([a, ..xt], [b, ..yt]) ->
+      equal_entry samekey same a b && equal_entries samekey same xt yt
+    case _ -> false
+  }
+
+let rec equal_nodes samekey same x y =
+  match (x, y) {
+    case (Tie a, Tie b) ->
+      match match_tree samekey same a (push_left b []) {
+        case Some [] -> true
+        case _ -> false
+      }
+    case (Branch (dm, cm, data, kids), Branch (other_dm, other_cm, other_data, other_kids)) ->
+      dm == other_dm && cm == other_cm &&
+      equal_entries samekey same data other_data &&
+      equal_children samekey same kids other_kids
+    case _ -> false
+  }
+and equal_children samekey same xs ys =
+  match (xs, ys) {
+    case ([], []) -> true
+    case ([a, ..xt], [b, ..yt]) ->
+      equal_nodes samekey same a b && equal_children samekey same xt yt
+    case _ -> false
+  }
+
+let equal_by samekey same a b = equal_nodes samekey same (unroot a) (unroot b)

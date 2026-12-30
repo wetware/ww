@@ -89,10 +89,15 @@ async fn authorize_with_cell(
     let mut request = registration.policy.authorize_request();
     if let Some(attempt) = &attempt {
         request.get().set_execution(attempt.issuer.clone());
-        if let Some(acquire) = attempt.wasm_runtime {
+        if attempt.wasm_runtime.is_some() || attempt.container_runtime {
             let mut template = request.get().init_available_runtime();
-            template.reborrow().init_wasm().set_any(());
-            template.set_acquire_wasm(acquire);
+            if let Some(acquire) = attempt.wasm_runtime {
+                template.reborrow().init_wasm().set_any(());
+                template.set_acquire_wasm(acquire);
+            }
+            if attempt.container_runtime {
+                template.init_containers().set_any(());
+            }
         }
         if !attempt.applications.is_empty() {
             let mut list = request

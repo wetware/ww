@@ -14,7 +14,7 @@ a complete file, prelude or interactive phrase.
 ```ebnf
 file       = { [ "pub" ] definition | family }
 phrase     = definition | expr | family { family }
-family     = ( "type" | "pub" "type" [ "opaque" ] ) lower
+family     = ( "type" | "pub" "type" [ "opaque" [ "(" "eq" ")" ] ] ) lower
              [ "<" variable { "," variable } ">" ] "{" variant { variant } "}"
 variant    = upper [ field ]
 field      = variable | "()" | "(" field { "," field } ")"
@@ -45,11 +45,11 @@ product    = unary { "*" unary }
 unary      = "-" unary | apply
 apply      = ( atom | "perform" name atom ) { atom }
 atom       = "None" | "Some" atom
-           | name | integer | string_literal | "true" | "false"
+           | name | integer | string_literal | bytes_literal | "true" | "false"
            | "[" [ expr { "," expr } [ "," ".." expr ] ] "]"
            | "(" [ expr { "," expr } ] ")" | map
 map        = "{" [ map_entry { "," map_entry } ] "}"
-map_entry  = string_literal ":" expr
+map_entry  = expr ":" expr
 name       = identifier [ "::" identifier ]
 
 prelude    = { "operation" name ":" type "->" type "!" "{" effects "}" }
@@ -97,19 +97,16 @@ non-ASCII characters, raw CR or LF and incomplete escapes. Byte literals
 have an empty evaluation row. Equality compares bytes exactly. The
 checker rejects mixed equality and passing bytes to `IO::write_string`.
 
-A map literal has one value type and string keys written as string literals.
-`{}` introduces a fresh value type. Each nonempty entry evaluates its value
-from left to right and unifies it with the shared value type. A conflicting
-value reports the mismatch at that value's span. Keys decode by the same
-rules as string literals and preserve exact UTF-8 bytes without
-normalization. Duplicate-key literal policy remains unspecified. A map
-literal generalizes eligible value variables when every value is
-nonexpansive. Use `Expression::Map`, `Analysis::map` or `Checked::map` for
-ordered key spans, decoded key bytes, value judgments, exact effect
-occurrences and cumulative prefixes. Map entry views support constant-time
-indexed access and exact remaining length. Command IR and the scalar shell
-reject map literals as `Unsupported`; selected lookup and update declarations
-grant no runtime behavior.
+A `map<'k, 'v>` literal unifies all keys and all values separately.
+Each key must support structural equality and compatible hashing. An
+empty `{}` introduces two fresh variables with the key constraint. Entries
+evaluate in source order, key before value. A mismatch points to the
+conflicting expression. String keys preserve decoded UTF-8 bytes.
+A literal generalizes eligible variables when every key and value is
+nonexpansive. See [map observations](source-analysis.md#map-types-and-literals)
+for entry judgments and effect prefixes. Command IR and the scalar shell
+reject map literals as `Unsupported`. Selecting lookup and update
+declarations grants no runtime behavior.
 
 Comparisons bind less tightly than arithmetic. Reject ungrouped chains.
 The checker supports same-kind integer ordering and [structural equality](source-analysis.md#branching). Both `==` and `!=` require operands of
@@ -172,7 +169,11 @@ See the [tree](../../glia/frontend/tests/fixtures/adt/tree.glia) and
 An ordinary module exports only declarations marked `pub`. A `pub let rec`
 declaration exports all functions in its `and` group. Clients qualify
 constructors as `Module::Constructor`. A `pub type opaque` exposes its name
-and arity. Only the owner can construct, destructure or compare its values.
+and arity. Only the owner can construct or destructure its values.
+`pub type opaque(eq)` also exposes compiler-derived structural equality and
+compatible hashing when the stored representation permits both. Without
+the qualifier clients cannot compare these values or use them as keys.
+The name `eq` remains an ordinary identifier elsewhere.
 The bootstrap constructors `Some` and `None` have ordinary shadowing rules.
 The separate operation prelude retains its existing `Option` signature syntax.
 
