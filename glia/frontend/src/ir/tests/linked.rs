@@ -204,6 +204,14 @@ fn ordinary_callbacks_preserve_failures_and_reject_dynamic_or_captured_targets()
         ),
         "closed named callback",
     );
+    sweep_analysis(
+        &analyze(
+            "let visit x = x + 1 let run f k = k let main () = let _ = run visit 42 in ()",
+            Profile::Plain,
+            Planning::Guarded,
+        ),
+        "unused named callback",
+    );
     let source = "let invoke f = f () let visit () = perform IO::write_string \"x\"
         let main () = invoke visit";
     let analysis = analyze(source, Profile::List, Planning::Guarded);
@@ -216,6 +224,8 @@ fn ordinary_callbacks_preserve_failures_and_reject_dynamic_or_captured_targets()
     for source in [
         include_str!("../../../tests/fixtures/specialize/computed-callback.glia"),
         "let invoke f = f () let done () = ()
+         let main () = invoke (let _ = perform IO::read_byte () in done)",
+        "let invoke f = () let done () = ()
          let main () = invoke (let _ = perform IO::read_byte () in done)",
         "let invoke f = f () let main () =
           let x = 1 in let get () = x in let read () = get () in let _ = invoke read in ()",

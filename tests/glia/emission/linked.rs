@@ -229,3 +229,42 @@ fn imported_wrapper_preserves_callback_identity_operand_order_and_failure() {
         &[b"a", b"b", b"local", b"other"],
     );
 }
+
+#[test]
+fn unit_and_optional_byte_equality_preserve_operand_effects() {
+    writes(
+        r#"let main () =
+            if Same::equal (perform IO::write_string "a") (perform IO::write_string "b")
+                && ((perform IO::write_string "c") != (perform IO::write_string "d")) == false
+                && Same::equal (Byte::of_i32 (-1)) (Byte::of_i32 256)
+                && Byte::of_i32 0 != Byte::of_i32 256
+                && Byte::of_i32 0 != Byte::of_i32 255
+                && Same::equal (Byte::of_i32 255) (Bytes::get b"\xFF" 0)
+            then perform IO::write_string "Y" else perform IO::write_string "N""#,
+        &[("Same", "pub let equal a b = a == b")],
+        &[b"a", b"b", b"c", b"d", b"Y"],
+    );
+}
+
+#[test]
+fn imported_wrapper_can_ignore_a_static_callback() {
+    writes(
+        r#"let hash x = let _ = perform IO::write_string "unexpected" in x + 1
+           let main () =
+             if Map::run hash (let _ = perform IO::write_string "key" in 42) == 42
+             then perform IO::write_string "pass" else perform IO::write_string "fail""#,
+        &[("Map", "pub let run hash k = k")],
+        &[b"key", b"pass"],
+    );
+}
+
+#[test]
+fn unused_callback_does_not_import_its_latent_io() {
+    let wat = compile(
+        r#"let hash x = let _ = perform IO::write_string "unexpected" in x + 1
+           let main () = let _ = Map::run hash 42 in ()"#,
+        &[("Map", "pub let run hash k = k")],
+    );
+    assert!(!wat.contains("(import "));
+    assert_eq!(run(&wat), 0);
+}

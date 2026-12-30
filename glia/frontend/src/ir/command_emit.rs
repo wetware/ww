@@ -639,7 +639,16 @@ impl<'p, 'w> Emitter<'p, 'w> {
                 };
                 self.instr(ctx, format_args!("{instruction}"))?;
             }
-            ValueKind::Byte | ValueKind::Scalar(crate::ir::Scalar::Bool) => {
+            ValueKind::Scalar(crate::ir::Scalar::Unit) => {
+                // Both operands have run. Unit contributes no Wasm slots.
+                let value = match comparison {
+                    Comparison::Equal => 1,
+                    Comparison::NotEqual => 0,
+                    _ => return Err(self.invalid(ctx)),
+                };
+                self.instr(ctx, format_args!("i32.const {value}"))?;
+            }
+            ValueKind::Byte | ValueKind::OptionByte | ValueKind::Scalar(crate::ir::Scalar::Bool) => {
                 let instruction = match comparison {
                     Comparison::Equal => "i32.eq",
                     Comparison::NotEqual => "i32.ne",

@@ -42,6 +42,10 @@ and result representations and static callback targets agree. The planner
 can pass a statically resolved callback to a recursive function. Ordinary
 named functions, including imported wrappers, can also receive closed
 named callbacks and forward their exact targets through recursive calls.
+A nonrecursive wrapper can ignore a named callback whose parameter remains
+unconstrained. The planner checks for references in the defining body,
+including nested functions. An unused argument alone does not require the
+callback body or its I/O imports.
 A callback's own effects occur when it runs. Computed closures and
 polymorphic recursion remain outside this profile.
 
@@ -159,7 +163,9 @@ cover both planners and ordered occurrences.
 The shared planner specializes functions by origin, concrete parameter/result
 representations and lexical parent across scalar, byte, string and ground
 managed types. Comparisons evaluate left, then right, once. i32 comparisons emit signed
-Wasm comparisons. String `==` and `!=` call one private `$bytes_equal`
+Wasm comparisons. Unit equality and inequality produce constants after both
+operands run. Optional bytes compare as i32 values because each byte has
+its own encoding and only 256 denotes absence. String `==` and `!=` call one private `$bytes_equal`
 helper, added only when string equality is reachable. The helper compares
 the exact decoded UTF-8 bytes, including empty and multibyte values. It
 reads command data memory. Commands with I/O and string equality use the
