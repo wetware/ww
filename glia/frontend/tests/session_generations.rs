@@ -471,3 +471,46 @@ fn imported_nominal_key_requirements_reach_alternative_constructors() {
     s.submit("type valid { Good Data::table<i32, Data::secret> }")
         .unwrap();
 }
+
+#[test]
+fn retained_opaque_opt_in_keys_survive_replacement_and_restoration() {
+    const OPT_IN: &str = "
+        pub type opaque(eq) item { Item i32 }
+        pub let make n = Item n
+        pub let read x = match x { case Item n -> n }
+    ";
+    let mut s = Shell::new();
+    s.write("Data", OPT_IN);
+    let first = s.submit("let saved = Data::make 1").unwrap();
+    let keyed = "let m = {saved: Data::make 1} in m == {saved: Data::make 2}";
+    assert_eq!(s.submit(keyed).unwrap(), first);
+    for text in ["Data::Item 1", "match saved {case Data::Item n -> n}"] {
+        assert!(s.submit(text).is_err(), "{text}");
+    }
+    s.write("Data", &format!("{OPT_IN} "));
+    s.mismatch("saved == Data::make 1");
+    s.submit("saved == saved").unwrap();
+    let next = s.submit("let other = Data::make 1").unwrap();
+    assert_ne!(first, next);
+    assert_eq!(
+        s.submit("let m = {saved: Data::make 2} in m == {saved: Data::make 3}")
+            .unwrap(),
+        next
+    );
+    assert_eq!(
+        s.submit("let m = {other: Data::make 2} in m == {other: Data::make 3}")
+            .unwrap(),
+        next
+    );
+    s.mismatch("let m = {saved: 1} in m == {other: 1}");
+    s.write("Data", OPT_IN);
+    assert_eq!(s.submit(keyed).unwrap(), first);
+    s.submit("saved == saved").unwrap();
+    assert_eq!(
+        s.submit("let m = {Data::make 1: Data::make 2} in m == {Data::make 3: Data::make 4}")
+            .unwrap(),
+        first
+    );
+    s.submit("let m = {other: 1} in m == {other: 2}").unwrap();
+    s.mismatch("let m = {saved: 1} in m == {other: 1}");
+}

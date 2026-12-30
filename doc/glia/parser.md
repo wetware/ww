@@ -82,11 +82,15 @@ The checker borrows the applicable reading without parsing again.
 Each reading owns a separately allocated arena. A failed reservation
 returns `AllocationFailure` before the caller receives the phrase.
 
-The pinned `wasm32-wasip3` build reports 28-byte file/phrase symbols and
+The pinned `wasm32-wasip3` build reports 32-byte file/phrase symbols and
 132-byte prelude symbols. A `ParsedPhrase` occupies 24 bytes and its
 arena header occupies 68 bytes. A definition now occupies 60 bytes. A type header
-occupies 56 bytes, a constructor 48 bytes and a spanned type term 52 bytes.
-These sizes exclude separately allocated buffers. The historical bounds
+occupies 68 bytes including the optional `opaque(eq)` span, a constructor
+48 bytes and a spanned type term 52 bytes. A map entry occupies eight
+bytes for two expression IDs. The expression arena stores the key and
+value separately at 32 bytes per spanned node. A one-node string key
+therefore uses 40 bytes including the entry, up from 24 bytes for the
+inline key and value ID. These sizes exclude separately allocated buffers. The historical bounds
 below omit the new tables, ambiguous local binders and alternative phrase
 reading. Requalify the guest memory envelope before enabling the extended
 profile for execution.
