@@ -169,7 +169,10 @@ map before exposing even one entry. S.3a supersedes that ordering proposal.
 A fixed key sequence makes the first three visits reproducible without
 requiring a particular sort. Walk occupied slots in digit order, visiting an entry
 or descending into its subtree before the next slot. Resolve full hash
-ties by a stable comparison of the original keys. An AVL comparator over
+ties by a stable comparison of structural key classes. Use original UTF-8
+bytes for strings. For floating-point fields, ignore the sign of zero and
+NaN payloads and signs when ordering classes. Preserve stored bits for
+enumeration. An AVL comparator over
 the same digit sequence and tie breaker reproduced this walk. Visiting all
 inline entries before children changed the third visible write in one
 control. Two individually deterministic implementations can disagree.
