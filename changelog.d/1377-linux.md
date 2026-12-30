@@ -1,0 +1,1 @@
+- Add a standalone Linux ARM64 supervisor and adapter for trusted prepared Native Cells. The launcher checks delegation and mapping prerequisites.

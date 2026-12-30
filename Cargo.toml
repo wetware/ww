@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/native-supervisor",
     "crates/native-oci",
     ".",
     "crates/atom",
@@ -37,6 +38,7 @@ members = [
     "examples/discovery",
 ]
 exclude = [
+    "crates/native-supervisor/runtime", # Standalone ARM64 Linux build
     "std/kernel",        # Default native WASI P3 pid0 guest
     "examples/echo",     # Native WASI P3 guest, not a host crate
     "examples/counter",  # Native WASI P3 guest, not a host crate
