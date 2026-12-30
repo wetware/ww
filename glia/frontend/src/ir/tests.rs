@@ -1357,7 +1357,7 @@ fn failure_propagation_reaches_every_transitive_caller() {
     assert!(plan.bodies.iter().all(|body| body.fallible));
     assert!(emit_unlimited(&plan, EMIT)
         .unwrap()
-        .contains("global.get $failed"));
+        .contains("global.get $exit"));
 }
 
 #[test]
@@ -1868,5 +1868,30 @@ fn command_has_no_implicit_layout_for_selected_function_handles() {
                 specialize::Failure::Unsupported(_)
             ))
         ));
+    }
+}
+
+#[test]
+fn bytes_share_the_literal_pool_but_cannot_flow_to_text() {
+    let source = r#"let id x = x
+let main () =
+    let (a, s) = (id b"\x00\xFF", id "λ") in
+    if a == b"\x00\xff" then perform IO::write_string s else ()"#;
+    let wat = compile(source, Profile::Byte).unwrap();
+    assert!(wat.contains("call $bytes_equal"));
+    for source in [
+        r#"let main () = perform IO::write_string b"\xFF""#,
+        r#"let main () = if b"x" == "x" then () else ()"#,
+    ] {
+        assert!(analyze_with_ordinary(
+            source,
+            1,
+            Some(super::sites::OPERATIONS),
+            &super::sites::declarations(),
+            &mut 1_000_000,
+            Planning::Guarded,
+            Retention::Conservative,
+        )
+        .is_err());
     }
 }

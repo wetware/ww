@@ -163,3 +163,24 @@ fn discarded_and_unused_producer_initializers_precede_the_command_once() {
     assert_eq!(constants, ["10", "20", "0", "2", "3", "0"]);
     assert_eq!(wrapper.matches("call 0\n").count(), 3);
 }
+
+#[test]
+fn imported_wrapper_preserves_callback_identity_operand_order_and_failure() {
+    let source = r#"
+        let mark text = let _ = perform IO::write_string text in 3
+        let visit n = perform IO::write_string "local"
+        let main () =
+          let _ = Walk::run (mark "a") visit (mark "b") in
+          Walk::run 3 Other::visit 3
+    "#;
+    let walk = r#"
+        let rec loop f n = if n == 0 then f n else loop f (n - 1)
+        pub let run x f y = loop f (x + y)
+    "#;
+    let other = r#"pub let visit n = perform IO::write_string "other""#;
+    writes(
+        source,
+        &[("Walk", walk), ("Other", other)],
+        &[b"a", b"b", b"local", b"other"],
+    );
+}

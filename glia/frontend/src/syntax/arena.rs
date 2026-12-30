@@ -79,6 +79,7 @@ pub(crate) enum Node {
     ShortCircuit(ExprId, ShortCircuitOperator, Span, ExprId),
     If(ExprId, ExprId, ExprId),
     String(String),
+    Bytes(Vec<u8>),
     Unit,
     Group(ExprId),
     Pair(ExprId, ExprId),

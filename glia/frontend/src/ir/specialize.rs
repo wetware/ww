@@ -90,6 +90,24 @@ pub(crate) enum ByteAction {
     WriteStringOrFail,
 }
 
+/// Unit-payload failures selected by the checked primitive contract.
+/// The command wrapper maps every uncaught alternative to ABI status 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TypedFailure {
+    ReadError,
+    WriteError,
+}
+
+impl ByteAction {
+    pub fn failure(self) -> Option<TypedFailure> {
+        match self {
+            Self::ReadOrFail => Some(TypedFailure::ReadError),
+            Self::WriteOrFail | Self::WriteStringOrFail => Some(TypedFailure::WriteError),
+            Self::OfI32 | Self::ByteToI32 => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CallArgs {
     Stack,
@@ -369,9 +387,7 @@ enum ActionCause {
 
 fn action_cause(action: &Action<'_>) -> ActionCause {
     match action {
-        Action::Byte(
-            ByteAction::ReadOrFail | ByteAction::WriteOrFail | ByteAction::WriteStringOrFail,
-        ) => ActionCause::Direct,
+        Action::Byte(op) if op.failure().is_some() => ActionCause::Direct,
         Action::Call { target, .. }
         | Action::PipeCall { target, .. }
         | Action::OptionFold { target, .. }
