@@ -15,7 +15,7 @@ use wasmtime::{Config, Engine, Instance, Store};
 
 mod champ;
 
-fn compile(source: &str, modules: &[(&str, &str)]) -> String {
+pub(super) fn compile(source: &str, modules: &[(&str, &str)]) -> String {
     compile_with_bits(source, modules, &[])
 }
 

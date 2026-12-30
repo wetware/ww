@@ -1,0 +1,16 @@
+let digit base n = if n < 10 then 48 + n else base + n - 10
+
+pub let high x =
+  let a = if x >= 128 then 8 else 0 in
+  let b = if x >= a * 16 + 64 then a + 4 else a in
+  let c = if x >= b * 16 + 32 then b + 2 else b in
+  if x >= c * 16 + 16 then c + 1 else c
+
+pub let lower n = digit 97 n
+pub let upper n = digit 65 n
+
+pub let value x =
+  if x >= 48 && x <= 57 then x - 48
+  else if x >= 65 && x <= 70 then x - 55
+  else if x >= 97 && x <= 102 then x - 87
+  else -1

@@ -1,0 +1,14 @@
+pub let digit url n =
+  if n < 26 then 65 + n
+  else if n < 52 then 71 + n
+  else if n < 62 then n - 4
+  else if n == 62 then (if url then 45 else 43)
+  else if url then 95 else 47
+
+pub let value url x =
+  if x >= 65 && x <= 90 then x - 65
+  else if x >= 97 && x <= 122 then x - 71
+  else if x >= 48 && x <= 57 then x + 4
+  else if x == (if url then 45 else 43) then 62
+  else if x == (if url then 95 else 47) then 63
+  else -1
