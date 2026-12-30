@@ -16,6 +16,7 @@ impl Token<'_> {
             && !matches!(self.value, "let" | "in" | "func" | "perform" | "operation")
     }
 
+    /// A decimal digit starts every integer candidate, including prefixed forms.
     pub fn decimal(&self) -> bool {
         self.value.starts_with(|c: char| c.is_ascii_digit())
     }
@@ -73,9 +74,7 @@ pub fn next(source: &str, offset: usize) -> Token<'_> {
     let len = match tail.chars().next() {
         None => 0,
         Some(c) if c.is_ascii_alphabetic() => tail.find(|c| !word_char(c)).unwrap_or(tail.len()),
-        Some(c) if c.is_ascii_digit() => tail
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(tail.len()),
+        Some(c) if c.is_ascii_digit() => tail.find(|c: char| !word_char(c)).unwrap_or(tail.len()),
         // A quoted token includes its delimiters. Keep punctuation and
         // keywords inside the literal invisible to parser lookahead.
         Some('"') => {

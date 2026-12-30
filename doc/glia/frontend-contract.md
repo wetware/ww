@@ -45,7 +45,7 @@ product    = unary { "*" unary }
 unary      = "-" unary | apply
 apply      = ( atom | "perform" name atom ) { atom }
 atom       = "None" | "Some" atom
-           | name | decimal | string_literal | "true" | "false"
+           | name | integer | string_literal | "true" | "false"
            | "[" [ expr { "," expr } [ "," ".." expr ] ] "]"
            | "(" [ expr { "," expr } ] ")" | map
 map        = "{" [ map_entry { "," map_entry } ] "}"
@@ -67,13 +67,20 @@ Recognize `!pure` as one token. `||` and `&&` are short-circuit tokens and
 do not parse as two pipe stages or two applications. A `{`
 immediately followed by `case` opens match arms; an ordinary `{` begins a
 map literal. In a prelude signature, `Option` requires one type argument.
-`decimal` contains one or more ASCII digits. Whitespace, including newline,
+An `integer` uses ASCII digits. The lowercase prefixes `0b`, `0o` and `0x`
+select binary, octal and hexadecimal. Hexadecimal digits can use either
+case. An unprefixed number is decimal, including `077`. Permit a single
+underscore between adjacent digits. Reject empty prefixes, suffixes,
+invalid digits and separators elsewhere. Whitespace, including newline,
 separates tokens where needed. A new top-level `let` starts the next
 definition. A local `let` requires `in`. `_` discards a value.
 Arithmetic operators in each repetition associate to the left. Parse
-`f - 1` as subtraction and `f (-1)` as application. Accept signed decimal
-i32 constants including `-2147483648`; diagnose out-of-range literals.
-Addition, subtraction, multiplication and unary negation wrap modulo 2³².
+`f - 1` as subtraction and `f (-1)` as application. Keep the literal sign
+and magnitude until the [contextual check](source-analysis.md#contextual-integer-checking).
+An unconstrained integer defaults to `i32`. Reject out-of-range literals
+before arithmetic, including `0xffff_ffff` without an unsigned or wider context.
+Addition, subtraction, multiplication and signed unary negation wrap at
+the selected width.
 
 A `string_literal` is double-quoted UTF-8. Decode `\n`, `\r`, `\t`,
 `\"` and `\\`. Reject other escapes, raw CR or LF and missing closing
@@ -97,7 +104,7 @@ reject map literals as `Unsupported`; selected lookup and update declarations
 grant no runtime behavior.
 
 Comparisons bind less tightly than arithmetic. Reject ungrouped chains.
-The checker supports signed i32 ordering and [structural equality](source-analysis.md#branching). Both `==` and `!=` require operands of
+The checker supports same-kind integer ordering and [structural equality](source-analysis.md#branching). Both `==` and `!=` require operands of
 the same supported type. The result is `bool`. Evaluate operands from
 left to right. An `if` requires a Boolean condition and an `else` arm.
 Check both arms against the same result type. Evaluate the condition

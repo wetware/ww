@@ -380,9 +380,9 @@ pub enum Expression<'a> {
     Destructure(Pattern<'a>, Expr<'a>, Expr<'a>),
     Name(&'a Name),
     Integer(i32),
-    /// Exact signed decimal outside the i32 range, or direct negative zero.
+    /// Exact signed integer outside the i32 range, or direct negative zero.
     /// `magnitude` is None when the digits exceed u64. The span includes the
-    /// sign and all decimal digits.
+    /// sign, radix prefix and all digits and separators.
     Magnitude {
         negative: bool,
         magnitude: Option<u64>,

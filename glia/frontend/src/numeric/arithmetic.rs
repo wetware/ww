@@ -118,3 +118,44 @@ fn finish(result: Integer, overflow: bool, mode: OverflowMode) -> Result<Integer
         Ok(result)
     }
 }
+
+impl ArithmeticError {
+    /// The two arithmetic failures that a source handler can observe.
+    /// A malformed compiler invocation is never a recoverable source error.
+    pub fn failure(self) -> Option<super::NumericFailure> {
+        use super::NumericFailure;
+        match self {
+            Self::InvalidOperands => None,
+            Self::ZeroDivisor => Some(NumericFailure::DivisionByZero),
+            Self::Overflow => Some(NumericFailure::Overflow),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::numeric::NumericFailure;
+
+    #[test]
+    fn only_source_failures_are_recoverable() {
+        let eval = |op: ArithmeticOp, y| {
+            op.eval(OverflowMode::Checked, Integer::I32(i32::MIN), y)
+                .unwrap_err()
+                .failure()
+        };
+        assert_eq!(
+            eval(ArithmeticOp::Div, Some(Integer::I32(0))),
+            Some(NumericFailure::DivisionByZero)
+        );
+        assert_eq!(
+            eval(ArithmeticOp::Div, Some(Integer::I32(-1))),
+            Some(NumericFailure::Overflow)
+        );
+        assert_eq!(
+            eval(ArithmeticOp::Neg, None),
+            Some(NumericFailure::Overflow)
+        );
+        assert_eq!(eval(ArithmeticOp::Add, Some(Integer::U32(1))), None);
+    }
+}

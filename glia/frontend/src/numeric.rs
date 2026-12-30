@@ -1,9 +1,21 @@
 //! Closed, compiler-owned fixed-width numeric primitives.
 
 mod arithmetic;
+mod decimal;
 mod float;
+mod utility;
 pub use arithmetic::{ArithmeticError, ArithmeticOp, OverflowMode};
 pub use float::{Float, FloatOp};
+
+/// Recoverable numeric failures. Malformed compiler operands are separate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NumericFailure {
+    Overflow,
+    DivisionByZero,
+    PrecisionLoss,
+    InvalidInteger,
+    InvalidBounds,
+}
 
 /// Compiler-owned numeric kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,6 +49,23 @@ pub enum IntegerKind {
 }
 
 impl IntegerKind {
+    /// Whether the high bit represents a negative value.
+    pub const fn is_signed(self) -> bool {
+        match self {
+            Self::I32 | Self::I64 => true,
+            Self::U8 | Self::U32 | Self::U64 => false,
+        }
+    }
+
+    /// The logical width, independent of the execution lane.
+    pub const fn width(self) -> u32 {
+        match self {
+            Self::U8 => 8,
+            Self::I32 | Self::U32 => 32,
+            Self::I64 | Self::U64 => 64,
+        }
+    }
+
     /// Returns the canonical source name of this integer kind.
     pub const fn name(self) -> &'static str {
         match self {
@@ -109,7 +138,7 @@ impl Integer {
     /// `negative` is true. Unsigned kinds reject every negative value,
     /// including negative zero.
     pub fn from_magnitude(kind: IntegerKind, negative: bool, magnitude: u64) -> Option<Self> {
-        if negative && matches!(kind, IntegerKind::U8 | IntegerKind::U32 | IntegerKind::U64) {
+        if negative && !kind.is_signed() {
             return None;
         }
         let magnitude = i128::from(magnitude);
@@ -123,14 +152,17 @@ impl Integer {
     /// values keep their sign, and negative values cannot convert to unsigned
     /// kinds.
     pub fn convert(self, target: IntegerKind) -> Option<Self> {
-        let value = match self {
+        from_i128(target, self.mathematical_value())
+    }
+
+    fn mathematical_value(self) -> i128 {
+        match self {
             Self::U8(value) => i128::from(value),
             Self::I32(value) => i128::from(value),
             Self::U32(value) => i128::from(value),
             Self::I64(value) => i128::from(value),
             Self::U64(value) => i128::from(value),
-        };
-        from_i128(target, value)
+        }
     }
 }
 
@@ -142,15 +174,6 @@ fn from_i128(kind: IntegerKind, value: i128) -> Option<Integer> {
         IntegerKind::U32 => u32::try_from(value).ok().map(Integer::U32),
         IntegerKind::I64 => i64::try_from(value).ok().map(Integer::I64),
         IntegerKind::U64 => u64::try_from(value).ok().map(Integer::U64),
-    }
-}
-
-/// Returns the bit width of an integer kind.
-fn width(kind: IntegerKind) -> u32 {
-    match kind {
-        IntegerKind::U8 => 8,
-        IntegerKind::I32 | IntegerKind::U32 => 32,
-        IntegerKind::I64 | IntegerKind::U64 => 64,
     }
 }
 
@@ -206,13 +229,13 @@ impl BitOp {
                 Integer::from_bits(first.kind(), first.bits() ^ second.bits())
             }
             (Self::Shl, Integer::I32(count), Some(data)) => {
-                let data_width = width(data.kind());
+                let data_width = data.kind().width();
                 let shift = (count as u32) % data_width;
                 let mask = u64::MAX >> (64 - data_width);
                 Integer::from_bits(data.kind(), (data.bits() << shift) & mask)
             }
             (Self::Shr, Integer::I32(count), Some(data)) => {
-                let shift = (count as u32) % width(data.kind());
+                let shift = (count as u32) % data.kind().width();
                 Integer::from_bits(data.kind(), data.bits() >> shift)
             }
             (Self::Popcount, first, None) => Some(Integer::I32(first.bits().count_ones() as i32)),
