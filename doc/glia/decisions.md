@@ -169,7 +169,10 @@ map before exposing even one entry. S.3a supersedes that ordering proposal.
 A fixed key sequence makes the first three visits reproducible without
 requiring a particular sort. Walk occupied slots in digit order, visiting an entry
 or descending into its subtree before the next slot. Resolve full hash
-ties by a stable comparison of the original keys. An AVL comparator over
+ties by a stable comparison of structural key classes. Use original UTF-8
+bytes for strings. For floating-point fields, ignore the sign of zero and
+NaN payloads and signs when ordering classes. Preserve stored bits for
+enumeration. An AVL comparator over
 the same digit sequence and tie breaker reproduced this walk. Visiting all
 inline entries before children changed the third visible write in one
 control. Two individually deterministic implementations can disagree.
@@ -217,6 +220,40 @@ Before choosing production parameters, qualify the following under
   callbacks, forced collection, failure and cancellation. Observe writes,
   acknowledgement and cleanup independently. Keep private construction
   from mutating published roots or replaying effects.
+
+## Fixed-width numbers, December 30, 2026
+
+R3 uses a closed primitive family of `u8`, `i32`, `u32`, `i64`, `u64`,
+`f32` and `f64`. The alias `Byte` denotes `u8` in every position.
+Keep one specialization and hash domain for both spellings. Preserve
+`Byte::of_i32` and its optional result during the bootstrap migration.
+The defaults are `i32` for integers and `f64` for
+floating-point literals. Preserve typed conversions and integer wrapping
+with explicit checked alternatives. Keep resident lengths and indices
+at `i32` and report capacity exhaustion before growth can wrap. The
+structural hash width remains open. Fixed-point decimal arithmetic belongs
+in a future standard library.
+
+The [floating-point rules](language-design.md#floating-point-numbers)
+separate IEEE arithmetic and explicit IEEE equality from structural
+equality. IEEE equality alone would make lookup fail for a NaN key even
+when the caller supplied the same key. Structural equality groups same-type
+NaNs and equates both zeros. Normalize the corresponding hash inputs
+recursively. Qualify equality and hashing together before admitting float
+keys. Each replacement stores the latest supplied key bits in the new map.
+Preserve the previous representative in every retained predecessor. An
+implementation that skips updates based on structural equality alone can
+return the wrong sign or NaN payload during enumeration.
+
+Structural equality does not imply representation-level substitutability.
+For example, substituting one zero for the other changes the sign of its
+reciprocal. Any future transparent computation cache must account for such
+observations. R3 adds no memoization machinery.
+
+Require the compiler, commands and persistent shell to agree on rounding,
+signed zeros, infinities and canonical arithmetic NaNs. Exercise NaN payloads,
+classification, checked arithmetic, retained values and key enumeration in
+conformance tests. Keep the command ABI at v2.
 
 ## Later decisions
 
