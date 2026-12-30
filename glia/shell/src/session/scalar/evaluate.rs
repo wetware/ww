@@ -623,13 +623,7 @@ fn set_field(root: &mut Root, index: usize, value: Value) -> Result<(), WriteErr
         }
         Value::I32(value, _) => root.set_i32(index, value),
         Value::Bool(value) => root.set_i32(index, i32::from(value)),
-        Value::Composite(child) => {
-            if root.set_alias(index, &child) {
-                Ok(())
-            } else {
-                Err(WriteError::Invalid)
-            }
-        }
+        Value::Composite(child) => root.set_alias(index, &child),
         Value::Function(_) => Err(WriteError::Invalid),
     }
 }

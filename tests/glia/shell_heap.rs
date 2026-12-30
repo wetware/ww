@@ -110,6 +110,70 @@ impl TestHeap {
             .call(&mut self.store, handle)
     }
 
+    fn put_numeric(
+        &mut self,
+        handle: i64,
+        kind: i32,
+        bits: i64,
+        valid: i32,
+    ) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<(i64, i32, i64, i32), i32>(&mut self.store, "put_numeric")?
+            .call(&mut self.store, (handle, kind, bits, valid))
+    }
+
+    fn read_numeric_kind(&mut self, handle: i64) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<i64, i32>(&mut self.store, "read_numeric_kind")?
+            .call(&mut self.store, handle)
+    }
+
+    fn read_numeric_bits(&mut self, handle: i64) -> wasmtime::Result<i64> {
+        self.heap
+            .get_typed_func::<i64, i64>(&mut self.store, "read_numeric_bits")?
+            .call(&mut self.store, handle)
+    }
+
+    fn read_numeric_valid(&mut self, handle: i64) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<i64, i32>(&mut self.store, "read_numeric_valid")?
+            .call(&mut self.store, handle)
+    }
+
+    fn record_set_numeric(
+        &mut self,
+        dest: i64,
+        index: i32,
+        kind: i32,
+        bits: i64,
+        valid: i32,
+    ) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<(i64, i32, i32, i64, i32), i32>(
+                &mut self.store,
+                "record_set_numeric",
+            )?
+            .call(&mut self.store, (dest, index, kind, bits, valid))
+    }
+
+    fn field_numeric_kind(&mut self, handle: i64, index: i32) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<(i64, i32), i32>(&mut self.store, "field_numeric_kind")?
+            .call(&mut self.store, (handle, index))
+    }
+
+    fn field_numeric_bits(&mut self, handle: i64, index: i32) -> wasmtime::Result<i64> {
+        self.heap
+            .get_typed_func::<(i64, i32), i64>(&mut self.store, "field_numeric_bits")?
+            .call(&mut self.store, (handle, index))
+    }
+
+    fn field_numeric_valid(&mut self, handle: i64, index: i32) -> wasmtime::Result<i32> {
+        self.heap
+            .get_typed_func::<(i64, i32), i32>(&mut self.store, "field_numeric_valid")?
+            .call(&mut self.store, (handle, index))
+    }
+
     fn alias(&mut self, dest: i64, source: i64) -> wasmtime::Result<i32> {
         self.heap
             .get_typed_func::<(i64, i64), i32>(&mut self.store, "alias")?
@@ -1085,5 +1149,107 @@ pub(super) async fn persistent_cell(runtime: &runtime::Client) -> anyhow::Result
     let code = waited.get()?.get_exit_code();
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&errors));
     assert!(errors.is_empty());
+    Ok(())
+}
+
+#[test]
+fn composite_numeric_storage_preserves_raw_bits_kind_and_validity() -> wasmtime::Result<()> {
+    let mut heap = TestHeap::new()?;
+    let root = heap.reserve()?;
+    assert_eq!(heap.put_numeric(root, 1, 0x100, 1)?, 1);
+    assert_eq!(heap.read_numeric_kind(root)?, 1);
+    assert_eq!(heap.read_numeric_bits(root)?, 0x100);
+    assert_eq!(heap.read_numeric_valid(root)?, 1);
+    // Legacy i32 read rejects a different logical kind.
+    assert_eq!(heap.read(root)?, -1);
+    assert_eq!(heap.release(root)?, 1);
+
+    let source = heap.reserve()?;
+    assert_eq!(heap.put_numeric(source, 7, -1, 1)?, 1);
+    let alias = heap.reserve()?;
+    assert_eq!(heap.alias(alias, source)?, 1);
+    assert_eq!(heap.read_numeric_kind(alias)?, 7);
+    assert_eq!(heap.read_numeric_bits(alias)?, -1);
+    assert_eq!(heap.read_numeric_valid(alias)?, 1);
+    assert_eq!(heap.release(source)?, 1);
+    assert_eq!(heap.read_numeric_kind(alias)?, 7);
+    assert_eq!(heap.read_numeric_bits(alias)?, -1);
+    assert_eq!(heap.read_numeric_valid(alias)?, 1);
+    assert_eq!(heap.release(alias)?, 1);
+
+    let invalid = heap.reserve()?;
+    assert_eq!(heap.put_numeric(invalid, 6, 0x7fc0_0001, 0)?, 1);
+    assert_eq!(heap.read_numeric_kind(invalid)?, 6);
+    assert_eq!(heap.read_numeric_bits(invalid)?, 0x7fc0_0001);
+    assert_eq!(heap.read_numeric_valid(invalid)?, 0);
+    assert_eq!(heap.release(invalid)?, 1);
+
+    let rejected = heap.reserve()?;
+    assert_eq!(heap.put_numeric(rejected, 0, 0, 1)?, 0);
+    assert_eq!(heap.put_numeric(rejected, 8, 0, 1)?, 0);
+    assert_eq!(heap.put_numeric(rejected, 1, 0, 2)?, 0);
+    assert_eq!(heap.put_numeric(rejected, 2, 0xffff_ffff, 1)?, 1);
+    assert_eq!(heap.read_numeric_kind(rejected)?, 2);
+    assert_eq!(heap.read_numeric_bits(rejected)?, 0xffff_ffff);
+    assert_eq!(heap.read_numeric_valid(rejected)?, 1);
+    assert_eq!(heap.put_numeric(rejected, 2, 0, 1)?, 0);
+    assert_eq!(heap.release(rejected)?, 1);
+
+    let legacy = heap.reserve()?;
+    assert_eq!(heap.put(legacy, -1)?, 1);
+    assert_eq!(heap.read_numeric_kind(legacy)?, 2);
+    assert_eq!(heap.read_numeric_bits(legacy)?, 0xffff_ffff);
+    assert_eq!(heap.read_numeric_valid(legacy)?, 1);
+    assert_eq!(heap.read(legacy)?, 0xffff_ffff);
+    assert_eq!(heap.release(legacy)?, 1);
+
+    // Legacy i32 readers reject high bits while typed accessors preserve them.
+    let malformed = heap.reserve()?;
+    assert_eq!(heap.put_numeric(malformed, 2, 0x1_0000_0005, 1)?, 1);
+    assert_eq!(heap.read(malformed)?, -1);
+    assert_eq!(heap.read_numeric_kind(malformed)?, 2);
+    assert_eq!(heap.read_numeric_bits(malformed)?, 0x1_0000_0005);
+    assert_eq!(heap.read_numeric_valid(malformed)?, 1);
+    assert_eq!(heap.release(malformed)?, 1);
+
+    let parent = heap.reserve()?;
+    assert_eq!(heap.record_new(parent, 1, 2, 3, 2)?, 1);
+    assert_eq!(heap.record_set_numeric(parent, 0, 5, -1, 1)?, 1);
+    assert_eq!(heap.record_set_numeric(parent, 1, 6, 0x8000_0000, 0)?, 1);
+    assert_eq!(heap.record_seal(parent)?, 1);
+    assert_eq!(heap.field_kind(parent, 0)?, 1);
+    assert_eq!(heap.field_numeric_kind(parent, 0)?, 5);
+    assert_eq!(heap.field_numeric_bits(parent, 0)?, -1);
+    assert_eq!(heap.field_numeric_valid(parent, 0)?, 1);
+    assert_eq!(heap.field_numeric_kind(parent, 1)?, 6);
+    assert_eq!(heap.field_numeric_bits(parent, 1)?, 0x8000_0000);
+    assert_eq!(heap.field_numeric_valid(parent, 1)?, 0);
+    // Legacy field i32 rejects a non-i32 logical kind.
+    assert_eq!(heap.field_i32(parent, 0)?, -1);
+
+    let malformed_parent = heap.reserve()?;
+    assert_eq!(heap.record_new(malformed_parent, 1, 2, 3, 1)?, 1);
+    assert_eq!(
+        heap.record_set_numeric(malformed_parent, 0, 2, 0x1_0000_0005, 1)?,
+        1
+    );
+    assert_eq!(heap.record_seal(malformed_parent)?, 1);
+    assert_eq!(heap.field_i32(malformed_parent, 0)?, -1);
+    assert_eq!(heap.field_numeric_kind(malformed_parent, 0)?, 2);
+    assert_eq!(heap.field_numeric_bits(malformed_parent, 0)?, 0x1_0000_0005);
+    assert_eq!(heap.field_numeric_valid(malformed_parent, 0)?, 1);
+    assert_eq!(heap.release(malformed_parent)?, 1);
+
+    let projected = heap.reserve()?;
+    assert_eq!(heap.field_alias(projected, parent, 0)?, 1);
+    assert_eq!(heap.read_numeric_kind(projected)?, 5);
+    assert_eq!(heap.read_numeric_bits(projected)?, -1);
+    assert_eq!(heap.read_numeric_valid(projected)?, 1);
+    assert_eq!(heap.release(projected)?, 1);
+    assert_eq!(heap.release(parent)?, 1);
+    assert_eq!(heap.live_roots()?, 0);
+    assert_eq!(heap.retained_nodes()?, 0);
+    assert_eq!(heap.retained_fields()?, 0);
+    assert_eq!(heap.retained_arrays()?, 0);
     Ok(())
 }
