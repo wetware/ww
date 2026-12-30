@@ -8,9 +8,10 @@ expression or implement a persistent environment.
 
 ## Retained equations
 
-`Graph` stores three kinds of row. An unknown denotes an independent set
+`Graph` stores four kinds of row. An unknown denotes an independent set
 variable. A fixed row denotes exactly its labels, including the empty set
 for purity. A binary union denotes the set union of two earlier rows.
+A difference denotes its first operand minus its fixed second operand.
 Repetitions have no multiplicity. A `RowEquality` can relate any two rows,
 including a variable and a union containing that variable.
 
@@ -39,6 +40,36 @@ force both to write. Persisting only a satisfiability verdict would admit
 two pure callbacks. The graph retains the equation and discards all
 temporary assignments.
 
+## Fixed-set discharge
+
+`Transaction::discharge(input, handled, site)` creates one row and no
+equality. The caller supplies the protected evaluation and a fixed set of
+labels. The caller must join handler arms and any evaluation outside the
+handler separately. This graph operation supplies no source declarations,
+runtime handlers or grants.
+
+For each handled label the solver excludes the result unconditionally
+(`Reason::Discharge`). For every other label the input and result have
+equal membership. The solver propagates absence in either direction
+(`Reason::Forwarded`). These rules also apply to labels interned later.
+The equation `output ∪ handled = input ∪ handled` alone would admit a
+spurious handled effect even for an empty input.
+
+Scheme replay maps the input and shares the fixed set in the same graph.
+Imports rebuild both operands in the destination vocabulary. A constraint
+on a difference or union can restrict a captured input even when the
+exported type omits the expression. Each shared equality pass marks such
+dependencies in allocation order and charges one step per source row.
+Plans with local differences use full replay because existing reductions
+assume unions.
+
+For recursive groups the least solution includes a leaf's label if any
+path from the body reaches that leaf without handling the label. Traversal
+accumulates excluded labels along a path and intersects exclusions when
+paths meet. Each local row expands at most 33 times per body, once initially
+and once per newly visible bit. A symbolic leaf retains its exclusions
+when later phases introduce labels. The ordinary row and work limits apply.
+
 ## Inspecting retained expressions (2c.1)
 
 For `r = union(a, b)` constrained to `{output}`, the equality lists
@@ -47,11 +78,11 @@ preserve sharing when it generalizes or instantiates a type.
 `Transaction::inspect` returns one `RowExpr` layer. Unknowns have no
 stored origin. Fixed sets borrow their origin and yield borrowed
 `Label` values, including typed arguments, in unspecified order. An
-empty iterator denotes purity. Unions borrow their origin and return
+empty iterator denotes purity. Unions and differences borrow their origin and return
 both original `Row` handles, even when the handles are identical.
 
 Inspection checks the slot and birth stamp for committed and tentative
-rows. Each operand takes its stamp from its own row. A union can outlive
+rows. Each operand takes its stamp from its own row. A binary expression can outlive
 neither operand. Inspection changes no constraints or assignments. It
 charges one unit per call and prepays one per distinct fixed label,
 even if iteration stops early. Invalid handles and work exhaustion
@@ -79,7 +110,8 @@ A fixed row that requires an excluded label proves a contradiction.
 Each exclusion holds in every solution. At quiescence, giving every
 remaining row the label satisfies both directions of every union and
 equality, and agrees with every fixed row. Combining the columns therefore
-witnesses consistency. This argument covers finite positive equations.
+witnesses consistency. Each difference contributes either a fixed absence
+or an equality in that column.
 It establishes no least recursive effect or polymorphic scheme.
 
 `Ty` and `Row` each carry a slot and a checked transaction birth stamp.
@@ -187,8 +219,9 @@ Charge the [type operations](unification.md) plus each row allocation,
 equality attempt, input label and bounded interner comparison. With r rows,
 e equalities and l labels, precharge r + e + 2 for adjacency construction and
 evidence reservation, then r for each label initialization. Charge each worklist pop, link visit
-and additional explanation step. Each union or equality creates two
-reverse links. The hard caps bound index conversions and twice the sum
+and additional explanation step. Each union, difference or equality creates two
+reverse links. Charge one extra step per difference per label to read the
+fixed mask during initialization. The hard caps bound index conversions and twice the sum
 of counts by 393,216. Work is O((1 + l)(r + e)) per solve, with O(r + e)
 scratch. Repeated commits can be quadratic in aggregate. The work counter
 also bounds retries. Charges cover constant-size undo per merge and flat

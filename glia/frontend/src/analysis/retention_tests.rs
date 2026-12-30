@@ -56,6 +56,7 @@ enum Event<'a> {
     Product(usize, usize),
     Variable(usize),
     Fixed(&'a Origin, &'a crate::types::Label),
+    Difference(&'a Origin),
     EndEffect,
 }
 
@@ -75,6 +76,10 @@ fn observe<'a>(g: &'a Graph, t: &Tables) -> Vec<Event<'a>> {
                     out.extend(labels.map(|l| Event::Fixed(origin, l)))
                 }
                 RowExpr::Union(a, b, _) => pending.extend([b, a]),
+                RowExpr::Difference(a, b, site) => {
+                    out.push(Event::Difference(site));
+                    pending.extend([b, a]);
+                }
             }
         }
         out.push(Event::EndEffect);

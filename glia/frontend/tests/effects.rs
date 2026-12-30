@@ -625,7 +625,7 @@ fn inspect_shared_diamonds_once_per_row() -> Result<(), Error> {
             match tx.inspect(row)? {
                 RowExpr::Union(a, b, _) => pending.extend([a, b]),
                 RowExpr::Unknown => assert_eq!(row, leaf),
-                RowExpr::Fixed(..) => panic!("unexpected fixed set"),
+                RowExpr::Fixed(..) | RowExpr::Difference(..) => panic!("unexpected row"),
             }
         }
     }

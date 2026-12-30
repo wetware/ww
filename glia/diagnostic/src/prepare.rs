@@ -1224,6 +1224,8 @@ fn constructor(constructor: Constructor) -> &'static str {
 
 fn reason_name(reason: Reason) -> &'static str {
     match reason {
+        Reason::Discharge => "discharge",
+        Reason::Forwarded => "forwarded",
         Reason::Fixed => "fixed",
         Reason::Equality => "equality",
         Reason::AbsentResult => "absent_result",

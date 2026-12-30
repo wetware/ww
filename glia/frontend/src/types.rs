@@ -3,6 +3,8 @@
 #[cfg(test)]
 mod application_tests;
 mod declarations;
+#[cfg(test)]
+mod discharge_tests;
 mod effects;
 #[cfg(test)]
 mod preparation_tests;
