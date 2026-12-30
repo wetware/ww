@@ -31,21 +31,25 @@ impl Receipt {
         }
     }
 
-    pub async fn save(self: Arc<Self>) {
-        let saved = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            use std::os::unix::fs::OpenOptionsExt;
-            let file = std::fs::File::options()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(self.operator.state().join(format!("host-{}.json", self.id)))?;
-            serde_json::to_writer(file, &self.events)?;
-            Ok(())
-        })
-        .await;
-        if !matches!(saved, Ok(Ok(()))) {
-            tracing::warn!("native receipt unavailable");
-        }
+    // The launcher has already terminated or its slot has been quarantined.
+    // Diagnostic storage cannot gate wait or clean refusal responses.
+    pub fn save(self: Arc<Self>) {
+        tokio::task::spawn_blocking(move || {
+            if self.write().is_err() {
+                tracing::warn!("native receipt unavailable");
+            }
+        });
+    }
+
+    fn write(&self) -> anyhow::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(self.operator.state().join(format!("host-{}.json", self.id)))?;
+        serde_json::to_writer(file, &self.events)?;
+        Ok(())
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

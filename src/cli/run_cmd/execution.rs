@@ -494,3 +494,100 @@ async fn copy_output(
 
 #[cfg(test)]
 mod tests;
+
+/// Talk to an independently booted, guarded disposable Host. Only the test
+/// client is special. PID0, Terminal, policy, Executor and launcher are real.
+#[cfg(all(test, native_cells))]
+#[tokio::test]
+#[ignore = "requires an isolated HOME and a guarded Host with the Alpine once profile"]
+async fn prepared_single_login() -> Result<()> {
+    use crate::auth_cmd::LocalHost;
+    let host = LocalHost {
+        port: std::env::var("WW_TEST_NATIVE_PORT")?.parse()?,
+        ..Default::default()
+    };
+    let key = ww::keys::load(&format!("{}/.ww/identity", std::env::var("HOME")?))?;
+    let owner = authority::UserId::from_public_key(&key.verifying_key())?;
+    let image = native_oci::ContainerImage::from_digest(
+        "sha256:e233f2058b0628266762f745a2c17e623b418e0090f47d223909d1f9a7d4367e",
+        "linux/arm64",
+    )?;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            host.with_session(tokio::signal::ctrl_c(), async move |session| {
+                let Execution {
+                    grant: Grant::Image(executor),
+                    ..
+                } = Execution::try_from(session)?
+                else {
+                    bail!("expected a direct grant");
+                };
+                ensure!(executor_info(&executor, true).await? == image.manifest());
+                let mut invalid = executor.with_limits_request();
+                invalid
+                    .get()
+                    .init_limits()
+                    .init_native()
+                    .init_wall_millis()
+                    .set_restrict_to(0);
+                ensure!(invalid.send().promise.await.is_err());
+                let mut derive = executor.with_limits_request();
+                derive
+                    .get()
+                    .init_limits()
+                    .init_native()
+                    .init_wall_millis()
+                    .set_restrict_to(8000);
+                let derived = derive.send().promise.await?.get()?.get_executor()?;
+                let mut spawn = derived.spawn_request();
+                spawn.get().set_pipe_stderr(true);
+                let reply = spawn.send().promise.await?;
+                let id = hex::encode(reply.get()?.get_instance_id()?.get_bytes()?);
+                let child = reply.get()?.get_process()?;
+                let alias = child.clone();
+                let input = child
+                    .stdin_request()
+                    .send()
+                    .promise
+                    .await?
+                    .get()?
+                    .get_stream()?;
+                input.close_request().send().promise.await?;
+                let (a, b) = tokio::try_join!(
+                    child.wait_request().send().promise,
+                    alias.wait_request().send().promise
+                )?;
+                ensure!(a.get()?.get_exit_code() == 23 && b.get()?.get_exit_code() == 23);
+                ensure!(
+                    child
+                        .wait_request()
+                        .send()
+                        .promise
+                        .await?
+                        .get()?
+                        .get_exit_code()
+                        == 23
+                );
+                for grant in [&executor, &derived] {
+                    let error = grant
+                        .spawn_request()
+                        .send()
+                        .promise
+                        .await
+                        .err()
+                        .context("spent grant dispatched")?;
+                    ensure!(
+                        error.to_string().contains("allocation exhausted"),
+                        "{error}"
+                    );
+                }
+                eprintln!(
+                    "owner={} instance={id} wall_millis=8000 wait=23,23,23 spent=2",
+                    hex::encode(owner.to_bytes())
+                );
+                Ok(())
+            })
+            .await
+        })
+        .await
+}

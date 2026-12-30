@@ -473,7 +473,7 @@ impl Grant {
                     receipt.note("reaped", json!(null));
                     reservation.release();
                     receipt.note("released", json!(null));
-                    receipt.save().await;
+                    receipt.save();
                     if let Ok((publish, code)) = deferred.try_recv() {
                         publish.cleaned(code);
                     }
@@ -482,7 +482,7 @@ impl Grant {
                 Err(error) => {
                     drop(reservation);
                     receipt.note("quarantined", json!(null));
-                    receipt.save().await;
+                    receipt.save();
                     tracing::warn!(%error, "native launcher unconfirmed, capacity quarantined");
                 }
             }
