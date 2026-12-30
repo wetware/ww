@@ -270,6 +270,10 @@ fn check(out: &mut Line, error: &analysis::Failure) -> fmt::Result {
     }
     out.write_str(match error {
         Parse { diagnostic, .. } => return write!(out, "{diagnostic}"),
+        IntegerRange { kind, .. } => {
+            return write!(out, "integer literal out of range for {}", kind.name())
+        }
+        UnsignedNegation { kind, .. } => return write!(out, "cannot negate {}", kind.name()),
         Entry(_) => "invalid entry point",
         DuplicateOperation(_) => "duplicate operation",
         NonExhaustive(_) => "match does not cover every case",

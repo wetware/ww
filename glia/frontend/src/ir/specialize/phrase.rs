@@ -737,6 +737,11 @@ fn build<'a, V>(
             }
             Expression::Unit => Op::Unit,
             Expression::Integer(value) => Op::Integer(value),
+            Expression::Magnitude {
+                negative: true,
+                magnitude: Some(0),
+            } => Op::Integer(0),
+            Expression::Magnitude { .. } => return Err(unsupported(expr.span())),
             Expression::Compare(..) | Expression::If(..) => {
                 crate::ir::build::checked_control(checked.graph, revision, expr, |e| {
                     Some((*checked.fact(e)?, checked.effect(e)?))

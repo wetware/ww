@@ -121,7 +121,6 @@ fn only_unexpected_eof_on_automatic_enter_requests_continuation() {
     for (text, kind, span) in [
         ("1 ) +", DiagnosticKind::Syntax, 2..3),
         ("1 ⚗", DiagnosticKind::Syntax, 2..5),
-        ("2147483648", DiagnosticKind::LiteralOutOfRange, 0..10),
     ] {
         append(&mut s, text);
         let Error::Parse(d) = s.enter(text.len()).unwrap_err() else {
@@ -131,6 +130,28 @@ fn only_unexpected_eof_on_automatic_enter_requests_continuation() {
         assert_eq!(s.draft(), text);
         assert_eq!(s.mode(), Mode::SingleLine);
         assert_eq!(s.cancel(), None);
+    }
+}
+
+#[test]
+fn handoff_preserves_exact_magnitudes_for_contextual_checking() {
+    let mut s = session();
+    for (text, negative, magnitude) in [
+        ("2147483648", false, Some(2147483648)),
+        ("-0", true, Some(0)),
+        ("18446744073709551615", false, Some(u64::MAX)),
+        ("18446744073709551616", false, None),
+    ] {
+        append(&mut s, text);
+        let phrase = enter(&mut s).unwrap();
+        let Phrase::Expression(expr) = phrase.parsed().root() else {
+            panic!()
+        };
+        assert_eq!(expr.span(), 0..text.len());
+        assert!(
+            matches!(expr.kind(), Expression::Magnitude { negative: sign, magnitude: n } if sign == negative && n == magnitude)
+        );
+        s.finish(phrase, Outcome::Consumed).unwrap();
     }
 }
 

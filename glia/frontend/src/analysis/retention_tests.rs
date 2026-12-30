@@ -370,7 +370,7 @@ fn ordinary_matrix_matches_full_replay() {
     use super::super::ordinary_tests::{cases, checks};
     for c in cases::matrix().chain(cases::controls()).chain(cases::m1()) {
         if c.expected == "Parse" {
-            assert!(parse_file(c.source).is_err());
+            assert!(crate::parse_file(c.source).is_err());
             continue;
         }
         let (items, n) = checks::inventory(c.profile);

@@ -38,7 +38,7 @@
     "blockers": "doc/glia/library/collections/blockers.tsv"
   },
   "baseline_sha256": {
-    "doc/glia/library/README.md": "efa88e443faaace146461494d5dae753a0140f9321e4602e3d5a301269adec6d",
+    "doc/glia/library/README.md": "f3848a766a479a014433358ac4824c6a8bd144ec09a82ced5675c8460bd58ce9",
     "doc/glia/library/cases.tsv": "2f1ee3ed020411196e6e5738a994a9c155bf4cdec80b1453b3db4630859507bc",
     "doc/glia/library/gates.tsv": "a0cbb3e68873bf33fcb136ec05ca756d9c2a2ed3d2e275864746ae66d4bbf509",
     "doc/glia/library/inventory.tsv": "edc224288ae1f44e88131ce24cbb860dcb447180008cf7893e880ffe12e39b06",
@@ -46,9 +46,9 @@
     "doc/glia/library/validate.py": "0323491ab9b6b44b918f20fa72b4c1e2aa03f2abd8a7dac3ac6c9ee9c281a861",
     "glia/frontend/tests/fixtures/ordinary.prelude": "41062be3cb0dcbb5b34a8e2a0126a2a4f64d85545421a297d5d40d939ed89d4b",
     "glia/frontend/tests/fixtures/ordinary-shadow.prelude": "27dee28d28b61223ab920f46cb18c16a9d87e23bc246a12ef9e4f1f9862462ff",
-    "glia/frontend/tests/fixtures/ordinary.tsv": "03cad0b06cfde772999a4ff1db158d61fac3958ac1360e2cc92c8a19955862b4",
+    "glia/frontend/tests/fixtures/ordinary.tsv": "ef004944e770ca6cf4b7236d85e7749b37bd4154f72e2edfc62a25cdb5f8c6da",
     "glia/frontend/tests/fixtures/ordinary_cases.rs": "73ee414efb171e6695424068f5eeb2d9cea4b9bfefaa46cc758b87e8886b8628",
-    "glia/frontend/tests/fixtures/ordinary_checks.rs": "b7163f5f4aff9f4fc6a0a515ef8cd579b271c7465a40e023fa7380e06ec2dae9"
+    "glia/frontend/tests/fixtures/ordinary_checks.rs": "693d8eacd0f02deb5d982d2862407adf1bf94bd1a9baa1333ade8fd79b38520f"
   },
   "baseline_programs": {
     "count": 54,

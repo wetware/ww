@@ -22,8 +22,8 @@ mod syntax;
 pub mod types;
 
 pub use parser::{
-    parse_file, parse_phrase, parse_phrase_with_status, parse_prelude, ParseFailure, SOURCE_BYTES,
-    TOKEN_BUDGET,
+    parse_file, parse_phrase, parse_phrase_for_check_with_status, parse_phrase_with_status,
+    parse_prelude, ParseFailure, SOURCE_BYTES, TOKEN_BUDGET,
 };
 pub use syntax::*;
 

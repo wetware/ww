@@ -13,6 +13,7 @@ use crate::types::{
 use crate::{Definition, Expr, Expression, File, Parameter, Span};
 
 mod adt;
+mod integer;
 use adt::ResolvedConstructor;
 mod patterns;
 mod recursion;
@@ -51,7 +52,7 @@ enum Task<'f> {
         prefix: Option<(Ty, JoinOperand, bool)>,
     },
     OptionSome(Expr<'f>),
-    Destructure(Expr<'f>, Vec<Declaration>),
+    Destructure(Expr<'f>, Vec<Declaration>, usize),
     Tail(Expr<'f>, Option<crate::types::ConstructorId>),
     Match(Expr<'f>, usize, Option<JoinOperand>),
     Group(Expr<'f>, Expr<'f>),
@@ -99,6 +100,7 @@ enum Task<'f> {
     LetGroup(Expr<'f>, Expr<'f>, usize, usize),
     BindGroup(recursion::Group<'f>),
     Bind {
+        mark: usize,
         def: Definition<'f>,
         scope: Scope,
         start: Allocation,
@@ -149,6 +151,7 @@ struct Checker<'a, 'f, 'g> {
     span: &'a mut Span,
     empty: Row,
     joins: Joins,
+    numbers: integer::Constraints,
     tasks: Vec<Task<'f>>,
     tables: Tables,
     top: Scope,
@@ -194,6 +197,7 @@ pub(super) fn command(
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
     checker.check_file(file, &closed)?;
+    checker.finish_numbers(0)?;
     let entry = checker.entry.ok_or(Problem::Entry)?;
     if let Some(anchor) = file.expressions().next() {
         checker
@@ -243,6 +247,7 @@ pub(super) fn command_with_links(
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
     checker.check_file(file, &closed)?;
+    checker.finish_numbers(0)?;
     let entry = checker.entry.ok_or(Problem::Entry)?;
     if let Some(anchor) = file.expressions().next() {
         checker
@@ -298,6 +303,7 @@ pub(super) fn module_at(
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
     checker.check_file(file, &closed)?;
+    checker.finish_numbers(0)?;
     // A type-only module has no value initializer. Keep a private unit
     // judgment as the analysis root, outside the value and export tables.
     let entry = match checker.entry {
@@ -414,6 +420,7 @@ fn start_impl<'a, 'f, 'g>(
         span,
         empty,
         joins: Joins::Binary,
+        numbers: integer::Constraints::new(),
         tasks: Vec::new(),
         tables: Tables {
             facts,
@@ -471,6 +478,7 @@ pub(super) fn phrase_at(
         )?,
     }
     checker.drain()?;
+    checker.finish_numbers(0)?;
     let anchor = match parsed.root() {
         crate::Phrase::Expression(expr) => expr,
         crate::Phrase::Definition(def) => def.body,
@@ -632,12 +640,14 @@ impl<'f> Checker<'_, 'f, '_> {
                     }
                 }
                 Task::Bind {
+                    mark,
                     def,
                     scope,
                     start,
                     rhs,
                     local,
                 } => {
+                    self.finish_numbers(mark)?;
                     self.bind(def, scope, start, rhs, local)?;
                 }
                 Task::BindGroup(group) => self.bind_group(group)?,
@@ -841,6 +851,7 @@ impl<'f> Checker<'_, 'f, '_> {
         push(
             &mut self.tasks,
             Task::Bind {
+                mark: self.numbers.mark(),
                 def,
                 scope,
                 start,
@@ -1019,7 +1030,10 @@ impl<'f> Checker<'_, 'f, '_> {
             }
             Expression::Destructure(pattern, rhs, _) => {
                 let marks = self.pattern_marks(pattern)?;
-                push(&mut self.tasks, Task::Destructure(expr, marks))?;
+                push(
+                    &mut self.tasks,
+                    Task::Destructure(expr, marks, self.numbers.mark()),
+                )?;
                 push(&mut self.tasks, Task::Eval(rhs, scope, Position::Ordinary))?;
                 return Ok(None);
             }
@@ -1047,7 +1061,23 @@ impl<'f> Checker<'_, 'f, '_> {
                 self.tx.charge(expr.span().len())?;
                 Fact::new(scope, self.tx.alloc(Shape::String)?, self.empty)
             }
-            Expression::Integer(_) => Fact::new(scope, self.tx.alloc(Shape::I32)?, self.empty),
+            Expression::Integer(value) => {
+                let negative = value < 0;
+                let magnitude = Some(u64::from(value.unsigned_abs()));
+                Fact::new(
+                    scope,
+                    self.literal(expr.span(), negative, magnitude)?,
+                    self.empty,
+                )
+            }
+            Expression::Magnitude {
+                negative,
+                magnitude,
+            } => Fact::new(
+                scope,
+                self.literal(expr.span(), negative, magnitude)?,
+                self.empty,
+            ),
             Expression::Name(name)
                 if let Some(ResolvedConstructor {
                     id, ty, payload, ..
@@ -1166,7 +1196,10 @@ impl<'f> Checker<'_, 'f, '_> {
                     };
                     if self.is_constructor(name)? {
                         let marks = self.pattern_marks(pattern)?;
-                        push(&mut self.tasks, Task::Destructure(expr, marks))?;
+                        push(
+                            &mut self.tasks,
+                            Task::Destructure(expr, marks, self.numbers.mark()),
+                        )?;
                         push(
                             &mut self.tasks,
                             Task::Eval(def.body, scope, Position::Ordinary),
@@ -1286,7 +1319,7 @@ impl<'f> Checker<'_, 'f, '_> {
                 }
                 (expr, fact)
             }
-            Task::Destructure(expr, marks) => {
+            Task::Destructure(expr, marks, start) => {
                 let (pattern, rhs, tail) = match expr.kind() {
                     Expression::Destructure(p, rhs, tail) => (p, rhs, tail),
                     Expression::Let(def, tail) => (
@@ -1296,7 +1329,7 @@ impl<'f> Checker<'_, 'f, '_> {
                     ),
                     _ => unreachable!(),
                 };
-                let scope = self.bind_pattern(pattern, self.fact(rhs), Some(marks))?;
+                let scope = self.bind_pattern(pattern, self.fact(rhs), Some(marks), Some(start))?;
                 // Ordinary destructuring retains the constructor at its pattern
                 // span. A syntactic let also needs to identify the chosen reading.
                 let ctor = if expr.let_pattern().is_some() {
@@ -1401,7 +1434,7 @@ impl<'f> Checker<'_, 'f, '_> {
                     unreachable!()
                 };
                 if !op.value.is_equality() {
-                    let integer = self.tx.alloc(Shape::I32)?;
+                    let integer = self.integer(op.span.clone())?;
                     self.operand(left, integer)?;
                 }
                 let scope = self.fact(left).scope;
@@ -1511,7 +1544,11 @@ impl<'f> Checker<'_, 'f, '_> {
             }
             Task::Perform(expr, arg, declaration) => (expr, self.perform(expr, arg, declaration)?),
             Task::Arithmetic(expr) => {
-                let ty = self.tx.alloc(Shape::I32)?;
+                let ty = if matches!(expr.kind(), Expression::Negate(..)) {
+                    self.negated(expr.span())?
+                } else {
+                    self.integer(expr.span())?
+                };
                 match expr.kind() {
                     Expression::Negate(signs, child) => {
                         self.tx.charge(signs.len())?;
@@ -1934,7 +1971,7 @@ impl<'f> Checker<'_, 'f, '_> {
         let x = self.fact(arg);
         let span = prefix.start..arg.span().end;
         *self.span = prefix;
-        let (root, shape) = self.tx.resolve(f.judgment.ty)?;
+        let (root, shape) = self.tx.resolve_callee(f.judgment.ty)?;
         let (latent, result) = match shape {
             Shape::Arrow {
                 argument,
@@ -1996,7 +2033,7 @@ impl<'f> Checker<'_, 'f, '_> {
         let stage_span = stage_expr.span();
         let span = expr.span().start..stage_span.end;
         *self.span = stage_span.clone();
-        let (root, shape) = self.tx.resolve(stage.judgment.ty)?;
+        let (root, shape) = self.tx.resolve_callee(stage.judgment.ty)?;
         let (latent, result) = match shape {
             Shape::Arrow {
                 argument,

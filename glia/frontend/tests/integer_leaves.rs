@@ -1,9 +1,8 @@
 //! Deterministic acceptance cases for fixed-width integer leaf types.
 //! `Shape::Integer(IntegerKind)` and `Constructor::Integer(IntegerKind)` are
 //! the new type-level integer leaves; `Shape::I32` and `Constructor::I32` are
-//! associated constants aliasing `Integer(IntegerKind::I32)`. Typed source
-//! literals and prelude changes are not implemented yet, so no case constructs
-//! an integer value from source. Every case runs under both capture planners.
+//! associated constants aliasing `Integer(IntegerKind::I32)`. Every case runs under both
+//! capture planners.
 
 use glia_frontend::{
     analysis::analyze_with_planning,
@@ -339,7 +338,7 @@ fn failed_integer_batch_rolls_back_and_a_retry_commits() -> Result<(), Error> {
 
 #[test]
 fn byte_and_u8_share_identity_through_generic_products_and_replay() -> Result<(), Error> {
-    let source = "type box<'a> { Box 'a } type pair { Pair (box<byte>,box<u8>) } let main () = ()";
+    let source = "type box<'a> { Box 'a } type pair { Pair (box<Byte>,box<u8>) } let main () = ()";
     for planning in PLANNING {
         let a = analyze_with_planning(source, 1, &mut 1_000_000, planning).unwrap();
         let pair = a
@@ -397,5 +396,29 @@ fn prelude_byte_and_u8_unify_and_compare() {
             Retention::Conservative,
         )
         .unwrap();
+    }
+}
+
+#[test]
+fn byte_as_a_type_preserves_existing_constructor_syntax() {
+    for planner in PLANNING {
+        for source in [
+            "type t { X Byte } let x = Byte let y = X == x let main () = ()",
+            "type t { X (Byte) } let x = X 255 let main () = ()",
+            "type t { X (Byte,byte,u8) } let x = X (1,2,3) let main () = ()",
+        ] {
+            analyze_with_planning(source, 1, &mut 1_000_000, planner).unwrap();
+        }
+        assert!(glia_frontend::parse_file("type t { X (Unknown) }").is_err());
+        // The parser accepts both spellings. Explicit arrow fields remain unsupported.
+        for source in [
+            "type t { F (Byte -> u8) } let main () = ()",
+            "type t { F (u8 -> Byte) } let main () = ()",
+        ] {
+            assert!(matches!(
+                analyze_with_planning(source, 1, &mut 1_000_000, planner),
+                Err(glia_frontend::analysis::Failure::Unsupported(_))
+            ));
+        }
     }
 }

@@ -2,7 +2,7 @@ use crate::{Mode, Outcome, PasteFraming};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use glia_frontend::{parse_phrase_with_status, Diagnostic, ParsedPhrase, SOURCE_BYTES};
+use glia_frontend::{parse_phrase_for_check_with_status, Diagnostic, ParsedPhrase, SOURCE_BYTES};
 
 pub(crate) mod scalar;
 
@@ -188,7 +188,7 @@ impl Session {
             self.reset();
             return Ok(None);
         }
-        let parsed = match parse_phrase_with_status(&self.draft) {
+        let parsed = match parse_phrase_for_check_with_status(&self.draft) {
             Ok(parsed) => parsed,
             Err(error) => {
                 if let Some(at) = enter.filter(|_| error.unexpected_eof) {

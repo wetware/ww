@@ -127,6 +127,14 @@ impl<'a> Context<'a> {
                 c.primary.source,
                 format_args!("check Conflict {:?}", c.primary.span),
             ),
+            IntegerRange { site, kind } => self.origin(
+                site.source,
+                format_args!("check IntegerRange {:?} for {}", site.span, kind.name()),
+            ),
+            UnsignedNegation { site, kind } => self.origin(
+                site.source,
+                format_args!("check UnsignedNegation {:?} for {}", site.span, kind.name()),
+            ),
             Mismatch {
                 site,
                 expected,
