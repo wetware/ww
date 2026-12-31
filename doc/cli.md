@@ -859,8 +859,9 @@ ww keygen --output ~/.ww/identity   # create only; never replace an existing key
 With `native-cells`, use `ww doctor --native-profile /absolute/profile.json`
 to check only the [operator profile](native-cells.md#run-one-prepared-profile)
 and local assets. A failed native check returns a nonzero exit status.
-The command can populate the private cache. Boot verifies the selected
-kernel and policy. The profile check launches no workload.
+The command can populate the private cache. Boot checks execution-generation
+compatibility of the selected kernel and policy. The profile check launches no
+workload.
 
 Check the development environment for required and optional tools.
 

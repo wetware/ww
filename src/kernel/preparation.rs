@@ -71,10 +71,6 @@ impl PreparedKernel {
                 ExecutableSelection::File { bytes, .. } => {
                     verify_execution_generation(&bytes)
                         .with_context(|| KernelStartupFailure::unpaired(path))?;
-                    #[cfg(native_cells)]
-                    if let (AUTH_PATH, Some(op)) = (path, operator) {
-                        op.check_generation(self.file.bytes(), &bytes)?;
-                    }
                 }
                 ExecutableSelection::Missing if path != AUTH_PATH => (),
                 _ => anyhow::bail!("invalid execution service {path}"),

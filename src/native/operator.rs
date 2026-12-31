@@ -3,6 +3,7 @@
 use super::{sha256, Job, Limits};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -25,8 +26,6 @@ enum Route {
 #[serde(deny_unknown_fields)]
 struct Profile {
     route: Route,
-    kernel_sha256: String,
-    policy_sha256: String,
     reference: String,
     manifest_digest: String,
     config_digest: String,
@@ -88,8 +87,6 @@ impl Profile {
 
     fn validate(&self) -> Result<Job> {
         for s in [
-            &self.kernel_sha256,
-            &self.policy_sha256,
             &self.inventory_sha256,
             &self.supervisor_sha256,
             &self.archive_sha256,
@@ -230,20 +227,6 @@ impl Operator {
         }))
     }
 
-    pub(crate) fn check_generation(&self, kernel: &[u8], policy: &[u8]) -> Result<()> {
-        use cell::proc::KernelStartupFailure;
-
-        ensure!(
-            hex::encode(Sha256::digest(kernel)) == self.profile.kernel_sha256,
-            KernelStartupFailure::unpaired("native profile kernel_sha256")
-        );
-        ensure!(
-            hex::encode(Sha256::digest(policy)) == self.profile.policy_sha256,
-            KernelStartupFailure::unpaired("native profile policy_sha256")
-        );
-        Ok(())
-    }
-
     pub(crate) fn selection(&self) -> Result<String> {
         let route = match self.profile.route {
             Route::Runtime => "runtime",
@@ -326,7 +309,7 @@ mod tests {
     fn template(dir: &Path) -> serde_json::Value {
         let image = Trial::ALPINE;
         let mut profile = json!({
-            "route":"runtime", "kernel_sha256":"a".repeat(64), "policy_sha256":"b".repeat(64),
+            "route":"runtime",
             "reference":image.reference, "manifest_digest":image.manifest_digest,
             "config_digest":image.config_digest, "argv":["/bin/true"],
             "supervisor_sha256":Trial::SUPERVISOR_SHA256, "adapter_sha256":Trial::ADAPTER_SHA256,
@@ -370,7 +353,8 @@ mod tests {
             ("manifest_digest", json!("latest")),
             ("reference", json!("alpine:latest")),
             ("adapter_sha256", json!("A".repeat(64))),
-            ("policy_sha256", json!("")),
+            ("kernel_sha256", json!("a".repeat(64))),
+            ("policy_sha256", json!("b".repeat(64))),
             ("cache", json!(".")),
         ] {
             let mut profile = template.clone();
