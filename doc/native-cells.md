@@ -154,7 +154,10 @@ treat their contents as untrusted and inspect output separately. Missing
 records leave diagnostic evidence incomplete. Records never release
 capacity. A failed cleanup quarantines the slot. Stop further launches,
 check for remaining processes, cgroups and state independently, and
-resolve uncertain teardown before restarting. Omit `--native-profile`
+resolve uncertain teardown before restarting. A restarted Host refuses to
+load a profile whose `state` directory contains any `.guest-*` macOS staging
+tree or a non-empty `cell-*` Linux execution tree. An empty `cell-*` directory
+from a failed preflight does not block restart. Omit `--native-profile`
 to boot with default Wasm-only issuance.
 
 ## Embedding the same backend
