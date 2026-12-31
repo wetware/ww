@@ -252,7 +252,12 @@ done
 ```
 
 Use `--verify-only` instead of `--bundle DIR` to validate inputs offline.
-Use `--result DIR` to check a saved workload result. The Rust probe checks
+Use `--result DIR` to check a saved workload result. The Alpine probe checks
+that original `/etc/shadow` retains `0:42` and mode `0640`. The Rust probe
+checks all eight original numeric owners, hard-link identity and the namespace
+syscall dispositions. Both shell probes fail on the first mismatch. The
+saved-result checker requires every expected owner line, so a `0:0`
+single-ID derivative cannot satisfy these pins. The Rust probe checks
 cold, unchanged and edited builds in one Cell. The authority job checks
 65/65/66 tests and compares all three executable hashes with the authenticated
 reference. Guest qualification separately requires serial boot, transport,
@@ -263,6 +268,11 @@ and absence of leaked helpers. Linux results cannot establish those facts.
 
 Use cgroup v2 with cpu, memory and pids already enabled below a writable
 delegation, swap accounting, CPU bandwidth control and `cgroup.kill`.
+Before archive admission, the supervisor creates an empty probe cgroup under
+the delegated base. The probe requires `cgroup.procs`, `cgroup.events`,
+`cgroup.kill`, `memory.max`, `memory.swap.max`, `pids.max` and `cpu.max`.
+It writes `1` to the probe's `cgroup.kill` and checks that the probe remains
+empty. Missing controls or a failed operation refuse startup.
 Require unprivileged user namespaces, PID, network, IPC, UTS, mount and
 cgroup namespaces, tmpfs with xattrs, procfs, sysfs, devpts,
 seccomp filters, Unix sockets, epoll, `openat2` and `close_range` with

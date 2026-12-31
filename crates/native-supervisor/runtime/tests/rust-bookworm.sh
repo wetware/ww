@@ -1,10 +1,11 @@
+set -eu
 id
 cat /proc/self/uid_map /proc/self/gid_map
 grep -E '^(Cap|NoNewPrivs|Seccomp)' /proc/self/status
 awk '$5=="/"' /proc/self/mountinfo
 check() {
   stat -c '%u:%g:%a %n' "$1"
-  test "$(stat -c '%u:%g:%a' "$1")" = "$2"
+  test "$(stat -c '%u:%g:%a' "$1")" = "$2" || exit 1
 }
 check /etc/shadow 0:42:640
 check /usr/bin/passwd 0:0:4755

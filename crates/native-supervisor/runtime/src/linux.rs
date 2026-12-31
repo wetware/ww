@@ -147,7 +147,50 @@ pub(crate) fn validate_cgroup_base(base: &str) -> Result<()> {
             probe.display()
         )
     })?;
-    fs::remove_dir(&probe).context("remove cgroup probe")?;
+    let validation = validate_cgroup_probe(&probe, base);
+    let removed = fs::remove_dir(&probe).context("remove cgroup probe");
+    validation?;
+    removed?;
+    Ok(())
+}
+
+fn validate_cgroup_probe(probe: &Path, base: &str) -> Result<()> {
+    for control in [
+        "cgroup.procs",
+        "cgroup.events",
+        "cgroup.kill",
+        "memory.max",
+        "memory.swap.max",
+        "pids.max",
+        "cpu.max",
+    ] {
+        let path = probe.join(control);
+        if !path.try_exists()? {
+            bail!(
+                "cgroup base {base:?} lacks required control {control} at {}",
+                path.display()
+            );
+        }
+    }
+    // Exercise the atomic kill operation on the empty probe before any Cell
+    // starts. A writable file is not enough if the delegated kernel rejects
+    // the operation.
+    fs::write(probe.join("cgroup.kill"), b"1")
+        .with_context(|| format!("exercise cgroup.kill on {}", probe.display()))?;
+    let events =
+        fs::read_to_string(probe.join("cgroup.events")).context("read cgroup probe events")?;
+    anyhow::ensure!(
+        events.lines().any(|line| line == "populated 0"),
+        "cgroup probe {} is not empty",
+        probe.display()
+    );
+    let procs =
+        fs::read_to_string(probe.join("cgroup.procs")).context("read cgroup probe membership")?;
+    anyhow::ensure!(
+        procs.trim().is_empty(),
+        "cgroup probe {} has unexpected members",
+        probe.display()
+    );
     Ok(())
 }
 
@@ -341,4 +384,52 @@ pub fn require_mapped_parent(guest: bool) -> Result<()> {
         return Err(std::io::Error::last_os_error()).context("clear supplementary groups");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe(name: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("ww-cgroup-probe-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        for control in [
+            "cgroup.procs",
+            "cgroup.events",
+            "cgroup.kill",
+            "memory.max",
+            "memory.swap.max",
+            "pids.max",
+            "cpu.max",
+        ] {
+            fs::write(path.join(control), b"").unwrap();
+        }
+        fs::write(path.join("cgroup.events"), b"populated 0\nfrozen 0\n").unwrap();
+        path
+    }
+
+    #[test]
+    fn probe_accepts_complete_controls_and_reports_missing_ones() {
+        let path = probe("complete");
+        validate_cgroup_probe(&path, "/delegated").unwrap();
+        fs::remove_file(path.join("cgroup.kill")).unwrap();
+        let error = validate_cgroup_probe(&path, "/delegated")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cgroup.kill"), "{error}");
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn probe_rejects_populated_or_unexpected_membership() {
+        let path = probe("populated");
+        fs::write(path.join("cgroup.events"), b"populated 1\n").unwrap();
+        assert!(validate_cgroup_probe(&path, "/delegated").is_err());
+        fs::write(path.join("cgroup.events"), b"populated 0\n").unwrap();
+        fs::write(path.join("cgroup.procs"), b"42\n").unwrap();
+        assert!(validate_cgroup_probe(&path, "/delegated").is_err());
+        fs::remove_dir_all(path).unwrap();
+    }
 }
