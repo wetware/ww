@@ -92,6 +92,7 @@ default-run = "ww"
 
 [features]
 native-cells = ["dep:native-supervisor", "dep:native-oci", "dep:ww-native-macos-assets"]
+native-pull = ["dep:native-oci", "native-oci/registry"]
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 ww-native-macos-assets = { path = "crates/native-macos/assets", optional = true, features = ["host"] }

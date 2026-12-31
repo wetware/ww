@@ -51,9 +51,16 @@ authorities to resolve directly. It does not enforce an allowlist.
 Use the blocking `Registry` client on a blocking worker. Supply an explicit
 platform, a fully qualified repository and either a tag or a SHA-256 pin.
 The client defaults to the named registry's HTTPS origin. A trusted caller
-can map a registry authority to another HTTPS origin with `with_endpoint`.
-The core has no provider table. For example, an operator can map
+can map a registry authority to another HTTPS origin with `with_endpoint`;
+loopback IP literals may use HTTP for a local registry. The core has no
+provider table. For example, an operator can map
 `docker.io` to `https://registry-1.docker.io`.
+
+`Reference::parse(input, default_registry)` normalizes ordinary shorthand
+such as `rust:bookworm` to `docker.io/library/rust:bookworm`, applies the
+standard `:latest` default when no tag or digest is present and classifies
+`/ipfs/<cid>` roots without network I/O. Normalization does not resolve,
+authenticate or authorize acquisition.
 
 ```rust,no_run
 use native_oci::{Registry, verify_cached};

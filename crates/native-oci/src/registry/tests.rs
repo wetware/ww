@@ -370,6 +370,14 @@ fn rejects_ambiguous_references_and_non_https_origins() {
             .with_endpoint("example.test", url)
             .is_err());
     }
+    assert!(Registry::new()
+        .unwrap()
+        .with_endpoint("example.test", "http://127.0.0.1:5000")
+        .is_ok());
+    assert!(Registry::new()
+        .unwrap()
+        .with_endpoint("example.test", "http://example.test")
+        .is_err());
     assert!(super::repository("example.test:5000/org/repo").is_ok());
 }
 

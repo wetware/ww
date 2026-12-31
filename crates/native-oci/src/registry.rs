@@ -62,7 +62,7 @@ impl Registry {
     /// Other authorities resolve directly. Never infer a provider from a name.
     pub fn with_endpoint(mut self, registry: &str, endpoint: &str) -> Result<Self> {
         let url = Url::parse(endpoint)?;
-        transport::check_url(&url)?;
+        transport::check_url(&url, true)?;
         ensure!(
             url.path() == "/" && url.query().is_none(),
             "expected registry origin"
