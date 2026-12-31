@@ -10,6 +10,8 @@ use serde_json::json;
 #[cfg(test)]
 mod driver;
 #[cfg(test)]
+mod lending_tests;
+#[cfg(test)]
 mod trial;
 #[cfg(test)]
 use trial::TrialImage;
