@@ -777,10 +777,10 @@ Each successful authorization creates a fresh session with Host peer
 metadata, `Stat`, available networking and routing capabilities, and
 `Authority.guard`. After matching the owner, the default policy requests only the Wasm
 portion of `availableRuntime`, including permitted Wasm acquisition.
-A pinned [operator profile](native-cells.md#policy-and-lifetime) can add
-one manifest to that request or select an exact direct Executor without
-Runtime. A container offer alone does not enable execution. Terminal
-binds the resulting capability to the owner's `UserId` at login commitment.
+An [operator profile](native-cells.md#policy-and-lifetime) can add one
+manifest to that request or select an exact direct Executor without Runtime.
+A container offer alone does not enable execution. Terminal binds the
+resulting capability to the owner's `UserId` at login commitment.
 A failed issuance request fails login.
 The session omits `Identity`. Keep the persistent identity outside the image
 and all mounts.

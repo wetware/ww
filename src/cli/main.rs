@@ -878,7 +878,7 @@ impl Commands {
                 #[cfg(native_cells)]
                 if let Some(path) = native_profile {
                     ww::native::Operator::load(path).await?;
-                    println!("Native inputs verified. Boot checks the effective kernel and policy. Launch and isolation remain untested.");
+                    println!("Native inputs verified. Boot checks execution-generation compatibility of the selected kernel and policy. Launch and isolation remain untested.");
                     return Ok(());
                 }
                 Self::doctor().await

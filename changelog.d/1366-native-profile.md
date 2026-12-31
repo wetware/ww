@@ -1,1 +1,1 @@
-- Use `ww boot --native-profile` to offer a pinned Linux ARM64 workload through the authenticated owner policy. Check local assets with `ww doctor --native-profile`. Native execution remains off by default.
+- Use `ww boot --native-profile` to offer a prepared Linux ARM64 workload through the authenticated owner policy. Check local assets with `ww doctor --native-profile`. Native execution remains off by default.

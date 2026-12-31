@@ -48,15 +48,12 @@ replace files. Never accept pins supplied by the workload.
 
 The following Linux example uses a fixed command. Replace the paths and
 placeholders with independently approved values. Each bare hash uses 64
-lowercase hex digits. The policy and kernel hashes cover the actual
-`boot/auth.wasm` and `boot/kernel.wasm` after overlays. A changed
-generation must pass both checks before PID0 starts.
+lowercase hex digits. A changed generation must pass execution-generation
+compatibility checks before PID0 starts.
 
 ```json
 {
   "route": "runtime",
-  "kernel_sha256": "<kernel hash>",
-  "policy_sha256": "<owner policy hash>",
   "reference": "docker.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f",
   "manifest_digest": "sha256:e233f2058b0628266762f745a2c17e623b418e0090f47d223909d1f9a7d4367e",
   "config_digest": "sha256:062964a69725bb96611dae2ac911a5a1ab3f8d32fe6f096f267d77f09e55a99c",
@@ -121,11 +118,18 @@ input.
 
 ### Policy and lifetime
 
+The effective FHS selects the trusted kernel and authorization policy.
+Host configuration establishes the maximum available native execution
+authority. The active authorization policy distributes authority within that
+ceiling. Native profiles do not pin kernel or policy digests. Operators
+requiring immutable kernel or policy versions can pin their FHS inputs, for
+example with an explicit root selection or targeted overlay.
+
 PID0 receives only the route and binary manifest CID encoded in hex.
 It requests that exact image through registration and passes the selection
-to the pinned policy. The owner policy checks the verified login key before
-issuing any execution capability. A replacement policy can decline the
-grant. Never approve a policy that delegates more than intended.
+to the authorization policy. The owner policy checks the verified login key
+before issuing any execution capability. A replacement policy can decline
+the grant. Never approve a policy that delegates more than intended.
 
 | Route | Owner session |
 | --- | --- |
