@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Result};
 use std::future::Future;
 use std::num::NonZeroU64;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use wasmtime::component::{types::ComponentItem, Component, HasSelf, Linker, ResourceTable};
 #[cfg(test)]
 use wasmtime::Engine;
-use wasmtime::{AsContextMut, CallHook, Store, StoreContextMut};
+use wasmtime::{AsContext, AsContextMut, CallHook, Store, StoreContext, StoreContextMut};
 use wasmtime_wasi::cli::{AsyncStdinStream, IsTerminal, StdoutStream};
 use wasmtime_wasi::p3::bindings::{Command as WasiCliCommand, CommandPre as WasiCliCommandPre};
 use wasmtime_wasi::WasiCtxBuilder;
@@ -1882,6 +1883,57 @@ impl Builder {
     }
 }
 
+/// Store retained by a live Proc. Hard abandonment takes and drops it so no
+/// later driver can resume suspended guest work or publish; normal completion
+/// leaves it available for terminal fuel/result inspection until Proc drops.
+struct RevocableStore(Option<Store<ComponentRunStates>>);
+
+impl RevocableStore {
+    fn new(store: Store<ComponentRunStates>) -> Self {
+        Self(Some(store))
+    }
+
+    fn take(&mut self) -> Option<Store<ComponentRunStates>> {
+        self.0.take()
+    }
+
+    #[cfg(test)]
+    fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+impl Deref for RevocableStore {
+    type Target = Store<ComponentRunStates>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("Proc Store released")
+    }
+}
+
+impl DerefMut for RevocableStore {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("Proc Store released")
+    }
+}
+
+impl AsContext for RevocableStore {
+    type Data = ComponentRunStates;
+
+    fn as_context(&self) -> StoreContext<'_, Self::Data> {
+        self.0.as_ref().expect("Proc Store released").as_context()
+    }
+}
+
+impl AsContextMut for RevocableStore {
+    fn as_context_mut(&mut self) -> StoreContextMut<'_, Self::Data> {
+        self.0
+            .as_mut()
+            .expect("Proc Store released")
+            .as_context_mut()
+    }
+}
+
 /// Prepared Cell process and its runtime configuration.
 ///
 /// `Builder::build` compiles, links, and validates the component without
@@ -1891,12 +1943,22 @@ impl Builder {
 pub struct Proc {
     /// The first poll consumes the prepared command and its single admission.
     pre: Option<WasiCliCommandPre<ComponentRunStates>>,
-    store: Store<ComponentRunStates>,
+    store: RevocableStore,
     terminal_fuel: Option<TerminalFuel>,
+    /// Owner-provided synchronous cleanup invoked immediately before the Store
+    /// is destroyed on hard abandonment. Normal completion leaves cleanup to
+    /// the owner's existing teardown order.
+    abandon_cleanup: Option<Box<dyn FnOnce() + Send + 'static>>,
 }
 
 /// The inner future holds a shorter borrow and drops before this owner.
-struct AdmittedProc<'a>(&'a mut Proc);
+/// Normal completion calls finish and retains the Store; abandonment takes and
+/// drops the Store, revoking guest publication rights and terminating the
+/// execution owner instead of leaving a runnable abandoned Store.
+struct AdmittedProc<'a> {
+    proc: &'a mut Proc,
+    completed: bool,
+}
 
 /// Only a single raw Wasm activation over the entire invocation can qualify.
 /// Multiple or overlapping activations require stronger outcome attribution.
@@ -1908,17 +1970,41 @@ enum WasmActivation {
     Ineligible,
 }
 
+impl AdmittedProc<'_> {
+    fn retire(&mut self) {
+        {
+            let store = &mut *self.proc.store;
+            let remaining = store.get_fuel().ok();
+            let state = store.data_mut();
+            let disposition = state.retire_terminal_fuel(remaining);
+            self.proc.terminal_fuel = Some(disposition);
+            state.fuel_metrics.flush();
+            // The consumed admission leaves no future boundary to answer requests.
+            state.fuel_inspector.take();
+            tracing::debug!(?disposition, "fuel.terminal");
+        }
+    }
+
+    /// Normal completion: retire once and retain the Store for inspection.
+    fn finish(&mut self) {
+        self.completed = true;
+        self.retire();
+    }
+}
+
 impl Drop for AdmittedProc<'_> {
     fn drop(&mut self) {
-        let store = &mut self.0.store;
-        let remaining = store.get_fuel().ok();
-        let state = store.data_mut();
-        let disposition = state.retire_terminal_fuel(remaining);
-        self.0.terminal_fuel = Some(disposition);
-        state.fuel_metrics.flush();
-        // The consumed admission leaves no future boundary to answer requests.
-        state.fuel_inspector.take();
-        tracing::debug!(?disposition, "fuel.terminal");
+        if self.completed {
+            return;
+        }
+        // Hard abandonment: retire and destroy the Store. Dropping wasmtime's
+        // Store is the only hard cancellation of a suspended guest task; never
+        // leave it runnable for a later driver to resume and publish.
+        self.retire();
+        if let Some(cleanup) = self.proc.abandon_cleanup.take() {
+            cleanup();
+        }
+        drop(self.proc.store.take());
     }
 }
 
@@ -2142,9 +2228,16 @@ impl Proc {
 
         Ok(Self {
             pre: Some(pre),
-            store,
+            store: RevocableStore::new(store),
             terminal_fuel: None,
+            abandon_cleanup: None,
         })
+    }
+
+    /// Register synchronous cleanup that must close native admission before a
+    /// hard-abandoned guest Store is destroyed. Not called on normal completion.
+    pub fn set_abandon_cleanup(&mut self, cleanup: impl FnOnce() + Send + 'static) {
+        self.abandon_cleanup = Some(Box::new(cleanup));
     }
 
     /// Instantiate the prepared guest and invoke `wasi:cli/run#run`.
@@ -2155,6 +2248,10 @@ impl Proc {
     /// Run while the caller retains the Store, so its lifecycle owner can close
     /// native effect admission before releasing guest resources on every exit.
     /// Polling either borrowed run method consumes this Proc's single admission.
+    /// Dropping an incomplete borrowed driver is hard abandonment: synchronous
+    /// abandon cleanup closes native admission, then the Store is destroyed so
+    /// abandoned guest work cannot resume or publish. Normal completion retains
+    /// the Store for terminal fuel and result inspection until Proc drops.
     pub async fn run_borrowed(&mut self) -> Result<()> {
         self.run_with_initialization(|| {}).await
     }
@@ -2176,9 +2273,12 @@ impl Proc {
             .pre
             .take()
             .ok_or_else(|| anyhow!("Cell process already admitted"))?;
-        let owner = AdmittedProc(self);
+        let mut owner = AdmittedProc {
+            proc: self,
+            completed: false,
+        };
         let result = {
-            let proc = &mut *owner.0;
+            let proc = &mut *owner.proc;
             let sequence = Arc::clone(&proc.store.data().process_polls);
             let mut run = std::pin::pin!(proc.run_admitted(pre, initialized));
             std::future::poll_fn(|cx| {
@@ -2187,6 +2287,7 @@ impl Proc {
             })
             .await
         };
+        owner.finish();
         drop(owner);
         result?;
         if self.store.data().fuel_scheduler.current_decision() == FuelDecision::Exhausted {
@@ -2206,13 +2307,14 @@ impl Proc {
     /// guest code. Requests can time out while no safe fuel boundary occurs.
     /// Enrollment is single-use and must precede `run`.
     pub fn fuel_inspector(&mut self) -> Result<crate::fuel_inspector::FuelInspector> {
+        anyhow::ensure!(self.pre.is_some(), "Cell process already admitted");
+        let store = &mut *self.store;
         anyhow::ensure!(
-            self.store.data().fuel_inspector.is_none(),
+            store.data().fuel_inspector.is_none(),
             "fuel inspector already attached"
         );
-        anyhow::ensure!(self.pre.is_some(), "Cell process already admitted");
         let (owner, inspector) = crate::fuel_inspector::Owner::new();
-        self.store.data_mut().fuel_inspector = Some(Box::new(owner));
+        store.data_mut().fuel_inspector = Some(Box::new(owner));
         Ok(inspector)
     }
 
@@ -5718,7 +5820,7 @@ mod tests {
         }
         let evidence = proc.terminal_fuel();
         assert!(matches!(evidence, Some(TerminalFuel::LowerBound(_))));
-        assert!(proc.store.data().fuel_scheduler.live_slice.is_none());
+        assert!(proc.store.is_none());
         let retired = metrics.snapshot();
         assert_eq!(retired.oneshot_settled_units, 0);
         publisher.tick();

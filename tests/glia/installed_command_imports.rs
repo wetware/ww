@@ -471,3 +471,57 @@ async fn installed_command_imports_run_source_with_accepted_program() -> Result<
     host.stop().await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires isolated Kubo, built source/owner policies and compiler Cells with matching digests"]
+async fn installed_hex_byte_without_source_modules() -> Result<()> {
+    let kubo = Kubo::start().context("set WW_TEST_REQUIRE_KUBO=1")?;
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let work = home.join("work");
+    fs::create_dir(&work)?;
+    fs::write(
+        work.join("main.glia"),
+        include_str!("codecs/source/hex-byte.glia"),
+    )?;
+    let descriptor = install_with(
+        &home,
+        &kubo,
+        Package::Source,
+        &[(
+            "lib/glia/stdlib/Hex.glia",
+            Path::new("tests/glia/codecs/source/Hex.glia"),
+        )],
+    )
+    .await?;
+    let source = Host::boot(&home, &kubo, &descriptor, &[]).await?;
+    let library = kubo.resolve_stdlib(source.root).await?;
+    let bytes = compile_ok(&home, &source, "main.glia", "hex.wasm").await?;
+    source.stop().await?;
+    drop(dir);
+
+    let owner_dir = tempfile::tempdir()?;
+    let home = owner_dir.path().canonicalize()?;
+    let work = home.join("work");
+    fs::create_dir(&work)?;
+    fs::write(work.join("hex.wasm"), &bytes)?;
+    let descriptor = install_with(&home, &kubo, Package::Owner, &[]).await?;
+    let owner = Host::boot(&home, &kubo, &descriptor, &[]).await?;
+    no_stdlib_directory(&kubo, owner.root).await?;
+    for input in [&b"\x00"[..], b"\xaf", b"\xff", b""] {
+        let path = work.join("input");
+        fs::write(&path, input)?;
+        let result = timeout(
+            LIMIT,
+            cli(&home)
+                .args(["run", "--port", &owner.port, "hex.wasm"])
+                .stdin(fs::File::open(path)?)
+                .output(),
+        )
+        .await??;
+        expect_output(&result, "Hex byte", hex::encode(input).as_bytes())?;
+    }
+    owner.stop().await?;
+    eprintln!("Hex library={library} component={}", bytes.len());
+    Ok(())
+}

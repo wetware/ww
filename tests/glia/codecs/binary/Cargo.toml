@@ -1,0 +1,14 @@
+[package]
+name = "glia-binary-vectors"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "vectors"
+path = "vectors.rs"
+
+[dependencies]
+unsigned-varint = "=0.8.0"
+
+[workspace]
