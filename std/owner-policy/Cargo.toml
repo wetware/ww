@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 glia-source = []
 
 [dependencies]
+hex = { workspace = true }
 capnp = { workspace = true }
 capnp-rpc = { workspace = true }
 ed25519-dalek = { workspace = true }

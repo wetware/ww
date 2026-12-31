@@ -207,7 +207,8 @@ ww run --container docker.io/library/alpine@sha256:e233f2058b0628266762f745a2c17
 The CLI verifies the manifest CID. Repository text grants no authority.
 The CLI never pulls, follows a tag or retries a denial through Wasm.
 After SOURCE, `--container` is an ordinary argument to the Cell.
-Stock Host registration withholds container execution.
+Host registration withholds container execution unless the operator selects
+a [native profile](native-cells.md#run-one-prepared-profile) and the policy grants access.
 
 All ordinary `ww run` operands authenticate to the selected Host's
 [user Terminal](capabilities.md#user-terminal-login). Without `--host` the
@@ -394,6 +395,7 @@ See [local snapshots](local-snapshots.md) for exclusions, limits, and failure be
 | `--http-dial <GRANT>` | none | Grant outbound HTTP to a DNS name, IP address, CIDR, `*.example.com`, or `*`. Repeat for additional grants. Each grant accepts an optional port. |
 | `--with-http-admin <ADDR>` | `127.0.0.1:2026` | Local HTTP admin endpoint (`/healthz`, `/readyz`, `/version`, `/metrics`, `/host/id`, `/host/addrs`); set `off` to disable (case-insensitive). Also reads `WW_HTTP_ADMIN`. A non-loopback address exposes unauthenticated host diagnostics. |
 | `--discover <ADDR>` | `228.8.8.8:8822` | IPv4 multicast discovery endpoint, or `off` to disable stock discovery. Overrides `WW_DISCOVER`; an explicit value accepts only a multicast IP address and a nonzero port. Also reads `WW_DISCOVER` when the component is present. |
+| `--native-profile <PATH>` | off | With `native-cells`, select one private [prepared profile](native-cells.md#run-one-prepared-profile) for this foreground boot. |
 | `--fhs-root <PATH>` | `~/.ww/fhs` | Installed root directory, captured once when selected. Requires an absolute path or `~/path`. Also reads `WW_FHS_ROOT`. |
 | `--root-cid <CID>` | none | Select a complete immutable UnixFS image. |
 | `--wasm-debug` | off | Enable WASM debug info for guest processes |
@@ -853,6 +855,12 @@ ww keygen --output ~/.ww/identity   # create only; never replace an existing key
 ```
 
 ## ww doctor
+
+With `native-cells`, use `ww doctor --native-profile /absolute/profile.json`
+to check only the [operator profile](native-cells.md#run-one-prepared-profile)
+and local assets. A failed native check returns a nonzero exit status.
+The command can populate the private cache. Boot verifies the selected
+kernel and policy. The profile check launches no workload.
 
 Check the development environment for required and optional tools.
 

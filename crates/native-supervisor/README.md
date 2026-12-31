@@ -184,6 +184,7 @@ build variables above. The release script sets path remapping for the pair.
 Use an independent test target to avoid overwriting the accepted pair.
 
 ```sh
+python3 -B crates/native-supervisor/runtime/tests/test_qualify.py
 cargo test --locked --offline -p native-supervisor
 cargo clippy --locked --offline -p native-supervisor --all-targets -- -D warnings
 export CARGO_TARGET_DIR="$BUILD/test-target"
@@ -216,6 +217,14 @@ cargo test --locked --offline --manifest-path "$manifest" --release --target "$t
 cargo test --locked --offline --manifest-path "$manifest" --release --target "$target" \
   --test process -- --ignored --nocapture
 ```
+
+The Process test deliberately reuses a backend to detect leaks between jobs.
+It exercises last-owner loss with and without a wait, including outstanding
+stdio requests. It compares supervisor descriptor counts after each round.
+It checks active descendants and per-job state after disconnect and SIGTERM.
+Run on a system where the launcher can enumerate its child's `/proc/PID/fd`.
+The two-party stream unit test separately observes operation ownership.
+A dispatch barrier alone cannot prove that a server future polled a pipe.
 
 For startup fault injection, apply `runtime/tests/startup.patch` with
 `git apply` from the root of a separate disposable source copy. Build only
@@ -295,6 +304,33 @@ membership, deletion, normal unmount and absence of per-job state allow
 the supervisor to reuse the slot. Closing a stream cancels pending I/O
 without awaiting any I/O lock. A write can already have delivered a prefix.
 
+### Caller loss and transport retirement
+
+Use a fresh private connection per Host transaction. The following events
+have different meanings.
+
+* A completed read or write returns a result. Dropping a pending request
+  abandons the result. Cancellation cannot undo an earlier partial write.
+* In the pinned Rust RPC implementation, dropping the last question reference
+  sends Finish on a live connection. The peer can drop the call's completion
+  promise and pipeline. Other owners may still hold work. Check operation
+  destruction independently from closure of the stream endpoint.
+* The caller does not need a reply to observe its own abandonment. This does
+  not release an outstanding question ID. With `capnp-rpc` at `25261268`,
+  a question awaiting Return and an answer that received Finish can remain
+  in their tables after the application future drops. A late Return or
+  destruction of the connection state can retire those entries. Drop all
+  capabilities, stop the transport and join the drivers. Socket closure
+  alone does not establish that the connection state was destroyed.
+* The supervisor tracks init exit, cgroup drain and deletion separately.
+  The Host must observe the wait or clean refusal described above. Keep
+  launcher resources until child wait. Independently verify state, process
+  and cgroup removal after a failure. Never infer cleanup from a missing peer.
+
+Repeated abandoned requests can grow the tables within one connection.
+The fresh-connection tests do not establish a bound for unrestricted
+traffic, public RPC sessions or pooled backends.
+
 ## Linux prerequisite diagnostics
 
 Use `native_protocol::doctor::check(delegation, functional)` from the launcher.
@@ -327,6 +363,21 @@ ceiling, CPU and pids counters. Missing values mean unavailable evidence.
 `cleanup_kill` records descendant cleanup separately. A successful action
 does not identify the cause of death. A local OOM event does not identify
 the victim. An absent, truncated or dropped record leaves the cause unknown.
+
+The supervisor samples counters before deletion. It sets `cleanup_verified`
+to true only after successful termination verification and deletion. The
+registry keeps the slot through the diagnostic attempt. A failed cleanup
+retains the slot. A failure before tracking init can have no wait record.
+For new successful qualification runs require Boolean true, a matching
+instance, wait status and independent teardown evidence. Older records
+without this field supply termination evidence only.
+
+The private record limit is 4096 JSON bytes, excluding the guest prefix
+and newline. `counters_omitted` marks omitted counter fields. The guest
+resumes partial writes and yields on interruption or backpressure. Its
+25 ms cooperative retry budget cannot preempt synchronous console calls
+or a series of short successful writes. Keep an external watchdog and
+preserve partial lines. Delivery has no acknowledgement.
 
 The public exit code remains 137 both for `exit(137)` and for SIGKILL.
 Rely on a completed wait or verified clean refusal for slot reuse. Keep

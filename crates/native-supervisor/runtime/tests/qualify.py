@@ -62,6 +62,7 @@ def check_result(case, result):
     events = (result / "events").read_text().splitlines()
     require(events == ["READY", "EXIT 0"], "failed workload")
     record = json.loads((result / "termination.json").read_bytes())
+    require(record.get("cleanup_verified") is True, "cleanup unverified")
     trace = record["trace"]
     require(trace["exit"]["raw"] == 0 and not trace["kill_count"], "termination")
     require(record["before_delete"]["peak"] > 0, "missing memory peak")

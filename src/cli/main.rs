@@ -80,6 +80,11 @@ struct Cli {
 
 #[derive(clap::Args, Clone, Debug)]
 struct BootArgs {
+    /// Opt in to one trusted prepared workload (private absolute JSON path).
+    #[cfg(native_cells)]
+    #[arg(long, value_name = "PATH")]
+    native_profile: Option<PathBuf>,
+
     /// Ordered source[:/guest/target] overlays above the selected root.
     #[arg(value_name = "MOUNT")]
     mounts: Vec<String>,
@@ -380,7 +385,12 @@ enum Commands {
     ///
     /// Exit code 0 if all required checks pass; 1 otherwise.
     /// Optional checks never cause a non-zero exit.
-    Doctor,
+    Doctor {
+        /// Check only a private native profile and its local assets. Never launch.
+        #[cfg(native_cells)]
+        #[arg(long, value_name = "PATH")]
+        native_profile: Option<PathBuf>,
+    },
 
     /// Manage wetware namespaces.
     ///
@@ -758,6 +768,8 @@ impl Commands {
             Commands::Stat(host) => host.invoke(auth_cmd::Operation::Stat).await,
             Commands::Run(_) => unreachable!("run uses the command client entrypoint"),
             Commands::Boot(BootArgs {
+                #[cfg(native_cells)]
+                native_profile,
                 mounts: mount_args,
                 namespace_root,
                 fhs_root,
@@ -802,6 +814,8 @@ impl Commands {
                     listen
                 };
                 Self::run_with_mounts(
+                    #[cfg(native_cells)]
+                    native_profile,
                     mounts,
                     installed_baseline,
                     namespace_root,
@@ -857,7 +871,18 @@ impl Commands {
             Commands::Upgrade(args) => upgrade_cmd::run(args).await,
             Commands::Keygen { output } => Self::keygen(output).await,
             Commands::Push { path, ipfs_url } => Self::push(path, ipfs_url).await,
-            Commands::Doctor => Self::doctor().await,
+            Commands::Doctor {
+                #[cfg(native_cells)]
+                native_profile,
+            } => {
+                #[cfg(native_cells)]
+                if let Some(path) = native_profile {
+                    ww::native::Operator::load(path).await?;
+                    println!("Native inputs verified. Boot checks the effective kernel and policy. Launch and isolation remain untested.");
+                    return Ok(());
+                }
+                Self::doctor().await
+            }
             Commands::Oci { action } => match action {
                 OciAction::Import {
                     cid,
@@ -1484,6 +1509,7 @@ system::export!({iface_name}Guest);
     /// Run a wetware environment from parsed mounts.
     #[allow(clippy::too_many_arguments)]
     async fn run_with_mounts(
+        #[cfg(native_cells)] native_profile: Option<PathBuf>,
         mounts: Vec<ww::cell::mount::Mount>,
         installed_baseline: Option<ww::cell::mount::Mount>,
         namespace_roots: Vec<PathBuf>,
@@ -1505,6 +1531,11 @@ system::export!({iface_name}Guest);
         discovery: Option<String>,
         ipfs_url: String,
     ) -> Result<()> {
+        #[cfg(native_cells)]
+        let operator = match native_profile {
+            Some(path) => Some(ww::native::Operator::load(path).await?),
+            None => None,
+        };
         let stem_contract = stem.as_deref().map(parse_contract_address).transpose()?;
         let atom_source = stem_contract
             .map(|contract| configured_atom_source(&rpc_url, contract, chain_id))
@@ -2061,6 +2092,8 @@ system::export!({iface_name}Guest);
             pinset_cache,
             std::sync::Arc::clone(&filesystem_resources),
         ).with_content_client(ipfs_client.clone());
+        #[cfg(native_cells)]
+        let inputs = inputs.with_native_profile(operator);
         let exit_code = 'generations: loop {
             let inputs = inputs.clone();
             #[cfg(unix)]

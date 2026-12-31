@@ -7,8 +7,16 @@ edition = "2021"
 publish = false
 
 [dependencies]
-flate2 = "1.1"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 rustix = { version = "1.1", features = ["fs", "process"] }
 sha2 = "0.11"
 hex = "0.4"
 tempfile = "3.27"
+
+[features]
+host = ["dep:tokio", "dep:libc", "dep:serde_json"]
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+libc = { version = "0.2", optional = true }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", optional = true, features = ["io-util", "net", "rt", "macros", "time", "sync"] }

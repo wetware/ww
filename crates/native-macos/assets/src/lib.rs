@@ -1,6 +1,6 @@
-//! Materialize one Host-authorized Apple silicon boot set from a staged FHS.
+//! Materialize Host-authorized Native Cell assets from a staged FHS.
 //!
-//! The Host authenticates all five pins independently of the cache and any
+//! The Host authenticates pins independently of the cache and any
 //! application overlay. It owns the cache directory and keeps its ancestors
 //! and published entries protected through VM teardown.
 
@@ -108,16 +108,16 @@ pub fn materialize(
 }
 
 fn stage(pins: &Pins, fhs: &Path, cache: &Path, parent: &File, name: &str) -> io::Result<()> {
+    publish(cache, parent, name, |dir, path| {
+        fill_boot(pins, fhs, dir, path)
+    })
+}
+
+fn fill_boot(pins: &Pins, fhs: &Path, dir: &File, path: &Path) -> io::Result<()> {
     let mac = directory(&fhs.join("native/macos-arm64"))?;
     let linux = directory(&fhs.join("native/linux-arm64"))?;
-    let temp = tempfile::Builder::new()
-        .prefix(".boot-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir_in(cache)?;
-    let dir = directory(temp.path())?;
-    private(&dir, 0o700)?;
     write(
-        &dir,
+        dir,
         "vzlauncher",
         regular(&mac, "vzlauncher")?,
         pins.launcher,
@@ -127,17 +127,46 @@ fn stage(pins: &Pins, fhs: &Path, cache: &Path, parent: &File, name: &str) -> io
         ("kernel", pins.kernel_gzip, pins.kernel),
         ("initramfs", pins.initramfs_gzip, pins.initramfs),
     ] {
-        // Decode the exact bytes verified here even if staging changes.
-        let mut compressed = tempfile::tempfile_in(temp.path())?;
-        let source = regular(&linux, &format!("{name}.gz"))?;
-        transfer(source, &mut compressed, compressed_pin)?;
-        compressed.rewind()?;
-        let mut decoder = GzDecoder::new(BufReader::new(compressed));
-        write(&dir, name, &mut decoder, expanded_pin, 0o400)?;
-        if !decoder.into_inner().fill_buf()?.is_empty() {
-            return Err(io::Error::other("trailing data after gzip member"));
-        }
+        expand(&linux, dir, path, name, compressed_pin, expanded_pin, 0o400)?;
     }
+    Ok(())
+}
+
+fn expand(
+    source_dir: &File,
+    dir: &File,
+    path: &Path,
+    name: &str,
+    compressed_pin: Pin,
+    expanded_pin: Pin,
+    mode: u32,
+) -> io::Result<()> {
+    // Decode the exact bytes verified here even if staging changes.
+    let mut compressed = tempfile::tempfile_in(path)?;
+    let source = regular(source_dir, &format!("{name}.gz"))?;
+    transfer(source, &mut compressed, compressed_pin)?;
+    compressed.rewind()?;
+    let mut decoder = GzDecoder::new(BufReader::new(compressed));
+    write(dir, name, &mut decoder, expanded_pin, mode)?;
+    if !decoder.into_inner().fill_buf()?.is_empty() {
+        return Err(io::Error::other("trailing data after gzip member"));
+    }
+    Ok(())
+}
+
+fn publish(
+    cache: &Path,
+    parent: &File,
+    name: &str,
+    fill: impl FnOnce(&File, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix(".boot-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(cache)?;
+    let dir = directory(temp.path())?;
+    private(&dir, 0o700)?;
+    fill(&dir, temp.path())?;
     dir.sync_all()?;
 
     // A competing Host can finish first. Always reopen and verify the winner.
@@ -211,3 +240,10 @@ fn transfer(mut input: impl Read, mut output: impl Write, pin: Pin) -> io::Resul
     }
     Ok(())
 }
+
+mod distribution;
+pub use distribution::{install_linux, install_mac, remove, LinuxAssets, MacAssets, Platform};
+#[cfg(all(feature = "host", target_os = "macos", target_arch = "aarch64"))]
+mod host;
+#[cfg(all(feature = "host", target_os = "macos", target_arch = "aarch64"))]
+pub use host::{run_guest, verify_guest, Guest, MAX_WALL_MILLIS};
