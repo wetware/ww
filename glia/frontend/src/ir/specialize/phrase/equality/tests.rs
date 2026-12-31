@@ -13,6 +13,7 @@ struct Graph {
     fail: Option<u32>,
     fields: usize,
     split: bool,
+    numeric: Option<[NumericValue; 2]>,
 }
 
 impl Default for Graph {
@@ -26,6 +27,7 @@ impl Default for Graph {
             fail: None,
             fields: 0,
             split: false,
+            numeric: None,
         }
     }
 }
@@ -64,6 +66,11 @@ impl Storage for Graph {
             return Ok(Value::Bits(root.1 as i32));
         }
         if root.1 == 0 {
+            if let Some(values) = self.numeric {
+                return Ok(Value::Numeric(
+                    values[usize::from(Rc::ptr_eq(&root.0, &self.right))],
+                ));
+            }
             return Ok(Value::Bits(i32::from(
                 self.different && Rc::ptr_eq(&root.0, &self.right),
             )));
@@ -225,5 +232,49 @@ fn checked_phrase_operations_retain_the_comparison_after_source_release() {
         let mut g = Graph::default();
         let state = Equality::start(op, Value::Bits(1), Value::Bits(1), 0).unwrap();
         assert_eq!(g.run(state, &mut 1), Ok(expected));
+    }
+}
+
+#[test]
+fn typed_numeric_leaves_compare_exactly_despite_hash_collisions() {
+    use crate::numeric::{
+        Float::{F32, F64},
+        Integer::{I64, U64},
+        NumericValue::{Float, Integer},
+    };
+    for (left, right, equal) in [
+        (Float(F32(0x8000_0000)), Float(F32(0)), true),
+        (Float(F64(1 << 63)), Float(F64(0)), true),
+        (Float(F32(0x7f80_0001)), Float(F32(0xffc0_0002)), true),
+        (
+            Float(F64(0x7ff0_0000_0000_0001)),
+            Float(F64(u64::MAX)),
+            true,
+        ),
+        (Float(F64(1 << 32)), Float(F64(0)), false),
+        (Float(F64(0)), Float(F32(0)), false),
+        (Integer(I64(-1)), Integer(U64(u64::MAX)), false),
+        (Integer(U64(1 << 63)), Integer(U64(0)), false),
+        (Integer(U64(u64::MAX)), Integer(U64(u64::MAX)), true),
+    ] {
+        let mut g = Graph {
+            numeric: Some([left, right]),
+            collide: true,
+            ..Graph::default()
+        };
+        let direct = || {
+            Equality::start(
+                operation(Comparison::Equal),
+                Value::Numeric(left),
+                Value::Numeric(right),
+                0,
+            )
+            .unwrap()
+        };
+        assert_eq!(g.run(direct(), &mut 0), Err(Failure::Work));
+        assert_eq!(g.run(direct(), &mut 1), Ok(equal));
+        let state = g.start(8, 9, Comparison::NotEqual);
+        assert_eq!(g.run(state, &mut 1000), Ok(!equal));
+        g.released();
     }
 }

@@ -2,6 +2,7 @@
 //! supplies sealed storage and owns the cancellation and diagnostic sites.
 //! Each step visits one value, projects one field or probes one candidate.
 use super::{Comparison, Kind};
+use crate::numeric::NumericValue;
 use std::ops::ControlFlow;
 
 #[cfg(test)]
@@ -11,7 +12,11 @@ mod tests;
 /// A record root must keep its node alive until the root is dropped.
 pub enum Value<R> {
     Unit,
+    /// Legacy bool and i32 path. Use the same representation on both sides.
     Bits(i32),
+    /// The caller validates the kind and payload against the checked type
+    /// with [`NumericValue::from_storage`] when projecting from storage.
+    Numeric(NumericValue),
     Record(R),
 }
 
@@ -25,6 +30,8 @@ pub struct Header {
     /// Stable across aliases. Zero is valid when no hint is available.
     pub hint: u32,
     /// Optional compatible logical hash in the same domain for both roots.
+    /// For numeric fields hash [`NumericValue::structural_key`]. Leave this
+    /// unset when the storage provider cannot supply a compatible hash.
     pub cached_hash: Option<u64>,
 }
 
@@ -111,13 +118,14 @@ impl<R> Equality<R> {
         work: &mut u32,
     ) -> Result<ControlFlow<bool, Self>, Failure<S::Error>> {
         use Failure::{Allocation, Scratch, Storage, Work};
-        use Value::{Bits, Record, Unit};
+        use Value::{Bits, Numeric, Record, Unit};
         *work = work.checked_sub(1).ok_or(Work)?;
         let mismatch = ControlFlow::Break(self.negate);
         match std::mem::replace(&mut self.task, Task::Resume) {
             Task::Visit(a, b) => match (a, b) {
                 (Unit, Unit) => {}
                 (Bits(x), Bits(y)) if x == y => {}
+                (Numeric(x), Numeric(y)) if x.structural_key() == y.structural_key() => {}
                 (Record(left), Record(right)) => {
                     if !store.same(&left, &right).map_err(Storage)? {
                         let a = store.header(&left).map_err(Storage)?;

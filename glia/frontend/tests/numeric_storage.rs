@@ -69,6 +69,7 @@ fn rejected(expected: NumericKind, stored_kind: Option<NumericKind>, bits: u64) 
 
 #[track_caller]
 fn assert_integer(value: NumericValue, kind: IntegerKind, bits: u64) {
+    assert_eq!(value.structural_key(), (NumericKind::Integer(kind), bits));
     assert_eq!(value.kind(), NumericKind::Integer(kind));
     assert_eq!(value.bits(), bits);
     match value {
@@ -131,6 +132,22 @@ fn all_kinds_round_trip_logical_boundaries_and_zero_extend() {
         }
         assert_float(stored(NumericKind::F64, bits), NumericKind::F64, bits);
     }
+}
+
+#[test]
+fn structural_keys_retain_kind_even_for_identical_payloads() {
+    for left in ALL_KINDS {
+        for right in ALL_KINDS {
+            assert_eq!(
+                stored(left, 0).structural_key() == stored(right, 0).structural_key(),
+                left == right
+            );
+        }
+    }
+    assert_eq!(
+        stored(NumericKind::Byte, 255).structural_key(),
+        stored(NumericKind::Integer(IntegerKind::U8), 255).structural_key()
+    );
 }
 
 #[test]
@@ -294,6 +311,7 @@ fn float_exceptional_bits_are_preserved_distinct_from_normalization() {
     for (bits, normalized) in f32_cases {
         let value = stored(NumericKind::F32, bits);
         let float = assert_float(value, NumericKind::F32, bits);
+        assert_eq!(value.structural_key(), (NumericKind::F32, normalized));
         assert_eq!(float.normalized_bits(), normalized);
         assert_eq!(value.bits(), bits);
         let round_trip =
@@ -332,6 +350,7 @@ fn float_exceptional_bits_are_preserved_distinct_from_normalization() {
     for (bits, normalized) in f64_cases {
         let value = stored(NumericKind::F64, bits);
         let float = assert_float(value, NumericKind::F64, bits);
+        assert_eq!(value.structural_key(), (NumericKind::F64, normalized));
         assert_eq!(float.normalized_bits(), normalized);
         assert_eq!(value.bits(), bits);
         let round_trip =

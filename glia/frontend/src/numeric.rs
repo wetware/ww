@@ -182,7 +182,7 @@ fn from_i128(kind: IntegerKind, value: i128) -> Option<Integer> {
 /// Closed numeric value accepted by scalar storage helpers.
 ///
 /// Storage preserves raw bits without wire discriminants or normalization.
-/// Equality and hashing are intentionally absent.
+/// Use [`Self::structural_key`] for structural equality and hash input.
 #[derive(Clone, Copy, Debug)]
 pub enum NumericValue {
     /// Fixed-width integer value.
@@ -210,6 +210,19 @@ impl NumericValue {
             Self::Float(Float::F32(bits)) => u64::from(bits),
             Self::Float(Float::F64(bits)) => bits,
         }
+    }
+
+    /// Returns the typed input to structural comparison and hashing.
+    ///
+    /// Equal keys have the same kind and normalized bits. Retain the supplied
+    /// value separately for arithmetic, storage and enumeration. In particular,
+    /// replacing an equal map key retains the latest signed zero or NaN payload.
+    pub fn structural_key(self) -> (NumericKind, u64) {
+        let bits = match self {
+            Self::Integer(value) => value.bits(),
+            Self::Float(value) => value.normalized_bits(),
+        };
+        (self.kind(), bits)
     }
 
     /// Decodes raw storage bits when storage reports `expected` as its kind.
