@@ -123,11 +123,12 @@ jobs:
         python3 tests/test_render_changelog.py
         python3 tests/test_changelog_enforcement.py
         python3 tests/test_install_path.py
+        python3 tests/test_install_preview_prereqs.py
         python3 tests/test_release_auth.py
         python3 tests/test_producer_artifacts.py
         bash -n tests/test_container_boot.sh
         if command -v shellcheck >/dev/null 2>&1; then
-          shellcheck scripts/install.sh scripts/build_wasip3_component.sh scripts/check_first_party_wasip3.sh scripts/check_discovery_reproducibility.sh scripts/check_native_p3_fixture.sh scripts/check_release_ancestry.sh scripts/deploy_verify.sh tests/test_ipfs_release_publish.sh tests/test_ipfs_release_publish_runtime.sh tests/test_native_p3_fixture.sh tests/test_release_ancestry.sh tests/test_deploy_context.sh tests/test_deploy_verify.sh tests/test_release_workflow.sh tests/test_container_boot.sh
+          shellcheck scripts/install.sh scripts/install-preview.sh scripts/build_wasip3_component.sh scripts/check_first_party_wasip3.sh scripts/check_discovery_reproducibility.sh scripts/check_native_p3_fixture.sh scripts/check_release_ancestry.sh scripts/deploy_verify.sh tests/test_ipfs_release_publish.sh tests/test_ipfs_release_publish_runtime.sh tests/test_native_p3_fixture.sh tests/test_release_ancestry.sh tests/test_deploy_context.sh tests/test_deploy_verify.sh tests/test_release_workflow.sh tests/test_container_boot.sh
         fi
 
     - name: Check Glia conformance corpus structure

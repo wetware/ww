@@ -57,6 +57,14 @@ file, and a private ownership receipt. It creates `~/.ww/identity` only for a
 fresh installation. Existing valid identity remains unchanged; malformed
 identity or missing identity in a recorded installation causes refusal.
 
+The R3 preview bootstrap is Python-free. Before release discovery it
+requires a configured Kubo CLI and reachable daemon, OpenSSL 3.x or 4.x with
+Ed25519 verification, and curl 8.4 or newer. The curl minimum enforces a
+streaming size limit while response length is unknown. A failed prerequisite
+prints a specific fix and rerun instruction without fetching release content or
+executing a verifier. The bootstrap never initializes Kubo, starts a daemon or
+edits shell files automatically.
+
 The R3 preview bootstrap offers optional OS PATH setup when you run the
 installer in an eligible foreground terminal. Before asking
 `Add Wetware to your shell PATH? [Y/n]`, it shows the exact startup file and
