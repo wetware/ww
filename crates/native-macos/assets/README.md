@@ -26,10 +26,13 @@ python3 -B "$A/package.py" "$OUT/vzlauncher" "$IMAGE" "$GUEST/initramfs.cpio" "$
 ```
 
 The second command requires the matching `initramfs.json` beside the cpio.
-Build a separate guest for each approved store. Omit diagnostic observers
-for distribution. The packager writes a single gzip member with no filename
-and a zero timestamp. Compare both compressed and expanded bytes on rebuild.
-A different compressor or signing timestamp can change the release hash.
+Before writing either inventory, the packager rejects diagnostic observer
+images and verifies the fixed newc member metadata, ownership, padding and
+embedded init, supervisor and adapter digests against that receipt. Build a
+separate guest for each approved store. Omit diagnostic observers for
+distribution. The packager writes a single gzip member with no filename and a
+zero timestamp. Compare both compressed and expanded bytes on rebuild. A
+different compressor or signing timestamp can change the release hash.
 
 | Host | Paths under the native FHS root | Materialized files |
 | --- | --- | --- |
@@ -56,12 +59,15 @@ executables at 0500 and other files at 0400 in the private cache.
 * Linux calls `install_linux`. Hold `LinuxAssets` through child wait. Check the
   [rootless prerequisites](../../native-supervisor/README.md) before issuance.
 * Apple silicon calls `verify_guest` for non-executing checks with the `host`
-  feature. This can populate the cache. It verifies the store, signed bytes
-  and exact entitlement. It does not test virtualization availability or
-  Developer ID trust. Call `run_guest` only after admission. Give each guest
-  an exclusive console path, a stable trust domain and a private state root.
-  Keep a maximum of one active guest per domain. The callback runs the
-  controlled RPC transaction on the Host executor.
+  feature. This can populate the cache. It verifies the store directory mode
+  and owner, the single `store.tar` archive, signed bytes and exact
+  entitlement. It does not test virtualization availability or Developer ID
+  trust. Call `run_guest` only after admission. Give each guest an exclusive
+  console path, a stable trust domain and a private state root. Keep a maximum
+  of one active guest per domain. The callback runs the controlled RPC
+  transaction on the Host executor. Before exec, the Host clears the
+  environment and closes inherited non-CLOEXEC descriptors other than the RPC
+  descriptor and standard streams.
 * Enforce `MAX_WALL_MILLIS` (90 seconds) at Mac profile admission. Allow
   30 seconds for preparation, 10 seconds for connection and 140 seconds for
   the session including launch and teardown. Guest limits are 6,144 MiB and
@@ -79,9 +85,9 @@ executables at 0500 and other files at 0400 in the private cache.
 
 Inventory length is bounded at 4 KiB. Each representation is bounded at
 64 MiB. The verifier checks the exact length and SHA-256 before use. On Mac
-it also checks the fixed cpio member list, the embedded pair and the presence
-of the store pin in stage zero. The signed cpio digest covers all stage-zero
-bytes. Review the build to establish the behavior of that code.
+it also checks the fixed cpio member metadata, embedded pair and presence of
+the store pin and check argument in stage zero. The signed cpio digest covers
+all stage-zero bytes. Review the build to establish the behavior of that code.
 
 On a miss the materializer stages privately and publishes `native-<sha256>`
 with a no-replace rename. On every hit it rechecks the approved files without
@@ -100,6 +106,7 @@ removal with the same digest. Never reuse quarantined state as a cache.
 
 ```sh
 cargo test --locked --manifest-path "$A/Cargo.toml" --features host
+python3 -B crates/native-macos/assets/test_package.py
 mkdir -m 700 "$CACHE"
 cargo run --locked --manifest-path "$A/Cargo.toml" --example verify -- \
     linux-arm64 "$LINUX/fhs" "$CACHE" "$LINUX_INVENTORY" "$SUPERVISOR" "$ADAPTER"

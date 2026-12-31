@@ -11,6 +11,50 @@ import build
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_build_environment_is_controlled(self):
+        environment = build.build_environment(
+            "a" * 64,
+            {
+                "PATH": "/usr/bin:/bin",
+                "CARGO_HOME": "/cargo",
+                "RUSTFLAGS": "-C target-cpu=native",
+                "CARGO_ENCODED_RUSTFLAGS": "unsafe",
+                "CARGO_BUILD_RUSTFLAGS": "unsafe",
+                "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS": "unsafe",
+                "RUSTC": "/tmp/rustc",
+                "RUSTC_WRAPPER": "/tmp/wrapper",
+                "RUSTC_WORKSPACE_WRAPPER": "/tmp/workspace",
+                "CARGO_BUILD_RUSTC": "/tmp/cargo-rustc",
+                "CARGO_PROFILE_RELEASE_DEBUG": "2",
+                "CARGO_PROFILE_RELEASE_LTO": "fat",
+                "SOURCE_DATE_EPOCH": "123",
+                "LC_ALL": "C.UTF-8",
+                "TZ": "America/New_York",
+                "CARGO_INCREMENTAL": "1",
+                "STORE_PIN": "old",
+            },
+        )
+        self.assertEqual(environment["STORE_PIN"], "a" * 64)
+        self.assertEqual(environment["SOURCE_DATE_EPOCH"], "0")
+        self.assertEqual(environment["LC_ALL"], "C")
+        self.assertEqual(environment["TZ"], "UTC")
+        self.assertEqual(environment["CARGO_INCREMENTAL"], "0")
+        self.assertEqual(environment["PATH"], "/usr/bin:/bin")
+        self.assertEqual(environment["CARGO_HOME"], "/cargo")
+        for key in (
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
+            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS",
+            "RUSTC",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC",
+            "CARGO_PROFILE_RELEASE_DEBUG",
+            "CARGO_PROFILE_RELEASE_LTO",
+        ):
+            self.assertNotIn(key, environment)
+
     def test_exact_payload_and_deterministic_compression(self):
         raw = build.archive(b"init", b"supervisor", b"cell")
         packed = build.compress(raw)

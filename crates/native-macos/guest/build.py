@@ -92,6 +92,32 @@ def compress(data):
     return result.getvalue()
 
 
+def build_environment(store_sha256, environ=None):
+    environment = dict(os.environ if environ is None else environ)
+    environment.update(
+        STORE_PIN=store_sha256,
+        SOURCE_DATE_EPOCH="0",
+        LC_ALL="C",
+        TZ="UTC",
+        CARGO_INCREMENTAL="0",
+    )
+    for key in (
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS",
+        "RUSTC",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC",
+    ):
+        environment.pop(key, None)
+    for key in list(environment):
+        if key.startswith("CARGO_PROFILE_RELEASE_"):
+            environment.pop(key)
+    return environment
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--supervisor", type=Path, required=True)
@@ -133,7 +159,7 @@ def main():
             "-C",
             "linker=rust-lld",
         ],
-        env=dict(os.environ, STORE_PIN=args.store_sha256),
+        env=build_environment(args.store_sha256),
         cwd=Path(__file__).resolve().parent,
         check=True,
     )

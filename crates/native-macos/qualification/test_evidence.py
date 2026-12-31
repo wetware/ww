@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from audit import correlate
+from audit import correlate, ownership
 from diagnostics import observe
 from guard import guard
 from run import stage
@@ -64,6 +64,34 @@ class Evidence(unittest.TestCase):
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 observe(bad, self.instance, 137, 1000)
+
+    def test_ownership_parity_requires_exact_archive_metadata(self):
+        alps = (
+            b"verified snapshot paths=520 owners={(0, 0), (0, 42)} "
+            b"setid=0 hardlink_groups=0\r\n"
+        )
+        rust = (
+            b"verified snapshot paths=27841 owners={(0, 0), (0, 4), (0, 8), "
+            b"(0, 42), (0, 43), (0, 50), (0, 101), (42, 0)} "
+            b"setid=16 hardlink_groups=5\r\n"
+        )
+        ownership("exit", alps)
+        ownership("cargo", rust)
+        ownership("authority", rust)
+        ownership("clean-refusal", alps + alps)
+        for case, console in [
+            ("exit", b""),
+            ("exit", alps.replace(b" (0, 42)", b"")),
+            ("exit", alps.replace(b"520", b"519")),
+            ("exit", alps + alps),
+            ("clean-refusal", alps),
+            ("clean-refusal", alps + alps + alps),
+            ("cargo", alps),
+            ("cargo", rust.replace(b"setid=16", b"setid=0")),
+            ("authority", rust.replace(b"(42, 0)", b"(42, 1)")),
+        ]:
+            with self.subTest(case=case, console=console), self.assertRaises(ValueError):
+                ownership(case, console)
 
     def test_denial_requires_no_dispatch_or_activity(self):
         host = """Host revision=abc

@@ -36,8 +36,12 @@ ephemeral per-Cell snapshot and ordinary root pivot.
 
 The build produces `initramfs.cpio`, `initramfs.cpio.gz` and `initramfs.json`.
 Record both sizes and digests in the authenticated platform manifest. The local
-JSON file is a build receipt. It cannot authorize itself. Use the same compiler,
-Python and zlib versions when checking byte-for-byte reproduction.
+JSON file is a build receipt. It cannot authorize itself. The build fixes
+`SOURCE_DATE_EPOCH=0`, `LC_ALL=C`, `TZ=UTC` and non-incremental Cargo, and
+removes inherited Rust compiler, wrapper and release-profile overrides before
+invoking Cargo. Use the same compiler, Python and zlib versions when checking
+byte-for-byte reproduction. The asset packager refuses observer builds and
+verifies this fixed layout and the embedded digests before writing inventory.
 
 ## Qualification
 

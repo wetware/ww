@@ -96,7 +96,9 @@ and memory budget from before staging through teardown.
 
 Pass a blocking, connected Unix stream endpoint on the indicated descriptor.
 Keep its peer private. Use separate pipes for stdin and stdout. Drain stderr
-as untrusted guest console output. Close unused descriptors immediately.
+as untrusted guest console output. The Host clears the environment and closes
+inherited non-CLOEXEC descriptors other than this descriptor and the standard
+streams before exec. Close unused descriptors immediately.
 The launcher forwards bytes between this stream and guest vsock port 1024.
 The Host must never expose the private supervisor capability to a caller.
 
