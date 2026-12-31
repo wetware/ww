@@ -21,7 +21,18 @@ defining `DeclarationId`. The caller supplies the declaration key.
 The first spelling supplies diagnostic text only. Scheme imports preserve
 the key when remapping label bits and diagnostic sites. Neither an ordinary
 label nor a different declaration can match by spelling. The primitive
-contract checker rejects nominal labels. For each
+contract checker rejects nominal labels.
+
+`Transaction::failures` takes compiler-owned `FailureId` values. Each
+`FailureId::Numeric` identifies one `NumericFailure` alternative with
+a unit payload. `Label::exit_id` distinguishes those alternatives from
+`ExitId::Abort` and returns `None` for ordinary labels. For example, a
+fixed mask for division by zero leaves overflow and any user aborts
+in the protected row. A textual `fail(Overflow)` cannot select the
+numeric key. Numeric diagnostic names use static strings. Both keys
+survive scheme import and conflict reporting.
+
+For each
 selected [prelude declaration](frontend-contract.md#first-command-grammar-866),
 `Transaction::declared` imports the parsed `Operation::effects`. The byte
 profile uses `input`, `output`, `suspend`, `fail(ReadError)` and
