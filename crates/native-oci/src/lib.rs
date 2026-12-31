@@ -6,12 +6,14 @@
 mod identity;
 mod layer;
 mod layout;
+mod reference;
 #[cfg(feature = "registry")]
 mod registry;
 mod stage;
 mod verify;
 pub use identity::ContainerImage;
 use identity::PLATFORM;
+pub use reference::{normalize_registry_reference, Reference, DEFAULT_REGISTRY};
 pub use stage::{prepare_to, verify_store};
 
 #[cfg(feature = "registry")]

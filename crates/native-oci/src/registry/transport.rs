@@ -24,11 +24,21 @@ pub(super) fn client() -> Result<Client> {
         .build()?)
 }
 
-pub(super) fn check_url(url: &Url) -> Result<()> {
+fn is_loopback(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        let host = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
+        host.parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+    })
+}
+
+pub(super) fn check_url(url: &Url, local_http: bool) -> Result<()> {
     ensure!(
-        url.scheme() == "https"
-            || (cfg!(test) && url.scheme() == "http" && url.host_str() == Some("127.0.0.1")),
-        "expected HTTPS registry URL"
+        url.scheme() == "https" || (local_http && url.scheme() == "http" && is_loopback(url)),
+        "expected HTTPS registry URL (HTTP is limited to loopback addresses)"
     );
     ensure!(
         url.username().is_empty() && url.password().is_none() && url.fragment().is_none(),
@@ -43,6 +53,7 @@ pub(super) struct Session<'a> {
     origin: Url,
     name: &'a str,
     token: Option<String>,
+    local_http: bool,
 }
 
 #[derive(Deserialize)]
@@ -53,11 +64,13 @@ struct Token {
 
 impl<'a> Session<'a> {
     pub fn new(client: &'a Client, origin: Url, name: &'a str) -> Self {
+        let local_http = origin.scheme() == "http" && is_loopback(&origin);
         Self {
             client,
             origin,
             name,
             token: None,
+            local_http,
         }
     }
 
@@ -80,7 +93,7 @@ impl<'a> Session<'a> {
                 .map(|(_, v)| v.to_unescaped())
         };
         let mut realm = Url::parse(&param("realm").context("missing token realm")?)?;
-        check_url(&realm)?;
+        check_url(&realm, self.local_http)?;
         ensure!(realm.query().is_none(), "unsupported token realm query");
         if let Some(service) = param("service") {
             realm.query_pairs_mut().append_pair("service", &service);
@@ -111,7 +124,7 @@ impl<'a> Session<'a> {
             .join(&format!("/v2/{}/{kind}/{key}", self.name))?;
         let mut challenged = false;
         for _ in 0..=6 {
-            check_url(&url)?;
+            check_url(&url, self.local_http)?;
             let same_origin = url.origin() == self.origin.origin();
             let mut request = self.client.get(url.clone());
             if manifest {
@@ -190,6 +203,17 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn check_url_allows_loopback_http_only_for_local_sessions() {
+        let local = Url::parse("http://127.0.0.1:5000/").unwrap();
+        assert!(check_url(&local, false).is_err());
+        assert!(check_url(&local, true).is_ok());
+        let remote = Url::parse("https://registry.test/").unwrap();
+        assert!(check_url(&remote, false).is_ok());
+        assert!(check_url(&remote, true).is_ok());
+        assert!(check_url(&Url::parse("http://192.0.2.1/").unwrap(), true).is_err());
+    }
 
     #[test]
     fn redirected_blob_request_leaves_registry_token_at_origin() {

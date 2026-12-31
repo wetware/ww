@@ -310,6 +310,29 @@ diagnostic on stderr.
 With Kubo and the pinned WASI toolchain installed, run
 `python3 tests/test_cli_run.py` to exercise packaged owner-policy commands, streams and lifecycle.
 
+## ww pull
+
+On Linux and macOS builds with `--features native-pull`, acquire one verified
+`linux/arm64` OCI layout into the private local store `~/.ww/oci`.
+
+```sh
+ww pull --container rust:bookworm
+```
+
+`--container` selects OCI content. No `--wasm` or `--glia` flags are accepted.
+Registry references accept ordinary shorthand with a configurable default
+registry. `WW_DEFAULT_REGISTRY` defaults to `docker.io`; `WW_REGISTRY_ENDPOINT`
+overrides the selected registry origin; `WW_OCI_LAYOUT` overrides the private
+layout path. The command prints the immutable pinned reference, selected
+manifest digest, platform and layout path. It acquires and verifies bytes only.
+It does not prepare an archive, grant execution or log in to a Host.
+
+Registry origins require HTTPS. Loopback IP literals may use HTTP for a local
+registry. `/ipfs/<cid>` references identify one UnixFS directory root for
+future OCI layout import; this slice refuses them before network or layout
+changes. `--host` is reserved for future remote Host acquisition and is refused
+locally.
+
 ## ww boot
 
 Start a Wetware node in the foreground.

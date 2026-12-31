@@ -28,6 +28,8 @@ mod native_capnp {
 
 #[cfg(native_cells)]
 pub mod native;
+#[cfg(native_pull)]
+pub mod oci_images;
 
 // Host-only modules (not available for WASM guests)
 #[cfg(not(target_arch = "wasm32"))]
