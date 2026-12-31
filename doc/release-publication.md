@@ -258,8 +258,11 @@ installer must remain usable while the candidate is under review.
    the authenticated inventory. With one persistent `~/.ww/identity`, run
    `ww boot` and `ww run welcome`, restart and repeat without manual grants.
    Separately verify refusal with an unrelated identity and after policy
-   denial, including when obsolete legacy settings are present, and verify no
-   independent legacy command admission remains. Rehearse
+   denial. With retired `WW_EXECUTOR_FD` and `WW_COMMAND_*` settings and
+   legacy `command-host`, `command-recipient`, `command-identity` and
+   `welcome-grant.json` files present, verify they confer no enrollment or
+   execution authority and no independent legacy command admission remains.
+   Rehearse
    [migration and rollback](installation.md#team-reinstall-after-cutover) on
    disposable copies. Preserve operator policy, private keys and trust
    settings. Record evidence under
