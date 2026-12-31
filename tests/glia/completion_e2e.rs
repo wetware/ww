@@ -339,7 +339,12 @@ async fn completion_qualified_modules_follow_replacement_and_whiteout() -> Resul
     let beta = stdlib.join("beta.glia");
     let many = stdlib.join("many.glia");
     let output = stdlib.join("output.glia");
-    fs::write(&alpha, "pub let answer = 21\npub let double x = x * 2\n")?;
+    let alpha_source = "type hidden { Hidden }\n\
+         pub type opaque token { Token i32 }\n\
+         pub type choice { First Second i32 }\n\
+         pub let answer = 21\n\
+         pub let double x = x * 2\n";
+    fs::write(&alpha, alpha_source)?;
     fs::write(&beta, "pub let beta_value = 7\n")?;
     fs::write(&many, module_many_source())?;
     let output_source =
@@ -381,6 +386,23 @@ async fn completion_qualified_modules_follow_replacement_and_whiteout() -> Resul
     session.expect("# let x = alpha::double + 1")?;
     session.send(b"\x15")?;
     session.expect("# ")?;
+
+    // Public type names and non-opaque constructors complete; private types
+    // and opaque constructors stay hidden.
+    for (draft, completed) in [
+        ("alpha::cho", "# alpha::choice"),
+        ("alpha::tok", "# alpha::token"),
+        ("alpha::Fir", "# alpha::First"),
+    ] {
+        session.send(draft.as_bytes())?;
+        session.expect(&format!("# {draft}"))?;
+        session.send(b"\t")?;
+        session.expect(completed)?;
+        session.send(b"\x15")?;
+        session.expect("# ")?;
+    }
+    expect_no_module_match(&mut session, "alpha::Tok")?;
+    expect_no_module_match(&mut session, "alpha::Hid")?;
 
     // A module with an impure initializer exposes checked exports without
     // running the initializer or evaluating the completion draft.
@@ -524,5 +546,29 @@ async fn completion_qualified_modules_follow_replacement_and_whiteout() -> Resul
     eprintln!(
         "installed module completion PTY: replacement ranges, truncation/no auto-accept, overlay replacement and FHS whiteout passed"
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires signed source+shell installation, isolated Kubo and PTY"]
+async fn continuation_indentation_installed_pty() -> Result<()> {
+    let (dir, _kubo, mut host, port) = setup(Package::Shell).await?;
+    let home = dir.path().canonicalize()?;
+    let mut session = PtySession::open("indent", &home, &port, false)?;
+
+    session.send(b"let answer = if true then")?;
+    session.expect("# let answer = if true then")?;
+    session.send(b"\r")?;
+    session.expect("let answer = if true then\\n  ")?;
+    session.send(b"21 else 22")?;
+    session.expect("21 else 22")?;
+    session.send(b"\x07")?;
+    session.expect("- : i32 = 21")?;
+    session.expect("# ")?;
+    session.phrase("answer", "- : i32 = 21")?;
+
+    session.close()?;
+    host.kill().await?;
+    eprintln!("installed continuation PTY: incomplete Enter indented and submitted cleanly");
     Ok(())
 }

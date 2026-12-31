@@ -11,7 +11,8 @@ pub(super) const MAX: usize = 16 * 1024;
 
 // Keep the encoder and the decoder on the same explicit wire discriminants.
 // Version 2 adds read-only completion (tags 25 and 26) and retires the
-// Cell-side recall and snapshot frames (former tags 9, 16 and 17).
+// Cell-side recall and snapshot frames (former tags 9, 16 and 17). Version 3
+// makes inserted newlines carry automatic continuation indentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(super) enum Kind {
@@ -252,7 +253,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             bytes,
-            b"GS\x02\x02\0\0\0\x03\x01\x02\x03\x04\x05\x06\x07\x08\
+            b"GS\x03\x02\0\0\0\x03\x01\x02\x03\x04\x05\x06\x07\x08\
               \0\0\0\0\0\0\0\x01\x11\x22\x33\x44\x55\x66\x77\x88abc"
         );
         let first = bytes.len();

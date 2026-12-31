@@ -639,6 +639,57 @@ fn completion_reports_incomplete_when_module_exceeds_source_budget() {
 }
 
 #[test]
+fn completion_exports_include_public_types_and_constructors() {
+    let (_directory, library) = library(&[(
+        "Data.glia",
+        "type hidden { Hidden }\n\
+         pub type opaque port { Port i32 }\n\
+         pub type choice { First Second i32 }\n\
+         pub let value = 1\n",
+    )]);
+    let s = State::default();
+    let completion = s.completion("Data::", 6, CompletionLimits::default(), Some(&library));
+    assert_eq!(completion.range, 6..6);
+    assert_eq!(completion.prefix, "");
+    assert_eq!(
+        candidates(&completion),
+        vec![
+            ("port".to_owned(), false, 0),
+            ("choice".to_owned(), false, 0),
+            ("First".to_owned(), false, 0),
+            ("Second".to_owned(), false, 0),
+            ("value".to_owned(), false, 0),
+        ]
+    );
+    assert!(!completion.truncated);
+
+    // An opaque constructor and a private type stay hidden.
+    let hidden = s.completion("Data::Hid", 9, CompletionLimits::default(), Some(&library));
+    assert!(hidden.candidates.is_empty());
+    assert!(!hidden.truncated);
+    let opaque_constructor =
+        s.completion("Data::Po", 8, CompletionLimits::default(), Some(&library));
+    assert!(opaque_constructor.candidates.is_empty());
+    assert!(!opaque_constructor.truncated);
+
+    let constructor = s.completion("Data::Fir", 9, CompletionLimits::default(), Some(&library));
+    assert_eq!(
+        candidates(&constructor),
+        vec![("First".to_owned(), false, 0)]
+    );
+}
+
+#[test]
+fn completion_reports_provider_read_failure_as_truncated() {
+    let (directory, library) = library(&[]);
+    std::fs::write(directory.path().join("Binary.glia"), [0xff, 0xfe]).unwrap();
+    let reply =
+        State::default().completion("Binary::", 8, CompletionLimits::default(), Some(&library));
+    assert!(reply.candidates.is_empty());
+    assert!(reply.truncated);
+}
+
+#[test]
 fn completion_module_and_export_bounds_signal_truncation() {
     let (_directory, library) = library(&[
         ("alpha_one.glia", "let value = 1\n"),

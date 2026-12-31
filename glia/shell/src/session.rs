@@ -157,8 +157,14 @@ impl Session {
         replace(&mut self.draft, range, text)
     }
 
+    /// Insert a continuation newline and its automatic indentation.
     pub fn newline(&mut self, at: usize) -> Result<(), Error> {
-        self.edit(at..at, "\n")
+        self.editing()?;
+        if !self.draft.is_char_boundary(at) {
+            return Err(Error::InvalidRange);
+        }
+        let insertion = crate::newline_with_indent(&self.draft, at);
+        self.edit(at..at, &insertion)
     }
 
     /// Try the entire single line, or insert a newline at the cursor when

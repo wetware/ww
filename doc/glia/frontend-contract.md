@@ -398,10 +398,10 @@ distinguish paste from typing, start each draft in single-line mode.
 | Action | Behavior |
 |---|---|
 | Enter on a complete single line | Submit once. To extend a complete prefix, use Newline first. |
-| Enter on incomplete single-line input | Insert a newline and enter multiline mode. |
+| Enter on incomplete single-line input | Insert a newline with continuation indentation and enter multiline mode. |
 | Enter on invalid single-line input | Keep the draft and report the first definite error. |
-| Explicit Newline | Enter multiline mode even at a complete prefix. |
-| Enter in multiline mode | Insert a newline, even after edits leave one complete line. |
+| Explicit Newline | Insert a newline with continuation indentation and enter multiline mode, even at a complete prefix. |
+| Enter in multiline mode | Insert a newline with continuation indentation, even after edits leave one complete line. |
 | Paste or recall history | Insert editable text without dispatch and enter multiline mode. |
 | Explicit Submit | Submit the entire draft. Keep invalid or incomplete text editable. Blank or comment-only input has no effect. |
 | Cancel while editing | Discard the draft and keep the session alive. |

@@ -1064,7 +1064,9 @@ fn completion_uses_module_library_exports_without_evaluating_initializers() {
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(
         directory.join("Alpha.glia"),
-        "pub let answer = 21\npub let double x = x * 2\n",
+        "pub type opaque token { Token i32 }\n\
+         pub type choice { First Second i32 }\n\
+         pub let answer = 21\npub let double x = x * 2\n",
     )
     .unwrap();
     std::fs::write(
@@ -1105,6 +1107,24 @@ fn completion_uses_module_library_exports_without_evaluating_initializers() {
         }]
     );
     assert!(!export.truncated);
+
+    e.edit(0..e.draft().len(), "Alpha::Fir").unwrap();
+    let constructor = s.completion(&e, e.draft().len());
+    assert_eq!(constructor.range, 7..10);
+    assert_eq!(
+        constructor.candidates,
+        vec![Candidate {
+            name: "First".into(),
+            function: false,
+            arity: 0,
+        }]
+    );
+    assert!(!constructor.truncated);
+
+    e.edit(0..e.draft().len(), "Alpha::Tok").unwrap();
+    let opaque = s.completion(&e, e.draft().len());
+    assert!(opaque.candidates.is_empty());
+    assert!(!opaque.truncated);
 
     e.edit(0..e.draft().len(), "Output::gr").unwrap();
     let impure = s.completion(&e, e.draft().len());

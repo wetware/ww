@@ -247,3 +247,60 @@ fn module_exports_rejects_an_escaping_private_type() {
     };
     assert_eq!(error.sources.resolve(&origin), Some("expose"));
 }
+
+#[test]
+fn module_exports_include_public_types_and_public_constructors_only() {
+    let (_directory, library) = library(&[(
+        "Data.glia",
+        "type hidden { Hidden }\n\
+         pub type opaque port { Port i32 }\n\
+         pub type choice { First Second i32 }\n\
+         pub let value = 1\n",
+    )]);
+    let mut work = 1 << 20;
+    let exports = library.module_exports("Data", &mut work).unwrap();
+    assert_eq!(
+        exports.exports,
+        vec![
+            VisibleExport {
+                name: "port".to_owned(),
+                kind: ExportKind::Type,
+                arity: 0,
+            },
+            VisibleExport {
+                name: "choice".to_owned(),
+                kind: ExportKind::Type,
+                arity: 0,
+            },
+            VisibleExport {
+                name: "First".to_owned(),
+                kind: ExportKind::Constructor,
+                arity: 0,
+            },
+            VisibleExport {
+                name: "Second".to_owned(),
+                kind: ExportKind::Constructor,
+                arity: 0,
+            },
+            VisibleExport {
+                name: "value".to_owned(),
+                kind: ExportKind::Value,
+                arity: 0,
+            },
+        ]
+    );
+}
+
+#[test]
+fn provider_read_failure_is_incomplete() {
+    let (directory, library) = library(&[]);
+    std::fs::write(directory.path().join("Binary.glia"), [0xff, 0xfe]).unwrap();
+    let error = library
+        .module_exports("Binary", &mut (1 << 20))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ModuleLookupError::Resolve(ResolveError::Provider(_))
+    ));
+    assert!(error.is_incomplete(), "{error}");
+}

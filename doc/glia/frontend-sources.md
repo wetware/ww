@@ -127,17 +127,20 @@ Shell evaluation and completion can use `glia_frontend::lookup`.
 `FhsLibrary::module_exports(name, work)` resolves the module and its dependencies
 with `resolve_module`. It calls `analyze_with_modules_with_contracts` with
 the command compiler's operation contracts, ordinary declarations and
-`MODULE_LIMITS`. It returns every checked `Visibility::Public` export
-in source order as `VisibleExport { name, kind, arity }` in
-`CheckedModuleExports { module, exports }`. Lookup neither runs initializers nor
-changes session state. Callers must filter by prefix before applying response
-limits to either list.
+`MODULE_LIMITS`. It returns every checked public export in source order as
+`VisibleExport { name, kind, arity }` in
+`CheckedModuleExports { module, exports }`: public values, functions and
+aliases; public type names, including opaque types; and constructors of
+non-opaque public types. Private types and opaque constructors stay hidden.
+Lookup neither runs initializers nor changes session state. Callers must filter
+by prefix before applying response limits to either list.
 
 `ModuleLookupError::Resolve` preserves resolver diagnostics.
 `ModuleLookupError::Check` retains the checker failure and its `SourceTable`
 for path and span lookup. `is_incomplete()` identifies source, parser and
-checker resource limits. Syntax errors, missing modules, cycles, language
-errors and provider I/O failures remain distinct from resource exhaustion.
+checker resource limits, and provider I/O or grant failures that may hide
+source. Syntax errors, missing modules, cycles and language errors remain
+definitive.
 
 ### Installed directory test
 
@@ -292,10 +295,11 @@ source for rendering. Shell recall history is a separate editor policy.
 
 ## Current integration boundaries
 
-Command IR lowering does not yet lower calls to linked source-module exports,
-and scalar shell evaluation does not yet admit qualified imported calls. Both
-report their existing unsupported/inconsistent diagnostics. Shell completion uses the shared read-only lookup independently.
-It matches a prefix across the complete list before applying candidate or
-byte limits. A truncated singleton requires explicit acceptance. Completing
-a qualified member replaces only the member token and leaves the rest of
-the draft editable.
+Command lowering and scalar shell evaluation consume checked source-module
+imports through their ordinary paths. Shell completion uses the shared
+read-only lookup independently. It matches a prefix across the complete list
+before applying candidate or byte limits. A truncated singleton requires
+explicit acceptance. Completing a qualified member replaces only the member
+token and leaves the rest of the draft editable. The Cell and native editor
+share `newline_with_indent` for automatic continuation indentation, including
+after incomplete input.
