@@ -566,6 +566,7 @@ jobs:
         cargo test --locked -p ww --features native-cells --bin ww run_cmd::
         cargo test --locked -p ww --features native-pull --lib -- oci_images::
         cargo test --locked -p ww --features native-pull --bin ww pull_cmd::
+        WW_TEST_REQUIRE_KUBO=1 cargo test --locked -p ww --features native-pull --test oci_ipfs -- --test-threads=1
         cargo test --locked -p native-oci --features registry
 
     - name: Test Composer whiteout admission and retention

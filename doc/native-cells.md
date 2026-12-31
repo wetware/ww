@@ -165,9 +165,10 @@ to boot with default Wasm-only issuance.
    size and hash, adapter and supervisor hashes under independent operator
    control. Protect the inputs and their ancestors throughout execution.
    Reject an unapproved store even if its descriptor describes an approved
-   manifest. Local `ww pull --container` acquisition writes only a verified
-   layout under `~/.ww/oci`; it does not prepare a store or change this
-   approval. A future remote Host pull or IPFS delivery path must preserve
+   manifest. Local `ww pull --container` acquisition from a registry or
+   Kubo-hosted UnixFS OCI layout writes only a verified layout under
+   `~/.ww/oci`; it preserves exact compressed layer blobs and does not prepare
+   a store or change this approval. A future remote Host pull must preserve
    this boundary and authorize acquisition independently of execution.
 2. On ARM64 Linux, run `ww doctor` for static checks of the current
    account and cgroup. For the actual delegated path, run

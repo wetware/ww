@@ -132,6 +132,24 @@ and must limit aggregate storage and concurrent work.
   framing, redirects or authentication. The `acquire` example reports
   these values and elapsed time for local qualification.
 
+## Shared local layout acquisition
+
+`LayoutPlanner::start(oci_layout, index, platform)` validates one unpinned
+OCI 1.0 layout `index.json`, selects its unique `linux/arm64` root and requests
+only that platform's JSON descriptors through `next_descriptor` and `feed`.
+A completed `LayoutPlan` lists the root, manifest, configuration, ordered
+layers and diff IDs. It performs no I/O itself.
+
+`LayoutCache::open(path)` reuses the same locked blob cache, atomic
+`.ww-oci-partial` staging and `index.json` publication as registry pulls.
+`contains`, `store`, `adopt_partial` and `read_json` operate on
+`ObjectDescriptor` values while preserving exact blob bytes. Call
+`verify_and_commit(root, reference, "linux/arm64")` only after all planned
+blobs exist: it verifies the complete descriptor graph, compressed layer
+digests and expanded diff IDs before adding the root and selected descriptors
+to `index.json`. Failure leaves prior selections unchanged. Neither type
+grants acquisition or execution authority.
+
 ## Local preparation
 
 Use `prepare(path, reference, platform)` for a small in-memory snapshot or

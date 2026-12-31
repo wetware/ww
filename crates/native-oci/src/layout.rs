@@ -1,4 +1,4 @@
-use crate::{bounded, digest_hex, sha256, INDEX, INPUT_LIMIT, JSON_LIMIT};
+use crate::{bounded, digest_hex, sha256, INDEX, INPUT_LIMIT, JSON_LIMIT, LAYOUT_VERSION_LIMIT};
 use anyhow::{ensure, Context, Result};
 use rustix::fs::{openat, Mode, OFlags, CWD};
 use serde::de::IgnoredAny;
@@ -9,6 +9,16 @@ use std::{fs::File, path::Path};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Version {
     image_layout_version: String,
+}
+
+pub(crate) fn validate_version(bytes: &[u8]) -> Result<()> {
+    ensure!(bytes.len() <= LAYOUT_VERSION_LIMIT, "byte limit exceeded");
+    let version: Version = serde_json::from_slice(bytes)?;
+    ensure!(
+        version.image_layout_version == "1.0.0",
+        "unsupported OCI layout"
+    );
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -32,7 +42,7 @@ pub(crate) struct Manifest {
     _annotations: Option<IgnoredAny>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Descriptor {
     pub media_type: String,
@@ -43,7 +53,7 @@ pub(crate) struct Descriptor {
     _annotations: Option<IgnoredAny>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Platform {
     architecture: String,
@@ -100,6 +110,17 @@ impl Index {
         ensure!(choices.next().is_none(), "ambiguous platform or pin");
         Ok(choice)
     }
+
+    /// Select the single linux/arm64-compatible layout root. A descriptor
+    /// without a platform field can be the unique root; the configuration and
+    /// manifest checks reject a mismatched platform later.
+    pub fn select_root(self) -> Result<Descriptor> {
+        self.validate()?;
+        let mut choices = self.manifests.into_iter().filter(|d| d.matches_platform());
+        let choice = choices.next().context("missing platform")?;
+        ensure!(choices.next().is_none(), "ambiguous platform");
+        Ok(choice)
+    }
 }
 
 pub(crate) struct Layout {
@@ -122,11 +143,7 @@ impl Layout {
     pub fn open(path: &Path) -> Result<(Self, Index)> {
         let flags = FLAGS | OFlags::DIRECTORY;
         let dir = File::from(openat(CWD, path, flags, Mode::empty())?);
-        let version: Version = serde_json::from_slice(&read_file(&dir, "oci-layout", 4096)?)?;
-        ensure!(
-            version.image_layout_version == "1.0.0",
-            "unsupported OCI layout"
-        );
+        validate_version(&read_file(&dir, "oci-layout", LAYOUT_VERSION_LIMIT)?)?;
         let index: Index = serde_json::from_slice(&read_file(&dir, "index.json", JSON_LIMIT)?)?;
         index.validate()?;
         let blobs = openat(&dir, "blobs", flags, Mode::empty())?;

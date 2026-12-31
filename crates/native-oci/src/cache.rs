@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) struct Cache {
+pub(crate) struct Cache {
     path: PathBuf,
     _lock: File,
 }
@@ -121,6 +121,44 @@ impl Cache {
             );
             Ok(())
         })
+    }
+
+    pub fn adopt_partial(&self, desc: &Descriptor) -> Result<()> {
+        let partial = self.partial();
+        let dest = self.blob(desc)?;
+        let result = (|| -> Result<()> {
+            let mut file = File::from(open(
+                &partial,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::empty(),
+            )?);
+            let meta = file.metadata()?;
+            ensure!(
+                meta.is_file() && meta.len() == desc.size as u64,
+                "invalid cached object"
+            );
+            let mut left = desc.size;
+            let mut hash = Sha256::new();
+            let mut buf = [0; 65536];
+            while left != 0 {
+                let max = left.min(buf.len());
+                let n = file.read(&mut buf[..max])?;
+                ensure!(n > 0, "short partial object");
+                hash.update(&buf[..n]);
+                left -= n;
+            }
+            ensure!(file.read(&mut buf[..1])? == 0, "oversized partial object");
+            ensure!(
+                hex::encode(hash.finalize()) == digest_hex(&desc.digest)?,
+                "download digest mismatch"
+            );
+            fs::rename(&partial, &dest)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&partial);
+        }
+        result
     }
 
     // Publish both immutable entry points together so callers can later

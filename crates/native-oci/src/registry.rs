@@ -1,17 +1,16 @@
 //! Public, read-only OCI Distribution pulls. No tag history or execution policy.
-mod cache;
 #[cfg(test)]
 mod tests;
 mod transport;
 
 use crate::{
+    cache::Cache,
     layout::{Descriptor, Layout},
     pinned, sha256,
     verify::{repository, verify, VerifiedImage},
     JSON_LIMIT,
 };
 use anyhow::{ensure, Context, Result};
-use cache::Cache;
 use reqwest::{blocking::Client, Url};
 use serde::Serialize;
 use std::path::Path;

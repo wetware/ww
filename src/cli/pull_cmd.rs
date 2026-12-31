@@ -2,7 +2,7 @@
 use crate::auth_cmd::LocalHost;
 use anyhow::{anyhow, ensure, Context, Result};
 use std::path::PathBuf;
-use ww::oci_images::{self, AcquireOptions};
+use ww::oci_images::{self, AcquireOptions, Reference};
 
 #[derive(clap::Args)]
 #[command(override_usage = "ww pull [--host <HOST>] --container <REFERENCE>")]
@@ -53,7 +53,7 @@ impl PullArgs {
                 .unwrap_or_else(|| oci_images::DEFAULT_REGISTRY.to_owned()),
             endpoint: env_value("WW_REGISTRY_ENDPOINT")?,
         };
-        oci_images::validate_supported_reference(&self.reference, &options.default_registry)?;
+        let reference = Reference::parse(&self.reference, &options.default_registry)?;
         let layout = match std::env::var_os("WW_OCI_LAYOUT") {
             Some(value) if !value.is_empty() => {
                 let path = PathBuf::from(value);
@@ -67,12 +67,20 @@ impl PullArgs {
                 oci_images::local_layout(&home)?
             }
         };
-        let reference = self.reference;
-        let report = tokio::task::spawn_blocking(move || {
-            oci_images::acquire_local(&reference, &layout, &options)
-        })
-        .await
-        .context("OCI acquisition worker failed")??;
+        let report = match reference {
+            Reference::Registry(_) => {
+                let input = self.reference;
+                let layout = layout.clone();
+                tokio::task::spawn_blocking(move || {
+                    oci_images::acquire_local(&input, &layout, &options)
+                })
+                .await
+                .context("OCI acquisition worker failed")??
+            }
+            Reference::Ipfs(cid) => {
+                oci_images::acquire_ipfs(&cid, &layout, &self.host.ipfs_url).await?
+            }
+        };
         println!("Pulled: {}", report.reference);
         println!("Manifest: {}", report.manifest_digest);
         println!("Platform: {}", report.platform);
