@@ -1,0 +1,144 @@
+# R3 multi-user authorization closeout
+
+## Target and scope
+
+This record reconciles [#924](https://github.com/wetware/ww/issues/924),
+[#925](https://github.com/wetware/ww/issues/925),
+[#926](https://github.com/wetware/ww/issues/926) and
+[#1113](https://github.com/wetware/ww/issues/1113) against
+`origin/glia/first-command` at
+`ec0aabd8a164a94ea44896c1b7381f3907f77112` plus the restricted-lending test
+and documentation in this change. Pending
+[#1455](https://github.com/wetware/ww/pull/1455) was checked at
+`7a415457f74d02de75308d64ecf81ad6143a5012` with the same change cherry-picked
+as `d737c9c9`.
+
+Prior qualification evidence from
+[#1197](https://github.com/wetware/ww/pull/1197),
+[#1398](https://github.com/wetware/ww/pull/1398),
+[#1427](https://github.com/wetware/ww/pull/1427),
+[#1451](https://github.com/wetware/ww/pull/1451) and the
+[#926 ownership audit](926-executor-ownership-qualification.md) remains
+applicable where the authorization, Terminal, recovery and ownership paths
+did not change. Fresh runs used disposable homes, effective FHS roots, test
+PID0, the policy Cell and an isolated Kubo. Workspace-local logs are under
+`.context/closeout-*.log` and `.context/closeout-recovery/`.
+
+The separate joint Daybreak review tracked in #924 was not started. #927,
+#928 and #929 remain open delivery cards. No issue was edited or closed.
+
+## #925 acceptance matrix
+
+| Criterion | Evidence | Result |
+| --- | --- | --- |
+| Default `~/.ww/identity` serves `ww boot` and CLI login. A personal Host admits its owner with that key. A system daemon uses its own account identity and another local user receives only policy grants. | Fresh `rust_pid0_policy_owner_same_key`, `rust_pid0_policy_requires_bound_proof`, `rust_pid0_policy_absent_disables_terminal`, whiteout restore and online profile resolution in `tests/test_owner_policy.py`; #1151 evidence. | Validated for disposable homes modelling daemon and caller principals. Separate real Unix accounts were not provisioned. |
+| Separate ephemeral CLI transport identity, authenticated Host pin before signer presentation, Host-and-service-bound proof (#1163), private keys outside Cell mounts, optional alternate credentials and Host profiles. | Fresh owner tests and `stock_auth::rust_pid0_policy_live_replacement_cli_two_users` with alternate credential, explicit profile, direct multiaddr, wrong pin and writable profile controls; policy Cell login checks. | Validated. |
+| Enrollment and migration documentation; ordinary `ww run` admission uses the user Terminal and active policy; denial does not try another grant or login path; explicit delegation is preserved. | `doc/capabilities.md#sharing-a-host-and-rotating-credentials`; fresh Bob execution denial without fallback; policy Cell delegated and returned-leaf checks; #1152 scope note. | Validated for the tested admission path. Broader packaging remains with #1152. |
+| Two distinct users, two credentials for one user, rotation and removal through native CLI and running Host; unknown keys, invalid policy and unavailable policy fail closed. | Fresh 14-case `tests/test_owner_policy.py`, 12-case `policy_cell` suite and focused ownership tests. | Validated. |
+| Different capability sets and narrower access to a shared service, including direct and delegated calls. | Fresh `acceptance::users_share_service_and_delegate_only_their_rights`, `stock::login_commits_only_policy_selected_execution` and `rust_pid0_policy_live_replacement_cli_two_users`. | Validated. |
+| Replace the active policy during login; stale results cannot commit; old epoch references including delegated ones fail; fresh auth reflects added and removed rights; removed credentials cannot log in again. | Fresh five 48-client recovery schedules, `acceptance::epoch_change_during_policy_rpc_rejects_the_result`, `losing_attempts_cannot_activate_after_policy_returns`, and live signed replacement with pending login. | Validated. |
+| Qualify concurrent recovery in #1113 and record the joint review in #924. | #1113 measurements are recorded below and in prior evidence; the joint review has not started. | Open at the #924 review gate. |
+
+## #926 acceptance matrix
+
+| Criterion | Evidence | Result |
+| --- | --- | --- |
+| Trusted executor issuance binds administrative ownership, including `Runtime.load`, image-bound Executors, delegated spawn, RPC transit, attenuation and returned capabilities; untrusted arguments or child Membranes cannot reassign it. | Fresh `launcher::ownership_tests::terminal_binds_each_launch_to_the_current_policy_decision`, `independent_grants_share_compilation_and_preserve_attribution`, `retained_process_keeps_attribution_across_policy_replacement_and_rotation`, `delegation` cases, `launcher::content_tests::content_loaded_executor_preserves_ownership_and_instance_id`; #1282 audit. | Validated locally. |
+| Two accounts use the same compiled image and share compilation/cache work while attribution stays distinct. | Fresh ownership content tests and `stock::login_commits_only_policy_selected_execution` shared mode; #1282 evidence. | Validated. |
+| Credential rotation preserves `UserId`; an Anchor stand-in retaining a Process cannot change administrative ownership; Process release and independent siblings keep their semantics. | Fresh `retained_process_keeps_attribution...`, `terminal_binds...` and `generation_probe`; #1058/#1059 fixture evidence from #1282/#1427. | Validated locally. Physical cross-machine attribution was not observed here. |
+| Instance ID handoff does not transfer authority and an old ID never targets a replacement after exit, reuse or Host restart. | Fresh `replacement_generations_and_restarted_launchers_get_distinct_instance_ids` and `content_loaded_executor_preserves_ownership_and_instance_id`; directory lookup remains deferred. | Validated for uniqueness and handoff. Stale-ID lookup and process directory remain #927–#928. |
+| Preserve a path for restricted remote Native Cell lending through a replacement policy. | New `native::lending_tests::restricted_policy_lends_one_direct_container_and_withholds_other_authority` and `restricted_policy_separates_container_and_wasm_runtimes`, passing on `ec0aabd8` and `7a415457`; documentation in `doc/native-cells.md`. | Validated for exact direct and runtime issuance, per-user withholding, host route/image/limit checks, pending inactivity and epoch retirement. These tests use an unreachable supervisor double and launch no container. |
+| Include attribution evidence in the joint Daybreak review tracked in #924. | Review not started. | Open at the #924 review gate. |
+
+## #1113 acceptance matrix
+
+The recovery harness and its policy Cell fixture were unchanged between the
+#1427 convergent tree and this target. Fresh runs on this target used the
+same debug policy Cell probes and 48 clients per schedule. Each run started
+with one session for the removed credential, 24 sessions for one surviving
+credential and 23 for the other, plus a pending old-epoch login.
+
+| Schedule | Peak attempts in 1 s / 100 ms | Grants | Denied | Overloaded / disconnected / timeouts | Ready (ms) | Retired checks (ms) | p50 / p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Staged | 48 / 48 | 47 | 1 | 0 / 0 / 0 | 1165 | 19.4 | 111.4 / 125.9 |
+| Synchronized | 48 / 48 | 47 | 1 | 0 / 0 / 0 | 1461 | 21.5 | 108.8 / 124.0 |
+| On demand | 11 / 2 | 47 | 1 | 0 / 0 / 0 | 1190 | 20.1 | 2305.5 / 4407.0 |
+| Bounded | 48 / 38 | 47 | 1 | 0 / 0 / 0 | 1225 | 20.6 | 66.5 / 124.3 |
+| Jittered | 38 / 6 | 47 | 1 | 0 / 0 / 0 | 1219 | 16.1 | 780.5 / 1397.7 |
+
+Each schedule accepted and delivered 49 streams before recovery and 97
+afterward. Pending and reserved pending counters returned to zero; the
+largest queue high-water mark was 30 in the synchronized schedule. No queue
+overflow, eviction, expiration or stale delivery occurred. The removed key
+was denied before and after fresh grants. Direct and delegated stale
+references failed, key 5 lost write authority, key 6 gained `Stat` and write
+authority, and the pending login did not commit across retirement. The
+in-process late-reply race test also passed.
+
+These are one sample per schedule from a debug build on macOS 27.3.1 ARM64
+with Rust 1.99.1 and a shared local compilation cache. Readiness timing
+differs from the recorded #1427 run; these numbers establish observed
+behavior on this tree only. The reproducible procedure, admission limits and
+the risk of correlated retries across Hosts following the same Stem remain
+in `tests/fixtures/policy-cell/recovery.md`,
+`tests/fixtures/policy-cell/admission.md` and `doc/capabilities.md`. No
+automatic retry policy or operation replay is defined.
+
+## #924 status
+
+| Item | Status |
+| --- | --- |
+| #925 functional criteria | Validated above; held for the joint review. |
+| #926 functional criteria | Validated above; held for the joint review. |
+| #927 scoped process directory and `ww ps` | Open; not implemented here. |
+| #928 late inspection, termination and lost-handle recovery | Open; not implemented here. |
+| #929 authenticated Glia shell integration | Open; Glia policy services are separate work. |
+| Joint Daybreak blue-team review | Outstanding; not started here. |
+
+#924 therefore remains open.
+
+## Validation performed
+
+- `python3 -B tests/test_owner_policy.py`: 14 cases passed (3 library, 2
+  policy Cell stock, 8 offline `pid0_e2e` and 1 online Kubo case).
+- `cargo test --locked --offline -p ww --test policy_cell -- --include-ignored --test-threads=1`:
+  12 passed.
+- Native library filters for simulated driver, vectors, issuance,
+  registration and the focused ownership tests: 31 passed, 1 ignored.
+- `launcher::ownership_tests` and `launcher::content_tests`: 16 active cases
+  passed after building `make authority-probe`; the opt-in
+  `owner_runtime_is_per_login_and_retires_with_the_epoch` passed with
+  `--ignored`; `kubo_peer_cold_warm_and_unavailable` remained ignored because
+  its offline Kubo repository was not provisioned.
+- `cargo test --locked --offline -p ww --features native-cells --lib -- native::lending_tests`:
+  2 passed on `ec0aabd8` plus this change and on `7a415457` plus the
+  cherry-picked change.
+- `cargo test --locked --offline -p wetware-authority --lib -- losing_attempts_cannot_activate_after_policy_returns`:
+  1 passed.
+- `cargo test --locked --offline -p ww --features native-cells --lib -- native::`
+  on the #1455 cherry-pick: 12 passed, 4 ignored, including the profile
+  rejection test and both restricted-lending tests.
+- `cargo fmt --all -- --check` and native-cell library/test Clippy with
+  `-D warnings` passed.
+- Five 48-client recovery schedules passed as tabulated above.
+
+## Remaining limits
+
+- The joint Daybreak review under #924 is outstanding and blocks reliance on
+  #925/#926 for administrative recovery.
+- #927–#929 are open. Operator process directory, termination observation and
+  Glia shell recovery are not implemented here.
+- Disposable homes model daemon and caller principals; separate real Unix
+  accounts and system daemon activation were not provisioned.
+- Physical cross-machine administrative attribution was not observed. Local
+  two-process loopback and two-party RPC evidence is recorded above and in
+  #1282/#1427.
+- No Native container was launched by the new restricted-lending tests. The
+  live owner-policy ARM64 qualification from #1451 is reused for launch and
+  teardown behavior; this closeout adds restricted policy issuance and
+  retirement evidence.
+- #1455 was pending at this qualification target. The compatibility check
+  used a local cherry-pick; final merge order may move the documentation
+  context.
+- Production release, deployment and Glia policy services remain outside
+  this scope.
