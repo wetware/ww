@@ -1,3 +1,10 @@
+pub type encoding {
+  Standard
+  RawStandard
+  Url
+  RawUrl
+}
+
 pub let digit url n =
   if n < 26 then 65 + n
   else if n < 52 then 71 + n
@@ -12,3 +19,133 @@ pub let value url x =
   else if x == (if url then 45 else 43) then 62
   else if x == (if url then 95 else 47) then 63
   else -1
+
+pub type result {
+  Decoded (list<i32>)
+  Invalid i32
+}
+
+let is_url encoding =
+  match encoding {
+    case Standard -> false
+    case RawStandard -> false
+    case Url -> true
+    case RawUrl -> true
+  }
+
+let is_padded encoding =
+  match encoding {
+    case Standard -> true
+    case RawStandard -> false
+    case Url -> true
+    case RawUrl -> false
+  }
+
+let rec reverse acc xs =
+  match xs {
+    case [] -> acc
+    case [x, ..rest] -> reverse [x, ..acc] rest
+  }
+
+let rec div_sub q r d =
+  if r >= d then div_sub (q + 1) (r - d) d else q
+
+let div n d = div_sub 0 n d
+
+let rec encode_loop url padded acc xs =
+  match xs {
+    case [] -> reverse [] acc
+    case [a] ->
+      let d0 = div a 4 in
+      let d1 = (a - d0 * 4) * 16 in
+      let c0 = digit url d0 in
+      let c1 = digit url d1 in
+      let next =
+        if padded then [61, .. [61, .. [c1, .. [c0, .. acc]]]]
+        else [c1, .. [c0, .. acc]]
+      in
+      encode_loop url padded next []
+    case [a, b] ->
+      let d0 = div a 4 in
+      let d1 = (a - d0 * 4) * 16 + div b 16 in
+      let d2 = (b - div b 16 * 16) * 4 in
+      let c0 = digit url d0 in
+      let c1 = digit url d1 in
+      let c2 = digit url d2 in
+      let next =
+        if padded then [61, .. [c2, .. [c1, .. [c0, .. acc]]]]
+        else [c2, .. [c1, .. [c0, .. acc]]]
+      in
+      encode_loop url padded next []
+    case [a, b, c, ..rest] ->
+      let d0 = div a 4 in
+      let d1 = (a - d0 * 4) * 16 + div b 16 in
+      let d2 = (b - div b 16 * 16) * 4 + div c 64 in
+      let d3 = c - div c 64 * 64 in
+      let c0 = digit url d0 in
+      let c1 = digit url d1 in
+      let c2 = digit url d2 in
+      let c3 = digit url d3 in
+      encode_loop url padded [c3, .. [c2, .. [c1, .. [c0, .. acc]]]] rest
+  }
+
+pub let encode_list encoding xs =
+  let url = is_url encoding in
+  let padded = is_padded encoding in
+  encode_loop url padded [] xs
+
+let rec check_padding acc index remaining xs =
+  if remaining == 0 then
+    match xs {
+      case [] -> Decoded (reverse [] acc)
+      case _ -> Invalid index
+    }
+  else
+    match xs {
+      case [b, ..rest] ->
+        if b == 61 then check_padding acc (index + 1) (remaining - 1) rest
+        else Invalid index
+      case [] -> Invalid index
+    }
+
+let rec decode_loop acc index phase pending url padded xs =
+  match xs {
+    case [] ->
+      if phase == 1 then Invalid index
+      else if pending != 0 then Invalid (index - 1)
+      else if padded then
+        if phase == 2 then check_padding acc index 2 []
+        else if phase == 3 then check_padding acc index 1 []
+        else check_padding acc index 0 []
+      else Decoded (reverse [] acc)
+    case [b, ..rest] ->
+      if b == 61 then
+        if padded == false then Invalid index
+        else if phase == 2 || phase == 3 then
+          if pending != 0 then Invalid (index - 1)
+          else if phase == 2 then check_padding acc index 2 xs
+          else check_padding acc index 1 xs
+        else Invalid index
+      else
+        let d = value url b in
+        if d < 0 then Invalid index
+        else if phase == 0 then decode_loop acc (index + 1) 1 d url padded rest
+        else if phase == 1 then
+          let combined = pending * 64 + d in
+          let out = div combined 16 in
+          decode_loop [out, ..acc]
+            (index + 1) 2 (combined - out * 16) url padded rest
+        else if phase == 2 then
+          let combined = pending * 64 + d in
+          let out = div combined 4 in
+          decode_loop [out, ..acc]
+            (index + 1) 3 (combined - out * 4) url padded rest
+        else
+          let out = pending * 64 + d in
+          decode_loop [out, ..acc] (index + 1) 0 0 url padded rest
+  }
+
+pub let decode_list encoding xs =
+  let url = is_url encoding in
+  let padded = is_padded encoding in
+  decode_loop [] 0 0 0 url padded xs

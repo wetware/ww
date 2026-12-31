@@ -1,5 +1,7 @@
 //! Checkpoint A. Only this Host harness receives load authority. No input
 //! bytes cross the compiler boundary or the spawn request.
+#[path = "../codecs/algorithms.rs"]
+mod algorithms;
 #[path = "../codecs/probes.rs"]
 mod codecs;
 mod oracle;
