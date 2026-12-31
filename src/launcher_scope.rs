@@ -278,11 +278,6 @@ impl WireScope {
     }
 
     pub fn images(&self) -> capnp::Result<Scope> {
-        // The stock registrar has no prepared allocation.
-        #[cfg(native_cells)]
-        if !matches!(self.native, BackendRequest::None) {
-            return Err(denied());
-        }
         Scope::General.narrow(self.request().wasm)
     }
 }

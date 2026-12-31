@@ -14,6 +14,8 @@ mod registration_capnp {
 use registration_capnp::policy_service;
 
 struct Policy {
+    #[cfg(not(feature = "glia-source"))]
+    native: Option<String>,
     host: PeerId,
     base: OwnerSession,
 }
@@ -75,12 +77,7 @@ impl auth_policy::Server for Policy {
             }
         }
         #[cfg(not(feature = "glia-source"))]
-        if params.has_available_runtime() {
-            let mut request = params.get_execution()?.runtime_request();
-            request.get().set_scope(params.get_available_runtime()?)?;
-            let reply = request.send().promise.await?;
-            session.runtime = Some(reply.get()?.get_runtime()?);
-        }
+        self.select_execution(params, &mut session).await?;
         let mut grant = results.get().init_decision().init_granted();
         grant.reborrow().init_user_id().set_bytes(&id.to_bytes());
         grant.set_session(capnp_rpc::new_client(session));
@@ -109,6 +106,64 @@ struct OwnerSession {
 }
 
 impl Policy {
+    // The operator explicitly pairs PID0 and this policy with one route.
+    // The availableRuntime template alone never authorizes a container.
+    #[cfg(not(feature = "glia-source"))]
+    async fn select_execution(
+        &self,
+        params: auth_policy::authorize_params::Reader<'_>,
+        session: &mut OwnerSession,
+    ) -> capnp::Result<()> {
+        let invalid = || capnp::Error::failed("invalid native selection".into());
+        let mut runtime_image = None;
+        if let Some(selection) = &self.native {
+            let (route, cid) = selection.split_once(':').ok_or_else(invalid)?;
+            let manifest = hex::decode(cid).map_err(|_| invalid())?;
+            match route {
+                "direct" | "once" => {
+                    // command.executor and Runtime are mutually exclusive.
+                    let mut request = params.get_execution()?.executor_request();
+                    request.get().set_single_use(route == "once");
+                    let mut image = request.get().init_executable().init_container();
+                    image.set_manifest(&manifest);
+                    image.set_platform("linux/arm64");
+                    let reply = request.send().promise.await?;
+                    session
+                        .applications
+                        .push(("command.executor", reply.get()?.get_executor()?));
+                    return Ok(());
+                }
+                "runtime" => runtime_image = Some(manifest),
+                _ => return Err(invalid()),
+            }
+        }
+        if params.has_available_runtime() {
+            let available = params.get_available_runtime()?;
+            let wasm = !matches!(
+                available.get_wasm()?.which()?,
+                sys::wasm_selection::None(())
+            );
+            let native = runtime_image.filter(|_| available.has_containers());
+            if !wasm && native.is_none() {
+                return Ok(());
+            }
+            let mut request = params.get_execution()?.runtime_request();
+            let mut scope = request.get().init_scope();
+            if wasm {
+                scope.reborrow().set_wasm(available.get_wasm()?)?;
+                scope.set_acquire_wasm(available.get_acquire_wasm());
+            }
+            if let Some(cid) = native {
+                let mut image = scope.init_containers().init_only(1).get(0);
+                image.set_manifest(&cid);
+                image.set_platform("linux/arm64");
+            }
+            let reply = request.send().promise.await?;
+            session.runtime = Some(reply.get()?.get_runtime()?);
+        }
+        Ok(())
+    }
+
     fn from_graft(grant: membrane::graft_results::Reader<'_>) -> capnp::Result<Self> {
         let host = PeerId::from_bytes(grant.get_peer_id()?)
             .map_err(|_| capnp::Error::failed("invalid Host peer ID".into()))?;
@@ -154,7 +209,12 @@ impl Policy {
                 .then(|| grant.get_authority())
                 .transpose()?,
         };
-        Ok(Self { host, base })
+        Ok(Self {
+            #[cfg(not(feature = "glia-source"))]
+            native: std::env::var("WW_NATIVE_PROFILE").ok(),
+            host,
+            base,
+        })
     }
 }
 
@@ -312,6 +372,7 @@ mod tests {
                 let mut scope = request.get().init_available_runtime();
                 scope.reborrow().init_wasm().set_any(());
                 scope.set_acquire_wasm(true);
+                scope.init_containers().set_any(());
             }
             let reply = futures::executor::block_on(request.send().promise)?;
             let expected = verified == key && available && !cfg!(feature = "glia-source");

@@ -116,10 +116,14 @@ pub(super) async fn activate(
         .get()
         .set_membrane(capnp_rpc::new_client(PolicyGrant::from_root(root)?));
     spawn.get().init_args(1).set(0, "auth");
-    spawn
-        .get()
-        .init_env(1)
-        .set(0, format!("WW_ROOT={fhs}").as_str());
+    // Only the Host supplies PID0's environment. Forward the selection,
+    // never the private profile path, launcher configuration or credentials.
+    let native = std::env::var("WW_NATIVE_PROFILE").ok();
+    let mut env = spawn.get().init_env(1 + u32::from(native.is_some()));
+    env.set(0, format!("WW_ROOT={fhs}").as_str());
+    if let Some(selection) = &native {
+        env.set(1, format!("WW_NATIVE_PROFILE={selection}").as_str());
+    }
     let child = spawn.send().promise.await?.get()?.get_process()?;
 
     let bootstrap = child.bootstrap_request().send().promise;
@@ -134,9 +138,21 @@ pub(super) async fn activate(
         let mut runtime = execution.reborrow().init_runtime();
         runtime.reborrow().init_wasm().set_any(());
         runtime.set_acquire_wasm(true);
-        let mut direct = execution.init_direct();
+        let mut direct = execution.reborrow().init_direct();
         direct.reborrow().init_wasm().set_any(());
         direct.set_acquire_wasm(true);
+        if let Some(selection) = native {
+            let invalid = || capnp::Error::failed("invalid native selection".into());
+            let (route, cid) = selection.split_once(':').ok_or_else(invalid)?;
+            let scope = match route {
+                "runtime" => execution.get_runtime()?,
+                "direct" | "once" => execution.get_direct()?,
+                _ => return Err(invalid()),
+            };
+            let mut image = scope.init_containers().init_only(1).get(0);
+            image.set_manifest(&hex::decode(cid).map_err(|_| invalid())?);
+            image.set_platform("linux/arm64");
+        }
         request.send().promise.await?;
         capnp::Result::Ok(())
     };

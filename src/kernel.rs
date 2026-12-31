@@ -260,6 +260,8 @@ struct Binding {
 /// Runtime construction inputs shared by the kernel and its child Executors.
 #[derive(Clone)]
 pub struct RuntimeInputs {
+    #[cfg(native_cells)]
+    operator: Option<Arc<crate::native::Operator>>,
     applications: Option<Arc<crate::launcher::issuance::Applications>>,
     binding: Option<Binding>,
     content_client: Option<ipfs::HttpClient>,
@@ -272,6 +274,12 @@ pub struct RuntimeInputs {
 }
 
 impl RuntimeInputs {
+    #[cfg(native_cells)]
+    pub fn with_native_profile(mut self, operator: Option<Arc<crate::native::Operator>>) -> Self {
+        self.operator = operator;
+        self
+    }
+
     /// Native, generation-local constructors. The active policy chooses exports.
     pub fn with_applications(
         mut self,
@@ -312,6 +320,8 @@ impl RuntimeInputs {
         filesystem_resources: Arc<cache::HostResources>,
     ) -> Self {
         Self {
+            #[cfg(native_cells)]
+            operator: None,
             applications: None,
             binding: None,
             content_client: None,
@@ -578,7 +588,9 @@ impl Generation {
             _ = generation_revoked(&guard, root.cid) => return Ok(Outcome::Terminated),
             result = prepared.check_execution_generation(
                 root.tree.ipfs(), bootstrap.route_registry.is_some(),
-                discovery_activation.config().is_some()
+                discovery_activation.config().is_some(),
+                #[cfg(native_cells)]
+                runtime_inputs.operator.as_deref(),
             ) => if let Err(error) = result {
                 return match error.downcast::<cell::proc::KernelStartupFailure>() {
                     Ok(failure) => Ok(Outcome::StartupFailed(failure)),
@@ -598,6 +610,10 @@ impl Generation {
             "Loaded selected kernel artifact"
         );
         let mut guest_env = prepare_guest_env(&root.path, &prepared.runtime_cid())?;
+        #[cfg(native_cells)]
+        if let Some(operator) = &runtime_inputs.operator {
+            guest_env.push(operator.selection()?);
+        }
         if let Some(value) = discovery_activation.discovery_env() {
             guest_env.push(format!("WW_DISCOVER={value}"));
         }

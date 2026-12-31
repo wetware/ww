@@ -45,7 +45,11 @@ pub(super) fn root_export(
 }
 
 impl Registrar {
-    fn issuer(&self, ceiling: ExecutionCeiling) -> Rc<dyn ExecutionIssuer> {
+    fn issuer(
+        &self,
+        ceiling: ExecutionCeiling,
+        #[cfg(native_cells)] native: Option<(bool, crate::native::Allocation)>,
+    ) -> Rc<dyn ExecutionIssuer> {
         let factory = ExecutionFactory::new(
             self.runtime.wasm_debug,
             self.guard.clone(),
@@ -58,6 +62,12 @@ impl Registrar {
             ceiling,
         )
         .with_applications(self.runtime.applications.clone());
+        #[cfg(native_cells)]
+        let factory = match native {
+            Some((true, profile)) => factory.with_native_runtime(profile),
+            Some((false, profile)) => factory.with_native_direct(profile),
+            None => factory,
+        };
         Rc::new(match &self.runtime.content_client {
             Some(client) => factory.with_content_client(client.clone()),
             None => factory,
@@ -91,6 +101,10 @@ impl registrar::Server for Registrar {
         let policy = params.get_policy()?;
         // Omitted scopes confer no execution rights.
         let execution = params.get_execution()?;
+        #[cfg(native_cells)]
+        let (requested, mut native) =
+            ExecutionCeiling::registration(execution, self.runtime.operator.as_ref())?;
+        #[cfg(not(native_cells))]
         let requested = ExecutionCeiling::decode(execution)?;
         let ceiling = self.ceiling.intersect(&requested);
         self.gate.begin_registration().map_err(rejected)?;
@@ -107,17 +121,26 @@ impl registrar::Server for Registrar {
             {
                 binding.guard.check()?;
                 ceiling = ceiling.intersect(&binding.ceiling);
+                // Generation-specific application bindings have Wasm-only ceilings.
+                #[cfg(native_cells)]
+                {
+                    native = None;
+                }
                 policy = (binding.bind)(self.guard.clone(), policy);
             }
         }
-        self.gate
-            .register_policy(
-                &self.policy,
-                RegisteredPolicy {
-                    policy,
-                    issuer: (!ceiling.is_disabled()).then(|| self.issuer(ceiling)),
-                },
+        let enabled = !ceiling.is_disabled();
+        #[cfg(native_cells)]
+        let enabled = enabled || native.is_some();
+        let issuer = enabled.then(|| {
+            self.issuer(
+                ceiling,
+                #[cfg(native_cells)]
+                native,
             )
+        });
+        self.gate
+            .register_policy(&self.policy, RegisteredPolicy { policy, issuer })
             .map_err(rejected)
     }
 }

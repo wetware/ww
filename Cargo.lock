@@ -5377,6 +5377,7 @@ dependencies = [
  "capnpc",
  "ed25519-dalek 2.2.0",
  "futures",
+ "hex",
  "libp2p-identity",
  "system",
  "wetware-user-id",
@@ -9140,6 +9141,7 @@ dependencies = [
  "wit-component 0.244.0",
  "wit-parser 0.244.0",
  "ww-cache",
+ "ww-native-macos-assets",
 ]
 
 [[package]]
@@ -9156,6 +9158,20 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "ww-native-macos-assets"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "hex",
+ "libc",
+ "rustix",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

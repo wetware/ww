@@ -32,6 +32,7 @@ class Evidence(unittest.TestCase):
             instance=self.instance,
             version=1,
             pid=35,
+            cleanup_verified=True,
             trace=self.trace,
             before_delete=self.snapshot,
             before_delete_us=1000020,
@@ -51,6 +52,9 @@ class Evidence(unittest.TestCase):
         good = self.console()
         for bad in (
             b"",
+            good.replace(b'"cleanup_verified": true, ', b""),
+            good.replace(b'"cleanup_verified": true', b'"cleanup_verified": false'),
+            good.replace(b'"cleanup_verified": true', b'"cleanup_verified": 1'),
             good + good,
             b"x" + good,
             good[:-6],

@@ -1,9 +1,9 @@
 # Prepared Native Cells
 
 This opt-in path runs a trusted, operator-approved Linux ARM64 command.
-Stock `ww boot` registers Wasm execution only. Building with `native-cells`
+By default, `ww boot` registers Wasm execution only. Building with `native-cells`
 does not provision an image, install a launcher or authorize a login.
-A trusted Host embedder supplies a prepared allocation and selects a policy.
+The operator can select a private profile at boot.
 Use a matched Host, client and [execution generation](capabilities.md#execution-generation).
 
 ## Build boundaries
@@ -23,7 +23,138 @@ does not resolve the runtime workspace. Keep guest assets outside the Host
 binary and ordinary installation. Other client platforms retain the
 unsupported-container refusal. No x86 workload translation is available.
 
-## Trusted operator flow
+## Run one prepared profile
+
+Use a disposable Host with its own identity, offline Kubo and an approved
+Wasm FHS. Build the Host and CLI with `native-cells`. Use the matching
+PID0 and owner-policy from the same source. Keep all private files outside
+the application mounts. The operator must protect each path and its
+ancestors throughout execution. A process with the same account can
+replace files. Never accept pins supplied by the workload.
+
+1. Prepare the original `linux/arm64` store offline. Put only `store.tar`
+   in the store directory. Retain the approved repository and top-level
+   digest, selected manifest and config digests, and SHA-256 of the archive.
+2. Stage the platform inputs under a separate asset root. Verify the
+   inventory, supervisor and adapter SHA-256 against independent approvals.
+   On Linux use an ordinary account with existing subordinate ID mappings
+   and delegated cgroup v2 controllers. On Apple silicon use a signed
+   launcher and a guest boot set bound to the approved archive and binary
+   pair. See [asset staging](../crates/native-macos/assets/README.md).
+3. Create a private JSON file with mode `0600`. Use absolute paths.
+   Create dedicated `state` and `cache` directories with mode `0700`.
+   The operator selects this file on every foreground boot. Daemon
+   registration rejects the option.
+
+The following Linux example uses a fixed command. Replace the paths and
+placeholders with independently approved values. Each bare hash uses 64
+lowercase hex digits. The policy and kernel hashes cover the actual
+`boot/auth.wasm` and `boot/kernel.wasm` after overlays. A changed
+generation must pass both checks before PID0 starts.
+
+```json
+{
+  "route": "runtime",
+  "kernel_sha256": "<kernel hash>",
+  "policy_sha256": "<owner policy hash>",
+  "reference": "docker.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f",
+  "manifest_digest": "sha256:e233f2058b0628266762f745a2c17e623b418e0090f47d223909d1f9a7d4367e",
+  "config_digest": "sha256:062964a69725bb96611dae2ac911a5a1ab3f8d32fe6f096f267d77f09e55a99c",
+  "archive_sha256": "c2fd2d92094a5bae298f9420c88b873a9318064faaa58948b1fa7517d703bc1c",
+  "inventory_sha256": "<platform inventory hash>",
+  "supervisor_sha256": "<supervisor hash>",
+  "adapter_sha256": "<native-cell hash>",
+  "argv": ["/bin/sh", "-ec", "cat; exit 23"],
+  "limits": {
+    "memory_bytes": 67108864,
+    "pids_max": 16,
+    "cpu_quota_micros": 50000,
+    "cpu_period_micros": 100000,
+    "nofile": 128,
+    "wall_millis": 10000
+  },
+  "store": "/home/operator/.ww/native/alpine",
+  "fhs": "/home/operator/.ww/native/assets/fhs",
+  "cache": "/home/operator/.ww/native/cache",
+  "state": "/home/operator/.ww/native/state",
+  "cgroup_base": "/user.slice/user-1000.slice/user@1000.service"
+}
+```
+
+On Linux, `cgroup_base` is relative to the unified mount with a leading
+slash. Use the actual delegation for the Host account. On Apple silicon
+replace `cgroup_base` with `domain`, the 64 lowercase hex digits of the
+operator's [trust domain](../crates/native-macos/README.md). The Apple
+silicon launcher supports at most 90,000 ms of workload time. Startup,
+execution and teardown share a 140 s launcher deadline after preparation.
+
+With a configured disposable HOME and loopback Kubo, run the following
+commands in the lending account. Use a separate user scope for Linux
+when the delegation requires one.
+
+```sh
+profile="$HOME/.ww/native/profile.json"
+ww doctor --native-profile "$profile"
+ww boot --native-profile "$profile" --fhs-root "$HOME/.ww/fhs" \
+  --identity "$HOME/.ww/identity" --discover off \
+  --listen /ip4/127.0.0.1/tcp/2025 --executor-threads 2
+```
+
+The profile check verifies the file, local assets and archive. It can
+populate the private cache. It never launches a Cell. Linux checks static
+prerequisites. Run the [functional checks](../crates/native-supervisor/README.md)
+before lending. The supervisor checks actual limits during launch.
+
+From another terminal with the disposable owner's credential, run
+
+```sh
+printf 'hello\n' | ww run --port 2025 --container \
+  docker.io/library/alpine@sha256:e233f2058b0628266762f745a2c17e623b418e0090f47d223909d1f9a7d4367e
+```
+
+Expect `hello` and exit 23. The operand selects the manifest. The Host
+uses the top-level `reference` for the private image check. Omit arguments
+or repeat the complete approved argv. The Host rejects overrides to
+the environment and caller-provided Membranes. Keep commands and their
+input trusted. A fixed interpreter command can itself execute arbitrary
+input.
+
+### Policy and lifetime
+
+PID0 receives only the route and binary manifest CID encoded in hex.
+It requests that exact image through registration and passes the selection
+to the pinned policy. The owner policy checks the verified login key before
+issuing any execution capability. A replacement policy can decline the
+grant. Never approve a policy that delegates more than intended.
+
+| Route | Owner session |
+| --- | --- |
+| `runtime` | A Runtime with the offered Wasm rights and the selected container. The ordinary owner policy retains Wasm and Glia execution. |
+| `direct` | A repeatable image-bound `command.executor`. The session omits Runtime. |
+| `once` | The same direct designation with one dispatch shared across aliases and descendants. Each new login can receive a new grant. |
+
+A generation-specific development binding retains its Wasm-only ceiling
+and withholds native authority. A login, load or identity query starts
+no launcher. Each authorized spawn
+uses a fresh supervisor or guest and a fresh writable tree. Subprocesses
+share that tree. One Host reservation spans all logins and epochs.
+The private wait and successful launcher teardown both precede public
+wait success. Read output concurrently. After private exit the Host
+allows five seconds to drain into bounded public buffers. A reader can
+receive an incomplete-output error even when teardown succeeded.
+
+The Host writes asynchronous `host-*.json` receipts in `state`. On Linux,
+the supervisor detail holds the raw datagram in hex. On macOS, the
+matching `console-*.log` contains raw guest bytes. Protect these files,
+treat their contents as untrusted and inspect output separately. Missing
+records leave diagnostic evidence incomplete. Records never release
+capacity. A failed cleanup quarantines the slot. Stop further launches,
+check for remaining processes, cgroups and state independently, and
+resolve uncertain teardown before restarting. Omit `--native-profile`
+to boot with default Wasm-only issuance.
+
+## Embedding the same backend
+
 
 1. Verify the approved OCI graph and prepare the original archive offline.
    Keep the top-level reference, selected manifest, configuration, archive
@@ -84,7 +215,7 @@ pinned inputs and an independent teardown observer. See the
 The fixture permits additional test commands to probe lifecycle behavior.
 
 A clean startup refusal permits reuse. After dispatch, release capacity only
-on a successful private wait. Quarantine ambiguous startup, lost transport or
+after private wait and confirmed launcher shutdown. Quarantine ambiguous startup, lost transport or
 unconfirmed cleanup. A supervisor wait and an independent launcher exit are
 separate observations. Exit 137 alone cannot distinguish explicit kill, OOM,
 timeout or a program exit. Caller loss does not prove cancellation of each

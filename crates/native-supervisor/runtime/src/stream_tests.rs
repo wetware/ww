@@ -138,3 +138,93 @@ fn queued_reads_preserve_order_while_stdin_progresses() {
         assert_eq!(b, b"B");
     });
 }
+
+/// Exercise the real two-party transport. A canceled call need not deliver
+/// a response to the application. Check the operation and endpoint owners.
+#[test]
+fn fresh_connections_release_pending_and_completed_io() {
+    run(async {
+        for _ in 0..4 {
+            for mode in [StreamMode::ReadOnly, StreamMode::WriteOnly] {
+                for cancel in [true, false] {
+                    stream_transaction(mode, cancel).await;
+                }
+            }
+        }
+    });
+}
+
+async fn stream_transaction(mode: StreamMode, cancel: bool) {
+    use capnp_rpc::{rpc_twoparty_capnp::Side, twoparty::VatNetwork, RpcSystem};
+    use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+    let (a, _peer) = UnixStream::pair().unwrap();
+    // Fill the output socket before dispatch so the write cannot complete.
+    if mode == StreamMode::WriteOnly {
+        a.set_nonblocking(true).unwrap();
+        let mut writer = &a;
+        loop {
+            match writer.write(&[0; 8192]) {
+                Ok(n) if n > 0 => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                other => panic!("fill failed: {other:?}"),
+            }
+        }
+    }
+    let stream = ByteStreamImpl::new(AsyncPipe::new(a.into()).unwrap(), mode);
+    let state = Rc::downgrade(&stream.state);
+    let pipe = Rc::downgrade(stream.state.pipe.borrow().as_ref().unwrap());
+    let bootstrap: Client = capnp_rpc::new_client(stream);
+    let (host, backend) = tokio::net::UnixStream::pair().unwrap();
+    let network = |socket: tokio::net::UnixStream, side| {
+        let (r, w) = socket.into_split();
+        VatNetwork::new(r.compat(), w.compat_write(), side, Default::default())
+    };
+    let server = RpcSystem::new(
+        Box::new(network(backend, Side::Server)),
+        Some(bootstrap.client),
+    );
+    let mut rpc = RpcSystem::new(Box::new(network(host, Side::Client)), None);
+    let client: Client = rpc.bootstrap(Side::Server);
+    let disconnect = rpc.get_disconnector();
+    let serving = tokio::task::spawn_local(server);
+    let driving = tokio::task::spawn_local(rpc);
+
+    let operation = async {
+        if mode == StreamMode::ReadOnly {
+            assert!(read(&client).await.is_empty());
+        } else {
+            assert!(!write(&client, &vec![7; 512 * 1024]).await);
+        }
+    };
+    let mut operation = Box::pin(operation);
+    // The operation holds its gate and a second reference only after it
+    // starts polling the actual pipe. Neither check retains the pipe.
+    tokio::select! {
+        _ = &mut operation => panic!("operation completed before close"),
+        _ = async { while pipe.strong_count() < 2 { tokio::task::yield_now().await; } } => {}
+    }
+    if cancel {
+        drop(operation);
+        // Keep the endpoint open. Only a dropped operation can release its
+        // reference here. A timeout is a failure, never a success criterion.
+        while pipe.strong_count() != 1 {
+            tokio::task::yield_now().await;
+        }
+        let owner = state.upgrade().unwrap();
+        assert!(owner.read_gate.try_lock().is_ok());
+        assert!(owner.write_gate.try_lock().is_ok());
+        drop(owner);
+        close_twice(&client).await;
+    } else {
+        close_twice(&client).await;
+        operation.await;
+    }
+    assert!(pipe.upgrade().is_none());
+    drop(client);
+    disconnect.await.unwrap();
+    driving.await.unwrap().unwrap();
+    serving.await.unwrap().unwrap();
+    assert!(state.upgrade().is_none());
+    eprintln!("retired {mode:?} cancel={cancel}");
+}

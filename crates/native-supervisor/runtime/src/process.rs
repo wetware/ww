@@ -239,6 +239,11 @@ pub fn spawn_cleanup(shared: Rc<ProcessShared>, processes: ProcessRegistry) {
             (Ok(_), Err(err)) => Err(format!("cleanup failed: {err:#}")),
             (Err(exit), Err(err)) => Err(format!("termination: {exit:#}, cleanup: {err:#}")),
         };
+        // Keep the reservation through the bounded diagnostic attempt.
+        // Its outcome cannot turn failed cleanup into a successful wait.
+        if let Some(record) = report {
+            shared.sink.emit(record, result.is_ok()).await;
+        }
         // Only waitpid removes a PID from the reaper registry. A failed
         // drain or delete must not orphan a still-unobserved init.
         // Retain a failed session so later spawns are refused and shutdown
@@ -247,9 +252,6 @@ pub fn spawn_cleanup(shared: Rc<ProcessShared>, processes: ProcessRegistry) {
             processes.borrow_mut().remove(&shared.instance_id_hex);
         }
         finish_tx.send_replace(Some(result));
-        if let Some(bytes) = report {
-            shared.sink.emit(&bytes);
-        }
     });
 }
 
