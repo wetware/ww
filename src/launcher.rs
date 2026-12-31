@@ -839,7 +839,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
 
             // Pattern bindings drop in reverse order. Close effects before the
             // Store even if setup fails before transfer to OwnedChildLifecycle.
-            let (proc, effects) = match builder.build().await {
+            let (mut proc, effects) = match builder.build().await {
                 Ok(proc) => (proc, effects),
                 Err(error) => {
                     filesystem_completion
@@ -853,6 +853,8 @@ impl system_capnp::executor::Server for ExecutorImpl {
                     return Err(capnp::Error::failed(error.to_string()));
                 }
             };
+            let abandon_effects = effects.close_handle();
+            proc.set_abandon_cleanup(move || abandon_effects.close());
 
             let (reader, writer) = handles
                 .take_host_split()
