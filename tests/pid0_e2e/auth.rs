@@ -16,6 +16,8 @@ use rpc::vat_dial::{connect, VatDial};
 
 #[path = "owner.rs"]
 mod owner;
+#[path = "auth/runtime_pull.rs"]
+mod runtime_pull;
 
 // Exercise the native client in a fresh process for every invocation.
 async fn cli(home: &Path, port: u16, args: &[&str], error: Option<&str>) -> Result<String> {
@@ -164,6 +166,41 @@ fn manifest_cid(manifest: &str) -> Result<Vec<u8>> {
     Ok(cid::Cid::new_v1(0x55, hash).to_bytes())
 }
 
+fn manifest_cid_text(manifest: &str) -> Result<String> {
+    let bytes = manifest_cid(manifest)?;
+    Ok(cid::Cid::try_from(bytes)?.to_string())
+}
+
+fn check_native_reservation(
+    detail: &serde_json::Value,
+    manifest_digest: &str,
+    owner: &[u8],
+) -> Result<()> {
+    let owner_hex = hex::encode(owner);
+    let manifest_cid = manifest_cid_text(manifest_digest)?;
+    ensure!(
+        detail["owner"].as_str() == Some(owner_hex.as_str()),
+        "native reservation owner mismatch: {detail}"
+    );
+    ensure!(
+        detail["manifest"].as_str() == Some(manifest_digest),
+        "native reservation manifest mismatch: {detail}"
+    );
+    ensure!(
+        detail["manifest_cid"].as_str() == Some(manifest_cid.as_str()),
+        "native reservation manifest CID mismatch: {detail}"
+    );
+    ensure!(
+        detail["executable_cid"].as_str() == Some(manifest_cid.as_str()),
+        "native reservation executable CID mismatch: {detail}"
+    );
+    ensure!(
+        detail["platform"].as_str() == Some("linux/arm64"),
+        "native reservation platform mismatch: {detail}"
+    );
+    Ok(())
+}
+
 fn receipt_set(state: &Path) -> Result<std::collections::HashSet<PathBuf>> {
     let mut receipts = std::collections::HashSet::new();
     for entry in std::fs::read_dir(state)? {
@@ -235,16 +272,7 @@ fn check_native_receipt(
             .find(|event| event["event"] == name)
             .with_context(|| format!("missing receipt event {name}"))?["detail"])
     };
-    let owner_hex = hex::encode(owner);
-    ensure!(
-        detail("reserved")?["owner"].as_str() == Some(owner_hex.as_str()),
-        "native reservation owner mismatch: {}",
-        detail("reserved")?
-    );
-    ensure!(
-        detail("reserved")?["manifest"].as_str() == Some(manifest_digest),
-        "native reservation manifest mismatch"
-    );
+    check_native_reservation(detail("reserved")?, manifest_digest, owner)?;
     ensure!(
         detail("dispatch")?["wall_millis"].as_u64() == Some(wall_millis),
         "native dispatch limits mismatch"
@@ -263,6 +291,11 @@ fn check_native_receipt(
         admitted.starts_with("ww:cell:v1:"),
         "unexpected native instance id: {admitted}"
     );
+    check_native_cleanup(state, receipt)?;
+    Ok(admitted.trim_start_matches("ww:cell:v1:").to_owned())
+}
+
+fn check_native_cleanup(state: &Path, receipt: &Path) -> Result<()> {
     let console_name = receipt
         .file_name()
         .and_then(|name| name.to_str())
@@ -270,12 +303,21 @@ fn check_native_receipt(
         .replace("host-", "console-")
         .replace(".json", ".log");
     let raw = std::fs::read(state.join(console_name))?;
-    let text = String::from_utf8_lossy(&raw);
+    let raw_text = String::from_utf8_lossy(&raw);
     ensure!(
-        text.contains("\"cleanup_verified\":true"),
+        raw_text.contains("\"cleanup_verified\":true"),
         "missing native cleanup evidence"
     );
-    let observe: Vec<_> = text
+    // The supervisor's exit receipt and observer census can interleave on the
+    // shared console pipe. Remove the receipt line before scanning census lines.
+    let mut normalized = raw_text.into_owned();
+    while let Some(start) = normalized.find("ww-exit {") {
+        let end = normalized[start..]
+            .find('\n')
+            .map_or(normalized.len(), |offset| start + offset + 1);
+        normalized.replace_range(start..end, "");
+    }
+    let observe: Vec<_> = normalized
         .lines()
         .map(|line| line.trim_end_matches('\r'))
         .filter(|line| line.starts_with("ww-observe processes="))
@@ -298,7 +340,7 @@ fn check_native_receipt(
             .any(|entry| entry.file_name().to_string_lossy().starts_with(".guest-")),
         "native store lease remained"
     );
-    Ok(admitted.trim_start_matches("ww:cell:v1:").to_owned())
+    Ok(())
 }
 
 async fn hold_native_grant(
@@ -310,7 +352,8 @@ async fn hold_native_grant(
     let grant = response.get()?;
     let executor = if grant.has_runtime() {
         ensure!(route == "runtime", "unexpected Runtime on direct route");
-        let mut load = grant.get_runtime()?.load_request();
+        let runtime = grant.get_runtime()?;
+        let mut load = runtime.load_request();
         let mut image = load.get().init_executable().init_container();
         image.set_manifest(manifest);
         image.set_platform("linux/arm64");
@@ -324,22 +367,43 @@ async fn hold_native_grant(
             !loaded.has_source_file() && loaded.get_executable_cid()? == manifest,
             "unexpected loaded container identity"
         );
+        ensure!(
+            loaded.has_resolved_container(),
+            "container load omitted resolvedContainer metadata"
+        );
+        let resolved = loaded.get_resolved_container()?;
+        ensure!(
+            resolved.get_manifest()? == manifest
+                && resolved.get_platform()?.to_str()? == "linux/arm64",
+            "resolvedContainer metadata mismatch"
+        );
+        let mut root = runtime.load_request();
+        root.get().init_executable().set_container_root(manifest);
+        ensure!(
+            root.send().promise.await.is_err(),
+            "prepared Runtime accepted a portable container root"
+        );
         reply.get_executor()?
     } else {
         ensure!(route != "runtime", "missing Runtime on runtime route");
         authority::get_extra(&grant.get_extras()?, "command.executor")?
     };
-    ensure!(
-        executor
-            .executable_cid_request()
-            .send()
-            .promise
-            .await?
-            .get()?
-            .get_cid()?
-            == manifest,
-        "native grant identity mismatch"
-    );
+    let mut narrow = executor.with_limits_request();
+    narrow.get().set_single_use(true);
+    let derived = narrow.send().promise.await?.get()?.get_executor()?;
+    for binding in [&executor, &derived] {
+        ensure!(
+            binding
+                .executable_cid_request()
+                .send()
+                .promise
+                .await?
+                .get()?
+                .get_cid()?
+                == manifest,
+            "native grant identity mismatch"
+        );
+    }
     Ok(executor)
 }
 

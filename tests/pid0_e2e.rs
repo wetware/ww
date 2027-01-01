@@ -171,6 +171,8 @@ struct RunningNode {
 
 struct NodeOptions {
     private_wasmtime_cache: bool,
+    extra_env: Vec<(String, String)>,
+    rust_log: Option<String>,
     native_profile: Option<PathBuf>,
     mounts: Vec<String>,
     installed_baseline: bool,
@@ -197,6 +199,8 @@ impl NodeOptions {
     fn installed(http_addr: Option<SocketAddr>) -> Self {
         Self {
             private_wasmtime_cache: false,
+            extra_env: Vec::new(),
+            rust_log: None,
             native_profile: None,
             mounts: vec![STATUS_LAYER.to_string()],
             installed_baseline: true,
@@ -300,7 +304,12 @@ impl RunningNode {
             // Lifecycle assertions parse compact fields without ANSI escapes.
             .env("WW_LOG_FORMAT", "compact")
             // Route lifecycle diagnostics are opt-in; ordinary runs keep them off.
-            .env("RUST_LOG", "ww=info,atom=info,cache=info,cell=info,ipfs=info,membrane=info,rpc=info,stem=info,rpc::http_listener=trace")
+            .env(
+                "RUST_LOG",
+                options.rust_log.as_deref().unwrap_or(
+                    "ww=info,atom=info,cache=info,cell=info,ipfs=info,membrane=info,rpc=info,stem=info,rpc::http_listener=trace",
+                ),
+            )
             .env("NO_COLOR", "1")
             .env("WW_KUBO_WAIT_MAX_SECS", "30")
             // Reuse CI's compiled components across isolated nodes. The metrics
@@ -331,6 +340,9 @@ impl RunningNode {
             .stderr(Stdio::from(
                 output.as_file().try_clone().expect("clone output file"),
             ));
+        for (key, value) in &options.extra_env {
+            command.env(key, value);
+        }
         let mut child = command.spawn().expect("spawn real ww host binary");
         let stdin = child.stdin.take().expect("open child stdin");
         Self {

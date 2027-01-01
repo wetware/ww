@@ -185,3 +185,108 @@ Validation on this follow-up also included the 12-case `policy_cell` suite
 (with `--include-ignored`), formatting, and native-cell Clippy checks. The
 separate #924 joint review and #927–#929 remain open; no activation, release
 or production installation ran.
+
+## Runtime.pull acquisition qualification · 2027-01-02
+
+Target: landed Runtime.pull implementation at
+`b2d827632650250bbdcc74c40a10ddd68463f6af` (merge of #1470; tree identical to
+candidate `4e5ad5a821e0f56a86e9ee1bdd36225a68709740`, which is
+`b751ad17a628683b0affc2025b5cfdbd96dcf4c5` plus Kubo 0.43.2 fixture
+alignment). The live matrix passed with verified Kubo 0.43.2 on `4e5ad5a8`
+and on the equivalent merged baseline
+`4c0724793864b11b2ef9896950b1f15d7c6fe505` (`b751ad17` + `713de4dc`; the only
+Rust source difference is unrelated installation tests), and earlier on
+`b751ad17`; focused non-VM checks were repeated on `4e5ad5a8`. This supersedes the stopped
+`ContainerStore` acquisition candidate and incorporates the Maintainer's
+portable OCI root decision (root index CID as portable identity, Host-selected
+manifest preserved separately). The prior `1942d38e` matrix remains preserved
+locally at branch `qualification/runtime-pull-1942d38e` and workspace
+directory `.context/tmp/runtime-pull-live-1942d38e/`. The revised architecture removes the
+independent store capability: `Runtime.pull` acquires and verifies Wasm or OCI
+content without preparing or executing it, while `Runtime.load` and
+`Executor.spawn` retain their separate authority boundaries. The earlier
+four-profile result remains workspace-local historical evidence only and was
+not opened as a PR. This qualification follow-up changes only the Rust policy
+fixture, live tests and documentation; no production code changed here.
+
+The replacement-policy fixture gained `pull`, `pull-swapped`, `native-pull`
+and `native-swapped-pull` modes. The ignored tests in
+`tests/pid0_e2e/auth/runtime_pull.rs` used the same observer Alpine pins
+recorded above, isolated offline Kubo, disposable identities and signed IPNS
+policy replacement. The OCI fixture is a multi-platform flat index listing an
+unselected `linux/amd64` manifest and a selected `linux/arm64` manifest; only
+the selected branch's blobs exist in Kubo, so successful acquisition also
+proves only that branch was retrieved.
+
+On `b751ad17`, exact prepared container loads also asserted
+`LoadOutcome.loaded.resolvedContainer` with selected manifest and platform,
+while `LoadOutcome.loaded.executableCid`, `Executor.executableCid` and a
+`withLimits(single_use)` derived Executor remained manifest-bound. A raw
+`Runtime.load` using `Executable.containerRoot` was rejected by the prepared
+Runtime. The stock Wasm load asserted it omitted `resolvedContainer` while
+retaining its executable identity and source file. Reservation receipts
+asserted `manifest`, `manifest_cid`, `executable_cid` and `platform` alongside
+the canonical owner for both live and epoch-terminated Processes.
+Portable-root loads and direct root grants remain disabled.
+
+| Profile | Observed behavior |
+| --- | --- |
+| `stock` | The stock owner session exposed `Runtime` without an Executor. Local `ww pull` of `/ipfs/<root>/bin/status.wasm` printed the selected source file and raw content identity; remote `ww pull --host office` returned identical metadata. Local `ww pull --container /ipfs/<layout>` wrote and verified the complete private layout with the expected `Layout:` path; remote `ww pull --host office --container` returned the pinned reference, distinct portable `Root CID` (`bafkreiedt5j...`), selected `Manifest CID` (`bafkreidvqog...`), `Manifest: sha256:75838d0f...`, `linux/arm64`, `Downloaded: 2122 bytes` and no Host path. The Host layout contained the selected manifest with no `.ww-oci-partial` object, the Host tracing path recorded verified file and container acquisitions, and local owner Wasm execution still succeeded. |
+| `pull` | A restricted policy with no prepared native profile issued only a `Runtime` with `acquireWasm`/`acquireContainers` to Alice's keys. Alice pulled both a Wasm file (matching local metadata) and an OCI layout through the Host; Bob and unknown key 6 were denied, with Bob unable to pull because his session had no Runtime. Alice's pull Runtime failed `ww run --container`, confirming acquisition granted no execution. Epoch retirement invalidated the held Runtime and session and removed key 3. After replacement, key 4 had fresh authentication without Runtime and remained denied for both pulls and execution; Bob obtained the pull Runtime, acquired the same container with identical distinct root and manifest CIDs and cache reuse (`Downloaded: 521 bytes`, `Reused: 1601 bytes`) and pulled the file with identical metadata. |
+| `runtime+pull` | Gen0 Alice received an exact prepared container `Runtime` without acquisition flags; Bob received a pull `Runtime` with `containers.any`/`acquireContainers`. Alice was denied remote container acquisition (`container acquisition denied`); Bob acquired the OCI layout with the expected manifest/platform and tracing. Epoch retirement invalidated the old executor, sessions and Bob's pull Runtime. A waiting Process held through Alice's old UserTerminal connection terminated under normal lifetime semantics with receipt order `reserved`, `dispatch`, `admitted`, `termination-request`, `private-wait: 137`, `output-complete: true`, `reaped`, `released`, original `user(1)` owner/manifest and verified cleanup. Gen1 rotated Alice obtained the pull Runtime and reused the cached container (`521`/`1601` bytes) with both root and selected manifest CIDs preserved; Bob received the exact prepared grant, was denied remote acquisition, and executed the container through `Runtime` with exact streams, exit 23, owner `user(2)`, distinct instance ID and complete cleanup. Exactly two receipts remained. |
+| `direct+pull` | Same independent role and swap coverage over the prepared direct route: Gen0 Alice received `command.executor` without Runtime and was denied pull because the session lacked Runtime; Bob received the pull Runtime, acquired the layout, and was denied execution. Gen1 rotated Alice received the pull Runtime and reused the cache (`521`/`1601` bytes) with both root and selected manifest CIDs preserved while remaining denied execution; Bob received `command.executor`, was denied pull because the session lacked Runtime, and executed the container with exact streams, exit 23, owner `user(2)`, distinct instance ID and complete cleanup. |
+
+On the runtime-hosted prepared route, `Rights::restrict` currently keeps the
+configured prepared allocation when a Runtime requests `containers.any` with
+`acquireContainers`. Thus a runtime-route `Runtime.pull` grant can also retain
+that prepared execution allocation; a direct-route pull Runtime has no prepared
+Runtime allocation. This matches the ratified statement that an independently
+delegable pull-only authority is not required, and the live tests do not claim
+execution denial for the runtime-route pull role. If a future policy needs
+pull-only on a runtime-hosted prepared route, that boundary must be decided
+separately rather than inferred from `ContainerStore`.
+
+San Francisco confirmed the same retained-Process contract as before:
+old-generation `UserTerminal` retirement closes admitted connections, so a
+Process exported only on that connection terminates by normal ownership loss.
+The in-process
+`launcher::ownership_tests::retained_process_keeps_attribution_across_policy_replacement_and_rotation`
+test passed and covers Host-side anchored retained-capability ownership across
+epoch, credential and policy changes. The new
+`launcher::issuance::tests::runtime_pull_attributes_acquisition_to_committed_owner`
+test captured the canonical committed-owner tracing field on `Runtime.pull`.
+
+Workspace-local raw evidence is preserved under
+`.context/tmp/runtime-pull-live-4e5ad5a8/` (exact landed tree with Kubo
+0.43.2), `.context/tmp/runtime-pull-live-merged/` (Kubo 0.43.2 merged baseline
+`4c072479`), `.context/tmp/runtime-pull-live-b751ad17/` (`b751ad17`) and
+`.context/tmp/runtime-pull-live-1942d38e/`. Each directory contains the four
+profile logs, `results.json`, `processes.txt` and per-profile state. The
+disposable runner reported no pre-existing or residual `vzlauncher`/VM helper
+before or after teardown.
+
+Validation on the qualification revision:
+
+- `cargo fmt --all -- --check` passed.
+- `cargo clippy --locked --offline -p ww --all-targets --features native-cells,native-pull -- -D warnings` passed.
+- `cargo test --locked --offline -p ww --test policy_cell -- --include-ignored --test-threads=1` passed all 12 cases.
+- Native-cell library tests passed: `native::lending_tests` (2),
+  `runtime_pull` filter (3, including sealed/committed `Runtime.pull` owner
+  attribution), `container_pull` filter (2), the portable-root regression
+  `portable_root_cannot_replace_the_prepared_direct_binding` (1), the portable
+  identity/descendant receipt regression
+  `portable_identity_stays_with_each_grant_and_its_descendants` (1), and the
+  in-process retained Process attribution test (1).
+- `cargo test --locked --offline -p ww --test pid0_e2e --no-run` passed for
+  both `native-cells,native-pull` and default feature sets.
+- PID0 and both policy components were rebuilt from the revised Cap'n Proto
+  schema before the four-profile live runner passed all profiles. On exact
+  `4e5ad5a8` and the merged baseline, the verified Kubo was
+  `/opt/homebrew/bin/ipfs` 0.43.2.
+- Live reproduction follows `tests/fixtures/policy-cell/README.md`: rebuild
+  components, provide isolated Kubo/observer profiles, then run the four
+  ignored `stock_auth::runtime_pull` tests with
+  `--features native-cells,native-pull`.
+
+Prospective cache-management and lazy-preparation requirements are tracked
+separately in [the Runtime acquisition design](../designs/runtime-pull.md#subsequent-work).

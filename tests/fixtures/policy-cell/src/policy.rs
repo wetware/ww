@@ -84,6 +84,19 @@ async fn stage_native(
     }
 }
 
+// Runtime.pull reference mode. No separate acquisition capability exists:
+// the policy requests a Runtime with the Host's acquisition flags.
+async fn stage_pull(issuer: execution_issuer::Client) -> capnp::Result<Execution> {
+    let mut request = issuer.runtime_request();
+    let mut scope = request.get().init_scope();
+    scope.reborrow().init_wasm().set_any(());
+    scope.set_acquire_wasm(true);
+    scope.reborrow().init_containers().set_any(());
+    scope.set_acquire_containers(true);
+    let reply = request.send().promise.await?;
+    Ok(Execution::Runtime(reply.get()?.get_runtime()?))
+}
+
 struct Grants {
     executor_name: &'static str,
     peer: Vec<u8>,
@@ -205,23 +218,123 @@ impl auth_policy::Server for Policy {
                 _ => {}
             }
         }
-        let native = matches!(self.mode.as_str(), "native" | "native-swapped");
-        let (id, stat, service, container) = if native {
+        let native = matches!(
+            self.mode.as_str(),
+            "native" | "native-swapped" | "native-pull" | "native-swapped-pull"
+        );
+        let pull = matches!(
+            self.mode.as_str(),
+            "pull" | "pull-swapped" | "native-pull" | "native-swapped-pull"
+        );
+        let mut deny = || results.get().init_decision().set_denied(());
+        let (id, stat, service, native_execution, pull_role) = if matches!(
+            self.mode.as_str(),
+            "pull" | "pull-swapped"
+        ) {
             match (self.mode.as_str(), key) {
-                ("native", key) if key == first || key == second => {
-                    (alice, source.stat.clone(), source.service.clone(), true)
-                }
-                ("native", key) if key == third => {
-                    (bob, None, read_only(source.service.clone())?, false)
-                }
-                ("native-swapped", key) if key == third => {
-                    (bob, source.stat.clone(), source.service.clone(), true)
-                }
-                ("native-swapped", key) if key == second => {
-                    (alice, None, read_only(source.service.clone())?, false)
-                }
+                ("pull", key) if key == first || key == second => (
+                    alice,
+                    source.stat.clone(),
+                    source.service.clone(),
+                    false,
+                    true,
+                ),
+                ("pull", key) if key == third => (
+                    bob,
+                    None,
+                    read_only(source.service.clone())?,
+                    false,
+                    false,
+                ),
+                ("pull-swapped", key) if key == third => (
+                    bob,
+                    source.stat.clone(),
+                    source.service.clone(),
+                    false,
+                    true,
+                ),
+                ("pull-swapped", key) if key == second => (
+                    alice,
+                    None,
+                    read_only(source.service.clone())?,
+                    false,
+                    false,
+                ),
                 _ => {
-                    results.get().init_decision().set_denied(());
+                    deny();
+                    return Ok(());
+                }
+            }
+        } else if matches!(
+            self.mode.as_str(),
+            "native-pull" | "native-swapped-pull"
+        ) {
+            match (self.mode.as_str(), key) {
+                ("native-pull", key) if key == first || key == second => (
+                    alice,
+                    source.stat.clone(),
+                    source.service.clone(),
+                    true,
+                    false,
+                ),
+                ("native-pull", key) if key == third => (
+                    bob,
+                    source.stat.clone(),
+                    source.service.clone(),
+                    false,
+                    true,
+                ),
+                ("native-swapped-pull", key) if key == third => (
+                    bob,
+                    source.stat.clone(),
+                    source.service.clone(),
+                    true,
+                    false,
+                ),
+                ("native-swapped-pull", key) if key == second => (
+                    alice,
+                    source.stat.clone(),
+                    source.service.clone(),
+                    false,
+                    true,
+                ),
+                _ => {
+                    deny();
+                    return Ok(());
+                }
+            }
+        } else if native {
+            match (self.mode.as_str(), key) {
+                ("native", key) if key == first || key == second => (
+                    alice,
+                    source.stat.clone(),
+                    source.service.clone(),
+                    true,
+                    false,
+                ),
+                ("native", key) if key == third => (
+                    bob,
+                    None,
+                    read_only(source.service.clone())?,
+                    false,
+                    false,
+                ),
+                ("native-swapped", key) if key == third => (
+                    bob,
+                    source.stat.clone(),
+                    source.service.clone(),
+                    true,
+                    false,
+                ),
+                ("native-swapped", key) if key == second => (
+                    alice,
+                    None,
+                    read_only(source.service.clone())?,
+                    false,
+                    false,
+                ),
+                _ => {
+                    deny();
                     return Ok(());
                 }
             }
@@ -243,20 +356,18 @@ impl auth_policy::Server for Policy {
             } else if key == reader {
                 (bob, None, read_only(source.service.clone())?)
             } else {
-                results.get().init_decision().set_denied(());
+                deny();
                 return Ok(());
             };
-            (id, stat, service, false)
+            (id, stat, service, false, false)
         };
         if let Some(barrier) = &self.barrier {
             barrier.entered_request().send().promise.await?;
         }
-        let execution = if native {
-            if container {
-                Some(stage_native(params.get_execution()?, self.native.as_deref()).await?)
-            } else {
-                None
-            }
+        let execution = if pull && pull_role {
+            Some(stage_pull(params.get_execution()?).await?)
+        } else if native && native_execution {
+            Some(stage_native(params.get_execution()?, self.native.as_deref()).await?)
         } else if grant_execution && (id == alice || self.mode == "shared") {
             Some(stage(params.get_execution()?, self.image.as_deref()).await?)
         } else {

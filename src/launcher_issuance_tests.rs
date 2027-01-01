@@ -1788,6 +1788,76 @@ async fn runtime_container_pull_requires_activation_and_cannot_be_restored() {
     }
 }
 
+#[cfg(native_pull)]
+#[tokio::test]
+async fn runtime_pull_attributes_acquisition_to_committed_owner() {
+    use crate::container_pull::Settings;
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+    use tracing_subscriber::{registry::LookupSpan, Layer};
+    struct Fields(Arc<Mutex<Vec<String>>>);
+    impl Visit for Fields {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == "owner" {
+                self.0.lock().unwrap().push(value.to_owned());
+            }
+        }
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "owner" {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("{value:?}").trim_matches('"').to_owned());
+            }
+        }
+    }
+    struct Capture(Arc<Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if event.metadata().target() == "ww::launcher::content" {
+                event.record(&mut Fields(self.0.clone()));
+            }
+        }
+    }
+    let guard = EpochGuard::fixed(Epoch::zero());
+    let issuer = factory(guard, ExecutionCeiling::general(Default::default()), None)
+        .with_container_pull(Settings::new(None, "docker.io".to_owned(), None));
+    let attempt = issuer.begin().unwrap();
+    let mut request = attempt.issuer.runtime_request();
+    let mut scope = request.get().init_scope();
+    scope.set_acquire_containers(true);
+    scope.init_containers().set_any(());
+    let runtime = request
+        .send()
+        .promise
+        .await
+        .unwrap()
+        .get()
+        .unwrap()
+        .get_runtime()
+        .unwrap();
+    attempt.seal().commit_for_test(owner(), || Ok(())).unwrap();
+    let owners = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(Capture(owners.clone()));
+    let dispatch = tracing::subscriber::set_default(subscriber);
+    let mut request = runtime.pull_request();
+    {
+        let source = request.get().init_source();
+        let mut input = source.init_container();
+        input.set_platform("linux/amd64");
+        input.set_registry("unused");
+    }
+    let _ = request.send().promise.await;
+    drop(dispatch);
+    let owners = owners.lock().unwrap();
+    let expected = hex::encode(owner().to_bytes());
+    assert!(
+        owners.iter().any(|value| value == &expected),
+        "acquisition event omitted committed owner {expected}: {owners:?}"
+    );
+}
+
 #[cfg(all(native_pull, native_cells))]
 #[tokio::test]
 async fn exact_prepared_profile_can_drop_but_never_restore_source_rights() {
