@@ -11,7 +11,9 @@ die() {
 [ "$#" -eq 0 ] || die "This candidate only supports a fresh install."
 case "$(uname -s)/$(uname -m)" in
   Darwin/arm64) platform=macos/aarch64 ;;
+  Darwin/x86_64) platform=macos/x86_64 ;;
   Linux/aarch64) platform=linux/aarch64 ;;
+  Linux/x86_64) platform=linux/x86_64 ;;
   *) die "No independent bootstrap verifier for this platform" ;;
 esac
 # These are installation media, independent of the selected release and Kubo.
@@ -20,7 +22,9 @@ key='@KEY@'
 verifier_root='@ROOT@'
 case "$platform" in
   macos/aarch64) limit='@MAC_SIZE@'; expected='@MAC_SHA@' ;;
+  macos/x86_64) limit='@MAC_X86_SIZE@'; expected='@MAC_X86_SHA@' ;;
   linux/aarch64) limit='@LINUX_SIZE@'; expected='@LINUX_SHA@' ;;
+  linux/x86_64) limit='@LINUX_X86_SIZE@'; expected='@LINUX_X86_SHA@' ;;
 esac
 [ "${#expected}" = 64 ] && [ "$limit" -gt 0 ] || die "Missing bootstrap verifier pin"
 OPENSSL=
@@ -103,13 +107,24 @@ select_openssl() {
     "Install OpenSSL 3 or later with Ed25519 support, add its bin directory to PATH and rerun the installer."
 }
 select_openssl
-command -v ipfs >/dev/null 2>&1 || die "Install Kubo and rerun the installer."
+command -v ipfs >/dev/null 2>&1 || die "Kubo CLI (ipfs) not found." \
+  "Install Kubo and rerun the installer."
+command -v curl >/dev/null 2>&1 || die "curl not found." \
+  "Install curl 8.4 or newer and rerun the installer."
 # Before executing the verifier, cap unknown-length responses as they arrive.
 # Older curl versions only apply --max-filesize to known lengths.
-curl -q --version | awk 'NR==1 { split($2,v,"."); ok=(v[1]>8 || (v[1]==8 && v[2]>=4)) } END { exit !ok }' ||
-  die "The trial needs curl 8.4 or newer for streaming size limits."
+if ! curl -q --version 2>/dev/null |
+  awk 'NR==1 { split($2,v,"."); ok=(v[1]>8 || (v[1]==8 && v[2]>=4)) } END { exit !ok }'
+then
+  die "curl 8.4 or newer is required to limit unknown-length transfers before execution." \
+    "Update curl and rerun the installer."
+fi
 api=${IPFS_API:-http://localhost:5001}
-case "$api" in http://*|https://*) ;; *) die "Expected an HTTP Kubo API" ;; esac
+case "$api" in
+  http://*|https://*) ;;
+  *) die "Expected an HTTP Kubo API." \
+       "Set IPFS_API to an http:// or https:// endpoint and rerun the installer." ;;
+esac
 fetch() {
   url=$1
   bound=$2
@@ -143,9 +158,13 @@ fetch() {
 if ! fetch "$api/api/v0/swarm/peers" 1048576 "$WW_TMPDIR/peers"; then
   repo=${IPFS_PATH:-"$HOME/.ipfs"}
   if [ ! -e "$repo/config" ] && [ ! -e "$repo/api" ]; then
-    die "Check IPFS_PATH. For a new repository run ipfs daemon --init and retry."
+    die "Kubo repository is not initialized. Check IPFS_PATH and IPFS_API." \
+      "For a new local repository run: ipfs daemon --init" \
+      "Wait for readiness, then rerun the installer."
   fi
-  die "Start the Kubo daemon, wait for readiness and retry."
+  die "Kubo daemon is unavailable. Check IPFS_API." \
+    "Start the Kubo daemon with: ipfs daemon" \
+    "Wait for readiness, then rerun the installer."
 fi
 verifier="$WW_TMPDIR/verifier"
 fetch "$api/api/v0/cat?arg=/ipfs/$verifier_root/bin/ww/$platform/ww" "$limit" "$verifier" ||

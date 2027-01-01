@@ -153,7 +153,8 @@ curl -fsS http://127.0.0.1:12080/status
 
 Check that `status` is `ok` and that `peer_id` matches the Host Peer ID
 printed by the Cell. The owner policy authorizes this identity and rejects
-an unrelated identity without consulting legacy command settings.
+an unrelated identity. Retired legacy command settings and files confer no
+authority.
 
 ## Optional — Run by CID and IPNS name
 

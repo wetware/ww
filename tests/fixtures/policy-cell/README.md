@@ -111,8 +111,8 @@ no identifier for the individual transport connection.
 The CLI tests invoke `ww auth check`, `ww stat` and `ww run` in separate
 processes. The owner receives a live snapshot and executes `welcome`, a local
 component, CID, `/ipfs/` files and directories, nested directories and an
-`/ipns/` directory through the authenticated Terminal despite invalid legacy
-command settings and without a client `IPFS_API` for Runtime loading. The owner
+`/ipns/` directory through the authenticated Terminal and without a client
+`IPFS_API` for Runtime loading. The owner
 test also checks that missing commands and paths fail without fallback and that
 an unrelated identity cannot authenticate. It exercises unset, empty,
 Host-only, local-only, mixed, reversed and malformed `WW_PATH` configurations,
