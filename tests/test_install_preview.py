@@ -231,22 +231,25 @@ class Preview(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+    def install_in(self, api, home, install=INSTALL):
+        if args.linux_image:
+            command = ['docker', 'run', '--rm', '--pull=never', '-e', 'IPFS_API=' + api,
+                       args.linux_image, '/bin/sh', '-c', install]
+            env = None
+        else:
+            command = ['/bin/sh', '-c', install]
+            env = dict(PATH=str(self.bin), HOME=str(home), IPFS_API=api)
+        start = time.monotonic()
+        result = subprocess.run(command, env=env, cwd=home, timeout=120,
+                                text=True, capture_output=True)
+        return result, time.monotonic() - start
+
     def run_install(self, fault=None):
         with self.server(fault) as (server, api):
             install = CANCEL if fault == 'cancel' else INSTALL
             with tempfile.TemporaryDirectory(dir=self.root) as home:
-                if args.linux_image:
-                    command = ['docker', 'run', '--rm', '--pull=never', '-e', 'IPFS_API=' + api,
-                               args.linux_image, '/bin/sh', '-c', install]
-                    env = None
-                else:
-                    command = ['/bin/sh', '-c', install]
-                    env = dict(PATH=str(self.bin), HOME=home, IPFS_API=api)
-                start = time.monotonic()
-                result = subprocess.run(command, env=env, cwd=home, timeout=120,
-                                        text=True, capture_output=True)
+                result, elapsed = self.install_in(api, home, install)
                 finished = time.monotonic()
-                elapsed = finished - start
                 if not fault and not args.linux_image:
                     self.assertEqual(digest(Path(home) / '.ww/bin/ww'), digest(args.binary))
         output = result.stdout + result.stderr
@@ -272,6 +275,42 @@ class Preview(unittest.TestCase):
 
     def test_signed_install(self):
         self.run_install()
+
+    def test_rerun_preserves_private_state_and_installed_files(self):
+        if args.linux_image:
+            self.skipTest('rerun fixture requires a persistent native home')
+        with self.server() as (server, api), \
+                tempfile.TemporaryDirectory(dir=self.root) as home:
+            result, _ = self.install_in(api, home)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            root = Path(home) / '.ww'
+            identity = (root / 'identity').read_bytes()
+            private = {
+                'ipns-watermark': b'watermark',
+                'signed-ipns-record': b'record',
+                'namespace-credential': b'credential',
+                'operator-policy-note': b'preserve me',
+            }
+            for name, content in private.items():
+                (root / name).write_bytes(content)
+            fhs = {path.relative_to(root): path.read_bytes()
+                   for path in (root / 'fhs').rglob('*') if path.is_file()}
+            first_requests = list(server.requests)
+            result, _ = self.install_in(api, home)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn('Wetware installed successfully!', output)
+            self.assertIn('installed\nww ', result.stdout)
+            self.assertEqual((root / 'identity').read_bytes(), identity)
+            for name, content in private.items():
+                self.assertEqual((root / name).read_bytes(), content, name)
+            self.assertEqual({path.relative_to(root): path.read_bytes()
+                              for path in (root / 'fhs').rglob('*') if path.is_file()}, fhs)
+            self.assertTrue((root / 'fhs/boot/auth.wasm').is_file())
+            self.assertTrue((root / 'fhs/bin/welcome.wasm').is_file())
+            self.assert_no_legacy_command_files(Path(home))
+            self.assertGreater(len(server.requests), len(first_requests))
 
     @contextmanager
     def path_fixture(self):
