@@ -6,10 +6,10 @@ where you want the Host to run.
 
 ## Start Kubo
 
-Have [Kubo](https://docs.ipfs.tech/install/command-line/), Python 3, OpenSSL 3.x
-or 4.x, and curl on your path. The walkthrough uses Kubo 0.43.1 on GNU/Linux
-and 0.43.2 on ARM64 macOS. On macOS, run `openssl version` to check which
-implementation your shell uses.
+Have [Kubo](https://docs.ipfs.tech/install/command-line/) 0.40.0 or newer,
+Python 3, OpenSSL 3.x or 4.x, and curl on your path. The walkthrough uses Kubo
+0.43.1 on GNU/Linux and 0.43.2 on ARM64 macOS. On macOS, run `openssl version`
+to check which implementation your shell uses.
 See [installation and recovery](../installation.md) for platform and trust
 requirements.
 

@@ -165,6 +165,9 @@ jobs:
 
     - uses: ./.github/actions/setup-kubo
 
+    - name: Test assisted Kubo installer prerequisites
+      run: python3 tests/test_install_preview_kubo.py
+
     - name: Start IPFS daemon
       run: |
         ipfs init --profile=test
