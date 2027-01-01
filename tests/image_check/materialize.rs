@@ -153,7 +153,7 @@ async fn whiteout_authoring_fails_closed_without_publishing_a_cid() {
         diagnostic.contains("not a retrievable directory"),
         "{diagnostic}"
     );
-    // Kubo v0.33.0 reports an absent block with HTTP 500, not 404.
+    // Kubo v0.43.2 reports an absent block with HTTP 500, not 404.
     let stored = reqwest::Client::new()
         .post(format!("{}/api/v0/block/get?arg={}", kubo.url, orphan))
         .send()

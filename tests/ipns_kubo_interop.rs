@@ -1,4 +1,4 @@
-//! Rust/IPNS interoperability against an isolated Kubo 0.33 repository.
+//! Rust/IPNS interoperability against an isolated Kubo 0.43.2 repository.
 //!
 //! Set `WW_TEST_REQUIRE_KUBO=1` for the merge-gate mode. That mode fails when
 //! the exact Kubo binary is unavailable. Other local test runs skip cleanly.
@@ -13,7 +13,7 @@ use cid::Cid;
 use libp2p::identity::Keypair;
 use rust_ipns::Record;
 
-const REQUIRED_KUBO: &str = "0.33.0";
+const REQUIRED_KUBO: &str = "0.43.2";
 
 struct Kubo {
     _child: KuboChild,

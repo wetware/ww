@@ -31,7 +31,7 @@ Run the isolated integration suite:
 WW_TEST_REQUIRE_KUBO=1 cargo test -p cell --test composer_kubo
 ```
 
-The test requires `ipfs` version 0.33.0 on PATH. Each test starts and stops its
+The test requires `ipfs` version 0.43.2 on PATH. Each test starts and stops its
 own offline Kubo daemon with an isolated repository and ephemeral API port.
 Input layers are pinned before composition, matching the production caller's
 retention responsibility. The differential test compares visible paths and

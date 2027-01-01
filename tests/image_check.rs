@@ -1,5 +1,5 @@
 //! Executable image-check contracts. Real backend cases require
-//! WW_TEST_REQUIRE_KUBO=1, Kubo 0.33.0, std/kernel/bin/main.wasm, and for the
+//! WW_TEST_REQUIRE_KUBO=1, Kubo 0.43.2, std/kernel/bin/main.wasm, and for the
 //! discovery-component case std/discovery/bin/discovery.wasm.
 
 use std::path::{Path, PathBuf};

@@ -55,7 +55,7 @@ root named `source`; directory parts use `application/x-directory`, including
 empty directories. Retries reuse the same multipart bytes and share cumulative
 allowances. Publication passes no host path to Kubo.
 
-The Kubo 0.33.0 profile explicitly sets:
+The Kubo test profile explicitly sets:
 
 ```text
 pin=true wrap-with-directory=false cid-version=1 hash=sha2-256
