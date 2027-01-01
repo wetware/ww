@@ -145,7 +145,11 @@ a launcher exit as a workload exit or independent evidence of cleanup.
 authenticated release metadata, license and redistribution review, signature
 policy, Developer ID, notarization, quarantine and standard-account tests,
 revocation, recovery, upgrade, rollback and removal. Prove a submitting Mac
-does not acquire assets through the integrated installer and Host.
+does not acquire assets through the integrated installer and Host. Optional
+signed-subset retrieval is in the [acquisition crate](acquisition/README.md);
+the disposable installed-native profile fixture is
+[qualify_native_install.py](assets/qualify_native_install.py). Neither wires
+production trust, installer acquisition or activation.
 
 [Isolation](https://github.com/wetware/ww/issues/1383) requires independent
 review of peer authentication, grants, multi-ID mapping, seccomp and devices,

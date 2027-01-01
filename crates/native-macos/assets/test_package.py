@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -147,6 +148,68 @@ class GuestPackage(unittest.TestCase):
                     output,
                 )
             self.assertFalse(output.exists())
+
+    def elf(self, program_types, machine=b"\xb7\x00"):
+        data = bytearray(64 + 56 * len(program_types))
+        data[:6] = b"\x7fELF\x02\x01"
+        data[18:20] = machine
+        struct.pack_into("<Q", data, 32, 64)
+        struct.pack_into("<HH", data, 54, 56, len(program_types))
+        for index, kind in enumerate(program_types):
+            struct.pack_into("<I", data, 64 + index * 56, kind)
+        return bytes(data)
+
+    def test_linux_pair_requires_static_arm64_and_is_deterministic(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            supervisor = root / "supervisor"
+            adapter = root / "adapter"
+            supervisor.write_bytes(self.elf([1]))
+            adapter.write_bytes(self.elf([1]))
+            first, second = root / "first", root / "second"
+            package.linux_pair(supervisor, adapter, first)
+            package.linux_pair(supervisor, adapter, second)
+            inventory = (first / "fhs/native/linux-arm64/inventory").read_bytes()
+            self.assertEqual(
+                inventory, (second / "fhs/native/linux-arm64/inventory").read_bytes()
+            )
+            for name in ("ww-native-supervisor.gz", "native-cell.gz"):
+                self.assertEqual(
+                    (first / "fhs/native/linux-arm64" / name).read_bytes(),
+                    (second / "fhs/native/linux-arm64" / name).read_bytes(),
+                )
+            lines = inventory.decode().splitlines()
+            self.assertEqual(lines[0], "ww-native-v1 native/linux-arm64")
+            supervisor_bytes = supervisor.read_bytes()
+            adapter_bytes = adapter.read_bytes()
+            self.assertEqual(
+                lines[1],
+                f"ww-native-supervisor {len(supervisor_bytes)} {digest(supervisor_bytes)}",
+            )
+            self.assertEqual(
+                lines[3], f"native-cell {len(adapter_bytes)} {digest(adapter_bytes)}"
+            )
+
+            for label, data, message in [
+                (
+                    "dynamic",
+                    self.elf([1, 3]),
+                    "static",
+                ),
+                (
+                    "x86",
+                    self.elf([1], machine=b"\x3e\x00"),
+                    "ARM64",
+                ),
+            ]:
+                bad = root / label
+                bad.write_bytes(data)
+                output = root / ("out-" + label)
+                with self.subTest(label=label), self.assertRaisesRegex(
+                    ValueError, message
+                ):
+                    package.linux_pair(bad, adapter, output)
+                self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":
