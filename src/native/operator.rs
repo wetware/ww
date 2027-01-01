@@ -121,6 +121,27 @@ impl Profile {
                 dir.display()
             );
         }
+        for entry in std::fs::read_dir(&self.state)
+            .with_context(|| format!("inspect native state {}", self.state.display()))?
+        {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let guest = name.starts_with(".guest-");
+            if guest || name.starts_with("cell-") {
+                let path = entry.path();
+                let empty = !guest
+                    && std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())
+                    && std::fs::read_dir(&path)
+                        .map(|mut entries| entries.next().is_none())
+                        .unwrap_or(false);
+                ensure!(
+                    empty,
+                    "quarantined native state {}; inspect residual processes, cgroups and mounts before reuse",
+                    path.display()
+                );
+            }
+        }
         let job = Job::fixed(
             self.reference.clone(),
             self.manifest_digest.clone(),
@@ -375,6 +396,25 @@ mod tests {
             std::fs::write(&path, profile.to_string())?;
             assert!(Profile::read(&path)?.validate().is_err());
         }
+        profile["limits"]["wall_millis"] = json!(10000);
+        std::fs::write(&path, profile.to_string())?;
+        let empty = dir.path().join("cell-empty");
+        std::fs::create_dir(&empty)?;
+        assert!(Profile::read(&path)?.validate().is_ok());
+        let stale = dir.path().join("cell-stale");
+        std::fs::create_dir(&stale)?;
+        std::fs::write(stale.join("state"), b"retained")?;
+        let error = Profile::read(&path)?.validate().err().unwrap().to_string();
+        assert!(error.contains("quarantined native state"), "{error}");
+        std::fs::remove_dir_all(&stale)?;
+        let guest = dir.path().join(".guest-stale");
+        std::fs::create_dir(&guest)?;
+        std::fs::write(guest.join("store.tar"), b"retained")?;
+        let error = Profile::read(&path)?.validate().err().unwrap().to_string();
+        assert!(error.contains("quarantined native state"), "{error}");
+        std::fs::remove_dir_all(&guest)?;
+        std::fs::remove_dir(&empty)?;
+        std::fs::write(&path, profile.to_string())?;
         Ok(())
     }
 }

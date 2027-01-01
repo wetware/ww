@@ -359,7 +359,27 @@ mod tests {
             assert_eq!(image.manifest_digest, trusted.manifest_digest);
             assert_eq!(image.config_digest, trusted.config_digest);
             assert_eq!(image.platform, trusted.platform);
-            assert!(store.entries.iter().any(|e| e.gid != 0));
+            let owners: std::collections::BTreeSet<_> =
+                store.entries.iter().map(|e| (e.uid, e.gid)).collect();
+            let expected: &[(u32, u32)] = if name == "alpine" {
+                &[(0, 0), (0, 42)]
+            } else {
+                &[
+                    (0, 0),
+                    (0, 4),
+                    (0, 8),
+                    (0, 42),
+                    (0, 43),
+                    (0, 50),
+                    (0, 101),
+                    (42, 0),
+                ]
+            };
+            assert_eq!(
+                owners,
+                expected.iter().copied().collect(),
+                "unexpected owner set for {name}"
+            );
             if name == "alpine" {
                 let shadow = store
                     .entries

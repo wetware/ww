@@ -794,3 +794,57 @@ impl Trial {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: Limits = Limits {
+        memory_bytes: 64 << 20,
+        pids_max: 16,
+        cpu_quota_micros: 50_000,
+        cpu_period_micros: 100_000,
+        nofile: 128,
+        wall_millis: 10_000,
+    };
+
+    #[test]
+    fn with_limits_can_only_narrow_the_operator_ceiling() {
+        let wider = Restrictions {
+            memory_bytes: Some(1 << 30),
+            pids_max: Some(1024),
+            rate: Some((200_000, 100_000)),
+            nofile: Some(4096),
+            wall_millis: Some(90_000),
+        };
+        assert_eq!(LIMITS.restrict(wider).unwrap(), LIMITS);
+        let narrower = Restrictions {
+            memory_bytes: Some(32 << 20),
+            pids_max: Some(8),
+            rate: Some((25_000, 100_000)),
+            nofile: Some(64),
+            wall_millis: Some(5_000),
+        };
+        assert_eq!(
+            LIMITS.restrict(narrower).unwrap(),
+            Limits {
+                memory_bytes: 32 << 20,
+                pids_max: 8,
+                cpu_quota_micros: 25_000,
+                cpu_period_micros: 100_000,
+                nofile: 64,
+                wall_millis: 5_000,
+            }
+        );
+        let changed_period = Restrictions {
+            rate: Some((50_000, 50_000)),
+            ..Default::default()
+        };
+        assert!(LIMITS.restrict(changed_period).is_err());
+        let zero = Restrictions {
+            pids_max: Some(0),
+            ..Default::default()
+        };
+        assert!(LIMITS.restrict(zero).is_err());
+    }
+}

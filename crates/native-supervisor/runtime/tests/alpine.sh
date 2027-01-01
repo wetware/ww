@@ -1,3 +1,4 @@
+set -eu
 id
 stat -c '%u:%g:%a %n' /etc/shadow
 test "$(stat -c '%u:%g:%a' /etc/shadow)" = 0:42:640

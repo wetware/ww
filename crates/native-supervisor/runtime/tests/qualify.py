@@ -75,8 +75,27 @@ def check_result(case, result):
         hashes = re.findall(r"^([a-f0-9]{64})  ../target/debug/deps/authority-", output, re.M)
         require(hashes == [COLD, COLD, EDITED], "authority executable mismatch")
     else:
-        require("0:42:640 /etc/shadow" in output, "ownership")
+        owners = {
+            "alpine": ["0:42:640 /etc/shadow"],
+            "rust-bookworm": [
+                "0:42:640 /etc/shadow",
+                "0:0:4755 /usr/bin/passwd",
+                "0:101:2755 /usr/bin/ssh-agent",
+                "42:0:700 /var/cache/apt/archives/partial",
+                "0:4:640 /var/log/apt/term.log",
+                "0:43:660 /var/log/btmp",
+                "0:8:2775 /var/mail",
+                "0:50:2775 /usr/local/share/fonts",
+            ],
+        }[case]
+        lines = output.splitlines()
+        for owner in owners:
+            require(owner in lines, "ownership " + owner)
         if case == "rust-bookworm":
+            require(
+                "clone3 ENOSYS, clone(CLONE_NEWUSER) EPERM" in lines,
+                "namespace policy",
+            )
             values = re.findall(r"^value=(\d+)$", output, re.M)
             require(values == ["42", "42", "43"], "offline Cargo values")
             for name in ("src/lib.rs", "Cargo.lock", "probe.rlib"):
