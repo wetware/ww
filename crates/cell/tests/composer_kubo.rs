@@ -1,4 +1,4 @@
-//! Composer v1 interoperability against isolated Kubo 0.33.0 repositories.
+//! Composer v1 interoperability against isolated Kubo 0.43.2 repositories.
 //! Run with WW_TEST_REQUIRE_KUBO=1 and the pinned `ipfs` binary on PATH.
 
 use std::collections::{BTreeMap, HashSet};
@@ -551,7 +551,7 @@ impl Kubo {
                 .output()
                 .expect("WW_TEST_REQUIRE_KUBO=1 requires ipfs on PATH"),
         );
-        assert_eq!(String::from_utf8(version).unwrap().trim(), "0.33.0");
+        assert_eq!(String::from_utf8(version).unwrap().trim(), "0.43.2");
         let repo = tempfile::tempdir().unwrap();
         let run =
             |args: &[&str]| Self::checked(Self::command(repo.path()).args(args).output().unwrap());
