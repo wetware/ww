@@ -263,7 +263,7 @@ pub struct RuntimeInputs {
     #[cfg(native_cells)]
     operator: Option<Arc<crate::native::Operator>>,
     #[cfg(native_pull)]
-    container_store: Option<crate::container_store::Settings>,
+    container_pull: Option<crate::container_pull::Settings>,
     applications: Option<Arc<crate::launcher::issuance::Applications>>,
     binding: Option<Binding>,
     content_client: Option<ipfs::HttpClient>,
@@ -282,11 +282,10 @@ impl RuntimeInputs {
         self
     }
 
-    /// Offer an independent ContainerStore acquisition capability when the
-    /// registered policy selects it for a user session.
+    /// Permit PID0 to request container acquisition for authenticated Runtime grants.
     #[cfg(native_pull)]
-    pub fn with_container_store(mut self, settings: crate::container_store::Settings) -> Self {
-        self.container_store = Some(settings);
+    pub fn with_container_pull(mut self, settings: crate::container_pull::Settings) -> Self {
+        self.container_pull = Some(settings);
         self
     }
 
@@ -333,7 +332,7 @@ impl RuntimeInputs {
             #[cfg(native_cells)]
             operator: None,
             #[cfg(native_pull)]
-            container_store: None,
+            container_pull: None,
             applications: None,
             binding: None,
             content_client: None,
@@ -625,6 +624,10 @@ impl Generation {
         #[cfg(native_cells)]
         if let Some(operator) = &runtime_inputs.operator {
             guest_env.push(operator.selection()?);
+        }
+        #[cfg(native_pull)]
+        if runtime_inputs.container_pull.is_some() {
+            guest_env.push("WW_CONTAINER_PULL=1".to_owned());
         }
         if let Some(value) = discovery_activation.discovery_env() {
             guest_env.push(format!("WW_DISCOVER={value}"));

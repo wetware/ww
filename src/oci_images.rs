@@ -100,6 +100,15 @@ pub fn acquire_local(
     layout: &Path,
     options: &AcquireOptions,
 ) -> Result<AcquiredImage> {
+    acquire_registry(input, layout, options, || Ok(()))
+}
+
+pub(crate) fn acquire_registry<G>(
+    input: &str,
+    layout: &Path,
+    options: &AcquireOptions,
+    admit: impl Fn() -> Result<G>,
+) -> Result<AcquiredImage> {
     let reference = registry_reference(input, &options.default_registry)?;
     ensure_private_layout(layout)?;
     let authority = reference
@@ -113,7 +122,7 @@ pub fn acquire_local(
     if let Some(endpoint) = endpoint {
         registry = registry.with_endpoint(authority, endpoint)?;
     }
-    let pull = registry.pull(layout, &reference, "linux/arm64")?;
+    let pull = registry.pull_guarded(layout, &reference, "linux/arm64", admit)?;
     let image = pull.image;
     Ok(AcquiredImage {
         reference: image.reference,
@@ -170,6 +179,15 @@ async fn stream_layer(
 /// same private local layout store as registry pulls. Only selected platform
 /// JSON objects and layer blobs are retrieved.
 pub async fn acquire_ipfs(cid: &cid::Cid, layout: &Path, ipfs_url: &str) -> Result<AcquiredImage> {
+    acquire_layout(cid, layout, ipfs_url, || Ok(())).await
+}
+
+pub(crate) async fn acquire_layout<G>(
+    cid: &cid::Cid,
+    layout: &Path,
+    ipfs_url: &str,
+    admit: impl Fn() -> Result<G>,
+) -> Result<AcquiredImage> {
     let client = crate::ipfs::HttpClient::new(ipfs_url.to_owned());
     let root = format!("/ipfs/{cid}");
     let oci_layout = client
@@ -227,7 +245,7 @@ pub async fn acquire_ipfs(cid: &cid::Cid, layout: &Path, ipfs_url: &str) -> Resu
             .context("downloaded byte count overflow")?;
     }
     let reference = format!("ipfs/{}@{}", hex::encode(cid.to_bytes()), plan.root.digest);
-    let image = cache.verify_and_commit(&plan.root, &reference, "linux/arm64")?;
+    let image = cache.verify_and_commit_guarded(&plan.root, &reference, "linux/arm64", admit)?;
     Ok(AcquiredImage {
         reference: image.reference,
         manifest_digest: image.manifest_digest,
@@ -453,35 +471,70 @@ mod tests {
     }
 
     #[test]
-    fn host_container_store_acquires_registry_image() {
+    fn runtime_pull_acquires_registry_image() {
         let fixture = Fixture::new("library/rust", "bookworm");
         fixture.run(|endpoint| {
             let dir = tempfile::tempdir().unwrap();
             let layout = dir.path().join("oci");
-            let settings = crate::container_store::Settings::new(
+            let settings = crate::container_pull::Settings::new(
                 Some(layout.clone()),
                 DEFAULT_REGISTRY.to_owned(),
                 Some(endpoint.to_owned()),
             );
             let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
             let owner = authority::UserId::from_public_key(&key.verifying_key()).unwrap();
-            let service: crate::system_capnp::container_store::Client =
-                capnp_rpc::new_client(crate::container_store::Service::new(
-                    authority::EpochGuard::fixed(authority::Epoch::zero()),
-                    owner,
-                    settings,
-                    None,
-                ));
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                let mut request = service.acquire_request();
-                request.get().set_platform("linux/arm64");
-                request.get().init_source().set_registry("rust:bookworm");
+                use crate::launcher::issuance::{ExecutionCeiling, ExecutionFactory};
+                use authority::ExecutionIssuer;
+                let (engine, _publisher) = cell::engine::runtime_engine().unwrap();
+                let attempt = ExecutionFactory::new(
+                    false,
+                    authority::EpochGuard::fixed(authority::Epoch::zero()),
+                    engine,
+                    None,
+                    rpc::CachePolicy::Shared,
+                    crate::services::test_filesystem_resources(),
+                    None,
+                    rpc::outbound::OutboundRegistry::default(),
+                    ExecutionCeiling::general(Default::default()),
+                )
+                .with_container_pull(settings)
+                .begin()
+                .unwrap();
+                let mut request = attempt.issuer.runtime_request();
+                let mut scope = request.get().init_scope();
+                scope.reborrow().init_containers().set_any(());
+                scope.set_acquire_containers(true);
+                let service = request
+                    .send()
+                    .promise
+                    .await
+                    .unwrap()
+                    .get()
+                    .unwrap()
+                    .get_runtime()
+                    .unwrap();
+                attempt.seal().commit_for_test(owner, || Ok(())).unwrap();
+                let mut request = service.pull_request();
+                let mut source = request.get().init_source().init_container();
+                source.set_platform("linux/arm64");
+                source.set_registry("rust:bookworm");
                 let reply = request.send().promise.await.unwrap();
-                let acquisition = reply.get().unwrap().get_acquisition().unwrap();
+                let crate::system_capnp::acquisition::Container(acquisition) = reply
+                    .get()
+                    .unwrap()
+                    .get_acquisition()
+                    .unwrap()
+                    .which()
+                    .unwrap()
+                else {
+                    panic!("expected container acquisition")
+                };
+                let acquisition = acquisition.unwrap();
                 assert_eq!(
                     acquisition.get_reference().unwrap().to_str().unwrap(),
                     format!("docker.io/library/rust@{}", fixture.index)

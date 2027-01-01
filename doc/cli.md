@@ -205,10 +205,7 @@ ww run --container docker.io/library/alpine@sha256:e233f2058b0628266762f745a2c17
 ```
 
 The CLI verifies the manifest CID. Repository text grants no authority.
-This acquisition-only slice accepts only pinned manifests and never pulls,
-follows a tag or retries a denial through Wasm. Transparent missing-content
-acquisition through `ContainerStore` is a separate execution-integration
-change and must not retry after authorization denial.
+The CLI never pulls, follows a tag or retries a denial through Wasm.
 After SOURCE, `--container` is an ordinary argument to the Cell.
 Host registration withholds container execution unless the operator selects
 a [native profile](native-cells.md#run-one-prepared-profile) and the policy grants access.
@@ -315,59 +312,60 @@ With Kubo and the pinned WASI toolchain installed, run
 
 ## ww pull
 
-On Linux and macOS builds with `--features native-pull`, acquire one verified
-`linux/arm64` OCI layout into a private client-local or shared Host OCI cache.
+`ww pull [--host HOST] [--container] REFERENCE` acquires and verifies
+content. It does not compile, prepare or execute anything.
 
 ```sh
+ww pull "$CID"
+ww pull "/ipfs/$ROOT/bin/worker.wasm"
+ww pull --host mikel "/ipfs/$ROOT/bin/worker.wasm"
 ww pull --container rust:bookworm
 ww pull --host mikel --container rust:bookworm
-ww pull --container /ipfs/<cid>
+ww pull --container "/ipfs/$LAYOUT"
 ```
 
-Without `--host`, acquisition writes the client-local layout at `~/.ww/oci`
-(or `WW_OCI_LAYOUT`). With `--host`, the CLI authenticates through the Host's
-user Terminal and calls `ContainerStore.acquire` on the session `Membrane`.
-The session must carry the independently granted `ContainerStore` capability;
-Runtime or an execution grant does not imply it. The Host reports acquisition
-denial separately from execution denial. The Host applies its configured
-acquisition boundaries (supported image profile, default registry/endpoint and
-Kubo configuration; granular registry/repository allowlists are deferred), uses
-its shared content-deduplicated Host OCI cache and attributes acquisition to
-the committed `UserId`. It does not expose the Host cache path. Existing
-prepared images remain executable without `ContainerStore` authority.
+Without `--host`, the CLI acquires content locally. With `--host`, the CLI
+logs in through the selected Host's user Terminal and calls
+[`Runtime.pull`](api/wasm-guest.md#runtime) on the session Runtime. The
+Host uses its own Kubo and registry settings. The client uses `--ipfs-url`
+or `IPFS_API` for local IPFS reads and Host PeerID resolution. A failed
+remote request never falls back to local acquisition. The command rejects
+`--port`, `--wasm` and `--glia`.
 
-`--container` selects OCI content. No `--wasm` or `--glia` flags are accepted.
-Registry references accept ordinary shorthand with a configurable default
-registry. `WW_DEFAULT_REGISTRY` defaults to `docker.io`; `WW_REGISTRY_ENDPOINT`
-overrides the selected registry origin; `WW_OCI_LAYOUT` overrides the local or
-Host cache path. Local acquisition prints the immutable pinned reference,
-selected manifest digest, platform, layout path and transfer counters. Remote
-`--host` acquisition prints the same identities and counters without exposing
-the Host layout path. The command acquires and verifies bytes only. It does
-not prepare an archive or grant execution; `--host` performs only the ordinary
-authenticated Terminal login for that acquisition request. Cache capacity,
-bounded concurrency, LRU eviction and active-workload protection remain
-separate Host cache-management work; per-user quotas and bandwidth limits are
-deferred. Runtime preparation and transparent `ww run` acquisition remain a
-separate execution-integration slice; this command does not prepare images.
+### File content
 
-Registry origins require HTTPS. Loopback IP literals may use HTTP for a local
-registry. `/ipfs/<cid>` references identify one UnixFS directory root
-containing a standard OCI layout: `oci-layout`, `index.json` and
-`blobs/sha256`. Local acquisition uses Kubo at `--ipfs-url` (or `IPFS_API`);
-remote acquisition uses the Host's configured Kubo. Acquisition selects one
-unique `linux/arm64` layout root and manifest, retrieves only that platform's
-JSON objects and layer blobs, preserves exact compressed layer bytes, and
-stores them in the same private layout as registry pulls. Missing or
-malformed layouts, platform mismatches, altered blobs and diff-ID mismatches
-fail without publishing a selectable index entry. An interrupted pull leaves
-only a reserved partial object, which retry removes while reusing verified
-blobs. Acquisition never prepares or executes an image.
+Supply a file CID or `/ipfs/<cid>[/path]`. The command verifies a raw block
+or UnixFS file up to 8 MiB through Kubo, regardless of file type. A directory
+or missing path fails. The command prints the selected file CID and the raw BLAKE3 CID
+of the verified bytes. Kubo can reuse fetched blocks. The command neither
+pins them nor writes a copy to the working directory. Remote acquisition
+requires `acquireWasm` and source access within the Runtime grant.
 
-`--port` without `--host` is refused. `--host` and `--port` follow the Host
-selection rules used by `ww run`; `--ipfs-url` still configures Kubo for Host
-PeerID resolution and local IPFS acquisition. Remote registry and IPFS
-references follow the Host's existing configuration.
+### Container images
+
+On Linux and macOS, build with `--features native-pull` for `--container`.
+Remote acquisition requires `acquireContainers` on the session Runtime.
+The Host can grant execution of a prepared image without acquisition rights.
+
+Registry references accept shorthand such as `rust:bookworm`.
+`WW_DEFAULT_REGISTRY` defaults to `docker.io`. `WW_REGISTRY_ENDPOINT`
+overrides the selected registry origin. Registry origins require HTTPS
+except for loopback IP literals, which can use HTTP for a local registry.
+
+With `--container`, `/ipfs/<cid>` identifies a UnixFS directory containing
+a standard OCI layout with `oci-layout`, `index.json` and `blobs/sha256`.
+Acquisition selects one `linux/arm64` manifest and retrieves only its
+dependencies. Registry and IPFS pulls share the private OCI layout at
+`~/.ww/oci` or `WW_OCI_LAYOUT` on the machine that acquires the image.
+Both preserve compressed layer bytes and verify descriptors, digests and
+expanded layer diff IDs before publishing a selectable index entry.
+A retry removes an interrupted partial object and reuses verified blobs.
+
+The command prints the pinned distribution reference, selected manifest
+digest, platform and byte counts for downloads and reuse. Only local pulls
+print the layout path. Use the **selected manifest digest** for
+[`ww run --container`](#ww-run) with an approved prepared profile. The
+distribution reference can name an index containing several platforms.
 
 ## ww boot
 

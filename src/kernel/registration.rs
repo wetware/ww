@@ -49,7 +49,7 @@ impl Registrar {
         &self,
         ceiling: ExecutionCeiling,
         #[cfg(native_cells)] native: Option<(bool, crate::native::Allocation)>,
-        #[cfg(native_pull)] container_store: Option<crate::container_store::Settings>,
+        #[cfg(native_pull)] container_pull: Option<crate::container_pull::Settings>,
     ) -> Rc<dyn ExecutionIssuer> {
         let factory = ExecutionFactory::new(
             self.runtime.wasm_debug,
@@ -70,8 +70,8 @@ impl Registrar {
             None => factory,
         };
         #[cfg(native_pull)]
-        let factory = match container_store {
-            Some(settings) => factory.with_container_store(settings),
+        let factory = match container_pull {
+            Some(settings) => factory.with_container_pull(settings),
             None => factory,
         };
         Rc::new(match &self.runtime.content_client {
@@ -113,6 +113,17 @@ impl registrar::Server for Registrar {
         #[cfg(not(native_cells))]
         let requested = ExecutionCeiling::decode(execution)?;
         let ceiling = self.ceiling.intersect(&requested);
+        #[cfg(native_pull)]
+        let mut container_pull = if execution.get_runtime()?.get_acquire_containers() {
+            Some(
+                self.runtime
+                    .container_pull
+                    .clone()
+                    .ok_or_else(|| capnp::Error::failed("container acquisition withheld".into()))?,
+            )
+        } else {
+            None
+        };
         self.gate.begin_registration().map_err(rejected)?;
         // PID0's initialize deadline bounds this round trip. No watch borrow
         // or gate lock crosses the await. A racing commit or retirement wins.
@@ -121,8 +132,6 @@ impl registrar::Server for Registrar {
             client: policy.client,
         };
         let mut ceiling = ceiling;
-        #[cfg(native_pull)]
-        let mut container_store = self.runtime.container_store.clone();
         if let Some(binding) = &self.runtime.binding {
             if binding.guard.issued_seq == self.guard.issued_seq
                 && binding.guard.receiver.same_channel(&self.guard.receiver)
@@ -136,7 +145,7 @@ impl registrar::Server for Registrar {
                 }
                 #[cfg(native_pull)]
                 {
-                    container_store = None;
+                    container_pull = None;
                 }
                 policy = (binding.bind)(self.guard.clone(), policy);
             }
@@ -145,14 +154,14 @@ impl registrar::Server for Registrar {
         #[cfg(native_cells)]
         let enabled = enabled || native.is_some();
         #[cfg(native_pull)]
-        let enabled = enabled || container_store.is_some();
+        let enabled = enabled || container_pull.is_some();
         let issuer = enabled.then(|| {
             self.issuer(
                 ceiling,
                 #[cfg(native_cells)]
                 native,
                 #[cfg(native_pull)]
-                container_store,
+                container_pull,
             )
         });
         self.gate
@@ -468,36 +477,53 @@ mod tests {
     }
     #[cfg(native_pull)]
     #[tokio::test]
-    async fn container_store_offer_is_independent_of_execution_ceiling() {
-        let (tx, rx) = watch::channel(Epoch::zero());
-        let mut server = registrar(rx, ExecutionCeiling::general(Default::default())).await;
-        let runtime = &mut Rc::get_mut(&mut server).unwrap().runtime;
-        *runtime = runtime
-            .clone()
-            .with_container_store(crate::container_store::Settings::new(
-                None,
-                "docker.io".to_owned(),
-                None,
-            ));
-        let client: registrar::Client = capnp_rpc::new_client_from_rc(server.clone());
-        let mut request = client.install_request();
-        request
-            .hook
-            .set_invocation_origin(server.pid0.clone())
-            .unwrap();
-        let policy = Rc::new(Policy::default());
-        policy.proceed.notify_one();
-        request
-            .get()
-            .set_policy(capnp_rpc::new_client_from_rc(policy));
-        request.send().promise.await.unwrap();
-        let registration = server.policy.get().unwrap();
-        let issuer = registration.issuer.as_ref().unwrap();
-        let attempt = issuer.begin().unwrap();
-        assert!(attempt.container_store);
-        assert_eq!(attempt.wasm_runtime, None);
-        assert!(!attempt.container_runtime);
-        tx.send_modify(|epoch| epoch.seq += 1);
-        assert!(issuer.begin().is_err());
+    async fn container_pull_requires_host_and_pid0_opt_in() {
+        for (host, requested) in [(true, false), (false, true), (true, true)] {
+            let (tx, rx) = watch::channel(Epoch::zero());
+            let mut server = registrar(rx, ExecutionCeiling::general(Default::default())).await;
+            if host {
+                let runtime = &mut Rc::get_mut(&mut server).unwrap().runtime;
+                *runtime =
+                    runtime
+                        .clone()
+                        .with_container_pull(crate::container_pull::Settings::new(
+                            None,
+                            "docker.io".to_owned(),
+                            None,
+                        ));
+            }
+            let client: registrar::Client = capnp_rpc::new_client_from_rc(server.clone());
+            let mut request = client.install_request();
+            request
+                .hook
+                .set_invocation_origin(server.pid0.clone())
+                .unwrap();
+            let policy = Rc::new(Policy::default());
+            policy.proceed.notify_one();
+            request
+                .get()
+                .set_policy(capnp_rpc::new_client_from_rc(policy));
+            if requested {
+                let mut scope = request.get().init_execution().init_runtime();
+                scope.set_acquire_containers(true);
+                scope.init_containers().set_any(());
+            }
+            let result = request.send().promise.await;
+            if requested && !host {
+                assert!(result.is_err());
+                assert!(server.policy.get().is_none());
+                continue;
+            }
+            result.unwrap();
+            let registration = server.policy.get().unwrap();
+            assert_eq!(registration.issuer.is_some(), host && requested);
+            if let Some(issuer) = &registration.issuer {
+                let attempt = issuer.begin().unwrap();
+                assert!(attempt.acquire_containers && attempt.container_runtime);
+                assert_eq!(attempt.wasm_runtime, None);
+                tx.send_modify(|epoch| epoch.seq += 1);
+                assert!(issuer.begin().is_err());
+            }
+        }
     }
 }

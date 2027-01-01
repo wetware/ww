@@ -138,6 +138,12 @@ pub(super) async fn activate(
         let mut runtime = execution.reborrow().init_runtime();
         runtime.reborrow().init_wasm().set_any(());
         runtime.set_acquire_wasm(true);
+        // Only a provisioned Host supplies this flag to PID0. Preserve any
+        // exact prepared profile below when requesting acquisition as well.
+        if std::env::var("WW_CONTAINER_PULL").as_deref() == Ok("1") {
+            runtime.set_acquire_containers(true);
+            runtime.init_containers().set_any(());
+        }
         let mut direct = execution.reborrow().init_direct();
         direct.reborrow().init_wasm().set_any(());
         direct.set_acquire_wasm(true);

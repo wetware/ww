@@ -1,0 +1,1 @@
+- Add `Runtime.pull` for verified file and OCI acquisition without preparation or execution. Use `ww pull` for file CIDs and UnixFS paths, `--container` for OCI images and `--host` for authenticated acquisition. Remote pulls retain the Runtime grant's source limits, owner and epoch.

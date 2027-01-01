@@ -27,7 +27,7 @@ mod native_capnp {
 }
 
 #[cfg(native_pull)]
-pub mod container_store;
+pub mod container_pull;
 #[cfg(native_cells)]
 pub mod native;
 #[cfg(native_pull)]

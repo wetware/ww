@@ -6,10 +6,6 @@ using AuthSchema = import "auth.capnp";
 using RoutingSchema = import "routing.capnp";
 using HttpSchema = import "http.capnp";
 
-# A single canonical binary CID. Preserve implicit version and codec for
-# CIDv0 locators. Reject nonminimal encodings and trailing bytes.
-using CID = Data;
-
 struct Export @0xbb8d5590cb2f3d2e {
   name @0 :Text;
   cap  @1 :Capability;
@@ -63,17 +59,10 @@ interface Membrane @0xdb52c25106bc2c5e {
     identity  :AuthSchema.Identity,
 
     extras :List(Export),
-    commandPath :List(CommandDirectory),
-    containerStore :ContainerStore
+    commandPath :List(CommandDirectory)
     # Ordered immutable UnixFS directory CIDs disclosed by this Membrane.
     # At most 128 entries, each CIDv0 or CIDv1 DAG-PB with SHA2-256.
     # Empty by default. Disclosure grants no execution or retrieval authority.
-    # `containerStore` is independent of Runtime and executable selections.
-    # Possession authorizes acquisition of any supported image within the Host's
-    # configured acquisition boundaries, attributed to the bound UserId. It grants
-    # no preparation or execution authority. A null capability withholds acquisition.
-    # Owning Runtime or an Executor does not imply this capability; existing
-    # prepared execution does not require it.
   );
   # Having a Membrane reference is authorization. Every successful graft has
   # a non-empty peerId. A withheld capability is a null capability pointer.
@@ -105,25 +94,18 @@ struct ContainerSelection {
 }
 
 struct ExecutionScope {
+  # AuthPolicy requests Runtime rights from the private ExecutionIssuer.
+  # Runtime.withLimits can only reduce those rights. The descriptor itself
+  # grants nothing. Source access never expands the execution ceiling.
   wasm       @0 :WasmSelection;
   containers @1 :ContainerSelection;
-  # ExecutionScope is an issuance and attenuation descriptor, not a capability.
-  # It selects executable identities for Runtime issuance from AuthPolicy and
-  # for Runtime.withLimits attenuation of an existing Runtime. AuthPolicy
-  # receives availableRuntime as an upper-bound template; the effective
-  # allowlists stay in the private ExecutionIssuer. Possessing a scope grants
-  # nothing. Container acquisition is the independent ContainerStore
-  # capability and is never authorized by this descriptor.
-  #
   # Each flag can retain only the source rights of this particular grant.
   # Authorize provider access, cache hits, directories and missing edges
   # independently of final execution. Unknown file identity needs authorized
   # traversal or a verified mapping. Recheck final identity before compilation,
-  # cache publication and handoff. No general retrieval or registry access.
-  acquireWasm @2 :Bool = false;
-  # Retired acquisition flag. Keep ordinal @3 and Bool wire shape so existing
-  # messages decode. New senders must leave it false; true is rejected.
-  retiredAcquireContainers @3 :Bool = false;
+  # cache publication and handoff. No general retrieval authority.
+  acquireWasm       @2 :Bool = false;
+  acquireContainers @3 :Bool = false;
 }
 
 interface ExecutionIssuer @0xba8c70e5a81a0c7e {
@@ -139,30 +121,18 @@ interface ExecutionIssuer @0xba8c70e5a81a0c7e {
   # or compilation during login. Acquisition is scoped to this exact input.
   # Reject acquire on inline bytes. A known raw Wasm identity alone does
   # not authorize retrieval. Reject unresolved locators during staging.
-
-  containerStore @2 () -> (store :ContainerStore);
-  # Stage one independent image-acquisition capability. Calls perform no
-  # network or image resolution during login and remain inert until commit.
-  # Refuses when the Host withholds container acquisition. Commit binds the
-  # UserId used to attribute acquisition operations. Owning or issuing Runtime
-  # or an Executor never implies ContainerStore authority.
 }
 
 interface AuthPolicy @0xdbcaf24c23d226b9 {
   authorize @0 (verifyingKey :Data, execution :ExecutionIssuer,
                 availableRuntime :ExecutionScope,
-                applications :List(Export),
-                availableContainerStore :Bool = false) -> (decision :Decision);
+                applications :List(Export)) -> (decision :Decision);
   # The policy selects named application capabilities for its session.
   # An absent list offers nothing. Grants stay inert until login commits.
-  # availableRuntime is an ExecutionScope issuance and attenuation template.
-  # Supply any per eligible backend and the permitted acquireWasm flag; never
-  # serialize only lists. Keep the effective allowlists in the issuer. Omit
-  # the template when Runtime issuance is withheld, including direct-only
-  # registration. availableContainerStore independently offers ContainerStore
-  # issuance through the same private issuer; Runtime and ContainerStore may
-  # be granted separately. The policy decides which capabilities to request
-  # and return in the authenticated session Membrane.
+  # availableRuntime is a bounded request template. Supply any per eligible
+  # backend and the permitted acquisition flags. Never serialize only lists.
+  # Keep the effective allowlists in the issuer. Omit the template when
+  # Runtime issuance is withheld, including direct-only registration.
   # Terminal sends the 32-byte Ed25519 key from a verified challenge.
   # Only the trusted policy selected for this generation can bind a user.
   # A null execution pointer withholds issuance. Keep the issuer private.
@@ -177,6 +147,10 @@ interface AuthPolicy @0xdbcaf24c23d226b9 {
     }
   }
 }
+
+# A single canonical binary CID. Preserve implicit version and codec for
+# CIDv0 locators. Reject nonminimal encodings and trailing bytes.
+using CID = Data;
 
 # Preserve the existing inline-composite commandPath list and record ID.
 struct CommandDirectory @0xba38874160b445d7 {
@@ -200,7 +174,17 @@ struct ContainerImage {
   # Neither the index nor configuration digest identifies the executable.
 }
 
+struct Executable @0xf936f3348f3397c2 {
+  union {
+    bytecode  @0 :Data; # Nonempty Wasm component.
+    cid       @1 :CID;  # Wasm raw block or UnixFS locator.
+    unixfs    @2 :UnixFSPath;
+    container @3 :ContainerImage;
+  }
+}
+
 struct ContainerSource @0x9f1d2c3b4a5e6f70 {
+  platform @2 :Text;
   union {
     registry @0 :Text;
     # Ordinary registry reference. The Host applies its configured acquisition
@@ -220,29 +204,22 @@ struct ContainerAcquisition @0xa1b2c3d4e5f60718 {
   reusedBytes @3 :UInt64;
 }
 
-interface ContainerStore @0xb2c3d4e5f6071829 {
-  acquire @0 (source :ContainerSource, platform :Text)
-    -> (acquisition :ContainerAcquisition);
-  # Acquire and verify any supported image within the Host's configured
-  # acquisition boundaries into its shared content-deduplicated OCI cache.
-  # Registry tags resolve under the Host's trusted endpoint/default-registry
-  # configuration; IPFS roots select the unique requested platform and retrieve
-  # only its dependencies. Granular registry/repository restrictions are deferred.
-  # Preserve exact compressed layer blobs. Reject malformed, altered or incomplete
-  # layouts without publishing a selectable index entry. Acquisition operations
-  # are attributed to the bound UserId.
-  #
-  # Acquisition is separate from preparation and execution. This capability
-  # grants no execution, preparation, profile or Runtime authority. Existing
-  # prepared execution stays available without ContainerStore possession.
+struct PullSource {
+  union {
+    wasm @0 :Executable; # Only cid or unixfs. Inline bytes need no retrieval.
+    container @1 :ContainerSource; # A locator, never an execution identity.
+  }
 }
 
-struct Executable @0xf936f3348f3397c2 {
+struct WasmAcquisition {
+  executableCid @0 :CID; # Raw BLAKE3 CID of the verified file bytes.
+  sourceFile @1 :CID;    # Original file CID, possibly a UnixFS DAG root.
+}
+
+struct Acquisition {
   union {
-    bytecode  @0 :Data; # Nonempty Wasm component.
-    cid       @1 :CID;  # Wasm raw block or UnixFS locator.
-    unixfs    @2 :UnixFSPath;
-    container @3 :ContainerImage;
+    wasm @0 :WasmAcquisition;
+    container @1 :ContainerAcquisition;
   }
 }
 
@@ -268,6 +245,12 @@ interface Runtime @0xa7d21406442b16c1 {
   # Absent scope inherits. In a present scope, omitted selections and
   # false flags drop rights. Reject empty results and unauthorized entries.
   # An any selection keeps a restricted parent restricted. No new acquisition.
+
+  pull @2 (source :PullSource) -> (acquisition :Acquisition);
+  # Require source authority on this Runtime, including for cache hits.
+  # Verify content without compilation, preparation or execution. Return
+  # immutable identity and provenance only. Fail by RPC error on denial,
+  # unavailable content, directories, malformed input or verification failure.
 }
 
 struct Limit {

@@ -12,6 +12,7 @@ Use a matched Host, client and [execution generation](capabilities.md#execution-
 |---|---|
 | Default Host and CLI | `cargo build --locked -p ww` |
 | Linux or macOS Host library and CLI | `cargo build --locked -p ww --features native-cells` |
+| OCI acquisition on Linux or macOS | `cargo build --locked -p ww --features native-pull` |
 | Offline image verification and preparation | [native-oci](../crates/native-oci/README.md) |
 | Separate registry client | `cargo test --locked -p native-oci --features registry` |
 | Linux ARM64 supervisor and adapter | `cargo build --locked --release --manifest-path crates/native-supervisor/runtime/Cargo.toml --bins` on a provisioned builder |
@@ -125,7 +126,8 @@ ceiling. Native profiles do not pin kernel or policy digests. Operators
 requiring immutable kernel or policy versions can pin their FHS inputs, for
 example with an explicit root selection or targeted overlay.
 
-PID0 receives only the route and binary manifest CID encoded in hex.
+For a prepared profile, PID0 receives the route and binary manifest CID
+encoded in hex.
 It requests that exact image through registration and passes the selection
 to the authorization policy. The owner policy checks the verified login key
 before issuing any execution capability. A replacement policy can decline
@@ -136,6 +138,10 @@ the grant. Never approve a policy that delegates more than intended.
 | `runtime` | A Runtime with the offered Wasm rights and the selected container. The ordinary owner policy retains Wasm and Glia execution. |
 | `direct` | A repeatable image-bound `command.executor`. The session omits Runtime. |
 | `once` | The same direct designation with one dispatch shared across aliases and descendants. Each new login can receive a new grant. |
+
+When the Host also enables OCI acquisition, the stock Runtime can pull
+images within Host limits. Only the approved profile can run. The direct
+and single-use owner sessions have no Runtime for remote pulls.
 
 A generation-specific development binding retains its Wasm-only ceiling
 and withholds native authority. A login, load or identity query starts
@@ -158,7 +164,7 @@ resolve uncertain teardown before restarting. A restarted Host refuses to
 load a profile whose `state` directory contains any `.guest-*` macOS staging
 tree or a non-empty `cell-*` Linux execution tree. An empty `cell-*` directory
 from a failed preflight does not block restart. Omit `--native-profile`
-to boot with default Wasm-only issuance.
+to withhold native execution. A Host can still offer OCI acquisition.
 
 #### Restricted lending through a replacement policy
 
@@ -170,14 +176,16 @@ The Host keeps responsibility for the operator profile route, exact manifest,
 platform, resource ceiling and single-use flag.
 
 PID0 forwards `WW_NATIVE_PROFILE=<route>:<manifest-hex>` to the policy Cell.
-The route is `runtime`, `direct` or `once`; the manifest hex identifies the
-prepared image. The policy must request that exact manifest with platform
-`linux/arm64`:
+The route is `runtime`, `direct` or `once`. The manifest hex identifies the
+prepared image. To lend only that image, request the exact manifest with
+platform `linux/arm64`.
 
 - On the `runtime` route, request a Runtime scope with `containers.only[1]`
   for the selected manifest. Omit `wasm` to give the user no Wasm authority.
-  The Host refuses another manifest, acquisition and any load outside the
-  issued scope.
+  Leave `acquireContainers` false. The Host refuses another manifest,
+  acquisition and any load outside the issued scope. To retain offered
+  acquisition rights, use `containers.any` with `acquireContainers` instead.
+  The private execution ceiling still limits loading to the prepared profile.
 - On the `direct` or `once` route, request an `ExecutionIssuer` container
   Executor and export it as `command.executor` in the session. The session
   omits Runtime. The Host refuses `acquire = true` and another manifest. The
@@ -201,20 +209,10 @@ restricted lending, denial and retirement.
    size and hash, adapter and supervisor hashes under independent operator
    control. Protect the inputs and their ancestors throughout execution.
    Reject an unapproved store even if its descriptor describes an approved
-   manifest. Local `ww pull --container` acquisition from a registry or
-   Kubo-hosted UnixFS OCI layout writes only a verified layout under
-   `~/.ww/oci`; it preserves exact compressed layer blobs and does not prepare
-   a store or change this approval. Remote `ww pull --host` uses the
-   independently granted `ContainerStore` session capability and the Host's
-   shared content-deduplicated OCI cache; acquisition operates within the Host's
-   configured boundaries, is attributed to the committed `UserId`, and does not
-   prepare or execute an image. Granular registry/repository restrictions,
-   cache capacity/concurrency/eviction policy and per-user quotas/bandwidth are
-   outside this acquisition slice. Existing prepared execution remains available
-   without `ContainerStore` authority. Runtime preparation of authorized images
-   on demand, prepared-result caching under resource limits and transparent
-   `ww run` acquisition remain a separate execution-integration slice; see
-   [ContainerStore boundaries](designs/container-store.md).
+   manifest. [`ww pull --container`](cli.md#ww-pull) writes a verified OCI
+   layout locally or on the authenticated Host with `--host`. Acquisition
+   preserves compressed layer bytes and leaves the approved store unchanged.
+   See [Runtime acquisition](designs/runtime-pull.md).
 2. On ARM64 Linux, run `ww doctor` for static checks of the current
    account and cgroup. For the actual delegated path, run
    `cargo run --locked -p native-supervisor --example prerequisites -- "$BASE"`
@@ -242,9 +240,7 @@ restricted lending, denial and retirement.
    or exact direct grant through [ExecutionIssuer](capabilities.md#execution-issuance-contract).
    For the CLI, export one Runtime or one direct `command.executor` with
    identity and spawn permission. Commit binds the administrative owner.
-   No acquisition, build or materialization runs during login. The current
-   acquisition slice does not lazily prepare on load; Runtime preparation of
-   authorized images on demand is a separate execution-integration slice.
+   No acquisition, build or materialization runs during login or load.
 6. Invoke [`ww run --container`](cli.md) with the selected manifest digest.
    Omit command arguments to use the fixed command. The only other accepted
    argv is the complete approved command. The ordinary adapter withholds

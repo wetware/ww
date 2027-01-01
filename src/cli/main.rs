@@ -19,7 +19,6 @@ mod image_cmd;
 mod installation;
 mod ns_cmd;
 mod p3_toolchain;
-#[cfg(native_pull)]
 mod pull_cmd;
 mod run_cmd;
 mod upgrade_cmd;
@@ -346,11 +345,7 @@ enum Commands {
         action: DaemonAction,
     },
 
-    /// Pull an OCI container image layout into the local private store.
-    ///
-    /// Registry acquisition verifies the selected linux/arm64 image without
-    /// preparing an archive or granting execution authority.
-    #[cfg(native_pull)]
+    /// Acquire and verify a file or OCI image locally or on an authenticated Host.
     Pull(pull_cmd::PullArgs),
 
     /// Publish a built image tree to IPFS.
@@ -879,7 +874,6 @@ impl Commands {
             Commands::Uninstall { check, json } => installation::uninstall(check, json).await,
             Commands::Upgrade(args) => upgrade_cmd::run(args).await,
             Commands::Keygen { output } => Self::keygen(output).await,
-            #[cfg(native_pull)]
             Commands::Pull(args) => args.run().await,
             Commands::Push { path, ipfs_url } => Self::push(path, ipfs_url).await,
             Commands::Doctor {
@@ -2104,7 +2098,7 @@ system::export!({iface_name}Guest);
             std::sync::Arc::clone(&filesystem_resources),
         ).with_content_client(ipfs_client.clone());
         #[cfg(native_pull)]
-        let inputs = inputs.with_container_store(ww::container_store::Settings::from_env()?);
+        let inputs = inputs.with_container_pull(ww::container_pull::Settings::from_env()?);
         #[cfg(native_cells)]
         let inputs = inputs.with_native_profile(operator);
         let exit_code = 'generations: loop {

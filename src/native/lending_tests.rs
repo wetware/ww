@@ -176,7 +176,7 @@ impl auth_policy::Server for Policy {
                     let mut acquire = issuer.runtime_request();
                     let mut scope = acquire.get().init_scope();
                     scope.reborrow().init_containers().set_any(());
-                    scope.set_retired_acquire_containers(true);
+                    scope.set_acquire_containers(true);
                     if acquire.send().promise.await.is_ok() {
                         return Err(capnp::Error::failed(
                             "policy acquired a container Runtime".into(),

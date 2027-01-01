@@ -47,11 +47,10 @@ pub struct ExecutionAttempt {
     /// Available Wasm Runtime and whether its provisioned sources may be used.
     /// None withholds the Wasm backend. Never disclose the selection list.
     pub wasm_runtime: Option<bool>,
-    /// Prepared containers only. Never implies permission to acquire images.
+    /// Offer the container selection in the Runtime template.
     pub container_runtime: bool,
-    /// Host offers independently issued image acquisition. Never implies
-    /// execution authority or permission for a prepared image.
-    pub container_store: bool,
+    /// Whether the Runtime may also acquire container sources.
+    pub acquire_containers: bool,
     pub applications: Vec<(&'static str, capnp::capability::Client)>,
     guard: EpochGuard,
     pending: Rc<RefCell<Vec<Activation>>>,
@@ -68,7 +67,7 @@ impl ExecutionAttempt {
             issuer,
             wasm_runtime: None,
             container_runtime: false,
-            container_store: false,
+            acquire_containers: false,
             applications: Vec::new(),
             guard,
             pending,

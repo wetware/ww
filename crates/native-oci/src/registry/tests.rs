@@ -406,3 +406,24 @@ fn compressed_limit_rejects_descriptor_before_layer_request() {
     assert!(err.to_string().contains("compressed byte limit"));
     assert!(verify_cached(dir.path(), &pin, ARM).is_err());
 }
+
+#[test]
+fn retirement_after_transfer_withholds_index_and_allows_verified_reuse() {
+    let image = Fixture::image("arm64", 1, false);
+    let dir = tempdir().unwrap();
+    let last = dir
+        .path()
+        .join("blobs/sha256")
+        .join(image.layer.strip_prefix("sha256:").unwrap());
+    image.run(|registry| {
+        let result = registry.pull_guarded(dir.path(), TAG, ARM, || {
+            anyhow::ensure!(!last.exists(), "retired");
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "retired");
+        assert!(verify_cached(dir.path(), &image.pin(), ARM).is_err());
+        let retry = registry.pull(dir.path(), TAG, ARM).unwrap();
+        assert!(retry.reused_bytes > 0);
+        assert_eq!(retry.image.manifest_digest, image.manifest);
+    });
+}

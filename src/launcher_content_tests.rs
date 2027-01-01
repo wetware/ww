@@ -53,13 +53,8 @@ impl Store {
     }
 }
 
-pub(super) async fn load(
-    runtime: &runtime::Client,
-    input: Executable<'_>,
-) -> capnp::Result<LoadOutcome> {
-    let mut request = runtime.load_request();
-    let mut wire = request.get().init_executable();
-    match &input {
+fn write_input(mut wire: system_capnp::executable::Builder<'_>, input: &Executable<'_>) {
+    match input {
         Executable::Bytecode(bytes) => wire.set_bytecode(bytes),
         Executable::Cid(cid) => wire.set_cid(&cid.to_bytes()),
         Executable::Unixfs { root, components } => {
@@ -68,6 +63,95 @@ pub(super) async fn load(
             path.set_path(components.join("/").as_str());
         }
     }
+}
+
+pub(super) async fn pull(
+    runtime: &runtime::Client,
+    input: &Executable<'_>,
+) -> capnp::Result<(Cid, Cid)> {
+    let mut request = runtime.pull_request();
+    write_input(request.get().init_source().init_wasm(), input);
+    let response = request.send().promise.await?;
+    let system_capnp::acquisition::Wasm(file) = response.get()?.get_acquisition()?.which()? else {
+        panic!("wrong acquisition type")
+    };
+    let file = file?;
+    Ok((
+        Cid::try_from(file.get_executable_cid()?).unwrap(),
+        Cid::try_from(file.get_source_file()?).unwrap(),
+    ))
+}
+
+#[tokio::test]
+async fn runtime_pull_verifies_bytes_without_compiling_or_granting_traversal() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let bytes = b"content without a Wasm header";
+            let expected = cell::routing_key::derive(bytes);
+            let mut blocks = Store::default();
+            let raw = blocks.insert(0x55, bytes.to_vec());
+            let root = blocks.directory(raw, bytes.len());
+            blocks.backing.insert(expected, bytes.to_vec());
+            let corrupt = blocks.insert(0x55, b"wrong".to_vec());
+            blocks.backing.insert(corrupt, b"other".to_vec());
+            let store = Arc::new(Mutex::new(blocks));
+            let (client, server) = serve(store.clone()).await;
+            let (runtime, _publisher, shutdown, compiler) = provider(client).await;
+            let file = Executable::Unixfs {
+                root,
+                components: vec!["app".into()],
+            };
+            assert_eq!(pull(&runtime, &file).await.unwrap(), (expected, raw));
+            assert!(load(&runtime, file).await.is_err());
+            assert!(pull(&runtime, &Executable::Cid(corrupt)).await.is_err());
+            assert!(pull(&runtime, &Executable::Cid(root)).await.is_err());
+            assert!(pull(&runtime, &Executable::Bytecode(bytes)).await.is_err());
+            let mut restrict = runtime.with_limits_request();
+            let mut scope = restrict.get().init_scope();
+            scope.set_acquire_wasm(true);
+            scope.init_wasm().init_only(1).set(0, &expected.to_bytes());
+            let exact = restrict
+                .send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_runtime()
+                .unwrap();
+            assert_eq!(
+                pull(&exact, &Executable::Cid(expected)).await.unwrap(),
+                (expected, expected)
+            );
+            let reads = store.lock().unwrap().reads;
+            assert!(pull(&exact, &Executable::Cid(raw)).await.is_err());
+            assert!(pull(&exact, &Executable::Cid(root)).await.is_err());
+            let mut restrict = exact.with_limits_request();
+            restrict.get().init_scope().init_wasm().set_any(());
+            let dropped = restrict
+                .send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_runtime()
+                .unwrap();
+            assert!(pull(&dropped, &Executable::Cid(expected)).await.is_err());
+            assert_eq!(store.lock().unwrap().reads, reads);
+            shutdown.send(()).unwrap();
+            compiler.await.unwrap().unwrap();
+            server.abort();
+        })
+        .await;
+}
+
+pub(super) async fn load(
+    runtime: &runtime::Client,
+    input: Executable<'_>,
+) -> capnp::Result<LoadOutcome> {
+    let mut request = runtime.load_request();
+    write_input(request.get().init_executable(), &input);
     let call = request.send();
     let dependent = call.pipeline.get_executor().executable_cid_request().send();
     let response = call.promise.await;
@@ -399,6 +483,7 @@ async fn kubo_peer_cold_warm_and_unavailable() {
                     (Executable::Cid(inline), inline),
                     (Executable::Cid(chunked), chunked),
                 ] {
+                    assert_eq!(pull(&runtime, &input).await.unwrap(), (expected, file));
                     let LoadOutcome::Loaded {
                         bytecode_cid,
                         source_file,

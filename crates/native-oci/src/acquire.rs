@@ -224,6 +224,17 @@ impl LayoutCache {
         reference: &str,
         platform: &str,
     ) -> Result<VerifiedImage> {
+        self.verify_and_commit_guarded(root, reference, platform, || Ok(()))
+    }
+
+    /// Acquire the publication guard after verification, before updating the index.
+    pub fn verify_and_commit_guarded<G>(
+        &self,
+        root: &ObjectDescriptor,
+        reference: &str,
+        platform: &str,
+        admit: impl FnOnce() -> Result<G>,
+    ) -> Result<VerifiedImage> {
         ensure!(platform == crate::PLATFORM, "unsupported platform");
         let (_, pin) = pinned(reference)?;
         ensure!(pin == root.digest, "reference pin mismatch");
@@ -231,6 +242,7 @@ impl LayoutCache {
         desc.validate()?;
         let (layout, _) = Layout::open(&self.path)?;
         let (image, selected) = verify(layout, &desc, reference, |_| Ok(()))?;
+        let _publication = admit()?;
         self.cache.commit(&desc, &selected)?;
         Ok(image)
     }
@@ -460,6 +472,15 @@ mod tests {
         cache
             .store(&image.layer_object(), &image.layer[..])
             .unwrap();
+        assert!(cache
+            .verify_and_commit_guarded(
+                &root,
+                &reference,
+                "linux/arm64",
+                || -> anyhow::Result<()> { anyhow::bail!("retired") }
+            )
+            .is_err());
+        assert!(verify_cached(dir.path(), &reference, "linux/arm64").is_err());
         let verified = cache
             .verify_and_commit(&root, &reference, "linux/arm64")
             .unwrap();
