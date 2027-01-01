@@ -2,6 +2,9 @@
 //! use the transport without the parser by disabling default features.
 //! No command-entry event reads the evaluated program's input.
 
+mod indent;
+pub use indent::newline_with_indent;
+
 pub mod transport;
 
 #[cfg(feature = "session")]

@@ -134,6 +134,41 @@ fn only_unexpected_eof_on_automatic_enter_requests_continuation() {
 }
 
 #[test]
+fn continuation_newlines_indent_incomplete_and_multiline_drafts() {
+    let mut s = session();
+    append(&mut s, "let result = if true then");
+    assert!(enter(&mut s).is_none());
+    assert_eq!(s.draft(), "let result = if true then\n  ");
+    assert_eq!(s.mode(), Mode::Multiline);
+    append(&mut s, "21 else 22");
+    let phrase = s.submit().unwrap().unwrap();
+    assert!(matches!(phrase.parsed().root(), Phrase::Definition(_)));
+    s.finish(phrase, Outcome::Consumed).unwrap();
+
+    let mut s = session();
+    append(&mut s, "let result =");
+    assert!(enter(&mut s).is_none());
+    assert_eq!(s.draft(), "let result =\n  ");
+    append(&mut s, "21");
+    let phrase = s.submit().unwrap().unwrap();
+    assert_eq!(phrase.source(), "let result =\n  21");
+    s.finish(phrase, Outcome::Consumed).unwrap();
+
+    let mut s = session();
+    append(&mut s, "match Some 1 {");
+    s.newline(14).unwrap();
+    assert_eq!(s.draft(), "match Some 1 {\n  ");
+    append(&mut s, "case Some x -> x");
+    s.newline(s.draft().len()).unwrap();
+    assert_eq!(s.draft(), "match Some 1 {\n  case Some x -> x\n  ");
+
+    let mut s = session();
+    s.paste(0..0, "  }").unwrap();
+    s.newline(3).unwrap();
+    assert_eq!(s.draft(), "  }\n");
+}
+
+#[test]
 fn handoff_preserves_exact_magnitudes_for_contextual_checking() {
     let mut s = session();
     for (text, negative, magnitude) in [

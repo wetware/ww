@@ -175,7 +175,7 @@ mod tests {
         let error = protocol::<()>(Err(Fault::Incompatible(1))).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "incompatible shell protocol: the peer speaks version 1; this client requires version 2"
+            "incompatible shell protocol: the peer speaks version 1; this client requires version 3"
         );
         let error = protocol::<()>(Err(Fault::Protocol)).unwrap_err();
         assert_eq!(error.to_string(), "shell transport: Protocol");

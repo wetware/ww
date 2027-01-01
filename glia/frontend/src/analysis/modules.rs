@@ -20,6 +20,10 @@ pub enum ExportKind {
     Function,
     Value,
     Alias,
+    /// A public type name, including an opaque type whose constructors stay private.
+    Type,
+    /// A public constructor of a non-opaque public type.
+    Constructor,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

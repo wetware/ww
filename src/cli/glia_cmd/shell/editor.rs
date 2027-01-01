@@ -546,8 +546,10 @@ impl Editor {
                 }
             }
             Event::Draft(Change::InsertNewline) => {
-                self.text.insert(self.cursor, '\n');
-                self.cursor += 1;
+                let insertion = glia_shell::newline_with_indent(&self.text, self.cursor);
+                self.text
+                    .replace_range(self.cursor..self.cursor, &insertion);
+                self.cursor += insertion.len();
                 self.nav = None;
             }
             Event::Draft(Change::Cleared) => {
@@ -1861,6 +1863,27 @@ mod tests {
             function,
             arity,
         }
+    }
+
+    #[test]
+    fn continuation_newline_inserts_automatic_indentation_in_editor() {
+        let mut client = ready_client(99);
+        let mut editor = Editor {
+            text: "match x {".into(),
+            cursor: 9,
+            ..Editor::default()
+        };
+        let mut out = String::new();
+        editor
+            .event(
+                &mut client,
+                Event::Draft(Change::InsertNewline),
+                80,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(editor.text, "match x {\n  ");
+        assert_eq!(editor.cursor, 12);
     }
 
     fn ready_client(id: u64) -> Client {

@@ -40,9 +40,10 @@ const _: () = assert!(SOURCE_BYTES == glia_frontend::SOURCE_BYTES);
 
 /// Shell protocol version carried by every frame prefix. Version 2 adds
 /// read-only completion and retires Cell-side command history (the recall
-/// and snapshot frames). A peer speaking another version is reported as
+/// and snapshot frames). Version 3 makes inserted newlines carry automatic
+/// continuation indentation. A peer speaking another version is reported as
 /// incompatible at connection time.
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 
 /// One bounded read-only completion candidate. The executable identity stays
 /// inside the shell Cell; only spelling and display shape cross the wire.
@@ -109,6 +110,8 @@ pub enum Action<'a> {
 pub enum Change {
     Applied,
     Cleared,
+    /// The Cell inserted a newline plus the indentation computed by
+    /// [`crate::newline_with_indent`] at the acknowledged draft cursor.
     InsertNewline,
     /// Only the submission mode changed. No source bytes were applied.
     Explicit,

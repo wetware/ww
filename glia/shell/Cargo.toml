@@ -11,6 +11,7 @@ session = ["dep:glia-frontend", "dep:glia-diagnostic"]
 [dependencies]
 glia-frontend = { path = "../frontend", optional = true }
 glia-diagnostic = { path = "../diagnostic", optional = true }
+glia-lex = { path = "../lex" }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2.177"

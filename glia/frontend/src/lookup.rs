@@ -60,7 +60,7 @@ impl LibraryPrelude {
 }
 
 /// One checked public export. `arity` counts declared parameters for a
-/// function and is zero for values and aliases.
+/// function and is zero for values, aliases, types and constructors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisibleExport {
     pub name: String,
@@ -93,9 +93,10 @@ pub enum ModuleLookupError {
 }
 
 impl ModuleLookupError {
-    /// True when an explicit source or checker resource bound stopped lookup.
-    /// Callers can report an incomplete/truncated answer instead of treating
-    /// this as a language rejection. Language, resolution and transport
+    /// True when an explicit source or checker resource bound stopped lookup,
+    /// or a provider I/O or grant failure may have hidden source. Callers can
+    /// report an incomplete/truncated answer instead of treating this as a
+    /// definitive language rejection. Language, parse and resolution
     /// diagnostics return false.
     pub fn is_incomplete(&self) -> bool {
         match self {
@@ -106,6 +107,7 @@ impl ModuleLookupError {
                     | crate::DiagnosticKind::TokenLimit
                     | crate::DiagnosticKind::AllocationFailure
             ),
+            Self::Resolve(ResolveError::Provider(_)) => true,
             Self::Resolve(_) => false,
             Self::Check(error) => error.failure.is_resource(),
         }
@@ -160,9 +162,12 @@ impl FhsLibrary {
             )?;
             let entry = set.entry();
             let checked = entry.module_exports(work)?;
-            let mut exports = Vec::new();
-            exports
-                .try_reserve_exact(checked.exports().len())
+            let declarations = entry.type_declarations();
+            let public_types = checked.types().public_types().count();
+            let constructors = checked.types().public_constructors().count();
+            let mut ordered = Vec::new();
+            ordered
+                .try_reserve_exact(checked.exports().len() + public_types + constructors)
                 .map_err(|_| Failure::Resource(Error::Allocation))?;
             for export in checked.exports() {
                 if export.visibility != Visibility::Public {
@@ -171,12 +176,45 @@ impl FhsLibrary {
                 let arity = entry
                     .parameters(export.binding)
                     .map_or(0, |parameters| parameters.len());
-                exports.push(VisibleExport {
-                    name: export.name.clone(),
-                    kind: export.kind,
-                    arity,
-                });
+                ordered.push((
+                    export.origin.span.start,
+                    VisibleExport {
+                        name: export.name.clone(),
+                        kind: export.kind,
+                        arity,
+                    },
+                ));
             }
+            for (name, id, _arity, _visibility) in checked.types().public_types() {
+                let start = declarations
+                    .iter()
+                    .find(|declaration| declaration.id == id)
+                    .map_or(0, |declaration| declaration.origin.span.start);
+                ordered.push((
+                    start,
+                    VisibleExport {
+                        name: name.to_owned(),
+                        kind: ExportKind::Type,
+                        arity: 0,
+                    },
+                ));
+            }
+            for constructor in checked.types().public_constructors() {
+                ordered.push((
+                    constructor.origin.span.start,
+                    VisibleExport {
+                        name: constructor.name.clone(),
+                        kind: ExportKind::Constructor,
+                        arity: 0,
+                    },
+                ));
+            }
+            ordered.sort_by_key(|(start, _)| *start);
+            let mut exports = Vec::new();
+            exports
+                .try_reserve_exact(ordered.len())
+                .map_err(|_| Failure::Resource(Error::Allocation))?;
+            exports.extend(ordered.into_iter().map(|(_, export)| export));
             Ok(CheckedModuleExports {
                 module: module.to_owned(),
                 exports,

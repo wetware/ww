@@ -3212,6 +3212,7 @@ version = "0.1.0"
 dependencies = [
  "glia-diagnostic",
  "glia-frontend",
+ "glia-lex",
  "libc",
 ]
 
