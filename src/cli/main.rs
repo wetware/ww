@@ -2103,6 +2103,8 @@ system::export!({iface_name}Guest);
             pinset_cache,
             std::sync::Arc::clone(&filesystem_resources),
         ).with_content_client(ipfs_client.clone());
+        #[cfg(native_pull)]
+        let inputs = inputs.with_container_store(ww::container_store::Settings::from_env()?);
         #[cfg(native_cells)]
         let inputs = inputs.with_native_profile(operator);
         let exit_code = 'generations: loop {

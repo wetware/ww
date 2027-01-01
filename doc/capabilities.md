@@ -673,25 +673,35 @@ cannot inspect which grants the policy placed inside the session.
    scopes authorize issuance independently. Omitting either scope withholds
    that route. Omitting the ceiling withholds both. Stock PID0 requests
    `wasm.any` and `acquireWasm` on each route and inherits Host fuel limits.
-   An image-only direct registration cannot issue a Runtime.
+   An image-only direct registration cannot issue a Runtime. ContainerStore
+   issuance is a separate Host opt-in and is not encoded in this ceiling.
 2. After proof verification, Terminal starts one [attempt](../crates/authority/src/execution.rs)
    for the effective ceiling. `AuthPolicy.authorize` receives the verified
-   key, optional `execution` issuer and optional named `applications` from
-   the same attempt. When Runtime issuance is available,
-   `availableRuntime` contains `any` for each eligible backend and the
-   permitted Wasm acquisition flag.
-   This request template never discloses an allowlist. The Host enforces
-   the actual ceiling. Never substitute PID0's Runtime.
+   key, optional `execution` issuer, optional named `applications`, and an
+   independent `availableContainerStore` offer from the same attempt. When
+   Runtime issuance is available, `availableRuntime` contains `any` for each
+   eligible backend and the permitted `acquireWasm` flag. `ExecutionScope`
+   is an issuance and attenuation descriptor, not a capability: identity
+   selections bound Runtime issuance and `Runtime.withLimits` attenuation;
+   it never grants acquisition. Its `acquireContainers` field is retired
+   semantically; ordinal `@3` remains as `retiredAcquireContainers` only for
+   wire compatibility and true values are rejected. `acquireWasm` is
+   unchanged. The request template never discloses an allowlist. The Host
+   enforces the actual ceiling. Never substitute PID0's Runtime.
 3. `ExecutionIssuer.runtime(scope, limits)` requires an explicit nonempty
    [scope](api/wasm-guest.md#runtime).
    `ExecutionIssuer.executor(executable, limits, singleUse, acquire)`
    binds inline bytes with `acquire = false` or
    a canonical raw Wasm CID with `acquire = true` and separate authority to
    retrieve that identity. A container grant binds an authorized selected
-   manifest and platform with `acquire = false`. Reject unresolved locators. The issuer performs
-   no provider reads or compilation during login. Each attempt can stage
-   16 grants and retain 16 MiB including selections and descriptors. Each
-   component is limited to 8 MiB. Dropping references does not refund usage.
+   manifest and platform with `acquire = false`. Reject unresolved locators.
+   `ExecutionIssuer.containerStore()` stages an independent, epoch- and
+   owner-bound acquisition capability when the Host offers it. Runtime,
+   Executor and ContainerStore issuance are independent; none implies
+   another. The issuer performs no provider reads, image resolution or
+   compilation during login. Each attempt can stage 16 grants and retain
+   16 MiB including selections and descriptors. Each component is limited
+   to 8 MiB. Dropping references does not refund usage.
 4. Policy must await the requested grants before returning its decision.
    Call `attempt.seal()` immediately on reply. All aliases then lose issuance
    authority. Move the resulting `ExecutionCommitment` into `SessionGrant`
@@ -720,6 +730,35 @@ can supply a child Membrane but cannot change that owner. The native server
 forwards the original spawn parameters to preserve invocation provenance.
 Epoch retirement blocks new admission and stale handoffs. Existing owning
 Process references retain their normal lifetime semantics.
+
+### ContainerStore acquisition capability
+
+`Membrane.graft` carries an optional `ContainerStore` field independently of
+`Runtime` and executable selections. Possession authorizes acquisition only.
+It grants no preparation, profile approval, Runtime or execution authority.
+A session with only `ContainerStore` can pull images but cannot run them.
+Owning Runtime or an Executor does not imply store access, and existing
+prepared images remain executable without `ContainerStore` authority.
+
+`ContainerStore.acquire(source, platform)` accepts one registry reference or
+one `/ipfs/<cid>` UnixFS directory root containing a standard OCI layout.
+The Host applies its trusted registry and Kubo configuration. Acquisition
+reuses the same verified private local OCI layout and locked cache as local
+`ww pull`: select one explicit `linux/arm64` platform, retrieve only selected
+dependencies, preserve exact compressed layer blobs, verify descriptors,
+compressed digests and ordered expanded diff IDs, and publish `index.json`
+only after verification. Malformed, altered or incomplete layouts fail
+without publishing a selectable image. The result carries the exact selected
+`ContainerImage` manifest CID, platform, pinned reference and transfer
+counters; host paths stay private.
+
+ContainerStore staging is inert until login commit, binds the committed
+`UserId`, and retires with the epoch. The stock owner policy selects an
+offered store independently of Runtime or native execution routes. A
+replacement `AuthPolicy` can grant, omit or delegate it per verified key.
+Host resource admission, aggregate transfer/storage accounting and automatic
+preparation remain separate operator decisions; current acquisition retains
+the per-acquisition bounds in `native-oci` and the single-writer layout lock.
 
 ### Stock policy Cell
 
@@ -779,8 +818,10 @@ metadata, `Stat`, available networking and routing capabilities, and
 portion of `availableRuntime`, including permitted Wasm acquisition.
 An [operator profile](native-cells.md#policy-and-lifetime) can add one
 manifest to that request or select an exact direct Executor without Runtime.
-A container offer alone does not enable execution. Terminal binds the
-resulting capability to the owner's `UserId` at login commitment.
+Independently, when `availableContainerStore` is offered, the owner policy
+requests `ContainerStore` and includes it without requiring Runtime or a
+native route. A container offer alone does not enable execution. Terminal
+binds each resulting capability to the owner's `UserId` at login commitment.
 A failed issuance request fails login.
 The session omits `Identity`. Keep the persistent identity outside the image
 and all mounts.

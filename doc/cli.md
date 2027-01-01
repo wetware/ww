@@ -313,32 +313,52 @@ With Kubo and the pinned WASI toolchain installed, run
 ## ww pull
 
 On Linux and macOS builds with `--features native-pull`, acquire one verified
-`linux/arm64` OCI layout into the private local store `~/.ww/oci`.
+`linux/arm64` OCI layout into a private local store or through an authenticated
+Host session.
 
 ```sh
 ww pull --container rust:bookworm
+ww pull --host mikel --container rust:bookworm
+ww pull --container /ipfs/<cid>
 ```
+
+Without `--host`, acquisition writes the client-local layout at `~/.ww/oci`
+(or `WW_OCI_LAYOUT`). With `--host`, the CLI authenticates through the Host's
+user Terminal and calls `ContainerStore.acquire` on the session `Membrane`.
+The session must carry the independently granted `ContainerStore` capability;
+Runtime or an execution grant does not imply it. The Host reports acquisition
+denial separately from execution denial. The Host uses its own private layout
+and does not expose its path. Existing prepared images remain executable
+without `ContainerStore` authority.
 
 `--container` selects OCI content. No `--wasm` or `--glia` flags are accepted.
 Registry references accept ordinary shorthand with a configurable default
 registry. `WW_DEFAULT_REGISTRY` defaults to `docker.io`; `WW_REGISTRY_ENDPOINT`
 overrides the selected registry origin; `WW_OCI_LAYOUT` overrides the private
-layout path. The command prints the immutable pinned reference, selected
-manifest digest, platform and layout path. It acquires and verifies bytes only.
-It does not prepare an archive, grant execution or log in to a Host.
+layout path. Local acquisition prints the immutable pinned reference,
+selected manifest digest, platform, layout path and transfer counters. Remote
+`--host` acquisition prints the same identities and counters without exposing
+the Host layout path. The command acquires and verifies bytes only. It does
+not prepare an archive or grant execution; `--host` performs only the ordinary
+authenticated Terminal login for that acquisition request.
 
 Registry origins require HTTPS. Loopback IP literals may use HTTP for a local
-registry. `/ipfs/<cid>` references use Kubo at `--ipfs-url` (or `IPFS_API`)
-and identify one UnixFS directory root containing a standard OCI layout:
-`oci-layout`, `index.json` and `blobs/sha256`. Acquisition selects one unique
-`linux/arm64` layout root and manifest, retrieves only that platform's JSON
-objects and layer blobs, preserves exact compressed layer bytes, and stores
-them in the same private layout as registry pulls. Missing or malformed
-layouts, platform mismatches, altered blobs and diff-ID mismatches fail
-without publishing a selectable index entry. An interrupted pull leaves only
-a reserved partial object, which retry removes while reusing verified blobs.
-`--host` is reserved for future remote Host acquisition and is refused
-locally. IPFS acquisition does not prepare or execute an image.
+registry. `/ipfs/<cid>` references identify one UnixFS directory root
+containing a standard OCI layout: `oci-layout`, `index.json` and
+`blobs/sha256`. Local acquisition uses Kubo at `--ipfs-url` (or `IPFS_API`);
+remote acquisition uses the Host's configured Kubo. Acquisition selects one
+unique `linux/arm64` layout root and manifest, retrieves only that platform's
+JSON objects and layer blobs, preserves exact compressed layer bytes, and
+stores them in the same private layout as registry pulls. Missing or
+malformed layouts, platform mismatches, altered blobs and diff-ID mismatches
+fail without publishing a selectable index entry. An interrupted pull leaves
+only a reserved partial object, which retry removes while reusing verified
+blobs. Acquisition never prepares or executes an image.
+
+`--port` without `--host` is refused. `--host` and `--port` follow the Host
+selection rules used by `ww run`; `--ipfs-url` still configures Kubo for Host
+PeerID resolution and local IPFS acquisition. Remote registry and IPFS
+references follow the Host's existing configuration.
 
 ## ww boot
 

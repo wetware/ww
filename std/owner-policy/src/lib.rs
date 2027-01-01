@@ -91,6 +91,7 @@ impl auth_policy::Server for Policy {
 struct OwnerSession {
     applications: Vec<(&'static str, sys::executor::Client)>,
     runtime: Option<sys::runtime::Client>,
+    container_store: Option<sys::container_store::Client>,
     peer_id: Vec<u8>,
     command_path: Vec<Vec<u8>>,
     stat: sys::stat::Client,
@@ -115,6 +116,15 @@ impl Policy {
         session: &mut OwnerSession,
     ) -> capnp::Result<()> {
         let invalid = || capnp::Error::failed("invalid native selection".into());
+        if params.get_available_container_store() && params.has_execution() {
+            let reply = params
+                .get_execution()?
+                .container_store_request()
+                .send()
+                .promise
+                .await?;
+            session.container_store = Some(reply.get()?.get_store()?);
+        }
         let mut runtime_image = None;
         if let Some(selection) = &self.native {
             let (route, cid) = selection.split_once(':').ok_or_else(invalid)?;
@@ -178,6 +188,7 @@ impl Policy {
         let base = OwnerSession {
             applications: Vec::new(),
             runtime: None,
+            container_store: None,
             peer_id: host.to_bytes(),
             command_path: system::command_path(grant)?,
             stat: grant.get_stat()?,
@@ -243,6 +254,9 @@ impl membrane::Server for OwnerSession {
         system::set_command_path(grant.reborrow(), &self.command_path)?;
         if let Some(runtime) = &self.runtime {
             grant.set_runtime(runtime.clone());
+        }
+        if let Some(store) = &self.container_store {
+            grant.set_container_store(store.clone());
         }
         let mut network = grant.reborrow().init_network();
         let mut stream = network.reborrow().init_stream();
@@ -317,6 +331,7 @@ mod tests {
     impl sys::stat::Server for Stub {}
     impl sys::runtime::Server for Stub {}
     impl sys::executor::Server for Stub {}
+    impl sys::container_store::Server for Stub {}
     impl auth_capnp::identity::Server for Stub {}
     impl registration_capnp::registrar::Server for Stub {}
 
@@ -339,7 +354,7 @@ mod tests {
                     sys::wasm_selection::Any(())
                 ));
                 assert!(scope.get_acquire_wasm());
-                assert!(!scope.has_containers() && !scope.get_acquire_containers());
+                assert!(!scope.has_containers() && !scope.get_retired_acquire_containers());
                 results.get().set_runtime(capnp_rpc::new_client(Stub));
                 Ok(())
             }
@@ -385,6 +400,7 @@ mod tests {
                         grant.get_session()?.graft_request().send().promise,
                     )?;
                     assert_eq!(grant.get()?.has_runtime(), expected);
+                    assert!(!grant.get()?.has_container_store());
                     let extras = grant.get()?.get_extras()?;
                     if cfg!(feature = "glia-source") {
                         assert!(extras.is_empty());
@@ -476,6 +492,57 @@ mod tests {
             #[cfg(feature = "glia-source")]
             assert_eq!(extras.get(1).get_name()?.to_str()?, "command.executor");
         }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "glia-source"))]
+    #[test]
+    fn owner_selects_container_store_without_runtime() -> capnp::Result<()> {
+        use capnp::traits::ImbueMut;
+        use std::{cell::Cell, rc::Rc};
+
+        struct StoreIssuer(Rc<Cell<usize>>);
+        impl sys::execution_issuer::Server for StoreIssuer {
+            async fn container_store(
+                self: capnp::capability::Rc<Self>,
+                _: sys::execution_issuer::ContainerStoreParams,
+                mut results: sys::execution_issuer::ContainerStoreResults,
+            ) -> capnp::Result<()> {
+                self.0.set(self.0.get() + 1);
+                results.get().set_store(capnp_rpc::new_client(Stub));
+                Ok(())
+            }
+        }
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]).verifying_key();
+        let host = PublicKey::from(ed25519::PublicKey::try_from_bytes(key.as_bytes()).unwrap())
+            .to_peer_id();
+        let mut message = capnp::message::Builder::new_default();
+        let mut caps = Vec::new();
+        let mut source = message.init_root::<membrane::graft_results::Builder<'_>>();
+        source.imbue_mut(&mut caps);
+        source.set_peer_id(&host.to_bytes());
+        source.set_stat(capnp_rpc::new_client(Stub));
+        let policy: auth_policy::Client =
+            capnp_rpc::new_client(Policy::from_graft(source.into_reader())?);
+        let calls = Rc::new(Cell::new(0));
+        let mut request = policy.authorize_request();
+        request.get().set_verifying_key(key.as_bytes());
+        request
+            .get()
+            .set_execution(capnp_rpc::new_client(StoreIssuer(calls.clone())));
+        request.get().set_available_container_store(true);
+        let reply = futures::executor::block_on(request.send().promise)?;
+        assert_eq!(calls.get(), 1);
+        let auth_policy::decision::Granted(grant) = reply.get()?.get_decision()?.which()? else {
+            panic!("expected owner grant");
+        };
+        let session =
+            futures::executor::block_on(grant.get_session()?.graft_request().send().promise)?;
+        let grant = session.get()?;
+        assert!(grant.has_container_store());
+        assert!(!grant.has_runtime());
+        assert!(!grant.has_identity() && !grant.has_authority());
         Ok(())
     }
 

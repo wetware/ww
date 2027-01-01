@@ -109,8 +109,6 @@ pub(super) struct Request<'a> {
     pub acquire_wasm: bool,
     #[cfg(native_cells)]
     pub native: Selection<'a, (Cid, &'a str)>,
-    #[cfg(native_cells)]
-    pub acquire_native: bool,
 }
 
 #[derive(Default)]
@@ -148,8 +146,6 @@ impl Rights {
             } else {
                 Selection::None
             },
-            #[cfg(native_cells)]
-            acquire_native: false,
         })
     }
 
@@ -161,10 +157,6 @@ impl Rights {
         let mut next = self.clone();
         if let Some(request) = scope {
             next.wasm.images = self.wasm.images.narrow(request.wasm)?;
-            #[cfg(native_cells)]
-            if request.acquire_native {
-                return Err(denied());
-            }
             if request.acquire_wasm
                 && (!self.wasm.acquire || matches!(request.wasm, Selection::None))
             {
@@ -272,8 +264,6 @@ impl WireScope {
                 BackendRequest::Any => Selection::Any,
                 BackendRequest::Only(ids) => Selection::Only(ids),
             },
-            #[cfg(native_cells)]
-            acquire_native: false,
         }
     }
 
@@ -286,7 +276,7 @@ pub(super) fn read_scope(
     wire: crate::system_capnp::execution_scope::Reader<'_>,
 ) -> capnp::Result<WireScope> {
     use crate::system_capnp::{container_selection, wasm_selection};
-    if wire.get_acquire_containers() {
+    if wire.get_retired_acquire_containers() {
         return Err(denied());
     }
     #[cfg(not(native_cells))]

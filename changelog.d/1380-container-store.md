@@ -1,0 +1,1 @@
+- Add the independently grantable `ContainerStore` acquisition capability to the authenticated session `Membrane` and remote `ww pull --host`. Retire `acquireContainers` from active `ExecutionScope` semantics while retaining its wire field; `acquireWasm` and existing prepared execution without store authority are preserved.

@@ -26,6 +26,8 @@ mod native_capnp {
     include!(concat!(env!("OUT_DIR"), "/native_capnp.rs"));
 }
 
+#[cfg(native_pull)]
+pub mod container_store;
 #[cfg(native_cells)]
 pub mod native;
 #[cfg(native_pull)]

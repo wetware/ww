@@ -79,6 +79,7 @@ their parent-selected Membrane:
 | Stat | Current listen addresses and connected-peer count |
 | Network | Grouped nullable stream, vat, and HTTP authority |
 | Runtime | Load WASM binaries, obtain scoped Executors |
+| ContainerStore | Independently grantable image acquisition; no preparation or execution |
 | Finder (`routing.finder`) | Bounded, deduplicated Kademlia provider discovery |
 | Announcer (`routing.announcer`) | Announce the Wetware host PeerID for an owner epoch |
 | Identity | Host-side signing (private key never enters WASM) |

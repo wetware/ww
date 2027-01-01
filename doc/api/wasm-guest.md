@@ -230,13 +230,21 @@ Omitting `scope` inherits the parent scope. In a supplied scope, omitted
 selections and false acquisition flags drop those rights. `wasm.any` retains
 the parent's selection. `wasm.only` accepts 1–128 distinct, authorized
 executable CIDs. An empty effective scope or an unauthorized request fails.
+`ExecutionScope` is an issuance and attenuation descriptor, not a capability.
+`AuthPolicy` receives `availableRuntime` as its upper-bound template and
+requests a narrowed Runtime through the private `ExecutionIssuer`;
+`Runtime.withLimits` uses the descriptor to attenuate an existing Runtime.
+The descriptor never grants acquisition. `acquireWasm` retains its existing
+meaning; `acquireContainers` is retired semantically and its wire field
+`retiredAcquireContainers @3` is rejected when true. Container acquisition
+is the independent `ContainerStore` session capability.
 
 | `Executable` arm | Input |
 |---|---|
 | `bytecode` | Exact component bytes. |
 | `cid` | A raw block or DAG-PB UnixFS object. |
 | `unixfs` | A directory CID and a nonempty relative UTF-8 path. |
-| `container` | Exact selected manifest CID and explicit `linux/arm64` within a [prepared grant](../native-cells.md). Acquisition is unavailable. |
+| `container` | Exact selected manifest CID and explicit `linux/arm64` within a [prepared grant](../native-cells.md). Runtime acquisition is unavailable; a separately granted `ContainerStore` may acquire a layout but does not grant preparation or execution. |
 
 `CID` is a `Data` alias for one canonical binary CID. Preserve CIDv0 and CIDv1
 without converting between versions. Reject trailing bytes. Split paths

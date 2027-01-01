@@ -49,6 +49,7 @@ impl Registrar {
         &self,
         ceiling: ExecutionCeiling,
         #[cfg(native_cells)] native: Option<(bool, crate::native::Allocation)>,
+        #[cfg(native_pull)] container_store: Option<crate::container_store::Settings>,
     ) -> Rc<dyn ExecutionIssuer> {
         let factory = ExecutionFactory::new(
             self.runtime.wasm_debug,
@@ -66,6 +67,11 @@ impl Registrar {
         let factory = match native {
             Some((true, profile)) => factory.with_native_runtime(profile),
             Some((false, profile)) => factory.with_native_direct(profile),
+            None => factory,
+        };
+        #[cfg(native_pull)]
+        let factory = match container_store {
+            Some(settings) => factory.with_container_store(settings),
             None => factory,
         };
         Rc::new(match &self.runtime.content_client {
@@ -115,6 +121,8 @@ impl registrar::Server for Registrar {
             client: policy.client,
         };
         let mut ceiling = ceiling;
+        #[cfg(native_pull)]
+        let mut container_store = self.runtime.container_store.clone();
         if let Some(binding) = &self.runtime.binding {
             if binding.guard.issued_seq == self.guard.issued_seq
                 && binding.guard.receiver.same_channel(&self.guard.receiver)
@@ -126,17 +134,25 @@ impl registrar::Server for Registrar {
                 {
                     native = None;
                 }
+                #[cfg(native_pull)]
+                {
+                    container_store = None;
+                }
                 policy = (binding.bind)(self.guard.clone(), policy);
             }
         }
         let enabled = !ceiling.is_disabled();
         #[cfg(native_cells)]
         let enabled = enabled || native.is_some();
+        #[cfg(native_pull)]
+        let enabled = enabled || container_store.is_some();
         let issuer = enabled.then(|| {
             self.issuer(
                 ceiling,
                 #[cfg(native_cells)]
                 native,
+                #[cfg(native_pull)]
+                container_store,
             )
         });
         self.gate
@@ -449,5 +465,39 @@ mod tests {
             assert!(slot.get().is_none());
             assert!(!gate.is_ready());
         }
+    }
+    #[cfg(native_pull)]
+    #[tokio::test]
+    async fn container_store_offer_is_independent_of_execution_ceiling() {
+        let (tx, rx) = watch::channel(Epoch::zero());
+        let mut server = registrar(rx, ExecutionCeiling::general(Default::default())).await;
+        let runtime = &mut Rc::get_mut(&mut server).unwrap().runtime;
+        *runtime = runtime
+            .clone()
+            .with_container_store(crate::container_store::Settings::new(
+                None,
+                "docker.io".to_owned(),
+                None,
+            ));
+        let client: registrar::Client = capnp_rpc::new_client_from_rc(server.clone());
+        let mut request = client.install_request();
+        request
+            .hook
+            .set_invocation_origin(server.pid0.clone())
+            .unwrap();
+        let policy = Rc::new(Policy::default());
+        policy.proceed.notify_one();
+        request
+            .get()
+            .set_policy(capnp_rpc::new_client_from_rc(policy));
+        request.send().promise.await.unwrap();
+        let registration = server.policy.get().unwrap();
+        let issuer = registration.issuer.as_ref().unwrap();
+        let attempt = issuer.begin().unwrap();
+        assert!(attempt.container_store);
+        assert_eq!(attempt.wasm_runtime, None);
+        assert!(!attempt.container_runtime);
+        tx.send_modify(|epoch| epoch.seq += 1);
+        assert!(issuer.begin().is_err());
     }
 }

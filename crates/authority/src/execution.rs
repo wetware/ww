@@ -49,6 +49,9 @@ pub struct ExecutionAttempt {
     pub wasm_runtime: Option<bool>,
     /// Prepared containers only. Never implies permission to acquire images.
     pub container_runtime: bool,
+    /// Host offers independently issued image acquisition. Never implies
+    /// execution authority or permission for a prepared image.
+    pub container_store: bool,
     pub applications: Vec<(&'static str, capnp::capability::Client)>,
     guard: EpochGuard,
     pending: Rc<RefCell<Vec<Activation>>>,
@@ -65,6 +68,7 @@ impl ExecutionAttempt {
             issuer,
             wasm_runtime: None,
             container_runtime: false,
+            container_store: false,
             applications: Vec::new(),
             guard,
             pending,

@@ -452,6 +452,64 @@ mod tests {
         assert!(error.to_string().contains("owned mode 0700"), "{error}");
     }
 
+    #[test]
+    fn host_container_store_acquires_registry_image() {
+        let fixture = Fixture::new("library/rust", "bookworm");
+        fixture.run(|endpoint| {
+            let dir = tempfile::tempdir().unwrap();
+            let layout = dir.path().join("oci");
+            let settings = crate::container_store::Settings::new(
+                Some(layout.clone()),
+                DEFAULT_REGISTRY.to_owned(),
+                Some(endpoint.to_owned()),
+            );
+            let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+            let owner = authority::UserId::from_public_key(&key.verifying_key()).unwrap();
+            let service: crate::system_capnp::container_store::Client =
+                capnp_rpc::new_client(crate::container_store::Service::new(
+                    authority::EpochGuard::fixed(authority::Epoch::zero()),
+                    owner,
+                    settings,
+                    None,
+                ));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut request = service.acquire_request();
+                request.get().set_platform("linux/arm64");
+                request.get().init_source().set_registry("rust:bookworm");
+                let reply = request.send().promise.await.unwrap();
+                let acquisition = reply.get().unwrap().get_acquisition().unwrap();
+                assert_eq!(
+                    acquisition.get_reference().unwrap().to_str().unwrap(),
+                    format!("docker.io/library/rust@{}", fixture.index)
+                );
+                let wire = acquisition.get_image().unwrap();
+                let image =
+                    native_oci::ContainerImage::from_digest(&fixture.manifest, "linux/arm64")
+                        .unwrap();
+                assert_eq!(
+                    wire.get_manifest().unwrap(),
+                    image.manifest().to_bytes().as_slice()
+                );
+                assert_eq!(
+                    wire.get_platform().unwrap().to_str().unwrap(),
+                    "linux/arm64"
+                );
+                assert!(acquisition.get_downloaded_bytes() > 0);
+                assert_eq!(acquisition.get_reused_bytes(), 0);
+                verify_cached(
+                    &layout,
+                    &format!("docker.io/library/rust@{}", fixture.index),
+                    "linux/arm64",
+                )
+                .unwrap();
+            });
+        });
+    }
+
     #[tokio::test]
     async fn ipfs_acquisition_reports_unavailable_kubo_before_layout_changes() {
         let cid = cid::Cid::try_from("bafybeiczsscdsbs7ffqz55asqdf3smv6klcw3gofszvwlyarci47bgf354")

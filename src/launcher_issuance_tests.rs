@@ -557,8 +557,6 @@ async fn source_permissions_precede_provider_cache_directory_and_compilation() {
             acquire_wasm: true,
             #[cfg(native_cells)]
             native: scope::Selection::None,
-            #[cfg(native_cells)]
-            acquire_native: false,
         };
         let (attempt, issuer_client) = internal_attempt(&issuer);
         let pending = issuer_client
@@ -1442,7 +1440,7 @@ async fn runtime_template_and_independent_backend_limits_never_expand_rights() {
             )
             .is_err());
     }
-    assert!(matches!(template.native, scope::Selection::Any) && !template.acquire_native);
+    assert!(matches!(template.native, scope::Selection::Any));
     assert!(native.prepared(id, "linux/amd64").is_err());
     assert!(native
         .prepared(cell::routing_key::derive(b"a"), "linux/arm64")
@@ -1558,7 +1556,7 @@ async fn mixed_runtime_narrows_each_backend_and_retires_loaded_containers() {
         let mut s = q.get().init_scope();
         s.reborrow().init_containers().set_any(());
         s.reborrow().init_wasm().set_any(());
-        s.set_acquire_containers(invalid);
+        s.set_retired_acquire_containers(invalid);
         s.set_acquire_wasm(!invalid);
         assert!(q.send().promise.await.is_err());
     }
@@ -1651,4 +1649,55 @@ async fn mixed_runtime_narrows_each_backend_and_retires_loaded_containers() {
     epoch.send_modify(|e| e.seq += 1);
     assert!(load(&n, &cid).await.is_err());
     assert!(e.executable_cid_request().send().promise.await.is_err());
+}
+
+#[cfg(native_pull)]
+#[tokio::test]
+async fn container_store_is_staged_independently_of_execution() {
+    let guard = EpochGuard::fixed(Epoch::zero());
+    let issuer = factory(guard.clone(), ExecutionCeiling::default(), None).with_container_store(
+        crate::container_store::Settings::new(None, "docker.io".to_owned(), None),
+    );
+    let attempt = issuer.begin().unwrap();
+    assert!(attempt.container_store);
+    assert_eq!(attempt.wasm_runtime, None);
+    assert!(!attempt.container_runtime);
+    let request = attempt.issuer.container_store_request();
+    let reply = request.send().promise.await.unwrap();
+    let store = reply.get().unwrap().get_store().unwrap();
+    let mut acquire = store.acquire_request();
+    acquire.get().set_platform("linux/arm64");
+    acquire.get().init_source().set_registry("rust:bookworm");
+    let error = acquire.send().promise.await.err().unwrap().to_string();
+    assert!(error.contains("inactive"), "{error}");
+    let retained = attempt.issuer.clone();
+    let sealed = attempt.seal();
+    sealed.commit_for_test(owner(), || Ok(())).unwrap();
+    assert!(retained
+        .container_store_request()
+        .send()
+        .promise
+        .await
+        .is_err());
+    let mut active = store.acquire_request();
+    active.get().set_platform("linux/amd64");
+    active.get().init_source().set_registry("rust:bookworm");
+    let error = active.send().promise.await.err().unwrap().to_string();
+    assert!(error.contains("unsupported container platform"), "{error}");
+
+    let no_store = factory(
+        guard,
+        ExecutionCeiling::general(FuelLimits::default()),
+        None,
+    )
+    .begin()
+    .unwrap();
+    assert!(!no_store.container_store);
+    assert!(no_store
+        .issuer
+        .container_store_request()
+        .send()
+        .promise
+        .await
+        .is_err());
 }

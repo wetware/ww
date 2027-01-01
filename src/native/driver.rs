@@ -137,7 +137,7 @@ impl auth_policy::Server for Policy {
         let mut runtime = offer.runtime_request();
         let scoped = if self.case == Case::Exit {
             let template = p.get_available_runtime()?;
-            assert!(!template.has_wasm() && !template.get_acquire_containers());
+            assert!(!template.has_wasm() && !template.get_retired_acquire_containers());
             runtime.get().set_scope(template)?;
             let grant = runtime.send().promise.await?.get()?.get_runtime()?;
             assert!(grant.with_limits_request().send().promise.await.is_err());

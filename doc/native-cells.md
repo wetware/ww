@@ -204,8 +204,11 @@ restricted lending, denial and retirement.
    manifest. Local `ww pull --container` acquisition from a registry or
    Kubo-hosted UnixFS OCI layout writes only a verified layout under
    `~/.ww/oci`; it preserves exact compressed layer blobs and does not prepare
-   a store or change this approval. A future remote Host pull must preserve
-   this boundary and authorize acquisition independently of execution.
+   a store or change this approval. Remote `ww pull --host` uses the
+   independently granted `ContainerStore` session capability and the Host's
+   private layout; possession authorizes acquisition only and does not prepare
+   or execute an image. Existing prepared execution remains available without
+   `ContainerStore` authority.
 2. On ARM64 Linux, run `ww doctor` for static checks of the current
    account and cgroup. For the actual delegated path, run
    `cargo run --locked -p native-supervisor --example prerequisites -- "$BASE"`

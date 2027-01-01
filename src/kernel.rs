@@ -262,6 +262,8 @@ struct Binding {
 pub struct RuntimeInputs {
     #[cfg(native_cells)]
     operator: Option<Arc<crate::native::Operator>>,
+    #[cfg(native_pull)]
+    container_store: Option<crate::container_store::Settings>,
     applications: Option<Arc<crate::launcher::issuance::Applications>>,
     binding: Option<Binding>,
     content_client: Option<ipfs::HttpClient>,
@@ -277,6 +279,14 @@ impl RuntimeInputs {
     #[cfg(native_cells)]
     pub fn with_native_profile(mut self, operator: Option<Arc<crate::native::Operator>>) -> Self {
         self.operator = operator;
+        self
+    }
+
+    /// Offer an independent ContainerStore acquisition capability when the
+    /// registered policy selects it for a user session.
+    #[cfg(native_pull)]
+    pub fn with_container_store(mut self, settings: crate::container_store::Settings) -> Self {
+        self.container_store = Some(settings);
         self
     }
 
@@ -322,6 +332,8 @@ impl RuntimeInputs {
         Self {
             #[cfg(native_cells)]
             operator: None,
+            #[cfg(native_pull)]
+            container_store: None,
             applications: None,
             binding: None,
             content_client: None,
