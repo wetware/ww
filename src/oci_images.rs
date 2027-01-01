@@ -1,14 +1,16 @@
-//! Local OCI layout acquisition. This module verifies bytes only; it grants no
-//! execution authority and performs no Host or IPFS interaction.
+//! Local OCI layout acquisition from a registry or a Kubo-hosted UnixFS OCI
+//! layout. This module verifies bytes only; it grants no execution authority.
 
 use anyhow::{bail, ensure, Context, Result};
-use native_oci::{Reference, Registry};
+pub use native_oci::Reference;
+use native_oci::{LayoutCache, LayoutPlanner, ObjectDescriptor, Registry};
 use serde::Serialize;
 use std::{
     fs,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
+use tokio::io::AsyncWriteExt;
 
 pub const DEFAULT_REGISTRY: &str = native_oci::DEFAULT_REGISTRY;
 const DOCKER_ENDPOINT: &str = "https://registry-1.docker.io";
@@ -87,15 +89,8 @@ pub fn local_layout(home: &Path) -> Result<PathBuf> {
 fn registry_reference(input: &str, default_registry: &str) -> Result<String> {
     match Reference::parse(input, default_registry)? {
         Reference::Registry(reference) => Ok(reference),
-        Reference::Ipfs(_) => {
-            bail!("IPFS OCI layout acquisition is not available yet");
-        }
+        Reference::Ipfs(_) => bail!("IPFS references use acquire_ipfs"),
     }
-}
-
-/// Reject unsupported reference classes before touching HOME, layout or network.
-pub fn validate_supported_reference(input: &str, default_registry: &str) -> Result<()> {
-    registry_reference(input, default_registry).map(|_| ())
 }
 
 /// Acquire and verify one registry image into a private local OCI layout.
@@ -130,6 +125,119 @@ pub fn acquire_local(
         expanded_bytes: image.expanded_bytes,
         downloaded_bytes: pull.downloaded_bytes,
         reused_bytes: pull.reused_bytes,
+        layout: layout.to_owned(),
+    })
+}
+
+fn object_path(root: &str, object: &ObjectDescriptor) -> Result<String> {
+    Ok(format!("{root}/blobs/sha256/{}", object.hex()?))
+}
+
+async fn stream_layer(
+    cache: &LayoutCache,
+    client: &crate::ipfs::HttpClient,
+    path: &str,
+    object: &ObjectDescriptor,
+) -> Result<()> {
+    let partial = cache.partial_path();
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&partial)
+        .context("create reserved OCI partial object")?;
+    let mut file = tokio::fs::File::from_std(file);
+    let streamed = client.cat_to_writer(path, &mut file).await;
+    let result = match streamed {
+        Ok(count) if count == object.size as u64 => file.flush().await.map_err(Into::into),
+        Ok(count) => Err(anyhow::anyhow!(
+            "layer size mismatch: expected {}, received {count}",
+            object.size
+        )),
+        Err(error) => Err(error),
+    };
+    drop(file);
+    if let Err(error) = result {
+        let _ = fs::remove_file(&partial);
+        return Err(error).with_context(|| format!("read {path} from Kubo"));
+    }
+    cache
+        .adopt_partial(object)
+        .with_context(|| format!("verify downloaded layer {}", object.digest))
+}
+
+/// Acquire and verify one `/ipfs/<cid>` UnixFS OCI layout from Kubo into the
+/// same private local layout store as registry pulls. Only selected platform
+/// JSON objects and layer blobs are retrieved.
+pub async fn acquire_ipfs(cid: &cid::Cid, layout: &Path, ipfs_url: &str) -> Result<AcquiredImage> {
+    let client = crate::ipfs::HttpClient::new(ipfs_url.to_owned());
+    let root = format!("/ipfs/{cid}");
+    let oci_layout = client
+        .cat_bounded(
+            &format!("{root}/oci-layout"),
+            native_oci::LAYOUT_VERSION_LIMIT,
+        )
+        .await
+        .context("read OCI layout version from Kubo")?;
+    let index = client
+        .cat_bounded(&format!("{root}/index.json"), native_oci::JSON_LIMIT)
+        .await
+        .context("read OCI layout index from Kubo")?;
+    let mut planner = LayoutPlanner::start(&oci_layout, &index, "linux/arm64")?;
+    ensure_private_layout(layout)?;
+    let cache = LayoutCache::open(layout)?;
+    let mut downloaded_bytes = (oci_layout.len() + index.len()) as u64;
+    let mut reused_bytes = 0u64;
+    let mut plan = None;
+    while let Some(object) = planner.next_descriptor() {
+        let bytes = if cache.contains(&object)? {
+            reused_bytes = reused_bytes
+                .checked_add(object.size as u64)
+                .context("reused byte count overflow")?;
+            cache.read_json(&object)?
+        } else {
+            let path = object_path(&root, &object)?;
+            let bytes = client
+                .cat_bounded(&path, object.size)
+                .await
+                .with_context(|| format!("read {path} from Kubo"))?;
+            cache.store(&object, &bytes[..])?;
+            downloaded_bytes = downloaded_bytes
+                .checked_add(bytes.len() as u64)
+                .context("downloaded byte count overflow")?;
+            bytes
+        };
+        if let Some(completed) = planner.feed(&bytes)? {
+            plan = Some(completed);
+            break;
+        }
+    }
+    let plan = plan.context("incomplete OCI layout plan")?;
+    for layer in &plan.layers {
+        if cache.contains(layer)? {
+            reused_bytes = reused_bytes
+                .checked_add(layer.size as u64)
+                .context("reused byte count overflow")?;
+            continue;
+        }
+        let path = object_path(&root, layer)?;
+        stream_layer(&cache, &client, &path, layer).await?;
+        downloaded_bytes = downloaded_bytes
+            .checked_add(layer.size as u64)
+            .context("downloaded byte count overflow")?;
+    }
+    let reference = format!("ipfs/{}@{}", hex::encode(cid.to_bytes()), plan.root.digest);
+    let image = cache.verify_and_commit(&plan.root, &reference, "linux/arm64")?;
+    Ok(AcquiredImage {
+        reference: image.reference,
+        manifest_digest: image.manifest_digest,
+        config_digest: image.config_digest,
+        platform: image.platform,
+        layer_digests: image.layer_digests,
+        diff_ids: image.diff_ids,
+        expanded_bytes: image.expanded_bytes,
+        downloaded_bytes,
+        reused_bytes,
         layout: layout.to_owned(),
     })
 }
@@ -319,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn acquisition_refuses_ipfs_and_non_private_layouts_before_network() {
+    fn registry_acquisition_refuses_ipfs_and_non_private_layouts_before_network() {
         let dir = tempfile::tempdir().unwrap();
         let layout = dir.path().join("oci");
         let ipfs = acquire_local(
@@ -330,10 +438,8 @@ mod tests {
         .unwrap_err();
         assert!(ipfs
             .to_string()
-            .contains("IPFS OCI layout acquisition is not available"));
+            .contains("IPFS references use acquire_ipfs"));
         assert!(!layout.exists());
-        assert!(validate_supported_reference("/ipfs/not-a-cid", DEFAULT_REGISTRY).is_err());
-        validate_supported_reference("rust:bookworm", DEFAULT_REGISTRY).unwrap();
 
         std::fs::create_dir(&layout).unwrap();
         std::fs::set_permissions(&layout, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -344,5 +450,21 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("owned mode 0700"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn ipfs_acquisition_reports_unavailable_kubo_before_layout_changes() {
+        let cid = cid::Cid::try_from("bafybeiczsscdsbs7ffqz55asqdf3smv6klcw3gofszvwlyarci47bgf354")
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let layout = dir.path().join("oci");
+        let error = acquire_ipfs(&cid, &layout, "http://127.0.0.1:1")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("read OCI layout version from Kubo"),
+            "{error:#}"
+        );
+        assert!(!layout.exists());
     }
 }

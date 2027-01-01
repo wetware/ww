@@ -3,6 +3,8 @@
 //! The layout is the offline blob cache. Preparation never writes into it,
 //! never follows image links, and publishes only complete stores.
 
+mod acquire;
+mod cache;
 mod identity;
 mod layer;
 mod layout;
@@ -11,6 +13,7 @@ mod reference;
 mod registry;
 mod stage;
 mod verify;
+pub use acquire::{LayoutCache, LayoutPlan, LayoutPlanner, ObjectDescriptor};
 pub use identity::ContainerImage;
 use identity::PLATFORM;
 pub use reference::{normalize_registry_reference, Reference, DEFAULT_REGISTRY};
@@ -33,7 +36,8 @@ const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const CONFIG: &str = "application/vnd.oci.image.config.v1+json";
 const TAR: &str = "application/vnd.oci.image.layer.v1.tar";
 const GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
-const JSON_LIMIT: usize = 1 << 20;
+pub const JSON_LIMIT: usize = 1 << 20;
+pub const LAYOUT_VERSION_LIMIT: usize = 4096;
 const INPUT_LIMIT: usize = 32 << 20;
 const EXPANDED_LIMIT: usize = 64 << 20;
 const STORE_LIMIT: usize = 72 << 20;
@@ -178,6 +182,18 @@ fn resolve(
     };
     ensure!(selected.media_type == MANIFEST, "expected image manifest");
     let manifest: Manifest = serde_json::from_slice(&read(&selected)?)?;
+    validate_manifest(&manifest)?;
+    let config: Configuration = serde_json::from_slice(&read(&manifest.config)?)?;
+    let (config, diff_ids) = validate_configuration(config, &manifest)?;
+    Ok(Graph {
+        selected,
+        manifest,
+        config,
+        diff_ids,
+    })
+}
+
+fn validate_manifest(manifest: &Manifest) -> Result<()> {
     ensure!(
         manifest.schema_version == 2
             && manifest.media_type.as_deref().is_none_or(|m| m == MANIFEST)
@@ -185,35 +201,47 @@ fn resolve(
             && (1..=32).contains(&manifest.layers.len()),
         "unsupported manifest"
     );
-    let config: Configuration = serde_json::from_slice(&read(&manifest.config)?)?;
+    for layer in &manifest.layers {
+        layer.validate()?;
+        ensure!(
+            matches!(layer.media_type.as_str(), TAR | GZIP),
+            "unsupported layer media type"
+        );
+    }
+    Ok(())
+}
+
+fn validate_configuration(
+    config: Configuration,
+    manifest: &Manifest,
+) -> Result<(ImageConfig, Vec<String>)> {
+    let Configuration {
+        architecture,
+        os,
+        variant,
+        config,
+        rootfs,
+        ..
+    } = config;
     ensure!(
-        config.os == "linux"
-            && config.architecture == "arm64"
-            && config.variant.as_deref().is_none_or(|v| v == "v8"),
+        os == "linux" && architecture == "arm64" && variant.as_deref().is_none_or(|v| v == "v8"),
         "configuration platform mismatch"
     );
     ensure!(
-        matches!(config.config.user.as_deref(), None | Some("" | "0" | "0:0")),
+        matches!(config.user.as_deref(), None | Some("" | "0" | "0:0")),
         "unsupported runtime user"
     );
-    let diff_ids = config.rootfs.diff_ids;
+    let RootFs { r#type, diff_ids } = rootfs;
     ensure!(
-        config.rootfs.r#type == "layers" && diff_ids.len() == manifest.layers.len(),
+        r#type == "layers" && diff_ids.len() == manifest.layers.len(),
         "expected one diff ID per layer"
     );
-
     for (layer, diff) in manifest.layers.iter().zip(&diff_ids) {
-        layer.validate()?;
         ensure!(
             matches!(layer.media_type.as_str(), TAR | GZIP),
             "unsupported layer media type"
         );
         digest_hex(diff)?;
     }
-    Ok(Graph {
-        selected,
-        manifest,
-        config: config.config,
-        diff_ids,
-    })
+    Ok((config, diff_ids))
 }

@@ -384,13 +384,13 @@ fn rejects_ambiguous_references_and_non_https_origins() {
 #[test]
 fn concurrent_writer_cannot_remove_active_partial_file() {
     let dir = tempdir().unwrap();
-    let first = super::Cache::open(dir.path()).unwrap();
+    let first = crate::cache::Cache::open(dir.path()).unwrap();
     let partial = dir.path().join(".ww-oci-partial");
     std::fs::write(&partial, b"writing").unwrap();
-    assert!(super::Cache::open(dir.path()).is_err());
+    assert!(crate::cache::Cache::open(dir.path()).is_err());
     assert_eq!(std::fs::read(&partial).unwrap(), b"writing");
     drop(first);
-    super::Cache::open(dir.path()).unwrap();
+    crate::cache::Cache::open(dir.path()).unwrap();
     assert!(!partial.exists());
 }
 

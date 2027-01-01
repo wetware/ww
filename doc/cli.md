@@ -328,10 +328,17 @@ manifest digest, platform and layout path. It acquires and verifies bytes only.
 It does not prepare an archive, grant execution or log in to a Host.
 
 Registry origins require HTTPS. Loopback IP literals may use HTTP for a local
-registry. `/ipfs/<cid>` references identify one UnixFS directory root for
-future OCI layout import; this slice refuses them before network or layout
-changes. `--host` is reserved for future remote Host acquisition and is refused
-locally.
+registry. `/ipfs/<cid>` references use Kubo at `--ipfs-url` (or `IPFS_API`)
+and identify one UnixFS directory root containing a standard OCI layout:
+`oci-layout`, `index.json` and `blobs/sha256`. Acquisition selects one unique
+`linux/arm64` layout root and manifest, retrieves only that platform's JSON
+objects and layer blobs, preserves exact compressed layer bytes, and stores
+them in the same private layout as registry pulls. Missing or malformed
+layouts, platform mismatches, altered blobs and diff-ID mismatches fail
+without publishing a selectable index entry. An interrupted pull leaves only
+a reserved partial object, which retry removes while reusing verified blobs.
+`--host` is reserved for future remote Host acquisition and is refused
+locally. IPFS acquisition does not prepare or execute an image.
 
 ## ww boot
 

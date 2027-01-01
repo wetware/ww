@@ -32,7 +32,7 @@ ww boot . --stem 0xAddr --chain-id 1 --rpc-url https://rpc.example.com
 | `ww init NAME` | Scaffold a new cell guest project |
 | `ww build [PATH]` | Compile a native `wasm32-wasip3` component into `bin/` |
 | `ww run SOURCE [ARG...]` | Run one command Cell using a provisioned image-bound Executor on a running Host |
-| `ww pull --container REF` | Acquire and verify one OCI layout locally (`native-pull`) |
+| `ww pull --container REF` | Acquire and verify one registry or IPFS OCI layout locally (`native-pull`) |
 | `ww boot [MOUNT...]` | Boot a node; mounts are `source[:target]` |
 | `ww image check [MOUNT...]` | Check static PID0 compatibility without guest execution; imports content and retains Kubo pins |
 | `ww push [PATH]` | Snapshot an FHS tree to IPFS; does not promote a deployment head |
