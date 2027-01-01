@@ -20,7 +20,7 @@ trap cleanup EXIT
 "$engine" network create --internal "$prefix" >/dev/null
 "$engine" volume create "$prefix-home" >/dev/null
 "$engine" run -d --name "$prefix-kubo" --network "$prefix" \
-  -e IPFS_PROFILE=test ipfs/kubo:v0.33.0 daemon --offline >/dev/null
+  -e IPFS_PROFILE=test ipfs/kubo:v0.43.2 daemon --offline >/dev/null
 for _ in $(seq 1 60); do
   if "$engine" exec "$prefix-kubo" ipfs --api=/ip4/127.0.0.1/tcp/5001 id >/dev/null 2>&1; then break; fi
   sleep 1

@@ -122,7 +122,7 @@ awareness, PID0 termination, and PID0 replacement.
 
 Build the candidate FHS with `make fhs`. Inspect the staged kernel with
 `wasm-tools component wit target/fhs/boot/kernel.wasm`. With a disposable
-Kubo 0.33.0 at `WW_TEST_KUBO_ADDR`, run
+Kubo 0.43.2 at `WW_TEST_KUBO_ADDR`, run
 `cargo test --locked --test pid0_e2e -- --test-threads=1`. The suite covers
 installed boot, failed startup, epoch replacement and recovery. Run
 `python3 tests/test_cli_run.py` for packaged owner-policy admission and command execution. The Rust kernel configures these services directly. It does
