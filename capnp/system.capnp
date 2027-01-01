@@ -69,9 +69,11 @@ interface Membrane @0xdb52c25106bc2c5e {
     # At most 128 entries, each CIDv0 or CIDv1 DAG-PB with SHA2-256.
     # Empty by default. Disclosure grants no execution or retrieval authority.
     # `containerStore` is independent of Runtime and executable selections.
-    # Possession authorizes image acquisition only, never preparation or execution.
-    # A null capability withholds acquisition. Owning Runtime or an Executor does
-    # not imply this capability; existing prepared execution does not require it.
+    # Possession authorizes acquisition of any supported image within the Host's
+    # configured acquisition boundaries, attributed to the bound UserId. It grants
+    # no preparation or execution authority. A null capability withholds acquisition.
+    # Owning Runtime or an Executor does not imply this capability; existing
+    # prepared execution does not require it.
   );
   # Having a Membrane reference is authorization. Every successful graft has
   # a non-empty peerId. A withheld capability is a null capability pointer.
@@ -141,8 +143,9 @@ interface ExecutionIssuer @0xba8c70e5a81a0c7e {
   containerStore @2 () -> (store :ContainerStore);
   # Stage one independent image-acquisition capability. Calls perform no
   # network or image resolution during login and remain inert until commit.
-  # Refuses when the Host withholds container acquisition. Owning or issuing
-  # Runtime or an Executor never implies ContainerStore authority.
+  # Refuses when the Host withholds container acquisition. Commit binds the
+  # UserId used to attribute acquisition operations. Owning or issuing Runtime
+  # or an Executor never implies ContainerStore authority.
 }
 
 interface AuthPolicy @0xdbcaf24c23d226b9 {
@@ -200,7 +203,8 @@ struct ContainerImage {
 struct ContainerSource @0x9f1d2c3b4a5e6f70 {
   union {
     registry @0 :Text;
-    # Ordinary registry reference; the Host applies its trusted registry policy.
+    # Ordinary registry reference. The Host applies its configured acquisition
+    # boundaries; granular registry/repository allowlists are deferred.
     ipfs @1 :CID;
     # One UnixFS directory root containing a standard unpacked OCI layout.
   }
@@ -211,6 +215,7 @@ struct ContainerAcquisition @0xa1b2c3d4e5f60718 {
   # Exact selected executable identity and explicit platform.
   reference @1 :Text;
   # Immutable pinned reference for the acquired top-level descriptor bytes.
+  # Distribution provenance only; image.manifest remains the executable identity.
   downloadedBytes @2 :UInt64;
   reusedBytes @3 :UInt64;
 }
@@ -218,11 +223,14 @@ struct ContainerAcquisition @0xa1b2c3d4e5f60718 {
 interface ContainerStore @0xb2c3d4e5f6071829 {
   acquire @0 (source :ContainerSource, platform :Text)
     -> (acquisition :ContainerAcquisition);
-  # Acquire and verify into the Host's private local OCI layout store.
-  # Registry tags resolve under Host registry policy; IPFS roots select the
-  # unique requested platform and retrieve only its dependencies. Preserve
-  # exact compressed layer blobs. Reject malformed, altered or incomplete
-  # layouts without publishing a selectable index entry.
+  # Acquire and verify any supported image within the Host's configured
+  # acquisition boundaries into its shared content-deduplicated OCI cache.
+  # Registry tags resolve under the Host's trusted endpoint/default-registry
+  # configuration; IPFS roots select the unique requested platform and retrieve
+  # only its dependencies. Granular registry/repository restrictions are deferred.
+  # Preserve exact compressed layer blobs. Reject malformed, altered or incomplete
+  # layouts without publishing a selectable index entry. Acquisition operations
+  # are attributed to the bound UserId.
   #
   # Acquisition is separate from preparation and execution. This capability
   # grants no execution, preparation, profile or Runtime authority. Existing

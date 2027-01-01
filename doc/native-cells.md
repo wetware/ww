@@ -206,9 +206,15 @@ restricted lending, denial and retirement.
    `~/.ww/oci`; it preserves exact compressed layer blobs and does not prepare
    a store or change this approval. Remote `ww pull --host` uses the
    independently granted `ContainerStore` session capability and the Host's
-   private layout; possession authorizes acquisition only and does not prepare
-   or execute an image. Existing prepared execution remains available without
-   `ContainerStore` authority.
+   shared content-deduplicated OCI cache; acquisition operates within the Host's
+   configured boundaries, is attributed to the committed `UserId`, and does not
+   prepare or execute an image. Granular registry/repository restrictions,
+   cache capacity/concurrency/eviction policy and per-user quotas/bandwidth are
+   outside this acquisition slice. Existing prepared execution remains available
+   without `ContainerStore` authority. Runtime preparation of authorized images
+   on demand, prepared-result caching under resource limits and transparent
+   `ww run` acquisition remain a separate execution-integration slice; see
+   [ContainerStore boundaries](designs/container-store.md).
 2. On ARM64 Linux, run `ww doctor` for static checks of the current
    account and cgroup. For the actual delegated path, run
    `cargo run --locked -p native-supervisor --example prerequisites -- "$BASE"`
@@ -236,7 +242,9 @@ restricted lending, denial and retirement.
    or exact direct grant through [ExecutionIssuer](capabilities.md#execution-issuance-contract).
    For the CLI, export one Runtime or one direct `command.executor` with
    identity and spawn permission. Commit binds the administrative owner.
-   No acquisition, build or materialization runs during login or load.
+   No acquisition, build or materialization runs during login. The current
+   acquisition slice does not lazily prepare on load; Runtime preparation of
+   authorized images on demand is a separate execution-integration slice.
 6. Invoke [`ww run --container`](cli.md) with the selected manifest digest.
    Omit command arguments to use the fixed command. The only other accepted
    argv is the complete approved command. The ordinary adapter withholds

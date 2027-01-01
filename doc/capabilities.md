@@ -742,23 +742,43 @@ prepared images remain executable without `ContainerStore` authority.
 
 `ContainerStore.acquire(source, platform)` accepts one registry reference or
 one `/ipfs/<cid>` UnixFS directory root containing a standard OCI layout.
-The Host applies its trusted registry and Kubo configuration. Acquisition
-reuses the same verified private local OCI layout and locked cache as local
-`ww pull`: select one explicit `linux/arm64` platform, retrieve only selected
-dependencies, preserve exact compressed layer blobs, verify descriptors,
-compressed digests and ordered expanded diff IDs, and publish `index.json`
-only after verification. Malformed, altered or incomplete layouts fail
-without publishing a selectable image. The result carries the exact selected
-`ContainerImage` manifest CID, platform, pinned reference and transfer
-counters; host paths stay private.
+It operates within Host-configured acquisition boundaries: the supported
+`linux/arm64` profile, configured default registry/endpoint and Host Kubo
+configuration, and the Host cache path. Granular registry or repository
+allowlists are deferred. Acquisition uses the shared content-deduplicated Host
+OCI cache and the same verified layout rules as local `ww pull`: select one
+explicit `linux/arm64` platform, retrieve only selected dependencies, preserve
+exact compressed layer blobs, verify descriptors, compressed digests and
+ordered expanded diff IDs, and publish `index.json` only after verification.
+Malformed, altered or incomplete layouts fail without publishing a selectable
+image. The result carries the exact selected `ContainerImage` manifest CID,
+platform, pinned distribution reference and transfer counters; host paths stay
+private. The pinned reference is distribution provenance, distinct from the
+manifest execution identity.
 
 ContainerStore staging is inert until login commit, binds the committed
-`UserId`, and retires with the epoch. The stock owner policy selects an
-offered store independently of Runtime or native execution routes. A
-replacement `AuthPolicy` can grant, omit or delegate it per verified key.
-Host resource admission, aggregate transfer/storage accounting and automatic
-preparation remain separate operator decisions; current acquisition retains
-the per-acquisition bounds in `native-oci` and the single-writer layout lock.
+`UserId`, and retires with the epoch. Acquisition operations are attributed to
+that user. Shared cache entries never merge authority or attribution: each
+acquisition and active use is attributed to the committed owner of its
+capability, while cache hits still recheck execution authority independently.
+The stock owner policy selects an offered store independently of Runtime or
+native execution routes. A replacement `AuthPolicy` can grant, omit or
+delegate it per verified key. Host configuration owns acquisition boundaries;
+policy output cannot widen them. In the separate cache-management slice, Host
+configuration will also own cache limits and eviction policy.
+
+Shared-cache capacity limits, bounded concurrent acquisitions, LRU eviction,
+active-workload protection and persistent accounting belong to a separate
+cache-management slice; per-user quotas and bandwidth limits are deferred. This
+acquisition slice retains the per-acquisition bounds in `native-oci` and the
+single-writer layout lock. `ContainerStore` acquires and verifies OCI content
+only. Runtime preparation remains lazy and belongs to the separate
+execution-integration slice: Runtime prepares authorized images on demand and
+caches prepared results under resource limits; transparent `ww run` requires
+`ContainerStore` when content is missing and never retries after an
+authorization denial, preserving immutable image identity throughout
+resolution, preparation and execution. See
+[ContainerStore boundaries](designs/container-store.md).
 
 ### Stock policy Cell
 

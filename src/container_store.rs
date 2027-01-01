@@ -1,5 +1,7 @@
-//! Host-side image acquisition capability. Possession authorizes acquisition
-//! only; it grants no preparation, execution or Runtime authority.
+//! Host-side image acquisition capability. Possession authorizes acquisition of
+//! any supported image within Host-configured acquisition boundaries only; it
+//! grants no preparation, execution or Runtime authority. Operations are
+//! attributed to the committed UserId bound by the issuer.
 
 use crate::oci_images::{self, AcquireOptions};
 use crate::{system_capnp::container_source, system_capnp::container_store};
@@ -7,8 +9,10 @@ use anyhow::{anyhow, ensure, Context, Result};
 use authority::{EpochGuard, UserId};
 use std::{path::PathBuf, rc::Rc};
 
-/// Trusted Host settings. Existing local-pull environment names remain the
-/// only configuration surface; the Host supplies them when constructing one.
+/// Trusted Host acquisition boundaries. Existing local-pull environment names
+/// remain the configuration convention: the Host cache path, default registry
+/// and trusted registry endpoint, plus the content client's Kubo configuration.
+/// Granular registry/repository restrictions are intentionally absent here.
 #[derive(Clone, Debug)]
 pub struct Settings {
     layout: Option<PathBuf>,
@@ -99,40 +103,60 @@ impl container_store::Server for Service {
         params: container_store::AcquireParams,
         mut results: container_store::AcquireResults,
     ) -> capnp::Result<()> {
-        self.guard.check()?;
+        let owner = hex::encode(self.owner.to_bytes());
+        if let Err(error) = self.guard.check() {
+            tracing::debug!(%owner, error = %error, "ContainerStore acquisition rejected");
+            return Err(error);
+        }
         let params = params.get()?;
         let platform = params.get_platform()?.to_str()?;
-        if platform != "linux/arm64" {
-            return Err(failed("unsupported container platform"));
-        }
-        let layout = self.settings.resolve_layout().map_err(failed)?;
-        let acquired = match params.get_source()?.which()? {
-            container_source::Registry(reference) => {
-                let reference = reference?.to_str()?.to_owned();
-                let layout = layout.clone();
-                let options = self.settings.options();
-                tokio::task::spawn_blocking(move || {
-                    oci_images::acquire_local(&reference, &layout, &options)
-                })
-                .await
-                .map_err(|error| failed(format!("container acquisition worker failed: {error}")))?
-                .map_err(|error| failed(format!("{error:#}")))?
+        tracing::debug!(%owner, platform, "ContainerStore acquisition started");
+        let acquired: capnp::Result<_> = async {
+            if platform != "linux/arm64" {
+                return Err(failed("unsupported container platform"));
             }
-            container_source::Ipfs(bytes) => {
-                let cid = crate::ipfs::cid_identity::decode_cid(bytes?)
-                    .map_err(|error| failed(format!("{error:#}")))?;
-                let client = self
-                    .content_client
-                    .as_ref()
-                    .ok_or_else(|| failed("IPFS container acquisition unavailable"))?;
-                oci_images::acquire_ipfs(&cid, &layout, client.base_url())
+            let layout = self.settings.resolve_layout().map_err(failed)?;
+            match params.get_source()?.which()? {
+                container_source::Registry(reference) => {
+                    let reference = reference?.to_str()?.to_owned();
+                    let layout = layout.clone();
+                    let options = self.settings.options();
+                    tokio::task::spawn_blocking(move || {
+                        oci_images::acquire_local(&reference, &layout, &options)
+                    })
                     .await
-                    .map_err(|error| failed(format!("{error:#}")))?
+                    .map_err(|error| {
+                        failed(format!("container acquisition worker failed: {error}"))
+                    })?
+                    .map_err(|error| failed(format!("{error:#}")))
+                }
+                container_source::Ipfs(bytes) => {
+                    let cid = crate::ipfs::cid_identity::decode_cid(bytes?)
+                        .map_err(|error| failed(format!("{error:#}")))?;
+                    let client = self
+                        .content_client
+                        .as_ref()
+                        .ok_or_else(|| failed("IPFS container acquisition unavailable"))?;
+                    oci_images::acquire_ipfs(&cid, &layout, client.base_url())
+                        .await
+                        .map_err(|error| failed(format!("{error:#}")))
+                }
+            }
+        }
+        .await;
+        let acquired = match acquired {
+            Ok(acquired) => acquired,
+            Err(error) => {
+                tracing::debug!(%owner, platform, error = %error, "ContainerStore acquisition failed");
+                return Err(error);
             }
         };
-        self.guard.check()?;
+        if let Err(error) = self.guard.check() {
+            tracing::debug!(%owner, platform, error = %error, "ContainerStore acquisition failed");
+            return Err(error);
+        }
         tracing::debug!(
-            owner = %hex::encode(self.owner.to_bytes()),
+            %owner,
             reference = %acquired.reference,
             "ContainerStore acquisition completed"
         );

@@ -205,7 +205,10 @@ ww run --container docker.io/library/alpine@sha256:e233f2058b0628266762f745a2c17
 ```
 
 The CLI verifies the manifest CID. Repository text grants no authority.
-The CLI never pulls, follows a tag or retries a denial through Wasm.
+This acquisition-only slice accepts only pinned manifests and never pulls,
+follows a tag or retries a denial through Wasm. Transparent missing-content
+acquisition through `ContainerStore` is a separate execution-integration
+change and must not retry after authorization denial.
 After SOURCE, `--container` is an ordinary argument to the Cell.
 Host registration withholds container execution unless the operator selects
 a [native profile](native-cells.md#run-one-prepared-profile) and the policy grants access.
@@ -313,8 +316,7 @@ With Kubo and the pinned WASI toolchain installed, run
 ## ww pull
 
 On Linux and macOS builds with `--features native-pull`, acquire one verified
-`linux/arm64` OCI layout into a private local store or through an authenticated
-Host session.
+`linux/arm64` OCI layout into a private client-local or shared Host OCI cache.
 
 ```sh
 ww pull --container rust:bookworm
@@ -327,20 +329,27 @@ Without `--host`, acquisition writes the client-local layout at `~/.ww/oci`
 user Terminal and calls `ContainerStore.acquire` on the session `Membrane`.
 The session must carry the independently granted `ContainerStore` capability;
 Runtime or an execution grant does not imply it. The Host reports acquisition
-denial separately from execution denial. The Host uses its own private layout
-and does not expose its path. Existing prepared images remain executable
-without `ContainerStore` authority.
+denial separately from execution denial. The Host applies its configured
+acquisition boundaries (supported image profile, default registry/endpoint and
+Kubo configuration; granular registry/repository allowlists are deferred), uses
+its shared content-deduplicated Host OCI cache and attributes acquisition to
+the committed `UserId`. It does not expose the Host cache path. Existing
+prepared images remain executable without `ContainerStore` authority.
 
 `--container` selects OCI content. No `--wasm` or `--glia` flags are accepted.
 Registry references accept ordinary shorthand with a configurable default
 registry. `WW_DEFAULT_REGISTRY` defaults to `docker.io`; `WW_REGISTRY_ENDPOINT`
-overrides the selected registry origin; `WW_OCI_LAYOUT` overrides the private
-layout path. Local acquisition prints the immutable pinned reference,
+overrides the selected registry origin; `WW_OCI_LAYOUT` overrides the local or
+Host cache path. Local acquisition prints the immutable pinned reference,
 selected manifest digest, platform, layout path and transfer counters. Remote
 `--host` acquisition prints the same identities and counters without exposing
 the Host layout path. The command acquires and verifies bytes only. It does
 not prepare an archive or grant execution; `--host` performs only the ordinary
-authenticated Terminal login for that acquisition request.
+authenticated Terminal login for that acquisition request. Cache capacity,
+bounded concurrency, LRU eviction and active-workload protection remain
+separate Host cache-management work; per-user quotas and bandwidth limits are
+deferred. Runtime preparation and transparent `ww run` acquisition remain a
+separate execution-integration slice; this command does not prepare images.
 
 Registry origins require HTTPS. Loopback IP literals may use HTTP for a local
 registry. `/ipfs/<cid>` references identify one UnixFS directory root
