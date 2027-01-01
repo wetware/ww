@@ -62,6 +62,13 @@ Keep at least 4 GiB available before every admission.
 | `isolation-a`, `isolation-b` | Same-Cell marker across subprocesses, absent on the next boot |
 | `cargo`, `authority` | Rust toolchain, offline builds, unchanged and edited results |
 
+`audit.py` also requires each archive verification event in an active case to
+record the supervisor's exact census. Alpine requires 520 paths with owners
+`{(0, 0), (0, 42)}`. Rust bookworm requires 27,841 paths with the eight
+numeric owner pairs, 16 set-ID modes and five hard-link groups. Each of the
+two attempts in `clean-refusal` must record the Alpine census. Missing,
+duplicate or altered records fail the audit.
+
 The authority reference uses public revision `51189d4b223461250deb17234fedf57d43970264`.
 Check the previously authenticated job, source inventory and exact edit before
 acceptance. Require 166/0/1 compilation notices, 65/65/66 tests and three

@@ -7,6 +7,24 @@ from diagnostics import check, observe
 
 DENIALS = {"wrong-user", "wrong-args", "wrong-image", "withheld"}
 LOSS = {"caller-gone", "forced-io"}
+ALPINE = (b"520", b"{(0, 0), (0, 42)}", b"0", b"0")
+RUST_BOOKWORM = (
+    b"27841",
+    b"{(0, 0), (0, 4), (0, 8), (0, 42), (0, 43), (0, 50), (0, 101), (42, 0)}",
+    b"16",
+    b"5",
+)
+
+
+def ownership(case, console):
+    records = re.findall(
+        rb"^verified snapshot paths=(\d+) owners=(\{[^\r\n]*\}) setid=(\d+) hardlink_groups=(\d+)\r?$",
+        console,
+        re.M,
+    )
+    expected = RUST_BOOKWORM if case in {"cargo", "authority"} else ALPINE
+    attempts = int(case not in DENIALS) + int(case == "clean-refusal")
+    check(records == [expected] * attempts, "ownership parity")
 
 
 def correlate(case, host, console, revision):
@@ -53,7 +71,9 @@ def correlate(case, host, console, revision):
     )
     if not active:
         check(b"ww-exit " not in console, "unexpected diagnostic")
+        check(b"verified snapshot" not in console, "unexpected snapshot")
         return None
+    ownership(case, console)
     wall = (
         90000
         if case in {"cargo", "authority"}

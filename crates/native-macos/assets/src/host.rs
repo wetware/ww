@@ -68,8 +68,29 @@ fn signature(launcher: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn store_archive(g: &Guest) -> io::Result<(File, u64)> {
+    let store_dir = directory(&g.store)?;
+    private(&store_dir, 0o700)?;
+    let entries = std::fs::read_dir(&g.store)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    if entries.len() != 1 || entries[0] != "store.tar" {
+        return Err(io::Error::other(
+            "store directory must contain only store.tar",
+        ));
+    }
+    let file = regular(&store_dir, "store.tar")?;
+    private(&file, 0o400)?;
+    let bytes = file.metadata()?.len();
+    if !(1..=1500 << 20).contains(&bytes) {
+        return Err(io::Error::other("unsupported store size"));
+    }
+    Ok((file, bytes))
+}
+
 fn prepare(g: &Guest, copy: bool) -> io::Result<(MacAssets, Option<tempfile::TempDir>)> {
     private(&directory(&g.state)?, 0o700)?;
+    let (file, bytes) = store_archive(g)?;
     let assets = install_mac(
         &g.fhs,
         &g.cache,
@@ -79,11 +100,6 @@ fn prepare(g: &Guest, copy: bool) -> io::Result<(MacAssets, Option<tempfile::Tem
         g.archive,
     )?;
     signature(&assets.boot.launcher)?;
-    let file = regular(&directory(&g.store)?, "store.tar")?;
-    let bytes = file.metadata()?.len();
-    if !(1..=1500 << 20).contains(&bytes) {
-        return Err(io::Error::other("unsupported store size"));
-    }
     let pin = Pin {
         bytes,
         sha256: g.archive,
@@ -127,6 +143,18 @@ fn pair() -> io::Result<(UnixStream, Socket)> {
     let (parent, child) = Socket::pair()?;
     parent.set_nonblocking(true)?;
     Ok((UnixStream::from_std(parent)?, child))
+}
+
+fn open_descriptors() -> io::Result<Vec<i32>> {
+    let mut descriptors = Vec::new();
+    for entry in std::fs::read_dir("/dev/fd")? {
+        if let Ok(fd) = entry?.file_name().to_string_lossy().parse::<i32>() {
+            descriptors.push(fd);
+        }
+    }
+    descriptors.sort_unstable();
+    descriptors.dedup();
+    Ok(descriptors)
 }
 
 async fn event(reader: &mut Lines<UnixStream>, name: &str, reason: &str) -> io::Result<Vec<u8>> {
@@ -338,10 +366,20 @@ async fn own(
         .stdin(OwnedFd::from(input))
         .stdout(OwnedFd::from(output))
         .stderr(OwnedFd::from(err));
-    // SAFETY: only async-signal-safe fcntl runs after fork. peer stays
+    let inherited = open_descriptors()?;
+    // SAFETY: only async-signal-safe fcntl and close run after fork. peer stays
     // open until spawn completes. Never clear CLOEXEC in the Host.
     unsafe {
         cmd.pre_exec(move || {
+            for candidate in &inherited {
+                if *candidate < 3 || *candidate == fd {
+                    continue;
+                }
+                let flags = libc::fcntl(*candidate, libc::F_GETFD);
+                if flags != -1 && flags & libc::FD_CLOEXEC == 0 {
+                    libc::close(*candidate);
+                }
+            }
             if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
                 return Err(io::Error::last_os_error());
             }
@@ -379,6 +417,7 @@ async fn own(
 mod tests {
     use super::*;
     use std::io::Seek;
+    use std::os::unix::fs::PermissionsExt;
     const SCRIPT: &str = r#"
 event() { printf '{"event":"%s","reason":"%s"}\n' "$1" "$2"; }
 step() { read -r -n1 x && test "$x" = "$1" || exit 3; event "$2" "$3"; }
@@ -498,6 +537,83 @@ exit "$STATUS"
         // SAFETY: signal zero tests existence only.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        Ok(())
+    }
+
+    fn store_guest(root: &std::path::Path, store: &std::path::Path, archive: [u8; 32]) -> Guest {
+        Guest {
+            fhs: root.into(),
+            cache: root.into(),
+            state: root.into(),
+            store: store.into(),
+            console: root.join("console.log"),
+            image: format!("example.invalid/image@sha256:{}", "a".repeat(64)),
+            domain: "b".repeat(64),
+            inventory: [0; 32],
+            supervisor: [0; 32],
+            adapter: [0; 32],
+            archive,
+        }
+    }
+
+    #[test]
+    fn store_directory_and_archive_permissions_are_verified() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let base = root.path().canonicalize()?;
+        let store = base.join("store");
+        std::fs::create_dir(&store)?;
+        std::fs::set_permissions(&store, Permissions::from_mode(0o700))?;
+        let archive = b"archive";
+        std::fs::write(store.join("store.tar"), archive)?;
+        std::fs::set_permissions(store.join("store.tar"), Permissions::from_mode(0o400))?;
+        let g = store_guest(&base, &store, Sha256::digest(archive).into());
+        assert_eq!(store_archive(&g)?.1, archive.len() as u64);
+        std::fs::set_permissions(&store, Permissions::from_mode(0o750))?;
+        assert!(store_archive(&g).is_err());
+        std::fs::set_permissions(&store, Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(store.join("store.tar"), Permissions::from_mode(0o600))?;
+        assert!(store_archive(&g).is_err());
+        std::fs::set_permissions(store.join("store.tar"), Permissions::from_mode(0o400))?;
+        std::fs::write(store.join("extra"), b"x")?;
+        assert!(store_archive(&g).is_err());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn launcher_child_inherits_no_extra_descriptors() -> io::Result<()> {
+        let file = tempfile::tempfile()?;
+        let raw = file.as_raw_fd();
+        let target = 100;
+        if unsafe { libc::dup2(raw, target) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        drop(file);
+        if unsafe { libc::fcntl(target, libc::F_SETFD, 0) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        struct CloseFd(i32);
+        impl Drop for CloseFd {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+        let _fd = CloseFd(target);
+        let script = format!(
+            "if [ -e /dev/fd/$LEAK ]; then echo leak >&2; else echo clean >&2; fi\n{SCRIPT}"
+        );
+        let mut cmd = Command::new("/bin/bash");
+        cmd.env_clear()
+            .env("STATUS", "0")
+            .env("LEAK", target.to_string())
+            .args(["-c", &script, "test"]);
+        let mut log = tempfile::tempfile()?;
+        session(cmd, log.try_clone()?, (), job).await??;
+        log.rewind()?;
+        let mut output = String::new();
+        log.read_to_string(&mut output)?;
+        assert_eq!(output, "clean\nww-exit raw\n");
         Ok(())
     }
 }

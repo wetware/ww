@@ -24,6 +24,98 @@ def record(name, data):
     return f"{name} {len(data)} {digest(data)}\n"
 
 
+LAYOUT = (
+    ("dev", 0o40755, 2, 0, 0),
+    ("dev/console", 0o20600, 1, 5, 1),
+    ("init", 0o100755, 1, 0, 0),
+    ("bin", 0o40755, 2, 0, 0),
+    ("bin/ww-native-supervisor", 0o100755, 1, 0, 0),
+    ("bin/native-cell", 0o100755, 1, 0, 0),
+    ("TRAILER!!!", 0, 1, 0, 0),
+)
+
+
+def verify_guest(raw, meta):
+    if not isinstance(meta, dict):
+        raise ValueError("invalid guest build receipt")
+    if (
+        type(meta.get("observer")) is not bool
+        or type(meta.get("observe_fds")) is not bool
+        or meta["observer"]
+        or meta["observe_fds"]
+    ):
+        raise ValueError("instrumented guest image cannot be packaged")
+    pins = {}
+    for key in ("init", "supervisor", "cell", "store"):
+        pin = meta.get(key + "_sha256")
+        if (
+            not isinstance(pin, str)
+            or len(pin) != 64
+            or bytes.fromhex(pin).hex() != pin
+        ):
+            raise ValueError("invalid guest receipt pin")
+        pins[key] = pin
+    if (
+        digest(raw) != meta.get("uncompressed_sha256")
+        or len(raw) != meta.get("uncompressed_size")
+    ):
+        raise ValueError("wrong guest build receipt")
+    offset = 0
+    members = {}
+    for index, (name, mode, links, major, minor) in enumerate(LAYOUT, 1):
+        header = raw[offset : offset + 110]
+        if len(header) != 110 or header[:6] != b"070701":
+            raise ValueError("unsupported guest archive")
+        try:
+            fields = [int(header[i : i + 8], 16) for i in range(6, 110, 8)]
+        except ValueError as error:
+            raise ValueError("invalid guest archive header") from error
+        if (
+            fields[0] != index
+            or fields[1] != mode
+            or fields[2] != 0
+            or fields[3] != 0
+            or fields[4] != links
+            or fields[5] != 0
+            or fields[7] != 0
+            or fields[8] != 0
+            or fields[9] != major
+            or fields[10] != minor
+            or fields[12] != 0
+        ):
+            raise ValueError("unexpected guest member metadata")
+        name_end = offset + 110 + len(name) + 1
+        if (
+            fields[11] != len(name) + 1
+            or raw[offset + 110 : name_end] != name.encode("ascii") + b"\0"
+        ):
+            raise ValueError("unexpected guest member")
+        start = (name_end + 3) & ~3
+        if any(raw[name_end:start]):
+            raise ValueError("invalid guest archive padding")
+        end = start + fields[6]
+        if end > len(raw):
+            raise ValueError("truncated guest archive")
+        padded = (end + 3) & ~3
+        if any(raw[end:padded]):
+            raise ValueError("invalid guest archive padding")
+        members[name] = raw[start:end]
+        offset = padded
+    if offset != len(raw):
+        raise ValueError("trailing guest archive")
+    for key, name in (
+        ("init", "init"),
+        ("supervisor", "bin/ww-native-supervisor"),
+        ("cell", "bin/native-cell"),
+    ):
+        if digest(members[name]) != pins[key]:
+            raise ValueError(f"guest {key} does not match build receipt")
+    init = members["init"]
+    if pins["store"].encode() not in init or b"--store-sha256" not in init:
+        raise ValueError("stage zero store mismatch")
+    return pins
+
+
 def compressed(folder, name, data):
     # Match the guest recipe, including a zero timestamp and no filename.
     output = folder / (name + ".gz")
@@ -35,32 +127,30 @@ def compressed(folder, name, data):
 
 
 def package(launcher, kernel, initramfs, output):
+    launcher_data = read(launcher)
+    kernel_data = read(kernel)
+    raw = read(initramfs)
+    meta = json.loads(initramfs.with_name("initramfs.json").read_bytes())
+    pins = verify_guest(raw, meta)
     mac = output / "fhs/native/macos-arm64"
     linux = output / "fhs/native/linux-arm64"
     output.mkdir(mode=0o700)
     mac.mkdir(parents=True)
     linux.mkdir()
     target = mac / "vzlauncher"
-    target.write_bytes(read(launcher))
+    target.write_bytes(launcher_data)
     subprocess.run(["/usr/bin/codesign", "--verify", "--strict", target], check=True)
     entitlements = subprocess.check_output(
         ["/usr/bin/codesign", "-d", "--entitlements", "-", "--xml", target]
     )
     if plistlib.loads(entitlements) != {"com.apple.security.virtualization": True}:
         raise ValueError("unexpected launcher entitlements")
-    raw = read(initramfs)
-    meta = json.loads(initramfs.with_name("initramfs.json").read_bytes())
-    if digest(raw) != meta["uncompressed_sha256"] or len(raw) != meta["uncompressed_size"]:
-        raise ValueError("wrong guest build receipt")
     header = "ww-native-v1 native/macos-arm64\n"
     for field in ("supervisor", "cell", "store"):
-        pin = meta[field + "_sha256"]
-        if len(pin) != 64 or bytes.fromhex(pin).hex() != pin:
-            raise ValueError("invalid guest receipt pin")
         key = "adapter" if field == "cell" else field
-        header += f"{key} {pin}\n"
-    receipt = record(target.name, read(target))
-    receipt += compressed(linux, "kernel", read(kernel))
+        header += f"{key} {pins[field]}\n"
+    receipt = record(target.name, launcher_data)
+    receipt += compressed(linux, "kernel", kernel_data)
     receipt += compressed(linux, "initramfs", raw)
     # Retain the five-line receipt for the original offline staging example.
     (output / "inventory").write_text(receipt)

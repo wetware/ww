@@ -271,37 +271,67 @@ fn check_guest(file: File, supervisor: Hash, adapter: Hash, archive: Hash) -> io
     let mut rest = bytes.as_slice();
     let store = hex::encode(archive);
     let err = || io::Error::other("invalid guest archive");
-    for name in [
-        "dev",
-        "dev/console",
-        "init",
-        "bin",
-        "bin/ww-native-supervisor",
-        "bin/native-cell",
-        "TRAILER!!!",
-    ] {
+    let layout = [
+        ("dev", 0o40755, 2, 0, 0),
+        ("dev/console", 0o20600, 1, 5, 1),
+        ("init", 0o100755, 1, 0, 0),
+        ("bin", 0o40755, 2, 0, 0),
+        ("bin/ww-native-supervisor", 0o100755, 1, 0, 0),
+        ("bin/native-cell", 0o100755, 1, 0, 0),
+        ("TRAILER!!!", 0, 1, 0, 0),
+    ];
+    for (index, (name, mode, links, major, minor)) in layout.into_iter().enumerate() {
         let header = rest.get(..110).ok_or_else(err)?;
         require(&header[..6] == b"070701", "unsupported guest archive")?;
         let field = |index: usize| {
-            let at = 6 + index * 8;
             usize::from_str_radix(
-                std::str::from_utf8(&header[at..at + 8]).map_err(io::Error::other)?,
+                std::str::from_utf8(&header[6 + index * 8..14 + index * 8])
+                    .map_err(io::Error::other)?,
                 16,
             )
             .map_err(io::Error::other)
         };
-        let len = field(6)?;
-        let start = (111 + name.len()).next_multiple_of(4);
+        let fields = (0..13).map(field).collect::<io::Result<Vec<_>>>()?;
+        let len = fields[6];
+        let name_end = 110 + name.len() + 1;
+        let start = name_end.next_multiple_of(4);
         require(
-            field(11)? == name.len() + 1
-                && rest.get(110..110 + name.len()) == Some(name.as_bytes())
+            fields[0] == index + 1
+                && fields[1] == mode
+                && fields[2] == 0
+                && fields[3] == 0
+                && fields[4] == links
+                && fields[5] == 0
+                && fields[7] == 0
+                && fields[8] == 0
+                && fields[9] == major
+                && fields[10] == minor
+                && fields[11] == name.len() + 1
+                && fields[12] == 0,
+            "unexpected guest member metadata",
+        )?;
+        require(
+            rest.get(110..110 + name.len()) == Some(name.as_bytes())
                 && rest.get(110 + name.len()) == Some(&0),
             "unexpected guest member",
         )?;
+        require(
+            rest.get(name_end..start)
+                .is_some_and(|p| p.iter().all(|&b| b == 0)),
+            "invalid guest archive padding",
+        )?;
         let data = rest.get(start..start + len).ok_or_else(err)?;
+        let end = start + len;
+        let padded = end.next_multiple_of(4);
+        require(
+            rest.get(end..padded)
+                .is_some_and(|p| p.iter().all(|&b| b == 0)),
+            "invalid guest archive padding",
+        )?;
         match name {
             "init" => require(
-                data.windows(64).any(|s| s == store.as_bytes()),
+                data.windows(64).any(|s| s == store.as_bytes())
+                    && data.windows(14).any(|s| s == b"--store-sha256"),
                 "stage zero store mismatch",
             )?,
             "bin/ww-native-supervisor" => require(
@@ -314,9 +344,7 @@ fn check_guest(file: File, supervisor: Hash, adapter: Hash, archive: Hash) -> io
             )?,
             _ => require(data.is_empty(), "unexpected guest data")?,
         }
-        rest = rest
-            .get(start + len.next_multiple_of(4)..)
-            .ok_or_else(err)?;
+        rest = rest.get(padded..).ok_or_else(err)?;
     }
     require(rest.is_empty(), "trailing guest archive")
 }
