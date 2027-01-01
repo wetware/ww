@@ -160,6 +160,39 @@ tree or a non-empty `cell-*` Linux execution tree. An empty `cell-*` directory
 from a failed preflight does not block restart. Omit `--native-profile`
 to boot with default Wasm-only issuance.
 
+#### Restricted lending through a replacement policy
+
+The personal owner policy admits only the Host key. To lend one prepared
+workload to another user, select a trusted replacement policy at
+`/boot/auth.wasm` in the effective FHS. The active policy receives the
+verified login key and the same private `ExecutionIssuer` as the owner policy.
+The Host keeps responsibility for the operator profile route, exact manifest,
+platform, resource ceiling and single-use flag.
+
+PID0 forwards `WW_NATIVE_PROFILE=<route>:<manifest-hex>` to the policy Cell.
+The route is `runtime`, `direct` or `once`; the manifest hex identifies the
+prepared image. The policy must request that exact manifest with platform
+`linux/arm64`:
+
+- On the `runtime` route, request a Runtime scope with `containers.only[1]`
+  for the selected manifest. Omit `wasm` to give the user no Wasm authority.
+  The Host refuses another manifest, acquisition and any load outside the
+  issued scope.
+- On the `direct` or `once` route, request an `ExecutionIssuer` container
+  Executor and export it as `command.executor` in the session. The session
+  omits Runtime. The Host refuses `acquire = true` and another manifest. The
+  operator profile enforces one dispatch for `once` across aliases and
+  descendants.
+
+A policy can return that grant to one user and omit it from another user's
+session. Two users can receive separate restricted grants, such as one
+container-only Runtime and one Wasm-only Runtime. The Host binds each grant
+to the committed `UserId` at login; an epoch change retires all issued
+grants. Keep the issuer and policy state out of the returned session, and
+never approve a replacement policy that delegates more authority than
+intended. The `native::lending_tests` tests cover direct and runtime
+restricted lending, denial and retirement.
+
 ## Embedding the same backend
 
 
