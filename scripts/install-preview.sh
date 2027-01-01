@@ -11,7 +11,9 @@ die() {
 [ "$#" -eq 0 ] || die "This candidate only supports a fresh install."
 case "$(uname -s)/$(uname -m)" in
   Darwin/arm64) platform=macos/aarch64 ;;
+  Darwin/x86_64) platform=macos/x86_64 ;;
   Linux/aarch64) platform=linux/aarch64 ;;
+  Linux/x86_64) platform=linux/x86_64 ;;
   *) die "No independent bootstrap verifier for this platform" ;;
 esac
 # These are installation media, independent of the selected release and Kubo.
@@ -20,7 +22,9 @@ key='@KEY@'
 verifier_root='@ROOT@'
 case "$platform" in
   macos/aarch64) limit='@MAC_SIZE@'; expected='@MAC_SHA@' ;;
+  macos/x86_64) limit='@MAC_X86_SIZE@'; expected='@MAC_X86_SHA@' ;;
   linux/aarch64) limit='@LINUX_SIZE@'; expected='@LINUX_SHA@' ;;
+  linux/x86_64) limit='@LINUX_X86_SIZE@'; expected='@LINUX_X86_SHA@' ;;
 esac
 [ "${#expected}" = 64 ] && [ "$limit" -gt 0 ] || die "Missing bootstrap verifier pin"
 OPENSSL=
