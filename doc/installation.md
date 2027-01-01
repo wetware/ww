@@ -400,6 +400,14 @@ freshness. Explicit historic selection does not lower a freshness floor. See
 service observations, repair, and qualification limits. No operation authorizes
 production activation or publication.
 
+## Clean-account Linux qualification
+
+Run [Linux clean-account qualification](linux-clean-account-qualification.md) to
+rehearse PTY PATH consent, installed owner admission, systemd service
+replacement, rollback and cross-account cache isolation in a disposable Linux
+environment. The driver provisions and removes isolated accounts under `/home`
+and leaves the operator installation unchanged.
+
 ## Install a local Host for development
 
 Run `make install-dev` from the checkout with an existing managed installation

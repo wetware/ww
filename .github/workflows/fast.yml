@@ -124,6 +124,7 @@ jobs:
         python3 tests/test_changelog_enforcement.py
         python3 tests/test_install_path.py
         python3 tests/test_install_preview_prereqs.py
+        python3 tests/test_qualify_linux_accounts.py
         python3 tests/test_release_auth.py
         python3 tests/test_producer_artifacts.py
         bash -n tests/test_container_boot.sh
