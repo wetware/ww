@@ -1,5 +1,6 @@
 //! Reproduce local close followed by readiness, without timing sleeps.
 use super::*;
+use crate::managed::{rpc_system, ManagedRpc};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::task::{Context, Waker};
@@ -41,12 +42,16 @@ async fn close_twice(client: &Client) {
 }
 
 fn run(test: impl Future<Output = ()>) {
+    run_for(3, test);
+}
+
+fn run_for(seconds: u64, test: impl Future<Output = ()>) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     tokio::task::LocalSet::new().block_on(&rt, async {
-        tokio::time::timeout(std::time::Duration::from_secs(3), test)
+        tokio::time::timeout(std::time::Duration::from_secs(seconds), test)
             .await
             .unwrap();
     });
@@ -227,4 +232,105 @@ async fn stream_transaction(mode: StreamMode, cancel: bool) {
     serving.await.unwrap().unwrap();
     assert!(state.upgrade().is_none());
     eprintln!("retired {mode:?} cancel={cancel}");
+}
+
+#[test]
+fn managed_shutdown_and_peer_loss_release_pending_io_and_exports() {
+    run_for(12, async {
+        for mode in [StreamMode::ReadOnly, StreamMode::WriteOnly] {
+            managed_transaction(mode, true).await;
+            managed_transaction(mode, false).await;
+        }
+    });
+}
+
+async fn managed_transaction(mode: StreamMode, server_shutdown: bool) {
+    use capnp_rpc::{rpc_twoparty_capnp::Side, twoparty::VatNetwork};
+    use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+    let (a, _peer) = UnixStream::pair().unwrap();
+    if mode == StreamMode::WriteOnly {
+        a.set_nonblocking(true).unwrap();
+        let mut writer = &a;
+        loop {
+            match writer.write(&[0; 8192]) {
+                Ok(n) if n > 0 => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                other => panic!("fill failed: {other:?}"),
+            }
+        }
+    }
+    let server = ByteStreamImpl::new(AsyncPipe::new(a.into()).unwrap(), mode);
+    let state = server.state.clone();
+    let pipe = Rc::downgrade(state.pipe.borrow().as_ref().unwrap());
+    let bootstrap: Client = capnp_rpc::new_client(server);
+    let (host, backend) = tokio::net::UnixStream::pair().unwrap();
+    let network = |socket: tokio::net::UnixStream, side| {
+        let (r, w) = socket.into_split();
+        VatNetwork::new(r.compat(), w.compat_write(), side, Default::default())
+    };
+    let server_rpc = rpc_system(
+        Box::new(network(backend, Side::Server)),
+        Some(bootstrap.client),
+    );
+    let mut server_owner = ManagedRpc::spawn(server_rpc);
+    let mut client_rpc = rpc_system(Box::new(network(host, Side::Client)), None);
+    let client: Client = client_rpc.bootstrap(Side::Server);
+    let mut client_owner = ManagedRpc::spawn(client_rpc);
+
+    let mut operation: Pin<Box<dyn Future<Output = bool> + '_>> = if mode == StreamMode::ReadOnly {
+        let mut req = client.read_request();
+        req.get().set_max_bytes(1);
+        let response = req.send().promise;
+        Box::pin(async move { response.await.is_ok() })
+    } else {
+        let mut req = client.write_request();
+        req.get().set_data(&vec![7; 512 * 1024]);
+        let response = req.send().promise;
+        Box::pin(async move { response.await.is_ok() })
+    };
+    tokio::select! {
+        _ = &mut operation => panic!("operation completed before teardown"),
+        _ = async { while pipe.strong_count() < 2 { tokio::task::yield_now().await; } } => {}
+    }
+    if server_shutdown {
+        let joined = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            server_owner.shutdown_and_join(),
+        )
+        .await
+        .expect("server join timeout");
+        joined.expect("server task").expect("server rpc");
+    } else {
+        let joined = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client_owner.shutdown_and_join(),
+        )
+        .await
+        .expect("client join timeout");
+        joined.expect("client task").expect("client rpc");
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(3), &mut server_owner)
+            .await
+            .expect("server observe timeout");
+        joined.expect("server task").expect("server rpc");
+    }
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(3), operation)
+        .await
+        .expect("pending operation survived teardown");
+    assert!(!completed, "pending operation succeeded after teardown");
+    assert!(state.closed.is_cancelled());
+    assert!(state.read_gate.try_lock().is_ok());
+    assert!(state.write_gate.try_lock().is_ok());
+    assert_eq!(
+        pipe.strong_count(),
+        1,
+        "pending operation retained the pipe"
+    );
+    drop(state);
+    assert!(pipe.upgrade().is_none(), "pipe survived export release");
+    if server_shutdown {
+        drop(client_owner);
+    } else {
+        drop(server_owner);
+    }
 }

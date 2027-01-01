@@ -57,20 +57,28 @@ async fn pending_io(
     let mut write = input.write_request();
     write.get().set_data(&vec![42; 512 * 1024]);
     let mut stdin = write.send().promise;
+    let mut wait = process.wait_request().send().promise;
     tokio::select! {
         biased;
         _ = &mut stdout => bail!("stdout completed before caller loss"),
         _ = &mut stderr => bail!("stderr completed before caller loss"),
         _ = &mut stdin => bail!("stdin completed before caller loss"),
+        _ = &mut wait => bail!("wait completed before caller loss"),
         _ = tokio::time::sleep(Duration::from_millis(150)) => {}
     }
-    // No public wait. Hold the final Process reference across the cut.
+    // No public wait reply is required for cleanup. Hold the final Process
+    // reference across the cut.
     ready.await?;
-    let (a, b, c) = timeout(Duration::from_secs(3), async {
-        tokio::join!(stdout, stderr, stdin)
+    let (a, b, c, w) = timeout(Duration::from_secs(3), async {
+        tokio::join!(stdout, stderr, stdin, wait)
     })
     .await?;
-    for (stream, error) in [("stdout", a.err()), ("stderr", b.err()), ("stdin", c.err())] {
+    for (stream, error) in [
+        ("stdout", a.err()),
+        ("stderr", b.err()),
+        ("stdin", c.err()),
+        ("wait", w.err()),
+    ] {
         let error = error.context("unexpected live stream")?;
         ensure!(
             error.kind == capnp::ErrorKind::Disconnected,

@@ -461,6 +461,7 @@ async fn release_without_wait(
         let stdout = request(&out);
         let stderr = request(&err);
         let stdin = write.send().promise;
+        let mut pending_wait = Box::pin(p.wait_request().send().promise);
         let mut pending = Box::pin(async move {
             tokio::select! {
                 _ = stdout => (),
@@ -471,14 +472,17 @@ async fn release_without_wait(
         tokio::select! {
             biased;
             _ = &mut pending => anyhow::bail!("unexpected I/O completion"),
+            _ = &mut pending_wait => anyhow::bail!("unexpected wait completion"),
             result = host.executor.image_request().send().promise => { result?; }
         }
         if round % 2 == 0 {
             drop(pending);
+            drop(pending_wait);
             drop(p);
         } else {
             drop(p);
             drop(pending);
+            drop(pending_wait);
         }
         timeout(Duration::from_secs(3), async {
             while live.group.exists() || host.clean().is_err() {
@@ -792,9 +796,47 @@ async fn run(fault: Option<&str>, interrupt: bool) -> Result<()> {
     }
     ensure!(!graft.get(), "wrong Membrane delivery");
     let p = host.spawn(TREE, NORMAL_MS, false).await?;
-    ready(&p).await?;
+    let out = ready(&p).await?;
+    let err = p
+        .stderr_request()
+        .send()
+        .promise
+        .await?
+        .get()?
+        .get_stream()?;
+    let input = p
+        .stdin_request()
+        .send()
+        .promise
+        .await?
+        .get()?
+        .get_stream()?;
     let live = host.observe()?;
     ensure!(live.pids.len() >= 2);
+    let mut pending_wait = Box::pin(p.wait_request().send().promise);
+    let mut pending_stdout = Box::pin({
+        let mut req = out.read_request();
+        req.get().set_max_bytes(1);
+        req.send().promise
+    });
+    let mut pending_stderr = Box::pin({
+        let mut req = err.read_request();
+        req.get().set_max_bytes(1);
+        req.send().promise
+    });
+    let mut pending_stdin = Box::pin({
+        let mut req = input.write_request();
+        req.get().set_data(&vec![9; 512 * 1024]);
+        req.send().promise
+    });
+    tokio::select! {
+        biased;
+        _ = &mut pending_wait => anyhow::bail!("wait completed before stop"),
+        _ = &mut pending_stdout => anyhow::bail!("stdout completed before stop"),
+        _ = &mut pending_stderr => anyhow::bail!("stderr completed before stop"),
+        _ = &mut pending_stdin => anyhow::bail!("stdin completed before stop"),
+        _ = sleep(Duration::from_millis(150)) => {}
+    }
     if interrupt {
         // SAFETY: this test owns the unreaped supervisor.
         ensure!(unsafe { libc::kill(supervisor.id() as i32, libc::SIGTERM) } == 0);
@@ -810,6 +852,24 @@ async fn run(fault: Option<&str>, interrupt: bool) -> Result<()> {
     ensure!(status.success(), "supervisor {status}");
     let _disconnected = timeout(Duration::from_secs(2), driver).await??;
     live.gone(&host)?;
+    let (wait_result, out_result, err_result, in_result) = timeout(Duration::from_secs(3), async {
+        tokio::join!(pending_wait, pending_stdout, pending_stderr, pending_stdin)
+    })
+    .await
+    .context("pending RPCs survived supervisor stop")?;
+    if let Ok(response) = &wait_result {
+        ensure!(
+            response.get()?.get_exit_code() == 137,
+            "unexpected pending wait result"
+        );
+    }
+    eprintln!(
+        "pending RPCs retired wait={} stdout={} stderr={} stdin={}",
+        if wait_result.is_ok() { "137" } else { "error" },
+        out_result.is_ok(),
+        err_result.is_ok(),
+        in_result.is_ok()
+    );
     {
         let event = event(&events, true, Some(&host))?;
         eprintln!("after stop interrupt={interrupt}");

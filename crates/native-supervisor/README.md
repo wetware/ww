@@ -126,6 +126,14 @@ that successfully executes and then exits 127 produces a normal wait result.
 Ordinary commands receive no Membrane. The supervisor rejects host binds
 and a supplied Membrane. `Process.bootstrap` reports no exported capability.
 
+The supervisor uses managed Cap'n Proto teardown for its private transport.
+Client loss, SIGTERM/SIGINT, and driver completion initiate disconnect,
+cancel pending method futures, release exported `Process` and `ByteStream`
+capabilities, and join a live driver within a one-second grace window.
+Shutdown still requires verified process cleanup; an outer worker join
+proves terminalization even when the inner RPC result reports a transport
+error. The supervisor never aborts a bare `RpcSystem`.
+
 ## Build the static pair
 
 The root workspace contains the launcher and doctor. Only Linux builds
