@@ -22,7 +22,7 @@ class Launcher(unittest.TestCase):
         self.state = Path(directory.name).resolve()
 
     @contextlib.contextmanager
-    def launch(self, *extra):
+    def launch(self, *extra, domain=None, idle_ms=300):
         with contextlib.ExitStack() as stack:
             peer, inherited = socket.socketpair()
             stack.enter_context(peer)
@@ -38,13 +38,13 @@ class Launcher(unittest.TestCase):
                 "--image",
                 os.environ["WW_VZ_IMAGE"],
                 "--domain",
-                "a" * 64,
+                domain or "a" * 64,
                 "--state",
                 self.state,
                 "--rpc-fd",
                 str(inherited.fileno()),
                 "--idle-ms",
-                "300",
+                str(idle_ms),
                 *extra,
             ]
             with subprocess.Popen(
@@ -98,6 +98,39 @@ class Launcher(unittest.TestCase):
             vm.stdin.write(b"F")
             self.assertEqual(self.event(vm, "forcing"), "requested")
             self.assertEqual(vm.wait(timeout=7), 1)
+
+    def test_independent_domains_run_concurrently(self):
+        with self.launch(domain="a" * 64, idle_ms=2000) as (a, _), self.launch(
+            domain="b" * 64, idle_ms=2000
+        ) as (b, _):
+            self.connect(a)
+            self.connect(b)
+            for vm in (a, b):
+                vm.stdin.write(b"RB")
+                self.event(vm, "ready")
+                self.event(vm, "busy")
+            for vm in (a, b):
+                vm.stdin.write(b"I")
+                self.event(vm, "idle")
+            for vm in (a, b):
+                vm.stdin.write(b"Q")
+                self.assertEqual(self.event(vm, "draining"), "requested")
+                self.assertEqual(self.event(vm, "stopped"), "guest")
+                self.assertEqual(vm.wait(timeout=3), 0)
+
+    def test_domain_reusable_after_clean_exit(self):
+        for _ in range(2):
+            with self.launch(domain="c" * 64, idle_ms=2000) as (vm, _):
+                self.connect(vm)
+                vm.stdin.write(b"RB")
+                self.event(vm, "ready")
+                self.event(vm, "busy")
+                vm.stdin.write(b"I")
+                self.event(vm, "idle")
+                vm.stdin.write(b"Q")
+                self.assertEqual(self.event(vm, "draining"), "requested")
+                self.assertEqual(self.event(vm, "stopped"), "guest")
+                self.assertEqual(vm.wait(timeout=3), 0)
 
     def test_connection_loss(self):
         for reason in ("rpc_lost", "control_lost", "signal", "invalid_transition"):
