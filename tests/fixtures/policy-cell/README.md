@@ -258,3 +258,38 @@ profiles, bare PeerIDs, offline routing failures and wrong Host identities.
 See [the CLI reference](../../../doc/cli.md#host-selection-and-profiles).
 Native launcher tests check the administrative owner, which the Process
 interface does not expose.
+
+## Native restricted-lending reference mode
+
+The same Rust policy binary is a reference replacement policy for restricted
+Native Cell lending. Stock PID0 starts it as `/boot/auth.wasm`, reads
+`$WW_ROOT/etc/users` and `$WW_ROOT/etc/mode`, and forwards the operator
+selection as `WW_NATIVE_PROFILE=<route>:<manifest-hex>`.
+
+`etc/users` keeps the fixture's two canonical `UserId` values and four public
+login keys. Mode `native` gives keys 3 and 4 (Alice's `UserId`) the prepared
+container grant, gives key 5 (Bob) an authenticated session without execution,
+and denies key 6. Mode `native-swapped` removes key 3, leaves key 4
+authenticated without execution, gives key 5 (Bob) the container grant, and
+denies key 6. The route selects the capability:
+
+- `runtime` requests a `Runtime` scope with `containers.only[1]` for the exact
+  manifest and `linux/arm64`, and omits the `wasm` selection.
+- `direct` and `once` request an image-bound `Executor` from
+  `ExecutionIssuer.executor`, set `single_use` for `once`, and export it as
+  `command.executor` in the session.
+
+The policy awaits issuance before returning. The Host binds the committed
+`UserId` at login and retires grants with the epoch. Unknown keys and other
+mode pairings fail closed. This fixture uses test keys and is not a production
+configuration format.
+
+The ignored test
+`stock_auth::rust_pid0_native_restricted_two_principals` in
+[the stock Host tests](../../pid0_e2e/auth.rs) qualifies direct and runtime
+operation through a stock Host with `--native-profile` and signed IPNS policy
+replacement. Set `WW_TEST_NATIVE_PROFILE` to a disposable operator profile
+using observer Alpine assets and `WW_TEST_KUBO_ADDR` to an isolated Kubo
+instance. The test checks successful execution, stable `UserId` attribution in
+receipts, independent per-user denial, epoch retirement, cleanup and the second
+principal after replacement.
