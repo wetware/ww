@@ -449,7 +449,8 @@ def check_welcome(installed, cwd, env, bootstrap):
     """Exercise fresh owner-policy admission, explicit operands and reinstall."""
     root = installed.parent.parent
     other_home = cwd / 'unrelated-home'
-    (other_home / '.ww').mkdir(parents=True)
+    (other_home / '.ww').mkdir(parents=True, mode=0o700)
+    (other_home / '.ww').chmod(0o700)
     subprocess.run(
         [installed, 'keygen', '--output', str(other_home / '.ww/identity')],
         cwd=cwd, env=env, capture_output=True, check=True, text=True, timeout=30)
@@ -471,8 +472,8 @@ def check_welcome(installed, cwd, env, bootstrap):
             finally:
                 stop(host)
 
-    def run(error=None, source='welcome', **settings):
-        result = subprocess.run([installed, 'run', source], cwd=cwd,
+    def run(error=None, source='welcome', flags=(), **settings):
+        result = subprocess.run([installed, 'run', *flags, source], cwd=cwd,
                                 env=dict(env, **settings), stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True, timeout=40)
         if error:
@@ -482,6 +483,12 @@ def check_welcome(installed, cwd, env, bootstrap):
             assert result.stderr == '', result
 
     with boot() as peer:
+        hosts = other_home / '.ww/hosts'
+        hosts.mkdir(mode=0o700)
+        hosts.chmod(0o700)
+        profile = hosts / 'local'
+        profile.write_text(f'peer_id={peer}\naddress=/ip4/127.0.0.1/tcp/2025\n')
+        profile.chmod(0o600)
         check = subprocess.run([installed, 'auth', 'check'], cwd=cwd, env=env,
                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                timeout=30)
@@ -490,6 +497,8 @@ def check_welcome(installed, cwd, env, bootstrap):
         run('not found', 'missing')
         run('disabled by empty WW_PATH', 'welcome', WW_PATH='')
         run('Host identity mismatch', 'welcome', HOME=str(other_home))
+        run('authentication denied', 'welcome', flags=('--host', 'local'),
+            HOME=str(other_home))
         local = cwd / 'local-welcome.wasm'
         shutil.copyfile(root / 'fhs/bin/welcome.wasm', local)
         run(source=str(local))

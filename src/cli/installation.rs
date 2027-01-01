@@ -708,6 +708,32 @@ fn append_startup_path(path: &Path) -> Result<()> {
 }
 
 #[test]
+fn startup_file_selection_matches_supported_shells() {
+    assert_eq!(
+        startup_file_for(Some("/bin/zsh"), false, false),
+        Some(".zshrc")
+    );
+    assert_eq!(
+        startup_file_for(Some("/bin/zsh"), false, true),
+        Some(".zshrc")
+    );
+    assert_eq!(startup_file_for(Some("/bin/zsh"), true, false), None);
+    assert_eq!(startup_file_for(Some("/bin/zsh"), true, true), None);
+    assert_eq!(
+        startup_file_for(Some("/bin/bash"), false, true),
+        Some(".bashrc")
+    );
+    assert_eq!(
+        startup_file_for(Some("/bin/bash"), true, true),
+        Some(".bashrc")
+    );
+    assert_eq!(startup_file_for(Some("/bin/bash"), false, false), None);
+    for shell in [None, Some("/bin/fish"), Some("/bin/sh"), Some("bash")] {
+        assert_eq!(startup_file_for(shell, false, true), None);
+    }
+}
+
+#[test]
 fn existing_zsh_path_is_appended_once() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -722,6 +748,44 @@ fn existing_zsh_path_is_appended_once() {
         format!("# personal settings\n{PATH_LINE}")
     );
     assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o640);
+}
+
+#[test]
+fn existing_bashrc_path_preserves_content_identity_and_permissions() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".bashrc");
+    let original = b"# personal settings: \xff\r\n# last line";
+    std::fs::write(&path, original).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let before = path.metadata().unwrap();
+    append_startup_path(&path).unwrap();
+    append_startup_path(&path).unwrap();
+    let mut expected = original.to_vec();
+    expected.push(b'\n');
+    expected.extend_from_slice(PATH_LINE.as_bytes());
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+    let after = path.metadata().unwrap();
+    assert_eq!(
+        (after.dev(), after.ino(), after.uid(), after.gid()),
+        (before.dev(), before.ino(), before.uid(), before.gid())
+    );
+    assert_eq!(after.mode() & 0o777, 0o640);
+}
+
+#[test]
+fn absent_bashrc_is_created_privately_for_path_setup() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".bashrc");
+    create_private_file(&path, PATH_LINE.as_bytes()).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), PATH_LINE.as_bytes());
+    let metadata = path.metadata().unwrap();
+    assert_eq!(metadata.mode() & 0o777, 0o600);
+    // SAFETY: geteuid has no pointer arguments.
+    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
 }
 
 #[test]
@@ -744,6 +808,14 @@ fn unsafe_zsh_files_are_preserved() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "unchanged");
 }
 
+fn startup_file_for(shell: Option<&str>, zdotdir_set: bool, linux: bool) -> Option<&'static str> {
+    match shell {
+        Some("/bin/zsh") if !zdotdir_set => Some(".zshrc"),
+        Some("/bin/bash") if linux => Some(".bashrc"),
+        _ => None,
+    }
+}
+
 fn offer_path(home: &Path) -> Result<bool> {
     use std::{
         env,
@@ -764,10 +836,13 @@ fn offer_path(home: &Path) -> Result<bool> {
     {
         return Ok(false);
     }
-    let file = match env::var("SHELL").as_deref() {
-        Ok("/bin/zsh") if env::var_os("ZDOTDIR").is_none() => ".zshrc",
-        Ok("/bin/bash") if cfg!(target_os = "linux") => ".bashrc",
-        _ => return Ok(false),
+    let shell = env::var("SHELL").ok();
+    let Some(file) = startup_file_for(
+        shell.as_deref(),
+        env::var_os("ZDOTDIR").is_some(),
+        cfg!(target_os = "linux"),
+    ) else {
+        return Ok(false);
     };
     let path = home.join(file);
     ensure!(
