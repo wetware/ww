@@ -24,6 +24,7 @@ from release_auth_fixture import cid_text, generate_key, package_file_cid, packa
 from test_install_path import R3_PROMPT
 
 TEMPLATE = Path(__file__).resolve().parents[1] / 'scripts/install-preview.sh'
+VERIFIER_ROOT = cid_text(b'independent verifier fixture')
 NATIVE_SHELL = '/bin/zsh' if platform.system() == 'Darwin' else '/bin/bash'
 # Run forkpty outside the fixture server's threaded Python process.
 PTY_RUNNER = """
@@ -95,7 +96,6 @@ def digest(path):
 def release_fixture(args, root):
     linux = args.linux_image or platform.system() == 'Linux'
     target = 'aarch64-unknown-linux-gnu' if linux else 'aarch64-apple-darwin'
-    label = 'LINUX' if linux else 'MAC'
     host = 'bin/ww/' + ('linux' if linux else 'macos') + '/aarch64/ww'
     tree, spool = root / 'release', root / 'spool'
     (tree / host).parent.mkdir(parents=True)
@@ -106,16 +106,20 @@ def release_fixture(args, root):
     release = package_release(args.package_tool, tree, spool, private, keys, [target],
                               channel_name=channel)['root']
     record = subprocess.check_output([args.signer, release])
-    verifier_root = cid_text(b'independent verifier fixture')
-    values = {'CHANNEL': channel, 'KEY': keys.read_text().strip(), 'ROOT': verifier_root,
-              label + '_SIZE': str(args.verifier.stat().st_size), label + '_SHA': digest(args.verifier)}
+    verifier_root = VERIFIER_ROOT
+    verifier_size, verifier_sha = str(args.verifier.stat().st_size), digest(args.verifier)
+    values = {'CHANNEL': channel, 'KEY': keys.read_text().strip(), 'ROOT': verifier_root}
+    for prefix in ('MAC', 'MAC_X86', 'LINUX', 'LINUX_X86'):
+        values[prefix + '_SIZE'] = verifier_size
+        values[prefix + '_SHA'] = verifier_sha
     script = TEMPLATE.read_text()
     for name, value in values.items():
         script = script.replace('@' + name + '@', value)
 
     verifier = ('cat', f'/ipfs/{verifier_root}/{host}')
-    routes = {('swarm/peers', ''): b'{"Peers":[]}', ('name/get', channel): record,
-              verifier: args.verifier}
+    routes = {('swarm/peers', ''): b'{"Peers":[]}', ('name/get', channel): record}
+    for platform_name in ('macos/aarch64', 'macos/x86_64', 'linux/aarch64', 'linux/x86_64'):
+        routes['cat', f'/ipfs/{verifier_root}/bin/ww/{platform_name}/ww'] = args.verifier
     for name in ('CHECKSUMS.txt', 'CHECKSUMS.txt.sig', 'RELEASE-DESCRIPTOR'):
         routes['cat', f'/ipfs/{release}/{name}'] = tree / name
     for path in [tree / host, *(tree / 'fhs').rglob('*')]:
@@ -150,7 +154,7 @@ class Handler(BaseHTTPRequestHandler):
         if key not in server.routes:
             return self.send_error(404)
         data = server.routes[key]
-        if key == server.verifier:
+        if key in server.verifier_keys:
             return self.reply(data, server.fault)
         if op == 'name/get' and server.fault == 'cancel':
             server.discovery_start = time.monotonic()
@@ -212,6 +216,9 @@ class Preview(unittest.TestCase):
     def server(self, fault=None):
         with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
             server.script, server.routes, server.verifier, server.payload, server.root = self.fixture
+            server.verifier_keys = {key for key in server.routes
+                                    if key[0] == 'cat'
+                                    and key[1].startswith(f'/ipfs/{VERIFIER_ROOT}/bin/ww/')}
             server.requests, server.fault, server.stop = [], fault, threading.Event()
             server.discovering = threading.Event()
             thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
@@ -224,22 +231,25 @@ class Preview(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+    def install_in(self, api, home, install=INSTALL):
+        if args.linux_image:
+            command = ['docker', 'run', '--rm', '--pull=never', '-e', 'IPFS_API=' + api,
+                       args.linux_image, '/bin/sh', '-c', install]
+            env = None
+        else:
+            command = ['/bin/sh', '-c', install]
+            env = dict(PATH=str(self.bin), HOME=str(home), IPFS_API=api)
+        start = time.monotonic()
+        result = subprocess.run(command, env=env, cwd=home, timeout=120,
+                                text=True, capture_output=True)
+        return result, time.monotonic() - start
+
     def run_install(self, fault=None):
         with self.server(fault) as (server, api):
             install = CANCEL if fault == 'cancel' else INSTALL
             with tempfile.TemporaryDirectory(dir=self.root) as home:
-                if args.linux_image:
-                    command = ['docker', 'run', '--rm', '--pull=never', '-e', 'IPFS_API=' + api,
-                               args.linux_image, '/bin/sh', '-c', install]
-                    env = None
-                else:
-                    command = ['/bin/sh', '-c', install]
-                    env = dict(PATH=str(self.bin), HOME=home, IPFS_API=api)
-                start = time.monotonic()
-                result = subprocess.run(command, env=env, cwd=home, timeout=120,
-                                        text=True, capture_output=True)
+                result, elapsed = self.install_in(api, home, install)
                 finished = time.monotonic()
-                elapsed = finished - start
                 if not fault and not args.linux_image:
                     self.assertEqual(digest(Path(home) / '.ww/bin/ww'), digest(args.binary))
         output = result.stdout + result.stderr
@@ -265,6 +275,42 @@ class Preview(unittest.TestCase):
 
     def test_signed_install(self):
         self.run_install()
+
+    def test_rerun_preserves_private_state_and_installed_files(self):
+        if args.linux_image:
+            self.skipTest('rerun fixture requires a persistent native home')
+        with self.server() as (server, api), \
+                tempfile.TemporaryDirectory(dir=self.root) as home:
+            result, _ = self.install_in(api, home)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            root = Path(home) / '.ww'
+            identity = (root / 'identity').read_bytes()
+            private = {
+                'ipns-watermark': b'watermark',
+                'signed-ipns-record': b'record',
+                'namespace-credential': b'credential',
+                'operator-policy-note': b'preserve me',
+            }
+            for name, content in private.items():
+                (root / name).write_bytes(content)
+            fhs = {path.relative_to(root): path.read_bytes()
+                   for path in (root / 'fhs').rglob('*') if path.is_file()}
+            first_requests = list(server.requests)
+            result, _ = self.install_in(api, home)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn('Wetware installed successfully!', output)
+            self.assertIn('installed\nww ', result.stdout)
+            self.assertEqual((root / 'identity').read_bytes(), identity)
+            for name, content in private.items():
+                self.assertEqual((root / name).read_bytes(), content, name)
+            self.assertEqual({path.relative_to(root): path.read_bytes()
+                              for path in (root / 'fhs').rglob('*') if path.is_file()}, fhs)
+            self.assertTrue((root / 'fhs/boot/auth.wasm').is_file())
+            self.assertTrue((root / 'fhs/bin/welcome.wasm').is_file())
+            self.assert_no_legacy_command_files(Path(home))
+            self.assertGreater(len(server.requests), len(first_requests))
 
     @contextmanager
     def path_fixture(self):
@@ -436,6 +482,57 @@ class Preview(unittest.TestCase):
                 output, _, _ = self.run_install(fault)
                 self.assertIn(message, output)
 
+
+    def test_platform_selection_uses_matching_verifier_path(self):
+        if args.linux_image:
+            self.skipTest('platform selection uses a native fake uname')
+        platform_bin = self.root / 'platform-bin'
+        platform_bin.mkdir()
+        for entry in self.bin.iterdir():
+            if entry.name != 'uname':
+                (platform_bin / entry.name).symlink_to(entry.resolve())
+        uname = platform_bin / 'uname'
+        uname.write_text("""#!/bin/sh
+case "$1" in
+-s) printf '%s\\n' "$FAKE_OS" ;;
+-m) printf '%s\\n' "$FAKE_ARCH" ;;
+*) exit 90 ;;
+esac
+""")
+        uname.chmod(0o755)
+        selected = {
+            ('Darwin', 'arm64'): 'macos/aarch64',
+            ('Darwin', 'x86_64'): 'macos/x86_64',
+            ('Linux', 'aarch64'): 'linux/aarch64',
+            ('Linux', 'x86_64'): 'linux/x86_64',
+        }
+        for (os_name, arch), platform_name in selected.items():
+            with self.subTest(os=os_name, arch=arch), \
+                    self.server('wrong') as (server, api), \
+                    tempfile.TemporaryDirectory(dir=self.root) as home:
+                env = dict(PATH=str(platform_bin), HOME=home, IPFS_API=api,
+                           FAKE_OS=os_name, FAKE_ARCH=arch)
+                result = subprocess.run(['/bin/sh', '-c', INSTALL], env=env, cwd=home,
+                                        timeout=30, text=True, capture_output=True)
+                output = result.stdout + result.stderr
+                self.assertIn('no-python', output, output)
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn('Bootstrap verifier checksum mismatch', output)
+                self.assertEqual(server.requests, [
+                    ('swarm/peers', ''),
+                    ('cat', f'/ipfs/{VERIFIER_ROOT}/bin/ww/{platform_name}/ww'),
+                ])
+        with self.server() as (server, api), \
+                tempfile.TemporaryDirectory(dir=self.root) as home:
+            env = dict(PATH=str(platform_bin), HOME=home, IPFS_API=api,
+                       FAKE_OS='Linux', FAKE_ARCH='riscv64')
+            result = subprocess.run(['/bin/sh', '-c', INSTALL], env=env, cwd=home,
+                                    timeout=30, text=True, capture_output=True)
+            output = result.stdout + result.stderr
+            self.assertIn('no-python', output, output)
+            self.assertNotEqual(result.returncode, 0, output)
+            self.assertIn('No independent bootstrap verifier for this platform', output)
+            self.assertEqual(server.requests, [])
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
