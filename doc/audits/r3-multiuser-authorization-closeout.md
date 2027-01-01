@@ -133,12 +133,55 @@ automatic retry policy or operation replay is defined.
 - Physical cross-machine administrative attribution was not observed. Local
   two-process loopback and two-party RPC evidence is recorded above and in
   #1282/#1427.
-- No Native container was launched by the new restricted-lending tests. The
-  live owner-policy ARM64 qualification from #1451 is reused for launch and
-  teardown behavior; this closeout adds restricted policy issuance and
-  retirement evidence.
+- Live restricted Native Cell execution is recorded below for the single
+  Alpine observer fixture on macOS ARM64 loopback with two principals. Other
+  images, Linux-hosted campaigns, physical multi-Host operation and production
+  isolation or activation remain unqualified; the owner-policy ARM64 launch
+  baseline from #1451 remains the broader backend evidence.
 - #1455 was pending at this qualification target. The compatibility check
   used a local cherry-pick; final merge order may move the documentation
   context.
 - Production release, deployment and Glia policy services remain outside
   this scope.
+
+## Live restricted Native Cell qualification · 2027-01-01
+
+Follow-up target: `origin/glia/first-command` at
+`98b6fc54c21aec516601cb5beadbba55ec0cadec` (includes #1455, #1457 and #1465). No production code changed in
+this follow-up. The Rust replacement-policy fixture gained the `native` and
+`native-swapped` modes, and the stock Host test
+`stock_auth::rust_pid0_native_restricted_two_principals` now demonstrates
+actual execution through two independently authenticated principals.
+
+Pins used by the disposable live profiles:
+
+| Input | Pin |
+| --- | --- |
+| Supervisor | `9d0ea70e8a72b8eb2ced94b7caca49220ef1fe570cf38264a9b9cffbe6003995` |
+| Adapter | `7fea0acdcc51102ba285a24675bfcd13239f537af6bdb8361730de3f813a9c54` |
+| Observer Alpine inventory | `a83b550f61659acf32656a5c45df7fa2bcbc2fd949e904778f59a960aa956efd` |
+| Observer initramfs | `08afccc3a3f9a21fa609b4d59bdddd90c3d1dda7762aa34d1934ded4665093f7` / `86f202a2263b57c4f46616a15cb96868b52ab4c14b182ab986fedd28faa48813` |
+| Alpine store archive | `c2fd2d92094a5bae298f9420c88b873a9318064faaa58948b1fa7517d703bc1c` |
+
+Both routes booted one stock Host with the replacement policy at
+`/boot/auth.wasm`, signed IPNS layer replacement from mode `native` to
+`native-swapped`, isolated offline Kubo, disposable identities and observer
+Alpine assets. The Host binary was built from this target worktree with
+`native-cells`; per-run hashes and raw receipts are workspace-local under
+`.context/tmp/restricted-native-live/{direct,runtime}`.
+
+| Route | Observed behavior |
+| --- | --- |
+| `direct` | Generation 0 admitted Alice with `command.executor` and denied Bob with `session lacks execution authority`; denied key 6 at login and produced no receipt for denials. Alice executed through `ww run --container` with exact stdout and stderr and exit 23; the receipt owner matched canonical `user(1)` (`8a88e3…`). Signed replacement retired the held grant and sessions, denied removed key 3, left key 4 authenticated without execution, and admitted Bob. Bob executed with owner `user(2)` (`813977…`), exit 23, distinct instance ID and complete cleanup. |
+| `runtime` | Generation 0 gave Alice a container-only Runtime (Wasm load remained outside the grant), denied Bob execution and key 6 login. Alice executed through `ww run --container` with exact streams, exit 23 and owner `user(1)`. Signed replacement retired the held grant and sessions, removed key 3, left key 4 session-only, and admitted Bob with a container-only Runtime. Bob executed with owner `user(2)`, exact streams, exit 23, distinct instance ID and complete cleanup. |
+
+For both routes every successful receipt contained the ordered events
+`reserved`, `dispatch`, `admitted`, `private-wait`, `output-complete`,
+`reaped`, `released`; `private-wait` was 23 and `output-complete` was true.
+Observer consoles recorded `cleanup_verified:true`, observed activity, and a
+final `ww-observe processes=0 cgroups=0 mounts=0 state=0` census. No
+`.guest-*` lease or `vzlauncher`/VM helper remained before or after either run.
+Validation on this follow-up also included the 12-case `policy_cell` suite
+(with `--include-ignored`), formatting, and native-cell Clippy checks. The
+separate #924 joint review and #927–#929 remain open; no activation, release
+or production installation ran.

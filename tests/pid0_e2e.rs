@@ -171,6 +171,7 @@ struct RunningNode {
 
 struct NodeOptions {
     private_wasmtime_cache: bool,
+    native_profile: Option<PathBuf>,
     mounts: Vec<String>,
     installed_baseline: bool,
     fhs_root: Option<PathBuf>,
@@ -196,6 +197,7 @@ impl NodeOptions {
     fn installed(http_addr: Option<SocketAddr>) -> Self {
         Self {
             private_wasmtime_cache: false,
+            native_profile: None,
             mounts: vec![STATUS_LAYER.to_string()],
             installed_baseline: true,
             fhs_root: None,
@@ -232,6 +234,9 @@ impl RunningNode {
         let output = tempfile::NamedTempFile::new().expect("create combined output capture");
         let mut command = Command::new(ww_bin());
         command.arg("boot").args(&options.mounts);
+        if let Some(path) = &options.native_profile {
+            command.arg("--native-profile").arg(path);
+        }
         if let Some(path) = &options.fhs_root {
             command.arg("--fhs-root").arg(path);
         }

@@ -50,7 +50,42 @@ async fn stage(issuer: execution_issuer::Client, image: Option<&[u8]>) -> capnp:
     }
 }
 
+// Native replacement-policy reference mode. Stock PID0 forwards the
+// operator's route and exact manifest CID through WW_NATIVE_PROFILE.
+async fn stage_native(
+    issuer: execution_issuer::Client,
+    selection: Option<&str>,
+) -> capnp::Result<Execution> {
+    let selection = selection.ok_or_else(|| failed("missing WW_NATIVE_PROFILE"))?;
+    let (route, cid) = selection
+        .split_once(':')
+        .ok_or_else(|| failed("invalid WW_NATIVE_PROFILE"))?;
+    let manifest = hex::decode(cid).map_err(failed)?;
+    match route {
+        "runtime" => {
+            let mut request = issuer.runtime_request();
+            let scope = request.get().init_scope();
+            let mut image = scope.init_containers().init_only(1).get(0);
+            image.set_manifest(&manifest);
+            image.set_platform("linux/arm64");
+            let reply = request.send().promise.await?;
+            Ok(Execution::Runtime(reply.get()?.get_runtime()?))
+        }
+        "direct" | "once" => {
+            let mut request = issuer.executor_request();
+            request.get().set_single_use(route == "once");
+            let mut image = request.get().init_executable().init_container();
+            image.set_manifest(&manifest);
+            image.set_platform("linux/arm64");
+            let reply = request.send().promise.await?;
+            Ok(Execution::Executor(reply.get()?.get_executor()?))
+        }
+        _ => Err(failed("invalid native route")),
+    }
+}
+
 struct Grants {
+    executor_name: &'static str,
     peer: Vec<u8>,
     command_path: Vec<Vec<u8>>,
     stat: Option<stat::Client>,
@@ -85,7 +120,7 @@ impl membrane::Server for Grants {
         }
         if let Some(Execution::Executor(executor)) = &self.execution {
             let mut export = extras.reborrow().get(1);
-            export.set_name("command");
+            export.set_name(self.executor_name);
             export
                 .init_cap()
                 .set_as_capability(executor.client.clone().hook);
@@ -121,6 +156,7 @@ struct Policy {
     mode: String,
     stock: bool,
     image: Option<Vec<u8>>,
+    native: Option<String>,
     source: Grants,
     barrier: Option<barrier::Client>,
 }
@@ -169,30 +205,59 @@ impl auth_policy::Server for Policy {
                 _ => {}
             }
         }
-        let active = if matches!(self.mode.as_str(), "rotated" | "rotated-general") {
-            replacement
+        let native = matches!(self.mode.as_str(), "native" | "native-swapped");
+        let (id, stat, service, container) = if native {
+            match (self.mode.as_str(), key) {
+                ("native", key) if key == first || key == second => {
+                    (alice, source.stat.clone(), source.service.clone(), true)
+                }
+                ("native", key) if key == third => {
+                    (bob, None, read_only(source.service.clone())?, false)
+                }
+                ("native-swapped", key) if key == third => {
+                    (bob, source.stat.clone(), source.service.clone(), true)
+                }
+                ("native-swapped", key) if key == second => {
+                    (alice, None, read_only(source.service.clone())?, false)
+                }
+                _ => {
+                    results.get().init_decision().set_denied(());
+                    return Ok(());
+                }
+            }
         } else {
-            first
-        };
-        // Before rotation, the two surviving credentials have opposite
-        // roles. Rotation also removes the first credential.
-        let (writer, reader) = if self.mode == "recovery" {
-            (third, replacement)
-        } else {
-            (second, third)
-        };
-        let (id, stat, service) = if key == active || key == writer {
-            (alice, source.stat.clone(), source.service.clone())
-        } else if key == reader {
-            (bob, None, read_only(source.service.clone())?)
-        } else {
-            results.get().init_decision().set_denied(());
-            return Ok(());
+            let active = if matches!(self.mode.as_str(), "rotated" | "rotated-general") {
+                replacement
+            } else {
+                first
+            };
+            // Before rotation, the two surviving credentials have opposite
+            // roles. Rotation also removes the first credential.
+            let (writer, reader) = if self.mode == "recovery" {
+                (third, replacement)
+            } else {
+                (second, third)
+            };
+            let (id, stat, service) = if key == active || key == writer {
+                (alice, source.stat.clone(), source.service.clone())
+            } else if key == reader {
+                (bob, None, read_only(source.service.clone())?)
+            } else {
+                results.get().init_decision().set_denied(());
+                return Ok(());
+            };
+            (id, stat, service, false)
         };
         if let Some(barrier) = &self.barrier {
             barrier.entered_request().send().promise.await?;
         }
-        let execution = if grant_execution && (id == alice || self.mode == "shared") {
+        let execution = if native {
+            if container {
+                Some(stage_native(params.get_execution()?, self.native.as_deref()).await?)
+            } else {
+                None
+            }
+        } else if grant_execution && (id == alice || self.mode == "shared") {
             Some(stage(params.get_execution()?, self.image.as_deref()).await?)
         } else {
             None
@@ -218,6 +283,11 @@ impl auth_policy::Server for Policy {
             .init_user_id()
             .set_bytes(if self.mode == "malformed" { &[] } else { id });
         grant.set_session(capnp_rpc::new_client(Grants {
+            executor_name: if native {
+                "command.executor"
+            } else {
+                "command"
+            },
             peer: source.peer.clone(),
             // In the stock replacement case only Bob receives the search path.
             command_path: if id == bob {
@@ -267,11 +337,12 @@ pub(super) async fn run() -> capnp::Result<()> {
     // Test PID0 supplies fixture data in argv. Stock PID0 only identifies
     // the effective FHS. File names and contents belong to this policy.
     let mut args = std::env::args().skip(1);
-    let (users, mode, stock) = if let Some(users) = args.next() {
+    let (users, mode, stock, native) = if let Some(users) = args.next() {
         (
             users,
             args.next().ok_or_else(|| failed("missing mode"))?,
             false,
+            None,
         )
     } else {
         let root = PathBuf::from(std::env::var("WW_ROOT").map_err(failed)?);
@@ -279,6 +350,7 @@ pub(super) async fn run() -> capnp::Result<()> {
             fs::read_to_string(root.join("etc/users"))?,
             fs::read_to_string(root.join("etc/mode"))?,
             true,
+            std::env::var("WW_NATIVE_PROFILE").ok(),
         )
     };
     let users = users
@@ -337,6 +409,7 @@ pub(super) async fn run() -> capnp::Result<()> {
             Vec::new()
         };
         let source = Grants {
+            executor_name: "command",
             command_path,
             peer: grant.get_peer_id()?.to_vec(),
             stat: Some(grant.get_stat()?),
@@ -355,6 +428,7 @@ pub(super) async fn run() -> capnp::Result<()> {
             mode,
             stock,
             image,
+            native,
             source,
             barrier,
         })

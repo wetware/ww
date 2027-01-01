@@ -126,6 +126,223 @@ async fn command_output_env(
     ))
 }
 
+async fn run_container_cli(
+    home: &Path,
+    args: &[&str],
+    input: &[u8],
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    let mut command = tokio::process::Command::new(ww_bin());
+    command
+        .args(args)
+        .env("HOME", home.canonicalize()?)
+        .env("NO_COLOR", "1")
+        .env_remove("WW_PATH")
+        .env_remove("WW_FHS_ROOT")
+        .env_remove("WW_IDENTITY")
+        .env_remove("IPFS_API")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let mut stdin = child.stdin.take().context("open container stdin")?;
+    tokio::io::AsyncWriteExt::write_all(&mut stdin, input).await?;
+    drop(stdin);
+    let output = tokio::time::timeout(EXIT_TIMEOUT, child.wait_with_output())
+        .await
+        .context("ww run --container timed out")??;
+    Ok((output.status, output.stdout, output.stderr))
+}
+
+fn manifest_cid(manifest: &str) -> Result<Vec<u8>> {
+    let digest = hex::decode(
+        manifest
+            .strip_prefix("sha256:")
+            .context("manifest digest")?,
+    )?;
+    let hash = cid::multihash::Multihash::wrap(0x12, &digest)?;
+    Ok(cid::Cid::new_v1(0x55, hash).to_bytes())
+}
+
+fn receipt_set(state: &Path) -> Result<std::collections::HashSet<PathBuf>> {
+    let mut receipts = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(state)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("host-") && name.ends_with(".json"))
+        {
+            receipts.insert(path);
+        }
+    }
+    Ok(receipts)
+}
+
+async fn wait_receipt(
+    state: &Path,
+    previous: &std::collections::HashSet<PathBuf>,
+) -> Result<(PathBuf, Vec<serde_json::Value>)> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let current = receipt_set(state)?;
+        let fresh: Vec<_> = current.difference(previous).cloned().collect();
+        ensure!(fresh.len() <= 1, "multiple native receipts: {fresh:?}");
+        if let Some(receipt) = fresh.into_iter().next() {
+            if let Ok(bytes) = std::fs::read(&receipt) {
+                if let Ok(events) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) {
+                    return Ok((receipt, events));
+                }
+            }
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for native receipt in {}",
+            state.display()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn check_native_receipt(
+    state: &Path,
+    receipt: &Path,
+    events: &[serde_json::Value],
+    manifest_digest: &str,
+    wall_millis: u64,
+    owner: &[u8],
+) -> Result<String> {
+    let names: Vec<_> = events
+        .iter()
+        .map(|event| event["event"].as_str().context("receipt event"))
+        .collect::<Result<_>>()?;
+    ensure!(
+        names
+            == [
+                "reserved",
+                "dispatch",
+                "admitted",
+                "private-wait",
+                "output-complete",
+                "reaped",
+                "released",
+            ],
+        "unexpected native receipt order: {names:?}"
+    );
+    let detail = |name: &str| -> Result<&serde_json::Value> {
+        Ok(&events
+            .iter()
+            .find(|event| event["event"] == name)
+            .with_context(|| format!("missing receipt event {name}"))?["detail"])
+    };
+    let owner_hex = hex::encode(owner);
+    ensure!(
+        detail("reserved")?["owner"].as_str() == Some(owner_hex.as_str()),
+        "native reservation owner mismatch: {}",
+        detail("reserved")?
+    );
+    ensure!(
+        detail("reserved")?["manifest"].as_str() == Some(manifest_digest),
+        "native reservation manifest mismatch"
+    );
+    ensure!(
+        detail("dispatch")?["wall_millis"].as_u64() == Some(wall_millis),
+        "native dispatch limits mismatch"
+    );
+    ensure!(
+        detail("private-wait")?.as_i64() == Some(23),
+        "native private wait mismatch: {}",
+        detail("private-wait")?
+    );
+    ensure!(
+        detail("output-complete")?.as_bool() == Some(true),
+        "native output incomplete"
+    );
+    let admitted = detail("admitted")?.as_str().context("admitted instance")?;
+    ensure!(
+        admitted.starts_with("ww:cell:v1:"),
+        "unexpected native instance id: {admitted}"
+    );
+    let console_name = receipt
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("receipt name")?
+        .replace("host-", "console-")
+        .replace(".json", ".log");
+    let raw = std::fs::read(state.join(console_name))?;
+    let text = String::from_utf8_lossy(&raw);
+    ensure!(
+        text.contains("\"cleanup_verified\":true"),
+        "missing native cleanup evidence"
+    );
+    let observe: Vec<_> = text
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| line.starts_with("ww-observe processes="))
+        .collect();
+    ensure!(
+        observe
+            .last()
+            .is_some_and(|line| line.ends_with("processes=0 cgroups=0 mounts=0 state=0")),
+        "native census did not return to zero"
+    );
+    ensure!(
+        observe
+            .iter()
+            .any(|line| !line.ends_with("processes=0 cgroups=0 mounts=0 state=0")),
+        "native census never observed activity"
+    );
+    ensure!(
+        !std::fs::read_dir(state)?
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(".guest-")),
+        "native store lease remained"
+    );
+    Ok(admitted.trim_start_matches("ww:cell:v1:").to_owned())
+}
+
+async fn hold_native_grant(
+    session: &membrane::Client,
+    route: &str,
+    manifest: &[u8],
+) -> Result<executor::Client> {
+    let response = session.graft_request().send().promise.await?;
+    let grant = response.get()?;
+    let executor = if grant.has_runtime() {
+        ensure!(route == "runtime", "unexpected Runtime on direct route");
+        let mut load = grant.get_runtime()?.load_request();
+        let mut image = load.get().init_executable().init_container();
+        image.set_manifest(manifest);
+        image.set_platform("linux/arm64");
+        let response = load.send().promise.await?;
+        let reply = response.get()?;
+        let authority::system_capnp::load_outcome::Loaded(loaded) = reply.get_outcome()?.which()?
+        else {
+            bail!("expected loaded native container");
+        };
+        ensure!(
+            !loaded.has_source_file() && loaded.get_executable_cid()? == manifest,
+            "unexpected loaded container identity"
+        );
+        reply.get_executor()?
+    } else {
+        ensure!(route != "runtime", "missing Runtime on runtime route");
+        authority::get_extra(&grant.get_extras()?, "command.executor")?
+    };
+    ensure!(
+        executor
+            .executable_cid_request()
+            .send()
+            .promise
+            .await?
+            .get()?
+            .get_cid()?
+            == manifest,
+        "native grant identity mismatch"
+    );
+    Ok(executor)
+}
+
 async fn expect_ww(home: &Path, args: &[&str], error: Option<&str>) -> Result<String> {
     let (status, stdout, stderr) = command_output(home, args).await?;
     if let Some(message) = error {
@@ -1290,6 +1507,313 @@ async fn rust_pid0_policy_live_replacement_cli_two_users() -> Result<()> {
     match result {
         Ok(outcome) => outcome.context(logs)?,
         Err(_) => bail!("live policy replacement timed out\n{logs}"),
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn exercise_native_restricted(
+    state: &Path,
+    route: &str,
+    manifest_digest: &str,
+    image: &str,
+    wall_millis: u64,
+    port: u16,
+    address: Multiaddr,
+    pin: PeerId,
+    admin: SocketAddr,
+    client: &reqwest::Client,
+    node: &mut RunningNode,
+    stem_key: &libp2p::identity::Keypair,
+    records: &watch::Sender<Vec<u8>>,
+    new_root: &cid::Cid,
+) -> Result<()> {
+    let alice = tempfile::tempdir()?;
+    let alice_second = tempfile::tempdir()?;
+    let bob = tempfile::tempdir()?;
+    let unknown = tempfile::tempdir()?;
+    for (home, seed) in [(&alice, 3u8), (&alice_second, 4), (&bob, 5), (&unknown, 6)] {
+        ww::keys::save(
+            &SigningKey::from_bytes(&[seed; 32]),
+            &home.path().join(".ww/identity"),
+        )?;
+        write_host_profile(
+            home.path(),
+            "office",
+            &format!("peer_id={pin}\naddress=/ip4/127.0.0.1/tcp/{port}\n"),
+        )?;
+    }
+
+    // Generation zero: Alice's two credentials receive the container grant,
+    // Bob authenticates without execution authority, and key 6 is denied.
+    for home in [&alice, &alice_second, &bob] {
+        let auth = expect_ww(home.path(), &["auth", "check", "--host", "office"], None).await?;
+        ensure!(
+            auth.contains("Authenticated") && auth.contains(&pin.to_string()),
+            "unexpected native policy authentication output: {auth:?}"
+        );
+    }
+    expect_ww(
+        unknown.path(),
+        &["auth", "check", "--host", "office"],
+        Some("authentication denied"),
+    )
+    .await?;
+    expect_ww(
+        bob.path(),
+        &["stat", "--host", "office"],
+        Some("session lacks Stat"),
+    )
+    .await?;
+
+    let input = b"alice\n\x00\xff\n";
+    let previous = receipt_set(state)?;
+    let (status, stdout, stderr) = run_container_cli(
+        alice.path(),
+        &["run", "--host", "office", "--container", image],
+        input,
+    )
+    .await?;
+    let expected_stdout = [input.as_slice(), b"out\x00"].concat();
+    ensure!(
+        status.code() == Some(23) && stdout == expected_stdout && stderr == b"err\xff",
+        "Alice native execution failed: status={status:?} stdout={stdout:?} stderr={stderr:?}"
+    );
+    let (receipt, events) = wait_receipt(state, &previous).await?;
+    let alice_instance = check_native_receipt(
+        state,
+        &receipt,
+        &events,
+        manifest_digest,
+        wall_millis,
+        &user(1).to_bytes(),
+    )?;
+
+    let before_denial = receipt_set(state)?;
+    let (status, stdout, stderr) = run_container_cli(
+        bob.path(),
+        &["run", "--host", "office", "--container", image],
+        input,
+    )
+    .await?;
+    ensure!(
+        !status.success()
+            && stdout.is_empty()
+            && String::from_utf8_lossy(&stderr).contains("session lacks execution authority"),
+        "Bob container execution was not denied: status={status:?} stdout={stdout:?} stderr={stderr:?}"
+    );
+    ensure!(
+        receipt_set(state)? == before_denial,
+        "denied Bob execution created a native receipt"
+    );
+
+    // Hold a live Alice grant and Bob session from generation zero across
+    // the signed policy replacement.
+    let mut alice_swarm = client_swarm(address.clone(), pin).await?;
+    let mut alice_control = alice_swarm.behaviour().new_control();
+    let _alice_driver =
+        tokio::task::spawn_local(async move { while alice_swarm.next().await.is_some() {} });
+    let alice_connection = terminal(&mut alice_control, pin).await?;
+    let alice_session = login(&alice_connection.bootstrap, pin, 3)
+        .await
+        .map_err(|status| anyhow::anyhow!("raw Alice native login: {status:?}"))?;
+    let old_executor = hold_native_grant(&alice_session, route, &manifest_cid(manifest_digest)?)
+        .await
+        .context("hold Alice native grant")?;
+    let mut bob_swarm = client_swarm(address.clone(), pin).await?;
+    let mut bob_control = bob_swarm.behaviour().new_control();
+    let _bob_driver =
+        tokio::task::spawn_local(async move { while bob_swarm.next().await.is_some() {} });
+    let bob_connection = terminal(&mut bob_control, pin).await?;
+    let bob_session = login(&bob_connection.bootstrap, pin, 5)
+        .await
+        .map_err(|status| anyhow::anyhow!("raw Bob native login: {status:?}"))?;
+    bob_session.graft_request().send().promise.await?;
+
+    records.send(ipns_binding(stem_key, &new_root.to_string(), 1))?;
+    wait_epoch(client, admin, node, 1).await?;
+
+    let error = old_executor
+        .executable_cid_request()
+        .send()
+        .promise
+        .await
+        .err()
+        .context("old native grant survived epoch retirement")?;
+    ensure!(
+        call_failure_code(&error) == Some(CallFailureCode::StaleEpoch)
+            || error.kind == capnp::ErrorKind::Disconnected,
+        "old native grant failure: {error}"
+    );
+    for session in [&alice_session, &bob_session] {
+        let error = session
+            .graft_request()
+            .send()
+            .promise
+            .await
+            .err()
+            .context("old session survived epoch retirement")?;
+        ensure!(
+            call_failure_code(&error) == Some(CallFailureCode::StaleEpoch)
+                || error.kind == capnp::ErrorKind::Disconnected,
+            "old session failure: {error}"
+        );
+    }
+
+    // Generation one removes key 3, leaves key 4 authenticated without
+    // execution, and grants the exact container to Bob.
+    expect_ww(
+        alice.path(),
+        &["auth", "check", "--host", "office"],
+        Some("authentication denied"),
+    )
+    .await?;
+    expect_ww(
+        alice_second.path(),
+        &["auth", "check", "--host", "office"],
+        None,
+    )
+    .await?;
+    let before_denial = receipt_set(state)?;
+    let (status, stdout, stderr) = run_container_cli(
+        alice_second.path(),
+        &["run", "--host", "office", "--container", image],
+        input,
+    )
+    .await?;
+    ensure!(
+        !status.success()
+            && stdout.is_empty()
+            && String::from_utf8_lossy(&stderr).contains("session lacks execution authority"),
+        "post-rotation Alice execution was not denied: status={status:?} stdout={stdout:?} stderr={stderr:?}"
+    );
+    ensure!(
+        receipt_set(state)? == before_denial,
+        "denied Alice execution created a native receipt"
+    );
+    let bob_auth = expect_ww(bob.path(), &["auth", "check", "--host", "office"], None).await?;
+    ensure!(
+        bob_auth.contains("Authenticated") && bob_auth.contains(&pin.to_string()),
+        "unexpected Bob generation-one authentication output: {bob_auth:?}"
+    );
+    let bob_input = b"bob\n\x00\xff\n";
+    let previous = receipt_set(state)?;
+    let (status, stdout, stderr) = run_container_cli(
+        bob.path(),
+        &["run", "--host", "office", "--container", image],
+        bob_input,
+    )
+    .await?;
+    let expected_stdout = [bob_input.as_slice(), b"out\x00"].concat();
+    ensure!(
+        status.code() == Some(23) && stdout == expected_stdout && stderr == b"err\xff",
+        "Bob native execution failed: status={status:?} stdout={stdout:?} stderr={stderr:?}"
+    );
+    let (receipt, events) = wait_receipt(state, &previous).await?;
+    let bob_instance = check_native_receipt(
+        state,
+        &receipt,
+        &events,
+        manifest_digest,
+        wall_millis,
+        &user(2).to_bytes(),
+    )?;
+    ensure!(
+        alice_instance != bob_instance,
+        "distinct principals received the same instance ID"
+    );
+    ensure!(
+        node.try_wait().is_none(),
+        "Host exited during native qualification\n{}",
+        node.logs()
+    );
+    ensure!(
+        receipt_set(state)?.len() == 2,
+        "unexpected native receipt count"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires make std policy-cell-probes, Kubo and WW_TEST_NATIVE_PROFILE"]
+async fn rust_pid0_native_restricted_two_principals() -> Result<()> {
+    let _guard = e2e_lock().await;
+    let (kubo, client) = require_kubo().await;
+    let profile_path = PathBuf::from(
+        std::env::var_os("WW_TEST_NATIVE_PROFILE")
+            .context("WW_TEST_NATIVE_PROFILE must name a live native operator profile")?,
+    );
+    let profile: serde_json::Value = serde_json::from_slice(&std::fs::read(&profile_path)?)?;
+    let state = PathBuf::from(profile["state"].as_str().context("profile state")?);
+    let route = profile["route"]
+        .as_str()
+        .context("profile route")?
+        .to_owned();
+    let manifest_digest = profile["manifest_digest"]
+        .as_str()
+        .context("profile manifest_digest")?
+        .to_owned();
+    let reference = profile["reference"].as_str().context("profile reference")?;
+    let wall_millis = profile["limits"]["wall_millis"]
+        .as_u64()
+        .context("profile wall_millis")?;
+    let image = format!(
+        "{}@{}",
+        reference
+            .split_once('@')
+            .map(|(name, _)| name)
+            .unwrap_or(reference),
+        manifest_digest
+    );
+
+    let home = tempfile::tempdir()?;
+    let host_key = SigningKey::from_bytes(&[9; 32]);
+    ww::keys::save(&host_key, &home.path().join(".ww/identity"))?;
+    let pin = ww::keys::to_libp2p(&host_key)?.public().to_peer_id();
+    let admin = unused_addr().await;
+    let listen = unused_addr().await;
+    let old_root = publish_policy_layer(kubo, "native").await?;
+    let new_root = publish_policy_layer(kubo, "native-swapped").await?;
+    let stem_key = libp2p::identity::Keypair::generate_ed25519();
+    let (routing, records, server) =
+        ipns_stem_endpoint(&stem_key, ipns_binding(&stem_key, &old_root.to_string(), 0)).await;
+    let mut options = NodeOptions::installed(None);
+    options.insecure_ephemeral = false;
+    options.listen_addr = Some(listen);
+    options.native_profile = Some(profile_path);
+    options.ipns_stem = Some((stem_key.public().to_peer_id().to_string(), routing));
+    let mut node = RunningNode::spawn(home.path(), admin, kubo, &options);
+    if let Err(error) = wait_epoch(&client, admin, &mut node, 0).await {
+        server.abort();
+        return Err(error.context(node.logs()));
+    }
+    let address: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", listen.port()).parse()?;
+    let result = tokio::time::timeout(
+        Duration::from_secs(180),
+        tokio::task::LocalSet::new().run_until(exercise_native_restricted(
+            &state,
+            &route,
+            &manifest_digest,
+            &image,
+            wall_millis,
+            listen.port(),
+            address,
+            pin,
+            admin,
+            &client,
+            &mut node,
+            &stem_key,
+            &records,
+            &new_root,
+        )),
+    )
+    .await;
+    server.abort();
+    let logs = node.logs();
+    drop(node);
+    match result {
+        Ok(outcome) => outcome.context(logs)?,
+        Err(_) => bail!("native restricted qualification timed out\n{logs}"),
     }
     Ok(())
 }
