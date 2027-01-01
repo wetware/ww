@@ -140,7 +140,7 @@ struct BootArgs {
     ipns_stem: Option<String>,
 
     /// HTTP Routing V1 Gateway listener used for raw IPNS records.
-    /// Kubo 0.33 requires Gateway.ExposeRoutingAPI=true.
+    /// Kubo requires Gateway.ExposeRoutingAPI=true.
     #[arg(
         long,
         default_value = "http://localhost:8080",

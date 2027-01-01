@@ -432,7 +432,7 @@ fn local(node: &Kubo, cid: Cid) -> bool {
 }
 
 #[tokio::test]
-#[ignore = "requires two loopback peers and an offline Kubo 0.33.0 repository"]
+#[ignore = "requires two loopback peers and an offline Kubo 0.43.2 repository"]
 async fn kubo_peer_cold_warm_and_unavailable() {
     tokio::task::LocalSet::new()
         .run_until(async {

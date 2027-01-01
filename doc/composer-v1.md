@@ -236,7 +236,7 @@ successful block responses produce typed resource errors for both Content-Length
 and chunked bodies. Oversized HTTP error pages and interrupted reads retain
 transport/protocol errors.
 
-Run real Kubo fixtures with the repository's pinned Kubo 0.33.0 executable on PATH:
+Run real Kubo fixtures with the qualified Kubo executable on PATH (0.43.2 in CI):
 
 ```sh
 WW_TEST_REQUIRE_KUBO=1 cargo test -p cell --test composer_kubo
