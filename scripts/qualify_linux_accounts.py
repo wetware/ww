@@ -231,7 +231,13 @@ def build_host_fixture(args, output):
     add_route('cat', f'/ipfs/{verifier_root}/bin/ww/{PLATFORM_PATH}/ww', fixture / 'ww-a')
     add_route('id', '', const_route('id.json',
         b'{"ID":"12D3KooWPvhLvebDbQgetrmadped9WwkkSBu7fmtKNqVXgqhVr19","Addresses":[]}'))
-    add_route('version', '', const_route('version.json', b'{"Version":"/ipfs/0.33.0"}'))
+    add_route('version', '', const_route('version.json', b'{"Version":"0.43.2"}'))
+    add_route('commands', '', const_route('commands.json',
+        b'{"Name":"ipfs","Subcommands":[{"Name":"name","Subcommands":['
+        b'{"Name":"get","Subcommands":[],"Options":[]},'
+        b'{"Name":"inspect","Subcommands":[],"Options":[]}]},'
+        b'{"Name":"block","Subcommands":[],"Options":[]},'
+        b'{"Name":"cat","Subcommands":[],"Options":[]}]}'))
     add_route('pin/ls', '', const_route('pin-ls.json', b'{"Keys":{}}'))
     add_route('pin/add', '', const_route('pin-add.json', b'{"Pins":[]}'))
     add_route('pin/rm', '', const_route('pin-rm.json', b'{"Pins":[]}'))

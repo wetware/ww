@@ -453,7 +453,7 @@ The IPNS Stem accepts canonical Base36 names, legacy base58 Peer IDs, and
 signed record changes and revokes the deployment at signed EOL when no valid
 replacement exists.
 
-Kubo 0.33 does not expose Routing V1 on the Gateway by default. Configure and
+Kubo does not expose Routing V1 on the Gateway by default. Configure and
 restart Kubo before using a named boot mount, an IPNS namespace, an IPNS Stem, or a Host-owned publisher:
 
 ```sh

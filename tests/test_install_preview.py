@@ -117,7 +117,15 @@ def release_fixture(args, root):
         script = script.replace('@' + name + '@', value)
 
     verifier = ('cat', f'/ipfs/{verifier_root}/{host}')
-    routes = {('swarm/peers', ''): b'{"Peers":[]}', ('name/get', channel): record}
+    routes = {('swarm/peers', ''): b'{"Peers":[]}', ('name/get', channel): record,
+              ('id', ''): b'{"ID":"fixture-kubo"}',
+              ('version', ''): b'{"Version":"0.43.2"}',
+              ('commands', ''): (b'{"Name":"ipfs","Subcommands":['
+                b'{"Name":"name","Subcommands":['
+                b'{"Name":"get","Subcommands":[],"Options":[]},'
+                b'{"Name":"inspect","Subcommands":[],"Options":[]}]},'
+                b'{"Name":"block","Subcommands":[],"Options":[]},'
+                b'{"Name":"cat","Subcommands":[],"Options":[]}]}')}
     for platform_name in ('macos/aarch64', 'macos/x86_64', 'linux/aarch64', 'linux/x86_64'):
         routes['cat', f'/ipfs/{verifier_root}/bin/ww/{platform_name}/ww'] = args.verifier
     for name in ('CHECKSUMS.txt', 'CHECKSUMS.txt.sig', 'RELEASE-DESCRIPTOR'):
@@ -271,7 +279,7 @@ class Preview(unittest.TestCase):
 
     def test_cancel_during_ipns_discovery(self):
         _, requests, _ = self.run_install('cancel')
-        self.assertEqual([op for op, _ in requests], ['swarm/peers', 'cat', 'name/get'])
+        self.assertEqual([op for op, _ in requests], ['id', 'version', 'commands', 'cat', 'name/get'])
 
     def test_signed_install(self):
         self.run_install()
@@ -469,7 +477,8 @@ class Preview(unittest.TestCase):
             with self.subTest(fault=fault):
                 output, requests, elapsed = self.run_install(fault)
                 self.assertIn(message, output)
-                self.assertEqual(requests, [('swarm/peers', ''), self.fixture[2]])
+                self.assertEqual(requests, [('id', ''), ('version', ''), ('commands', ''),
+                                            self.fixture[2]])
                 if fault == 'stall':
                     self.assertGreaterEqual(elapsed, 29)
                     self.assertLess(elapsed, 45)
@@ -519,7 +528,7 @@ esac
                 self.assertNotEqual(result.returncode, 0, output)
                 self.assertIn('Bootstrap verifier checksum mismatch', output)
                 self.assertEqual(server.requests, [
-                    ('swarm/peers', ''),
+                    ('id', ''), ('version', ''), ('commands', ''),
                     ('cat', f'/ipfs/{VERIFIER_ROOT}/bin/ww/{platform_name}/ww'),
                 ])
         with self.server() as (server, api), \

@@ -9,11 +9,13 @@ curl -fsSL https://wetware.run/install.sh | sh
 The HTTPS endpoint redirects to a reviewed, immutable installer script. With
 no arguments the installer discovers the published release through signed IPNS.
 The [first Host tutorial](tutorials/first-host.md) walks through installation
-and foreground startup. The installer requires a configured Kubo CLI and a
-running daemon, Python 3, and OpenSSL 3.x or 4.x. Use a Kubo version that supports
-`ipfs name get` and `ipfs name inspect --verify`, such as 0.43.1. On macOS, check
-`openssl version` if the system provides LibreSSL. When selected, the R1 Linux
-verifier requires glibc 2.39 on ARM64 and glibc 2.38 on x86-64.
+and foreground startup. The published installer requires a configured Kubo CLI
+and running daemon, Python 3, and OpenSSL 3.x or 4.x. The R3 preview bootstrap is
+Python-free and supports an explicit Kubo API endpoint without a local CLI as
+described below. Use Kubo 0.40.0 or newer; the walkthrough uses 0.43.1 on
+GNU/Linux and 0.43.2 on ARM64 macOS. On macOS, check `openssl version` if the
+system provides LibreSSL. When selected, the R1 Linux verifier requires glibc
+2.39 on ARM64 and glibc 2.38 on x86-64.
 
 The installer fetches the signed record for the fixed `ww-release` IPNS
 identity with `ipfs name get`. Local Kubo inspects the signature and validity
@@ -57,13 +59,71 @@ file, and a private ownership receipt. It creates `~/.ww/identity` only for a
 fresh installation. Existing valid identity remains unchanged; malformed
 identity or missing identity in a recorded installation causes refusal.
 
-The R3 preview bootstrap is Python-free. Before release discovery it
-requires a configured Kubo CLI and reachable daemon, OpenSSL 3.x or 4.x with
-Ed25519 verification, and curl 8.4 or newer. The curl minimum enforces a
-streaming size limit while response length is unknown. A failed prerequisite
-prints a specific fix and rerun instruction without fetching release content or
-executing a verifier. The bootstrap never initializes Kubo, starts a daemon or
-edits shell files automatically.
+The R3 preview bootstrap is Python-free. Before release discovery it requires
+OpenSSL 3.x or 4.x with Ed25519 verification and curl 8.4 or newer. The curl
+minimum enforces a streaming size limit while response length is unknown. A
+failed prerequisite prints a specific fix and rerun instruction without fetching
+release content or executing a verifier. The bootstrap never edits shell files
+automatically.
+
+When `IPFS_API` is set, the preview bootstrap treats it as an explicit
+alternative Kubo API endpoint. It does not require a local `ipfs` CLI and does
+not install, initialize or start local Kubo while `IPFS_API` is set. It checks
+the bounded endpoint identity, version and required API command tree, and fails
+without mutating local Kubo state if the endpoint is unavailable, unauthorized
+or incompatible.
+
+Without `IPFS_API`, the bootstrap detects the `ipfs` CLI on `PATH` (or the
+Homebrew `kubo` prefix) and reuses a compatible Kubo 0.40.0 or newer installation.
+Compatibility requires the `ipfs name get`, `ipfs name inspect`, `ipfs init`,
+`ipfs daemon`, `ipfs cat` and `ipfs block get` commands, plus a healthy API
+answering `id`, `version` and the required command tree. It resolves the local
+API from the standard `IPFS_PATH` repository `api` file or configured
+`Addresses.API` (default `http://127.0.0.1:5001`).
+
+### Assisted Kubo setup
+
+When Kubo is missing, uninitialized or stopped, the preview bootstrap offers
+consent-gated assistance in an eligible foreground terminal:
+
+- On macOS with Homebrew, it offers `brew install kubo` with
+  `HOMEBREW_NO_AUTO_UPDATE=1` and `HOMEBREW_NO_INSTALL_CLEANUP=1`.
+- On Arch Linux with the official `kubo` package available in pacman's sync
+  database, it offers `pacman -S --needed --noconfirm kubo` (using `sudo` when
+  not root).
+- For an initialized repository at the selected `IPFS_PATH` with a stopped
+  daemon, it offers `ipfs daemon --migrate=false` and waits for bounded API
+  readiness. The migration flag and closed stdin prevent an unattended
+  repository migration prompt. The started daemon remains running and its PID is
+  reported.
+- For an uninitialized repository, it offers `ipfs init` before offering to
+  start the daemon.
+- Without a supported package manager or package, it prints manual instructions
+  including the official Kubo installation guide and the `IPFS_API` alternative.
+
+Each action prints its exact command and asks `[y/N]`. Only a completed
+affirmative `y` or `yes` line authorizes the action. Declining, EOF, invalid
+input or a noninteractive session leaves state unchanged. The installer
+does not silently upgrade an incompatible Kubo, add a package-manager
+repository, migrate or rewrite repository state, or change standard Kubo
+configuration. Debian and Ubuntu base repositories do not provide a Kubo
+package; Ubuntu PPA and Fedora COPR packages require adding a third-party
+repository and remain manual. Alpine's packaged Kubo 0.39.0 is below the required
+minimum. Install Kubo 0.40.0 or newer manually when no supported package manager
+is available.
+
+For unattended operation, authorize only the specific actions required with
+`WW_KUBO_INSTALL=1`, `WW_KUBO_INIT=1` or `WW_KUBO_START=1` on the receiving side
+of the pipeline. Setting an action variable to `0` explicitly declines it; an
+invalid value fails closed. Without the relevant authorization, a noninteractive
+run exits nonzero with actionable diagnostics before fetching a verifier or
+release content.
+
+This consent-gated assistance supersedes #1024's earlier prohibition on
+initialization and daemon startup while preserving its failure-before-fetch,
+explicit-config and non-mutating default rules. It uses the standard local Kubo
+administration endpoint and does not change the trusted-local administration
+boundary tracked by #933.
 
 The R3 preview bootstrap offers optional OS PATH setup when you run the
 installer in an eligible foreground terminal. Before asking
