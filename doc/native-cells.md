@@ -153,8 +153,13 @@ wait success. Read output concurrently. After private exit the Host
 allows five seconds to drain into bounded public buffers. A reader can
 receive an incomplete-output error even when teardown succeeded.
 
-The Host writes asynchronous `host-*.json` receipts in `state`. On Linux,
-the supervisor detail holds the raw datagram in hex. On macOS, the
+The Host writes asynchronous `host-*.json` receipts in `state`. The
+`reserved` event retains `owner` and the selected digest in `manifest`.
+It also records the public `executable_cid`, selected `manifest_cid` and
+`platform`. Exact prepared grants report the same CID in both fields.
+See [execution identity](designs/runtime-pull.md#execution-identity).
+
+On Linux, the supervisor detail holds the raw datagram in hex. On macOS, the
 matching `console-*.log` contains raw guest bytes. Protect these files,
 treat their contents as untrusted and inspect output separately. Missing
 records leave diagnostic evidence incomplete. Records never release

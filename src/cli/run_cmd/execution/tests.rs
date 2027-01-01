@@ -26,6 +26,7 @@ enum Case {
     Substitute,
     WrongOutcome,
     UnexpectedSource,
+    UnexpectedContainer,
     AbsentOutcome,
     Missing,
     Directory,
@@ -262,7 +263,10 @@ impl runtime::Server for Loader {
         match self.case {
             // Exercise the two independent identities. A matching outcome
             // cannot authorize a different Executor, or vice versa.
-            Case::Substitute | Case::WrongOutcome | Case::UnexpectedSource => {
+            Case::Substitute
+            | Case::WrongOutcome
+            | Case::UnexpectedSource
+            | Case::UnexpectedContainer => {
                 let cid = if self.case == Case::WrongOutcome {
                     cell::routing_key::derive(&wat::parse_str(SPIN).unwrap())
                 } else {
@@ -272,6 +276,8 @@ impl runtime::Server for Loader {
                 loaded.reborrow().set_executable_cid(&cid.to_bytes());
                 if self.case == Case::UnexpectedSource {
                     loaded.set_source_file(&cid.to_bytes());
+                } else if self.case == Case::UnexpectedContainer {
+                    loaded.init_resolved_container();
                 }
             }
             _ => results.get().set_outcome(reply.get_outcome()?)?,
@@ -690,6 +696,7 @@ impl Case {
             Self::Substitute => "does not match",
             Self::WrongOutcome => "wrong bytecode identity",
             Self::UnexpectedSource => "inconsistent executable source",
+            Self::UnexpectedContainer => "unexpected container metadata",
             Self::Missing | Self::AbsentOutcome => "invalid load outcome",
             Self::Directory => "inconsistent directory",
             Self::CancelBeforeLoad
@@ -762,6 +769,7 @@ async fn exact_bytes_require_independent_live_execution() {
         Case::Substitute,
         Case::WrongOutcome,
         Case::UnexpectedSource,
+        Case::UnexpectedContainer,
         Case::AbsentOutcome,
         Case::Missing,
         Case::Directory,

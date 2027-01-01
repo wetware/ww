@@ -239,6 +239,9 @@ struct LoadOutcome @0xed54015cbcac7a9e {
     loaded :group {
       executableCid @1 :CID;  # Same identity as Executor.executableCid.
       sourceFile @2 :CID;     # Only Wasm cid and unixfs loads.
+      resolvedContainer @5 :ContainerImage;
+      # Host-selected manifest and platform for container loads. Absent for
+      # Wasm. Older providers can omit this for prepared container loads.
     }
     missing @3 :Void;  # Only a verified missing UnixFS path component.
     directory @4 :CID; # No implicit entry point.
@@ -316,7 +319,9 @@ interface Executor @0xe5581b54d7e0a7a9 {
 
   executableCid @1 () -> (cid :CID);
   # Wasm uses CIDv1/raw/BLAKE3-256 of the exact component bytes.
-  # Containers use ContainerImage.manifest. No acquisition or readiness claim.
+  # A containerRoot binding reports the portable OCI root CID. An exact
+  # container binding retains ContainerImage.manifest. Derived Executors
+  # retain the same public identity. No acquisition or readiness claim.
 
   withLimits @2 (limits :ResourceLimits, singleUse :Bool = false) -> (executor :Executor);
   # Intersect per-Cell limits. True narrows to one shared dispatch across

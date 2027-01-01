@@ -296,10 +296,25 @@ Each grant retains its own Executors, administrative owner and fuel limits.
 
 | `LoadOutcome` arm | Meaning |
 |---|---|
-| `loaded` | The provider sets `executor`. `executableCid` identifies Wasm bytes with CIDv1/raw/BLAKE3-256 or the selected manifest with CIDv1/raw/SHA2-256. `sourceFile` identifies the selected raw block or UnixFS file and is absent for supplied bytes and containers. |
+| `loaded` | The provider sets `executor`. `executableCid` matches `Executor.executableCid()`. |
 | `missing` | A verified directory lacks a requested path component. Only this result permits trying another search directory. |
 | `directory` | The selected immutable directory CID. The caller chooses any entry point. |
 | `invalid` | Uninitialized result. Reject the reply. |
+
+For Wasm, `executableCid` identifies the component bytes with
+CIDv1/raw/BLAKE3-256. Only file loads set `sourceFile`. Wasm loads
+must omit `resolvedContainer`.
+
+For containers, `resolvedContainer @5` reports the Host-selected manifest
+CID and platform. The provider omits `sourceFile`. An exact `container`
+binding reports the manifest CID as its public identity. Older providers
+can omit the resolved field on this route. If present, both fields must
+match the exact request.
+
+For a future `containerRoot` binding, the public CID is the portable OCI
+root. Require `resolvedContainer` even for a direct manifest. The Host
+must verify the selected branch and check execution rights before binding.
+Never retry a rejected portable load as a prepared load.
 
 Unreachable roots, unavailable linked blocks, verification errors, exhausted
 budgets, denials and compilation failures reject the RPC. Never infer absence

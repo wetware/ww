@@ -1678,6 +1678,12 @@ async fn mixed_runtime_narrows_each_backend_and_retires_loaded_containers() {
     };
     assert!(!loaded.has_source_file());
     assert_eq!(loaded.get_executable_cid().unwrap(), cid);
+    let resolved = loaded.get_resolved_container().unwrap();
+    assert_eq!(resolved.get_manifest().unwrap(), cid);
+    assert_eq!(
+        resolved.get_platform().unwrap().to_str().unwrap(),
+        "linux/arm64"
+    );
     let e = reply.get_executor().unwrap();
     assert_eq!(
         e.executable_cid_request()

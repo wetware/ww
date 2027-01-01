@@ -81,6 +81,7 @@ async fn guest_pipelines_spawn_for_all_inputs() -> capnp::Result<()> {
                 };
                 assert!(reply.has_executor());
                 assert_eq!(loaded.get_executable_cid()?, expected.to_bytes());
+                assert!(!loaded.has_resolved_container());
                 assert_eq!(loaded.has_source_file(), source.is_some());
                 if let Some(cid) = source {
                     assert_ne!(cid, expected);

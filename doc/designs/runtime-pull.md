@@ -35,6 +35,22 @@ If `index.json` references an OCI index, the referenced index bytes
 determine the root CID. If `index.json` directly lists manifests for
 multiple platforms, its exact bytes determine the root CID.
 
+## Execution identity
+
+`LoadOutcome.loaded.executableCid` and `Executor.executableCid()` report the
+same public CID. `Executor.withLimits` preserves that CID. For containers,
+`LoadOutcome.loaded.resolvedContainer` records the selected branch separately.
+
+| Binding | Public CID | Resolved manifest and platform |
+| --- | --- | --- |
+| Exact prepared `container` | Selected manifest CID | From the authorized Host profile. Older providers can omit this field. |
+| Portable `containerRoot` (future) | Portable root CID | Required. The Host must verify the branch under that root and authorize its execution. |
+
+Two roots can select the same manifest and share a prepared result. Each
+Executor must retain its own public CID. Keep the verified mapping from
+each root to the selected manifest and platform for audit. A cache entry,
+receipt or load result cannot establish that mapping on its own.
+
 ## Authorization and lifetime
 
 [Issuance](../capabilities.md#execution-issuance-contract) intersects Host
@@ -45,12 +61,11 @@ not authorize resolution of arbitrary locators. An exact raw Wasm CID
 can identify both the source and the executable. A manifest CID alone
 does not identify a registry, repository or IPFS layout.
 
-`Executable.containerRoot` represents the portable identity. The current
-Host rejects this arm during load and direct issuance. An exact
-`containers.only` grant for one manifest cannot authorize sibling branches
-of an index. `Executable.container` still selects an approved prepared
-manifest and platform. `LoadOutcome.loaded.executableCid` and
-`Executor.executableCid` report the bound manifest CID.
+The current Host rejects `Executable.containerRoot` during load and direct
+issuance. An exact `containers.only` grant authorizes only the approved
+prepared manifest and platform through `Executable.container`. It grants
+no rights to an index or its siblings. Even a direct manifest with equal
+root and manifest CIDs cannot switch binding modes.
 
 The direct issuance route accepts an independently known identity. A direct
 Wasm Executor can retrieve its exact raw CID at spawn when the issuer
@@ -84,6 +99,8 @@ prepared stores, execution receipts and quarantine state.
   when authorized and prepare the selected image on demand. Resolve a
   mutable reference once. Verify the selected manifest against the root,
   then authorize and bind that branch through preparation and spawn.
+  Require compatible Host, store and supervisor evidence before accepting
+  portable bindings. Preserve the existing distribution and boot pins.
   A denial ends the request. Never treat a timeout,
   verification failure or denial as missing content.
 - **Prepared cache.** Key prepared results by selected manifest CID,

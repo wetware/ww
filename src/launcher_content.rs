@@ -309,11 +309,7 @@ impl runtime::Server for RuntimeImpl {
             let _current = current_epoch(&self.guard)?;
             let mut results = results;
             let mut reply = results.get();
-            reply
-                .reborrow()
-                .init_outcome()
-                .init_loaded()
-                .set_executable_cid(&cid.to_bytes());
+            grant.write_loaded(reply.reborrow().init_outcome().init_loaded())?;
             reply.set_executor(capnp_rpc::new_client(grant));
             return Ok(());
         }
