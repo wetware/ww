@@ -85,7 +85,17 @@ impl Job {
         let outcome = tokio::select! {
             biased;
             _ = &mut driver => bail!("supervisor connection lost before planned shutdown"),
-            result = transaction => result?,
+            result = transaction => result,
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // Release exported ownership and join the managed driver even
+                // on an uncertain transaction outcome. The original failure
+                // keeps its quarantine meaning.
+                let _ = driver.shutdown_and_join().await;
+                return Err(error);
+            }
         };
         // The helper shuts down the forwarding fd before emitting draining.
         // EOF may therefore precede that event, but cannot replace it.
@@ -150,10 +160,27 @@ impl Job {
         let outcome = tokio::select! {
             biased;
             _ = &mut driver => bail!("supervisor connection lost before planned shutdown"),
-            result = allocation.transaction(busy, run) => result?,
+            result = allocation.transaction(busy, run) => result,
         };
-        driver.shutdown_and_join().await??;
-        outcome
+        let shutdown = driver.shutdown_and_join().await;
+        match outcome {
+            Err(error) => {
+                match shutdown {
+                    Err(join) => {
+                        tracing::warn!(%join, "native RPC worker join failed after transaction error");
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "native RPC disconnect failed after transaction error");
+                    }
+                    Ok(Ok(())) => {}
+                }
+                Err(error)
+            }
+            Ok(outcome) => {
+                shutdown??;
+                outcome
+            }
+        }
     }
 }
 
