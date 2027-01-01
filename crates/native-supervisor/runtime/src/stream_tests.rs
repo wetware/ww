@@ -281,17 +281,18 @@ async fn repeated_abandonment(mode: StreamMode) {
     let mut client_owner = ManagedRpc::spawn(client_rpc);
 
     for _ in 0..ROUNDS {
-        let mut operation: Pin<Box<dyn Future<Output = bool> + '_>> = if mode == StreamMode::ReadOnly {
-            let mut req = client.read_request();
-            req.get().set_max_bytes(1);
-            let response = req.send().promise;
-            Box::pin(async move { response.await.is_ok() })
-        } else {
-            let mut req = client.write_request();
-            req.get().set_data(&vec![7; 512 * 1024]);
-            let response = req.send().promise;
-            Box::pin(async move { response.await.is_ok() })
-        };
+        let mut operation: Pin<Box<dyn Future<Output = bool> + '_>> =
+            if mode == StreamMode::ReadOnly {
+                let mut req = client.read_request();
+                req.get().set_max_bytes(1);
+                let response = req.send().promise;
+                Box::pin(async move { response.await.is_ok() })
+            } else {
+                let mut req = client.write_request();
+                req.get().set_data(&vec![7; 512 * 1024]);
+                let response = req.send().promise;
+                Box::pin(async move { response.await.is_ok() })
+            };
         tokio::select! {
             _ = &mut operation => panic!("operation completed before abandonment"),
             _ = async { while pipe.strong_count() < 2 { tokio::task::yield_now().await; } } => {}
