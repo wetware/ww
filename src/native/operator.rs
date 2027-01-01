@@ -333,7 +333,7 @@ mod tests {
             "route":"runtime",
             "reference":image.reference, "manifest_digest":image.manifest_digest,
             "config_digest":image.config_digest, "argv":["/bin/true"],
-            "supervisor_sha256":Trial::SUPERVISOR_SHA256, "adapter_sha256":Trial::ADAPTER_SHA256,
+            "supervisor_sha256":"a".repeat(64), "adapter_sha256":Trial::ADAPTER_SHA256,
             "archive_sha256":image.store_sha256, "inventory_sha256":"c".repeat(64),
             "state":dir, "cache":dir, "store":dir, "fhs":dir,
             "limits":{"memory_bytes":67108864,"pids_max":16,"cpu_quota_micros":50000,

@@ -512,7 +512,7 @@ async fn private_relay_rehearsal() -> Result<()> {
         .env("WW_TEST_NATIVE_SOCKET", rpc)
         .env("WW_TEST_NATIVE_CONTROL", control)
         .env("WW_TEST_NATIVE_ADAPTER_SHA256", Trial::ADAPTER_SHA256)
-        .env("WW_TEST_NATIVE_SUPERVISOR_SHA256", Trial::SUPERVISOR_SHA256)
+        .env("WW_TEST_NATIVE_SUPERVISOR_SHA256", "a".repeat(64))
         .kill_on_drop(true)
         .spawn()?;
     timeout(

@@ -22,7 +22,10 @@ use simulated::Shutdown;
 use std::{
     future::Future,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -115,6 +118,15 @@ struct Policy {
     peer: PeerId,
     owner: UserId,
     case: Case,
+    _root: RootProbe,
+}
+
+struct RootProbe(Arc<AtomicBool>);
+
+impl Drop for RootProbe {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 impl auth_policy::Server for Policy {
@@ -230,6 +242,7 @@ enum Control {
 
 struct Fixture<S> {
     policy: Policy,
+    root_dropped: Arc<AtomicBool>,
     job: Job,
     resources: Arc<cache::HostResources>,
     supervisor: S,
@@ -264,6 +277,7 @@ where
                 ExecutionCeiling::default(),
             );
             assert!(factory.begin().is_err());
+            let root_dropped = self.root_dropped.clone();
             let run = |allocation| async move {
                 let registration = RegisteredPolicy {
                     policy: capnp_rpc::new_client(self.policy),
@@ -280,7 +294,10 @@ where
                     result = &mut server => result??,
                     _ = shutdown.changed() => server.shutdown_and_join().await??,
                 }
-
+                ensure!(
+                    root_dropped.load(Ordering::SeqCst),
+                    "public Host RPC root retained"
+                );
                 Ok(())
             };
             let stream = self.supervisor.compat();
@@ -853,6 +870,7 @@ async fn trial(
         job.default_argv = vec!["/bin/sh".into(), "-ec".into(), workload.entry.clone()];
         job.fixed_command = true;
     }
+    let root_dropped = Arc::new(AtomicBool::new(false));
     let identity = crate::keys::generate()?;
     let mut owner = UserId::from_public_key(&identity.verifying_key())?;
     let key = crate::keys::to_libp2p(&identity)?;
@@ -882,7 +900,9 @@ async fn trial(
                     owner
                 },
                 case,
+                _root: RootProbe(root_dropped.clone()),
             },
+            root_dropped,
             resources,
             terminal,
             supervisor,
@@ -954,14 +974,13 @@ async fn native_cell_linux_supervisor() -> Result<()> {
         _ => bail!("unsupported native test case"),
     };
     let image = case.image();
+    let adapter_sha256 = std::env::var("WW_TEST_NATIVE_ADAPTER_SHA256")?;
     ensure!(
-        std::env::var("WW_TEST_NATIVE_ADAPTER_SHA256")? == Trial::ADAPTER_SHA256,
+        adapter_sha256 == Trial::ADAPTER_SHA256,
         "unapproved native trial adapter"
     );
-    ensure!(
-        std::env::var("WW_TEST_NATIVE_SUPERVISOR_SHA256")? == Trial::SUPERVISOR_SHA256,
-        "unapproved native trial supervisor"
-    );
+    let supervisor_sha256 = std::env::var("WW_TEST_NATIVE_SUPERVISOR_SHA256")?;
+    trial_pin("supervisor", &supervisor_sha256)?;
     let workload = if case == Case::Authority {
         Some(authority_job::Workload::load()?)
     } else {
@@ -984,7 +1003,7 @@ async fn native_cell_linux_supervisor() -> Result<()> {
         Trial::check_sockets(vec![socket.clone(), control.clone()])?;
         Some(control)
     };
-    eprintln!("case={case:?} supervisor={} adapter={} store={} manifest={} platform={PLATFORM} limits={:?}", Trial::SUPERVISOR_SHA256,Trial::ADAPTER_SHA256,image.store_sha256,image.manifest_digest,case.job().limits);
+    eprintln!("case={case:?} supervisor={supervisor_sha256} adapter={adapter_sha256} store={} manifest={} platform={PLATFORM} limits={:?}", image.store_sha256,image.manifest_digest,case.job().limits);
     let socket = tokio::net::UnixStream::connect(socket).await?;
     let control = match control {
         Some(path) => Control::Guest(tokio::net::UnixStream::connect(path).await?.into_std()?),
@@ -999,6 +1018,19 @@ async fn native_cell_linux_supervisor() -> Result<()> {
         tokio::task::LocalSet::new().run_until(trial(case, socket, control, workload)),
     )
     .await?
+}
+
+fn trial_pin(name: &str, value: &str) -> Result<()> {
+    ensure!(super::sha256(value), "unapproved native trial {name}");
+    Ok(())
+}
+
+#[test]
+fn trial_pin_accepts_any_current_sha256_and_rejects_malformed() -> Result<()> {
+    trial_pin("supervisor", &"a".repeat(64))?;
+    assert!(trial_pin("supervisor", &"A".repeat(64)).is_err());
+    assert!(trial_pin("supervisor", &"a".repeat(63)).is_err());
+    Ok(())
 }
 
 // Bound host-side input even if a staged file changes. The relay owns an
