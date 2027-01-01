@@ -695,16 +695,18 @@ pub fn run_serve(cfg: ServeConfig) -> Result<()> {
                 runtime: runtime.clone(),
             });
         let rpc_system =
-            capnp_rpc::RpcSystem::new(Box::new(rpc_network), Some(executor_client.client));
+            crate::managed::rpc_system(Box::new(rpc_network), Some(executor_client.client));
         let _reaper = spawn_reaper(runtime.pids.clone());
-        let mut rpc_task = tokio::task::spawn_local(async move {
-            let _ = rpc_system.await;
-        });
+        let mut rpc = crate::managed::ManagedRpc::spawn(rpc_system);
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        let mut rpc_outcome = None;
         let stop = tokio::select! {
-            _ = &mut rpc_task => Trigger::Disconnect,
+            result = &mut rpc => {
+                rpc_outcome = Some(result);
+                Trigger::Disconnect
+            }
             _ = sigterm.recv() => {
                 eprintln!("ww-native-supervisor: SIGTERM received");
                 Trigger::Shutdown
@@ -714,16 +716,28 @@ pub fn run_serve(cfg: ServeConfig) -> Result<()> {
                 Trigger::Shutdown
             }
         };
-        if !rpc_task.is_finished() {
-            rpc_task.abort();
-            let _ = rpc_task.await;
-        }
         let live: Vec<Rc<ProcessShared>> = runtime.processes.borrow().values().cloned().collect();
         for shared in &live {
             shared.request_kill(stop);
         }
+        if rpc_outcome.is_none() {
+            rpc_outcome = Some(rpc.shutdown_and_join().await);
+        }
+        let rpc_terminalized = match rpc_outcome {
+            Some(Ok(inner)) => {
+                if let Err(error) = inner {
+                    eprintln!("ww-native-supervisor: RPC disconnect error: {error}");
+                }
+                true
+            }
+            Some(Err(error)) => {
+                eprintln!("ww-native-supervisor: RPC worker failed to join: {error}");
+                false
+            }
+            None => false,
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let mut failed = false;
+        let mut failed = !rpc_terminalized;
         for shared in &live {
             let mut rx = shared.finish_rx.clone();
             loop {

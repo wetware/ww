@@ -7,6 +7,7 @@ mod diagnostics;
 mod idmap;
 mod image;
 mod linux;
+mod managed;
 mod process;
 mod rpc;
 mod stream;
