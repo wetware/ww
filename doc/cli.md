@@ -354,18 +354,24 @@ except for loopback IP literals, which can use HTTP for a local registry.
 
 With `--container`, `/ipfs/<cid>` identifies a UnixFS directory containing
 a standard OCI layout with `oci-layout`, `index.json` and `blobs/sha256`.
-Acquisition selects one `linux/arm64` manifest and retrieves only its
-dependencies. Registry and IPFS pulls share the private OCI layout at
+Use one index descriptor or direct manifest descriptors in `index.json`.
+For multiple manifests, exactly one must match the target platform.
+The target Host selects one `linux/arm64` manifest and retrieves only
+the selected branch. Registry and IPFS pulls share the private OCI layout at
 `~/.ww/oci` or `WW_OCI_LAYOUT` on the machine that acquires the image.
 Both preserve compressed layer bytes and verify descriptors, digests and
 expanded layer diff IDs before publishing a selectable index entry.
 A retry removes an interrupted partial object and reuses verified blobs.
 
-The command prints the pinned distribution reference, selected manifest
-digest, platform and byte counts for downloads and reuse. Only local pulls
-print the layout path. Use the **selected manifest digest** for
-[`ww run --container`](#ww-run) with an approved prepared profile. The
-distribution reference can name an index containing several platforms.
+Read `Root CID` as the [portable image identity](designs/runtime-pull.md#portable-image-identity).
+It identifies the OCI index for a multi-platform image. The CID in
+`/ipfs/<cid>` identifies the UnixFS directory. `Manifest CID` identifies
+the Host-selected manifest. For a direct manifest, both OCI CIDs match.
+
+The command also prints the pinned reference, manifest digest, platform
+and byte counts for downloads and reuse. Only local pulls print the
+layout path. Use the **selected manifest digest** from `Manifest` for
+[`ww run --container`](#ww-run) with an approved prepared profile.
 
 ## ww boot
 

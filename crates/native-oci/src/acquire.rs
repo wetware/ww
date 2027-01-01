@@ -76,6 +76,7 @@ enum Phase {
 /// until a plan is returned. Only the selected platform's descriptors appear.
 pub struct LayoutPlanner {
     root: Descriptor,
+    layout_index: bool,
     selected: Option<Descriptor>,
     manifest: Option<Manifest>,
     phase: Phase,
@@ -88,20 +89,36 @@ impl LayoutPlanner {
         ensure!(platform == crate::PLATFORM, "unsupported platform");
         ensure!(index.len() <= JSON_LIMIT, "JSON byte limit");
         crate::layout::validate_version(oci_layout)?;
-        let index: Index = serde_json::from_slice(index).context("parse OCI layout index")?;
-        let root = index.select_root()?;
-        root.validate()?;
-        let (selected, phase) = match root.media_type.as_str() {
-            INDEX => (None, Phase::RootIndex),
-            MANIFEST => (Some(root.clone()), Phase::Manifest),
+        let layout: Index = serde_json::from_slice(index).context("parse OCI layout index")?;
+        let (target, layout_index) = layout.select_root()?;
+        target.validate()?;
+        let (root, selected, phase) = match target.media_type.as_str() {
+            INDEX => (target, None, Phase::RootIndex),
+            MANIFEST => {
+                let root = if layout_index {
+                    Descriptor::root(INDEX.into(), sha256(index), index.len())
+                } else {
+                    target.clone()
+                };
+                (root, Some(target), Phase::Manifest)
+            }
             _ => bail!("unsupported layout target"),
         };
         Ok(Self {
             root,
+            layout_index,
             selected,
             manifest: None,
             phase,
         })
+    }
+
+    /// When the layout directly lists multiple platform manifests, store the
+    /// exact input `index.json` bytes under this descriptor. They have already
+    /// been read and count once. No request for an index blob is necessary.
+    pub fn layout_index(&self) -> Option<ObjectDescriptor> {
+        self.layout_index
+            .then(|| ObjectDescriptor::from_descriptor(&self.root))
     }
 
     pub fn next_descriptor(&self) -> Option<ObjectDescriptor> {
@@ -343,10 +360,14 @@ mod tests {
         .into_bytes();
         let mut direct =
             LayoutPlanner::start(layout_version(), &direct_layout, "linux/arm64").unwrap();
+        let direct_root = object(crate::INDEX, &direct_layout);
+        assert_eq!(direct.layout_index().unwrap(), direct_root);
         assert_eq!(direct.next_descriptor().unwrap(), arm.manifest_object());
         assert!(direct.feed(&arm.manifest).unwrap().is_none());
         assert_eq!(direct.next_descriptor().unwrap(), arm.config_object());
         let direct_plan = direct.feed(&arm.config).unwrap().unwrap();
+        assert_eq!(direct_plan.root, direct_root);
+        assert_eq!(direct_plan.manifest, arm.manifest_object());
         assert_eq!(direct_plan.layers, vec![arm.layer_object()]);
         assert!(!direct_plan.layers.contains(&amd.layer_object()));
 
@@ -378,6 +399,7 @@ mod tests {
         .to_string()
         .into_bytes();
         let mut planner = LayoutPlanner::start(layout_version(), &index, "linux/arm64").unwrap();
+        assert!(planner.layout_index().is_none());
         let mut requested = Vec::new();
         let plan = loop {
             let desc = planner.next_descriptor().unwrap();
@@ -387,6 +409,7 @@ mod tests {
                 break plan;
             }
         };
+        assert_eq!(plan.root, object(crate::INDEX, &index_blob));
         assert_eq!(plan.manifest, arm.manifest_object());
         assert_eq!(plan.config, arm.config_object());
         assert_eq!(plan.layers, vec![arm.layer_object()]);
@@ -413,6 +436,7 @@ mod tests {
         .to_string()
         .into_bytes();
         let mut planner = LayoutPlanner::start(layout_version(), &index, "linux/arm64").unwrap();
+        assert!(planner.layout_index().is_none());
         let manifest = planner.next_descriptor().unwrap();
         assert_eq!(manifest, image.manifest_object());
         assert!(planner.feed(&image.config).is_err());
@@ -423,6 +447,7 @@ mod tests {
         let mut planner = LayoutPlanner::start(layout_version(), &index, "linux/arm64").unwrap();
         assert!(planner.feed(&image.manifest).unwrap().is_none());
         let plan = planner.feed(&image.config).unwrap().unwrap();
+        assert_eq!(plan.root, image.manifest_object());
         assert_eq!(plan.layers, vec![image.layer_object()]);
 
         let wrong_version = br#"{"imageLayoutVersion":"2.0.0"}"#;
@@ -444,6 +469,32 @@ mod tests {
         .to_string()
         .into_bytes();
         assert!(LayoutPlanner::start(layout_version(), &wrong_platform, "linux/arm64").is_err());
+        let unmarked = json!({
+            "schemaVersion": 2,
+            "manifests": [
+                descriptor(crate::MANIFEST, &image.manifest, None),
+                descriptor(crate::MANIFEST, &image.manifest, Some("linux/amd64"))
+            ]
+        });
+        assert!(LayoutPlanner::start(
+            layout_version(),
+            &serde_json::to_vec(&unmarked).unwrap(),
+            "linux/arm64"
+        )
+        .is_err());
+        let mixed = json!({
+            "schemaVersion": 2,
+            "manifests": [
+                descriptor(crate::MANIFEST, &image.manifest, Some("linux/arm64")),
+                descriptor(crate::INDEX, &wrong_platform, Some("linux/amd64"))
+            ]
+        });
+        assert!(LayoutPlanner::start(
+            layout_version(),
+            &serde_json::to_vec(&mixed).unwrap(),
+            "linux/arm64"
+        )
+        .is_err());
 
         let wrong_config = Image::new("amd64", vec![2; 1024]);
         let index = json!({

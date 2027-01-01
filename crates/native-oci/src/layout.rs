@@ -111,15 +111,27 @@ impl Index {
         Ok(choice)
     }
 
-    /// Select the single linux/arm64-compatible layout root. A descriptor
-    /// without a platform field can be the unique root; the configuration and
-    /// manifest checks reject a mismatched platform later.
-    pub fn select_root(self) -> Result<Descriptor> {
+    /// Select the single compatible descriptor and report whether the layout
+    /// directly lists multiple manifests. In that case the selected descriptor
+    /// needs an explicit platform so offline index selection agrees.
+    pub fn select_root(self) -> Result<(Descriptor, bool)> {
         self.validate()?;
+        let flat_index = self.manifests.len() > 1;
+        if flat_index {
+            // A nested index can be the sole root. Choosing just one child
+            // of a mixed layout would lose its portable parent identity.
+            ensure!(
+                self.manifests
+                    .iter()
+                    .all(|d| d.media_type == crate::MANIFEST),
+                "unsupported mixed or nested platform index"
+            );
+        }
         let mut choices = self.manifests.into_iter().filter(|d| d.matches_platform());
         let choice = choices.next().context("missing platform")?;
         ensure!(choices.next().is_none(), "ambiguous platform");
-        Ok(choice)
+        ensure!(!flat_index || choice.platform.is_some(), "missing platform");
+        Ok((choice, flat_index))
     }
 }
 

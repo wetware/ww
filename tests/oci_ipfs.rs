@@ -324,6 +324,68 @@ fn reference_for(cid: &str, pin: &str) -> String {
     )
 }
 
+fn check_identities(stdout: &str, directory: &str, root_digest: &str, manifest_digest: &str) {
+    let root = native_oci::digest_cid(root_digest).unwrap();
+    let manifest = native_oci::digest_cid(manifest_digest).unwrap();
+    assert_ne!(root, directory.parse::<cid::Cid>().unwrap());
+    for line in [
+        format!("Root CID: {root}"),
+        format!("Manifest CID: {manifest}"),
+        format!("Manifest: {manifest_digest}"),
+    ] {
+        assert!(stdout.lines().any(|actual| actual == line), "{stdout}");
+    }
+}
+
+#[test]
+fn flat_layout_preserves_index_bytes_without_unselected_blobs() {
+    let Some(kubo) = Kubo::start() else {
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let arm = Image::new("arm64", ARM_LAYER.to_vec());
+    let amd = Image::new("amd64", vec![1; 1024]);
+    let selected = descriptor(MANIFEST, &arm.manifest, Some("linux/arm64"));
+    let manifest_digest = digest(&arm.manifest);
+    for multi in [true, false] {
+        let mut manifests = vec![selected.clone()];
+        if multi {
+            manifests.push(descriptor(MANIFEST, &amd.manifest, Some("linux/amd64")));
+        }
+        // Whitespace is part of the OCI identity. Only the selected branch
+        // exists in the source directory, with no index blob under blobs/.
+        let index = serde_json::to_vec_pretty(&json!({
+            "schemaVersion": 2, "mediaType": INDEX, "manifests": manifests
+        }))
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_layout(
+            root.path(),
+            br#"{"imageLayoutVersion":"1.0.0"}"#,
+            &index,
+            &arm.objects(),
+        );
+        let cid = kubo.add_dir(root.path());
+        let layout = fresh_layout(work.path(), if multi { "flat" } else { "single" });
+        let stdout = success(&ww_pull(&kubo, &layout, &cid));
+        let pin = if multi {
+            digest(&index)
+        } else {
+            manifest_digest.clone()
+        };
+        check_identities(&stdout, &cid, &pin, &manifest_digest);
+        let reference = reference_for(&cid, &pin);
+        let verified = verify_cached(&layout, &reference, "linux/arm64").unwrap();
+        assert_eq!(verified.manifest_digest, manifest_digest);
+        if multi {
+            assert_eq!(
+                fs::read(layout.join("blobs/sha256").join(&pin[7..])).unwrap(),
+                index
+            );
+        }
+    }
+}
+
 #[test]
 fn ipfs_round_trip_selective_dependencies_reuse_and_interrupted_recovery() {
     let Some(kubo) = Kubo::start() else {
@@ -337,9 +399,11 @@ fn ipfs_round_trip_selective_dependencies_reuse_and_interrupted_recovery() {
 
     let stdout = success(&ww_pull(&kubo, &layout, &cid));
     assert!(stdout.contains(&format!("Pulled: {reference}")), "{stdout}");
-    assert!(
-        stdout.contains(&format!("Manifest: {}", fixture.manifest_digest)),
-        "{stdout}"
+    check_identities(
+        &stdout,
+        &cid,
+        &fixture.index_digest,
+        &fixture.manifest_digest,
     );
     let verified = verify_cached(&layout, &reference, "linux/arm64").unwrap();
     assert_eq!(verified.manifest_digest, fixture.manifest_digest);

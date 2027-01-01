@@ -74,8 +74,9 @@ impl Settings {
         guard: &EpochGuard,
         transaction: cache::ForegroundTransaction,
     ) -> Result<AcquiredImage> {
+        let hint = source.get_platform()?.to_str()?;
         ensure!(
-            source.get_platform()?.to_str()? == "linux/arm64",
+            hint.is_empty() || hint == native_oci::PLATFORM,
             "unsupported container platform"
         );
         match source.which()? {
@@ -115,6 +116,9 @@ pub(crate) fn write_result(
     let image =
         native_oci::ContainerImage::from_digest(&acquired.manifest_digest, &acquired.platform)
             .map_err(|error| capnp::Error::failed(error.to_string()))?;
+    let root = native_oci::digest_cid(&acquired.root_digest)
+        .map_err(|error| capnp::Error::failed(error.to_string()))?;
+    out.set_root(&root.to_bytes());
     let mut wire = out.reborrow().init_image();
     wire.set_manifest(&image.manifest().to_bytes());
     wire.set_platform(image.platform());

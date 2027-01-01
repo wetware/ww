@@ -205,9 +205,10 @@ restricted lending, denial and retirement.
 
 
 1. Verify the approved OCI graph and prepare the original archive offline.
-   Keep the top-level reference, selected manifest, configuration, archive
-   size and hash, adapter and supervisor hashes under independent operator
-   control. Protect the inputs and their ancestors throughout execution.
+   Keep the portable OCI root CID, pinned reference, selected manifest CID,
+   platform, configuration, archive size and hash, adapter and supervisor
+   hashes under independent operator control. Protect the inputs and their
+   ancestors throughout execution.
    Reject an unapproved store even if its descriptor describes an approved
    manifest. [`ww pull --container`](cli.md#ww-pull) writes a verified OCI
    layout locally or on the authenticated Host with `--host`. Acquisition

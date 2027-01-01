@@ -158,7 +158,7 @@ impl RuntimeImpl {
                         capnp::Error::failed("container retrieval failed".into())
                     })?;
                 let _current = current_epoch(&self.guard)?;
-                tracing::debug!(%owner, reference = %image.reference, manifest = %image.manifest_digest,
+                tracing::debug!(%owner, reference = %image.reference, root = %image.root_digest, manifest = %image.manifest_digest, platform = %image.platform,
                     downloaded_bytes = image.downloaded_bytes, reused_bytes = image.reused_bytes,
                     "Runtime.pull verified container");
                 crate::container_pull::write_result(

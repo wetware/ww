@@ -171,7 +171,7 @@ struct ContainerImage {
   # Canonical platform, initially linux/arm64. No implicit Host default.
   # Resolve one approved profile within this grant. Reject ambiguity.
   # Separate grants may designate different profiles of the same manifest.
-  # Neither the index nor configuration digest identifies the executable.
+  # This is the prepared branch selector. It does not represent an index.
 }
 
 struct Executable @0xf936f3348f3397c2 {
@@ -179,12 +179,19 @@ struct Executable @0xf936f3348f3397c2 {
     bytecode  @0 :Data; # Nonempty Wasm component.
     cid       @1 :CID;  # Wasm raw block or UnixFS locator.
     unixfs    @2 :UnixFSPath;
-    container @3 :ContainerImage;
+    container @3 :ContainerImage; # Exact prepared branch, as before.
+    containerRoot @4 :CID;
+    # Portable OCI identity. CIDv1/raw/SHA2-256 of the exact root index
+    # or a direct manifest. Never a UnixFS directory CID. Requires Host
+    # resolution and authorization before binding. Prepared-only Hosts
+    # reject this arm, including for a known manifest.
   }
 }
 
 struct ContainerSource @0x9f1d2c3b4a5e6f70 {
   platform @2 :Text;
+  # Omit on pull. Only the target Host selects the platform. A nonempty
+  # legacy value must match the Host selection or the request fails.
   union {
     registry @0 :Text;
     # Ordinary registry reference. The Host applies its configured acquisition
@@ -196,12 +203,15 @@ struct ContainerSource @0x9f1d2c3b4a5e6f70 {
 
 struct ContainerAcquisition @0xa1b2c3d4e5f60718 {
   image @0 :ContainerImage;
-  # Exact selected executable identity and explicit platform.
+  # Selected manifest and platform, for inspection and prepared grants.
   reference @1 :Text;
   # Immutable pinned reference for the acquired top-level descriptor bytes.
-  # Distribution provenance only; image.manifest remains the executable identity.
+  # The pin must agree with root. An IPFS layout CID is provenance only.
   downloadedBytes @2 :UInt64;
   reusedBytes @3 :UInt64;
+  root @4 :CID;
+  # Portable Executable.containerRoot. Equal to image.manifest only for
+  # a direct manifest. The Host verifies the selected branch from root.
 }
 
 struct PullSource {

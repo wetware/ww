@@ -14,8 +14,7 @@ mod registry;
 mod stage;
 mod verify;
 pub use acquire::{LayoutCache, LayoutPlan, LayoutPlanner, ObjectDescriptor};
-pub use identity::ContainerImage;
-use identity::PLATFORM;
+pub use identity::{digest_cid, ContainerImage, PLATFORM};
 pub use reference::{normalize_registry_reference, Reference, DEFAULT_REGISTRY};
 pub use stage::{prepare_to, verify_store};
 

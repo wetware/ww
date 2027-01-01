@@ -1535,6 +1535,41 @@ async fn runtime_template_and_independent_backend_limits_never_expand_rights() {
 
 #[cfg(native_cells)]
 #[tokio::test]
+async fn portable_root_cannot_replace_the_prepared_direct_binding() {
+    let allocation = crate::native::Trial::allocation();
+    let manifest = allocation.identity().unwrap().to_bytes();
+    let issuer = factory(
+        EpochGuard::fixed(Epoch::zero()),
+        ExecutionCeiling::default(),
+        None,
+    )
+    .with_native_direct(allocation);
+    let attempt = issuer.begin().unwrap();
+    // Even a direct manifest root requires resolution on the portable route.
+    let mut portable = attempt.issuer.executor_request();
+    portable
+        .get()
+        .init_executable()
+        .set_container_root(&manifest);
+    assert!(portable.send().promise.await.is_err());
+    let mut exact = attempt.issuer.executor_request();
+    let mut branch = exact.get().init_executable().init_container();
+    branch.set_manifest(&manifest);
+    branch.set_platform("linux/arm64");
+    let reply = exact.send().promise.await.unwrap();
+    let executor = reply.get().unwrap().get_executor().unwrap();
+    attempt.seal().commit_for_test(owner(), || Ok(())).unwrap();
+    let reply = executor
+        .executable_cid_request()
+        .send()
+        .promise
+        .await
+        .unwrap();
+    assert_eq!(reply.get().unwrap().get_cid().unwrap(), manifest);
+}
+
+#[cfg(native_cells)]
+#[tokio::test]
 async fn mixed_runtime_narrows_each_backend_and_retires_loaded_containers() {
     let allocation = crate::native::Trial::allocation();
     let cid = allocation.identity().unwrap().to_bytes();
@@ -1587,6 +1622,11 @@ async fn mixed_runtime_narrows_each_backend_and_retires_loaded_containers() {
     };
     assert!(load(&r, &cid).await.is_err());
     attempt.seal().commit_for_test(owner(), || Ok(())).unwrap();
+    // Even identical digest bytes cannot turn the portable arm into a
+    // prepared selector or bypass the target Host's resolution step.
+    let mut portable = r.load_request();
+    portable.get().init_executable().set_container_root(&cid);
+    assert!(portable.send().promise.await.is_err());
     let mut q = r.with_limits_request();
     q.get().init_scope().init_wasm().set_any(());
     let w = q

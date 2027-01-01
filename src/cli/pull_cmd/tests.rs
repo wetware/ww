@@ -98,11 +98,15 @@ impl runtime::Server for RuntimeStub {
             pull_source::Container(input) => {
                 use ww::system_capnp::container_source;
                 let input = input?;
-                assert_eq!(input.get_platform()?.to_str()?, "linux/arm64");
+                assert!(!input.has_platform());
+                let mut bad_root = false;
                 let repo = match input.which()? {
                     container_source::Registry(value) => {
                         let name = value?.to_str()?;
-                        assert!(name == "rust:bookworm" || name.starts_with("rust@sha256:"));
+                        bad_root = name == "rust:bad-root";
+                        assert!(
+                            bad_root || name == "rust:bookworm" || name.starts_with("rust@sha256:")
+                        );
                         "docker.io/library/rust".to_string()
                     }
                     container_source::Ipfs(cid) => {
@@ -115,10 +119,16 @@ impl runtime::Server for RuntimeStub {
                 let image =
                     native_oci::ContainerImage::from_digest(&digest, "linux/arm64").unwrap();
                 let mut report = out.init_container();
+                let root = format!("sha256:{}", "33".repeat(32));
+                report.set_root(
+                    &native_oci::digest_cid(if bad_root { &digest } else { &root })
+                        .unwrap()
+                        .to_bytes(),
+                );
                 let mut wire = report.reborrow().init_image();
                 wire.set_manifest(&image.manifest().to_bytes());
                 wire.set_platform("linux/arm64");
-                report.set_reference(format!("{repo}@{digest}"));
+                report.set_reference(format!("{repo}@{root}"));
                 report.set_downloaded_bytes(123);
                 report.set_reused_bytes(45);
             }
@@ -163,10 +173,24 @@ async fn container_pull_preserves_short_names_and_layout_roots() {
         } else {
             "docker.io/library/rust".to_string()
         };
+        let pin = format!("sha256:{}", "33".repeat(32));
+        let root = native_oci::digest_cid(&pin).unwrap();
+        let manifest = native_oci::digest_cid(&digest).unwrap();
         assert_eq!(report, format!(
-            "Pulled: {repo}@{digest}\nManifest: {digest}\nPlatform: linux/arm64\nDownloaded: 123 bytes\nReused: 45 bytes"
+            "Pulled: {repo}@{pin}\nRoot CID: {root}\nManifest CID: {manifest}\nManifest: {digest}\nPlatform: linux/arm64\nDownloaded: 123 bytes\nReused: 45 bytes"
         ));
     }
+
+    let args = parse(&[
+        "ww",
+        "pull",
+        "--host",
+        "mikel",
+        "--container",
+        "rust:bad-root",
+    ]);
+    let error = args.source().unwrap().remote(&runtime).await.unwrap_err();
+    assert!(error.to_string().contains("inconsistent OCI root"));
 
     let pinned = format!("rust@sha256:{}", "22".repeat(32));
     let args = parse(&["ww", "pull", "--host", "mikel", "--container", &pinned]);

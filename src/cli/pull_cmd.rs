@@ -124,8 +124,10 @@ impl Source {
                     }
                 };
                 Ok(format!(
-                    "Pulled: {}\nManifest: {}\nPlatform: {}\nLayout: {}\nDownloaded: {} bytes\nReused: {} bytes",
-                    report.reference, report.manifest_digest, report.platform, report.layout.display(),
+                    "Pulled: {}\nRoot CID: {}\nManifest CID: {}\nManifest: {}\nPlatform: {}\nLayout: {}\nDownloaded: {} bytes\nReused: {} bytes",
+                    report.reference, native_oci::digest_cid(&report.root_digest)?,
+                    native_oci::digest_cid(&report.manifest_digest)?, report.manifest_digest,
+                    report.platform, report.layout.display(),
                     report.downloaded_bytes, report.reused_bytes
                 ))
             }
@@ -149,7 +151,6 @@ impl Source {
             #[cfg(native_pull)]
             Self::Container(container) => {
                 let mut input = source.init_container();
-                input.set_platform("linux/arm64");
                 match container {
                     Container::Registry(reference) => input.set_registry(reference),
                     Container::Layout(cid) => input.set_ipfs(&cid.to_bytes()),
@@ -179,6 +180,11 @@ impl Source {
                 let image = image?;
                 let reference = image.get_reference()?.to_str()?;
                 let (repo, pin) = native_oci::pinned(reference)?;
+                let root = native_oci::digest_cid(pin)?;
+                ensure!(
+                    image.get_root()? == root.to_bytes(),
+                    "inconsistent OCI root from Host"
+                );
                 match container {
                     Container::Registry(input) => {
                         if let Some((_, requested)) = input.split_once('@') {
@@ -196,8 +202,8 @@ impl Source {
                     wire.get_platform()?.to_str()?,
                 )?;
                 Ok(format!(
-                    "Pulled: {}\nManifest: sha256:{}\nPlatform: {}\nDownloaded: {} bytes\nReused: {} bytes",
-                    reference,
+                    "Pulled: {}\nRoot CID: {root}\nManifest CID: {}\nManifest: sha256:{}\nPlatform: {}\nDownloaded: {} bytes\nReused: {} bytes",
+                    reference, selected.manifest(),
                     hex::encode(selected.manifest().hash().digest()),
                     selected.platform(), image.get_downloaded_bytes(), image.get_reused_bytes()
                 ))

@@ -243,7 +243,13 @@ returns verified identity data without an Executor.
 | Source | Required scope | Result |
 |---|---|---|
 | `wasm` with `Executable.cid` or `Executable.unixfs` | `acquireWasm` and access to the source and final identity | `sourceFile` identifies the selected file. `executableCid` identifies its bytes as CIDv1/raw/BLAKE3-256. |
-| `container` with `registry` text or an `ipfs` layout root and explicit `linux/arm64` platform | `containers.any` and `acquireContainers` | `image` identifies the selected manifest and platform. `reference` pins the distribution object. `downloadedBytes` and `reusedBytes` report transfer accounting. |
+| `container` with `registry` text or an `ipfs` layout directory CID | `containers.any` and `acquireContainers` | `root` identifies the portable image. `image` identifies the selected manifest and platform. `reference` pins the root. `downloadedBytes` and `reusedBytes` report transfer accounting. |
+
+Omit `ContainerSource.platform`. The target Host selects `linux/arm64`
+and rejects a conflicting legacy value. `ContainerAcquisition.root @4`
+contains the CIDv1/raw/SHA2-256 of the root OCI index or direct manifest.
+Only a direct manifest has the same root and selected manifest CID.
+The UnixFS directory CID identifies the layout separately.
 
 Pulling a file verifies its bytes without testing whether it is a Wasm
 component. Pulling an image leaves the approved execution profile unchanged.
@@ -251,7 +257,7 @@ Both operations require source rights on cache hits. Denial, missing content,
 a directory in place of a file or failed verification rejects the pull RPC.
 Only `load` returns `LoadOutcome`.
 
-`load` accepts the following inputs.
+The Host handles each `Executable` arm as follows.
 
 | `Executable` arm | Input |
 |---|---|
@@ -259,6 +265,7 @@ Only `load` returns `LoadOutcome`.
 | `cid` | A raw block or DAG-PB UnixFS object. |
 | `unixfs` | A directory CID and a nonempty relative UTF-8 path. |
 | `container` | Exact selected manifest CID and explicit `linux/arm64` within a [prepared grant](../native-cells.md). No acquisition or preparation during container load. |
+| `containerRoot @4` | Portable OCI root CID. The prepared-only Host rejects this arm in `Runtime.load` and `ExecutionIssuer.executor`, even when the root is a known manifest. |
 
 `CID` is a `Data` alias for one canonical binary CID. Preserve CIDv0 and CIDv1
 without converting between versions. Reject trailing bytes. Split paths

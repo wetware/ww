@@ -16,6 +16,8 @@ const MAX_EXPANDED: u64 = 4 << 30;
 pub struct VerifiedImage {
     pub reference: String,
     pub platform: String,
+    /// Exact index or direct manifest digest before platform selection.
+    pub root_digest: String,
     pub manifest_digest: String,
     pub config_digest: String,
     pub layer_digests: Vec<String>,
@@ -73,6 +75,7 @@ pub(super) fn verify(
 ) -> Result<(VerifiedImage, Descriptor)> {
     root.validate()?;
     let root = Descriptor::root(root.media_type.clone(), root.digest.clone(), root.size);
+    let root_digest = root.digest.clone();
     let graph = resolve(root, |desc| {
         desc.validate()?;
         ensure!(desc.size <= JSON_LIMIT, "JSON byte limit");
@@ -99,6 +102,7 @@ pub(super) fn verify(
     let image = VerifiedImage {
         reference: reference.to_owned(),
         platform: crate::PLATFORM.into(),
+        root_digest,
         manifest_digest: graph.selected.digest.clone(),
         config_digest: graph.manifest.config.digest,
         layer_digests: graph

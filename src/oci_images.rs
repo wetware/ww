@@ -38,6 +38,7 @@ impl Default for AcquireOptions {
 #[derive(Debug, Serialize)]
 pub struct AcquiredImage {
     pub reference: String,
+    pub root_digest: String,
     pub manifest_digest: String,
     pub config_digest: String,
     pub platform: String,
@@ -122,10 +123,11 @@ pub(crate) fn acquire_registry<G>(
     if let Some(endpoint) = endpoint {
         registry = registry.with_endpoint(authority, endpoint)?;
     }
-    let pull = registry.pull_guarded(layout, &reference, "linux/arm64", admit)?;
+    let pull = registry.pull_guarded(layout, &reference, native_oci::PLATFORM, admit)?;
     let image = pull.image;
     Ok(AcquiredImage {
         reference: image.reference,
+        root_digest: image.root_digest,
         manifest_digest: image.manifest_digest,
         config_digest: image.config_digest,
         platform: image.platform,
@@ -201,9 +203,16 @@ pub(crate) async fn acquire_layout<G>(
         .cat_bounded(&format!("{root}/index.json"), native_oci::JSON_LIMIT)
         .await
         .context("read OCI layout index from Kubo")?;
-    let mut planner = LayoutPlanner::start(&oci_layout, &index, "linux/arm64")?;
+    let mut planner = LayoutPlanner::start(&oci_layout, &index, native_oci::PLATFORM)?;
     ensure_private_layout(layout)?;
     let cache = LayoutCache::open(layout)?;
+    // A flat index is already in hand. Preserve its exact bytes once so
+    // offline verification follows the same root as a registry pull.
+    if let Some(descriptor) = planner.layout_index() {
+        if !cache.contains(&descriptor)? {
+            cache.store(&descriptor, &index[..])?;
+        }
+    }
     let mut downloaded_bytes = (oci_layout.len() + index.len()) as u64;
     let mut reused_bytes = 0u64;
     let mut plan = None;
@@ -245,9 +254,11 @@ pub(crate) async fn acquire_layout<G>(
             .context("downloaded byte count overflow")?;
     }
     let reference = format!("ipfs/{}@{}", hex::encode(cid.to_bytes()), plan.root.digest);
-    let image = cache.verify_and_commit_guarded(&plan.root, &reference, "linux/arm64", admit)?;
+    let image =
+        cache.verify_and_commit_guarded(&plan.root, &reference, native_oci::PLATFORM, admit)?;
     Ok(AcquiredImage {
         reference: image.reference,
+        root_digest: image.root_digest,
         manifest_digest: image.manifest_digest,
         config_digest: image.config_digest,
         platform: image.platform,
@@ -431,7 +442,9 @@ mod tests {
                 first.reference,
                 format!("docker.io/library/rust@{}", fixture.index)
             );
+            assert_eq!(first.root_digest, fixture.index);
             assert_eq!(first.manifest_digest, fixture.manifest);
+            assert_ne!(first.root_digest, first.manifest_digest);
             assert_eq!(first.platform, "linux/arm64");
             assert_eq!(first.reused_bytes, 0);
             assert!(first.downloaded_bytes > 0);
@@ -441,6 +454,10 @@ mod tests {
             let second = acquire_local("rust:bookworm", &layout, &options).unwrap();
             assert!(second.reused_bytes > 0);
             assert_eq!(second.reference, first.reference);
+            let direct =
+                acquire_local(&format!("rust@{}", fixture.manifest), &layout, &options).unwrap();
+            assert_eq!(direct.root_digest, fixture.manifest);
+            assert_eq!(direct.root_digest, direct.manifest_digest);
         });
     }
 
@@ -521,7 +538,6 @@ mod tests {
                 attempt.seal().commit_for_test(owner, || Ok(())).unwrap();
                 let mut request = service.pull_request();
                 let mut source = request.get().init_source().init_container();
-                source.set_platform("linux/arm64");
                 source.set_registry("rust:bookworm");
                 let reply = request.send().promise.await.unwrap();
                 let crate::system_capnp::acquisition::Container(acquisition) = reply
@@ -539,7 +555,10 @@ mod tests {
                     acquisition.get_reference().unwrap().to_str().unwrap(),
                     format!("docker.io/library/rust@{}", fixture.index)
                 );
+                let root = native_oci::digest_cid(&fixture.index).unwrap();
+                assert_eq!(acquisition.get_root().unwrap(), root.to_bytes());
                 let wire = acquisition.get_image().unwrap();
+                assert_ne!(wire.get_manifest().unwrap(), root.to_bytes());
                 let image =
                     native_oci::ContainerImage::from_digest(&fixture.manifest, "linux/arm64")
                         .unwrap();

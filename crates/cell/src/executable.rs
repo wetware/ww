@@ -55,6 +55,7 @@ impl<'a> Executable<'a> {
                 );
                 Self::Bytecode(bytes)
             }
+            executable::ContainerRoot(_) => bail!("portable OCI root requires Host resolution"),
             executable::Container(_) => bail!("container execution withheld"),
             executable::Cid(value) => Self::Cid(locator(value?)?),
             executable::Unixfs(value) => {

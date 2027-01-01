@@ -33,7 +33,7 @@ ww boot . --stem 0xAddr --chain-id 1 --rpc-url https://rpc.example.com
 | `ww build [PATH]` | Compile a native `wasm32-wasip3` component into `bin/` |
 | `ww run SOURCE [ARG...]` | Run one command Cell using a provisioned image-bound Executor on a running Host |
 | `ww pull [--host HOST] REF` | Verify a file by CID or UnixFS path locally or on an authenticated Host |
-| `ww pull [--host HOST] --container REF` | Verify a registry image or IPFS OCI layout (`native-pull`) |
+| `ww pull [--host HOST] --container REF` | Verify the Host-selected OCI branch and report the portable root CID and selected manifest CID (`native-pull`) |
 | `ww boot [MOUNT...]` | Boot a node; mounts are `source[:target]` |
 | `ww image check [MOUNT...]` | Check static PID0 compatibility without guest execution; imports content and retains Kubo pins |
 | `ww push [PATH]` | Snapshot an FHS tree to IPFS; does not promote a deployment head |

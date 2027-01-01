@@ -746,6 +746,12 @@ A pending grant cannot pull. Epoch retirement blocks further pulls.
   and cannot authorize resolution of an unknown manifest. Leave the flag
   false for that selection.
 
+The target Host selects a platform during OCI acquisition.
+`ContainerAcquisition.root` identifies the portable image. A grant for
+the selected manifest and platform gives no authority over other branches
+of the same index. The prepared execution path requires
+`Executable.container` and rejects `Executable.containerRoot`.
+
 A direct Executor carries no Runtime. For an authorized raw Wasm binding,
 spawn can fetch and verify that one CID on demand. A direct prepared
 container needs no retrieval. Neither accepts a replacement source.

@@ -96,6 +96,8 @@ capability protocol over bearer tokens in args/env.
 Rebuild execution-aware components for the [same execution generation](capabilities.md#execution-generation).
 Keep source access separate from permission to execute. Stock registration permits
 Wasm execution. A Host built with `native-pull` can also offer OCI acquisition.
+The OCI root CID identifies the [portable image](designs/runtime-pull.md#portable-image-identity).
+The Host selects a platform. Prepared grants and Executors bind the selected manifest.
 [Prepared Native Cells](native-cells.md) require explicit
 operator and policy authorization. [Listener targets](api/wasm-guest.md#listener-targets)
 must resolve to trusted Host-issued Executors. Preserve per-capability
