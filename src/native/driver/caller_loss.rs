@@ -166,7 +166,7 @@ impl Caller {
         self.process.start_kill()?;
         let status = timeout(Duration::from_secs(2), self.process.wait()).await??;
         ensure!(status.signal() == Some(libc::SIGKILL));
-        eprintln!("direct public caller pid={pid} signal=9 with three pending calls");
+        eprintln!("direct public caller pid={pid} signal=9 with four pending calls");
         Ok(())
     }
 }

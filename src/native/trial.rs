@@ -16,8 +16,6 @@ pub struct TrialImage {
 }
 
 impl Trial {
-    pub const SUPERVISOR_SHA256: &'static str =
-        "d3441fa3911fac46b63e0177edc2852b497b2d22b6140807504d73ba09bbfa86";
     pub const ADAPTER_SHA256: &'static str =
         "7fea0acdcc51102ba285a24675bfcd13239f537af6bdb8361730de3f813a9c54";
 

@@ -234,6 +234,100 @@ async fn stream_transaction(mode: StreamMode, cancel: bool) {
     eprintln!("retired {mode:?} cancel={cancel}");
 }
 
+/// Repeated cancellation on one live connection must release each pending
+/// operation and its endpoint ownership without closing the connection.
+#[test]
+fn repeated_abandonment_on_one_live_connection_releases_operations() {
+    run_for(15, async {
+        for mode in [StreamMode::ReadOnly, StreamMode::WriteOnly] {
+            repeated_abandonment(mode).await;
+        }
+    });
+}
+
+async fn repeated_abandonment(mode: StreamMode) {
+    use capnp_rpc::{rpc_twoparty_capnp::Side, twoparty::VatNetwork};
+    use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+    const ROUNDS: usize = 16;
+    let (a, _peer) = UnixStream::pair().unwrap();
+    if mode == StreamMode::WriteOnly {
+        a.set_nonblocking(true).unwrap();
+        let mut writer = &a;
+        loop {
+            match writer.write(&[0; 8192]) {
+                Ok(n) if n > 0 => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                other => panic!("fill failed: {other:?}"),
+            }
+        }
+    }
+    let server = ByteStreamImpl::new(AsyncPipe::new(a.into()).unwrap(), mode);
+    let state = server.state.clone();
+    let pipe = Rc::downgrade(state.pipe.borrow().as_ref().unwrap());
+    let bootstrap: Client = capnp_rpc::new_client(server);
+    let (host, backend) = tokio::net::UnixStream::pair().unwrap();
+    let network = |socket: tokio::net::UnixStream, side| {
+        let (r, w) = socket.into_split();
+        VatNetwork::new(r.compat(), w.compat_write(), side, Default::default())
+    };
+    let server_rpc = rpc_system(
+        Box::new(network(backend, Side::Server)),
+        Some(bootstrap.client),
+    );
+    let mut server_owner = ManagedRpc::spawn(server_rpc);
+    let mut client_rpc = rpc_system(Box::new(network(host, Side::Client)), None);
+    let client: Client = client_rpc.bootstrap(Side::Server);
+    let mut client_owner = ManagedRpc::spawn(client_rpc);
+
+    for _ in 0..ROUNDS {
+        let mut operation: Pin<Box<dyn Future<Output = bool> + '_>> =
+            if mode == StreamMode::ReadOnly {
+                let mut req = client.read_request();
+                req.get().set_max_bytes(1);
+                let response = req.send().promise;
+                Box::pin(async move { response.await.is_ok() })
+            } else {
+                let mut req = client.write_request();
+                req.get().set_data(&vec![7; 512 * 1024]);
+                let response = req.send().promise;
+                Box::pin(async move { response.await.is_ok() })
+            };
+        tokio::select! {
+            _ = &mut operation => panic!("operation completed before abandonment"),
+            _ = async { while pipe.strong_count() < 2 { tokio::task::yield_now().await; } } => {}
+        }
+        drop(operation);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while pipe.strong_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("abandoned operation retained the pipe");
+        assert!(state.read_gate.try_lock().is_ok());
+        assert!(state.write_gate.try_lock().is_ok());
+        assert!(!state.closed.is_cancelled());
+    }
+    close_twice(&client).await;
+    assert!(pipe.upgrade().is_none());
+    drop(client);
+    let joined = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        client_owner.shutdown_and_join(),
+    )
+    .await
+    .expect("client join timeout");
+    joined.expect("client task").expect("client rpc");
+    let joined = tokio::time::timeout(std::time::Duration::from_secs(3), &mut server_owner)
+        .await
+        .expect("server observe timeout");
+    joined.expect("server task").expect("server rpc");
+    assert!(state.closed.is_cancelled());
+    drop(state);
+    assert!(pipe.upgrade().is_none());
+}
+
 #[test]
 fn managed_shutdown_and_peer_loss_release_pending_io_and_exports() {
     run_for(12, async {

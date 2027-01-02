@@ -422,7 +422,8 @@ mod tests {
                         capnp_rpc::new_client(OnClear {
                             _process: process,
                             action: (matches!(outcome, 1..=3)).then(|| {
-                                Box::new(|| panic!("later bootstrap panic")) as Box<dyn FnOnce()>
+                                Box::new(|| -> () { panic!("later bootstrap panic") })
+                                    as Box<dyn FnOnce()>
                             }),
                         });
                     let bootstrap = membrane::RpcBootstrap::new(bootstrap.client);
