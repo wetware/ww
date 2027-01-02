@@ -15,6 +15,8 @@ fn check(
 ) -> Result<()> {
     let layout = PathBuf::from(std::env::var_os(variable).context(variable)?);
     let image = verify_cached(&layout, reference, "linux/arm64")?;
+    assert_eq!(image.root_digest, native_oci::pinned(reference)?.1);
+    assert_ne!(image.root_digest, image.manifest_digest);
     assert_eq!(image.manifest_digest, manifest);
     assert_eq!(image.config_digest, config);
     let executable = image.container_image()?;

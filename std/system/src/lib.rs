@@ -105,7 +105,11 @@ pub fn bytecode_executor(
     };
     let cid = loaded.get_executable_cid()?;
     // CIDv1, raw, BLAKE3-256, 32-byte digest.
-    if loaded.has_source_file() || cid.len() != 36 || !cid.starts_with(&[1, 0x55, 0x1e, 32]) {
+    if loaded.has_source_file()
+        || loaded.has_resolved_container()
+        || cid.len() != 36
+        || !cid.starts_with(&[1, 0x55, 0x1e, 32])
+    {
         return Err(capnp::Error::failed(
             "invalid bytecode load identity".into(),
         ));
@@ -1262,6 +1266,10 @@ mod graft_tests {
         let mut loaded = reply.reborrow().init_outcome().init_loaded();
         loaded.reborrow().set_executable_cid(&cid);
         loaded.set_source_file(&cid);
+        assert!(bytecode_executor(reply.reborrow_as_reader()).is_err());
+        let mut loaded = reply.reborrow().init_outcome().init_loaded();
+        loaded.reborrow().set_executable_cid(&cid);
+        loaded.init_resolved_container();
         assert!(bytecode_executor(reply.reborrow_as_reader()).is_err());
         reply
             .reborrow()

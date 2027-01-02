@@ -96,6 +96,7 @@ async fn authorize_with_cell(
                 template.set_acquire_wasm(acquire);
             }
             if attempt.container_runtime {
+                template.set_acquire_containers(attempt.acquire_containers);
                 template.init_containers().set_any(());
             }
         }

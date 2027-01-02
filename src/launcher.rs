@@ -356,6 +356,8 @@ fn runtime_with_options(
         rights: scope::Rights {
             wasm: scope::WasmAccess::general(options.content_client.is_some()),
             fuel: options.grant.limits,
+            #[cfg(native_pull)]
+            container_pull: None,
             #[cfg(native_cells)]
             native: None,
         },

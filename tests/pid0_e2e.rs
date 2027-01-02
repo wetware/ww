@@ -1582,7 +1582,7 @@ async fn frozen_cli_mounts_survive_real_stem_transition_obstruction_recovery_and
         let (overlay_status, overlay_status_cid) = status_variant(&status, b"frozen-cli-overlay");
         let (kubo_addr, client) = require_kubo().await;
         let backend_version: Value = kubo_call(&client, kubo_addr, "version", &[]).await.json().await.unwrap();
-        assert_eq!(backend_version["Version"], "0.33.0", "required versioned backend");
+        assert_eq!(backend_version["Version"], "0.43.2", "required versioned backend");
         let ipfs = ww::ipfs::HttpClient::new(format!("http://{kubo_addr}"));
         let h0 = targeted_epoch_root(&ipfs, &client, kubo_addr, &status, 10, false).await;
         let h1 = targeted_epoch_root(&ipfs, &client, kubo_addr, &status, 11, false).await;
@@ -3411,7 +3411,7 @@ async fn host_transient_epoch_preparation_recovers_without_restoring_old_generat
 
 #[tokio::test(flavor = "current_thread")]
 async fn missing_selected_block_retries_without_fallback_and_later_recovers() {
-    // Kubo v0.33.0 reports an absent offline block with HTTP 500, not 404.
+    // Kubo v0.43.2 reports an absent offline block with HTTP 500, not 404.
     selected_block_failure_driver(StatusCode::INTERNAL_SERVER_ERROR).await;
 }
 

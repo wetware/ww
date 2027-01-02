@@ -12,6 +12,7 @@ Use a matched Host, client and [execution generation](capabilities.md#execution-
 |---|---|
 | Default Host and CLI | `cargo build --locked -p ww` |
 | Linux or macOS Host library and CLI | `cargo build --locked -p ww --features native-cells` |
+| OCI acquisition on Linux or macOS | `cargo build --locked -p ww --features native-pull` |
 | Offline image verification and preparation | [native-oci](../crates/native-oci/README.md) |
 | Separate registry client | `cargo test --locked -p native-oci --features registry` |
 | Linux ARM64 supervisor and adapter | `cargo build --locked --release --manifest-path crates/native-supervisor/runtime/Cargo.toml --bins` on a provisioned builder |
@@ -125,7 +126,8 @@ ceiling. Native profiles do not pin kernel or policy digests. Operators
 requiring immutable kernel or policy versions can pin their FHS inputs, for
 example with an explicit root selection or targeted overlay.
 
-PID0 receives only the route and binary manifest CID encoded in hex.
+For a prepared profile, PID0 receives the route and binary manifest CID
+encoded in hex.
 It requests that exact image through registration and passes the selection
 to the authorization policy. The owner policy checks the verified login key
 before issuing any execution capability. A replacement policy can decline
@@ -137,6 +139,10 @@ the grant. Never approve a policy that delegates more than intended.
 | `direct` | A repeatable image-bound `command.executor`. The session omits Runtime. |
 | `once` | The same direct designation with one dispatch shared across aliases and descendants. Each new login can receive a new grant. |
 
+When the Host also enables OCI acquisition, the stock Runtime can pull
+images within Host limits. Only the approved profile can run. The direct
+and single-use owner sessions have no Runtime for remote pulls.
+
 A generation-specific development binding retains its Wasm-only ceiling
 and withholds native authority. A login, load or identity query starts
 no launcher. Each authorized spawn
@@ -147,8 +153,13 @@ wait success. Read output concurrently. After private exit the Host
 allows five seconds to drain into bounded public buffers. A reader can
 receive an incomplete-output error even when teardown succeeded.
 
-The Host writes asynchronous `host-*.json` receipts in `state`. On Linux,
-the supervisor detail holds the raw datagram in hex. On macOS, the
+The Host writes asynchronous `host-*.json` receipts in `state`. The
+`reserved` event retains `owner` and the selected digest in `manifest`.
+It also records the public `executable_cid`, selected `manifest_cid` and
+`platform`. Exact prepared grants report the same CID in both fields.
+See [execution identity](designs/runtime-pull.md#execution-identity).
+
+On Linux, the supervisor detail holds the raw datagram in hex. On macOS, the
 matching `console-*.log` contains raw guest bytes. Protect these files,
 treat their contents as untrusted and inspect output separately. Missing
 records leave diagnostic evidence incomplete. Records never release
@@ -158,7 +169,7 @@ resolve uncertain teardown before restarting. A restarted Host refuses to
 load a profile whose `state` directory contains any `.guest-*` macOS staging
 tree or a non-empty `cell-*` Linux execution tree. An empty `cell-*` directory
 from a failed preflight does not block restart. Omit `--native-profile`
-to boot with default Wasm-only issuance.
+to withhold native execution. A Host can still offer OCI acquisition.
 
 #### Restricted lending through a replacement policy
 
@@ -170,14 +181,16 @@ The Host keeps responsibility for the operator profile route, exact manifest,
 platform, resource ceiling and single-use flag.
 
 PID0 forwards `WW_NATIVE_PROFILE=<route>:<manifest-hex>` to the policy Cell.
-The route is `runtime`, `direct` or `once`; the manifest hex identifies the
-prepared image. The policy must request that exact manifest with platform
-`linux/arm64`:
+The route is `runtime`, `direct` or `once`. The manifest hex identifies the
+prepared image. To lend only that image, request the exact manifest with
+platform `linux/arm64`.
 
 - On the `runtime` route, request a Runtime scope with `containers.only[1]`
   for the selected manifest. Omit `wasm` to give the user no Wasm authority.
-  The Host refuses another manifest, acquisition and any load outside the
-  issued scope.
+  Leave `acquireContainers` false. The Host refuses another manifest,
+  acquisition and any load outside the issued scope. To retain offered
+  acquisition rights, use `containers.any` with `acquireContainers` instead.
+  The private execution ceiling still limits loading to the prepared profile.
 - On the `direct` or `once` route, request an `ExecutionIssuer` container
   Executor and export it as `command.executor` in the session. The session
   omits Runtime. The Host refuses `acquire = true` and another manifest. The
@@ -197,15 +210,15 @@ restricted lending, denial and retirement.
 
 
 1. Verify the approved OCI graph and prepare the original archive offline.
-   Keep the top-level reference, selected manifest, configuration, archive
-   size and hash, adapter and supervisor hashes under independent operator
-   control. Protect the inputs and their ancestors throughout execution.
+   Keep the portable OCI root CID, pinned reference, selected manifest CID,
+   platform, configuration, archive size and hash, adapter and supervisor
+   hashes under independent operator control. Protect the inputs and their
+   ancestors throughout execution.
    Reject an unapproved store even if its descriptor describes an approved
-   manifest. Local `ww pull --container` acquisition from a registry or
-   Kubo-hosted UnixFS OCI layout writes only a verified layout under
-   `~/.ww/oci`; it preserves exact compressed layer blobs and does not prepare
-   a store or change this approval. A future remote Host pull must preserve
-   this boundary and authorize acquisition independently of execution.
+   manifest. [`ww pull --container`](cli.md#ww-pull) writes a verified OCI
+   layout locally or on the authenticated Host with `--host`. Acquisition
+   preserves compressed layer bytes and leaves the approved store unchanged.
+   See [Runtime acquisition](designs/runtime-pull.md).
 2. On ARM64 Linux, run `ww doctor` for static checks of the current
    account and cgroup. For the actual delegated path, run
    `cargo run --locked -p native-supervisor --example prerequisites -- "$BASE"`

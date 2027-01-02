@@ -4,21 +4,29 @@ Linux and macOS use the same local OCI reader and prepared archive
 format. The default build includes offline verification, preparation
 and the identity adapter. It excludes the registry client and writer.
 Keep acquisition, preparation and execution under separate Host policy.
-Login and execution must never implicitly pull or prepare an image.
+The current prepared-profile path never pulls or prepares an image
+during login or execution.
 
 ## Execution identity
 
-Use the [ContainerImage contract](../../capnp/system.capnp) with
-the exact platform `linux/arm64`. A verified OCI descriptor or config
+The root CID identifies the [portable image](../../doc/designs/runtime-pull.md#portable-image-identity).
+The target Host selects one branch. Use the
+[ContainerImage contract](../../capnp/system.capnp) for the selected
+manifest and platform `linux/arm64`. A verified OCI descriptor or config
 may omit the ARM variant or specify `v8`. Neither changes the wire text.
 
 | Value | Meaning |
 | --- | --- |
 | Repository and tag | Mutable distribution lookup under separately authorized source policy |
 | Pinned reference | Repository plus SHA-256 of exact top-level index or direct manifest bytes |
+| Root CID | CIDv1/raw/SHA2-256 of the exact root index or direct manifest bytes |
 | Manifest CID | CIDv1/raw/SHA2-256 of the exact selected manifest bytes |
 | Config and ordered layer digests | The manifest's dependencies, verified together with the ordered expanded diff IDs |
 | Store SHA-256 and length | One exact prepared archive under the approved preparation profile |
+
+Use `digest_cid` on `VerifiedImage.root_digest` to obtain the root CID.
+For a direct manifest, the root and manifest CIDs match. For an IPFS
+source, the UnixFS directory CID identifies the layout separately.
 
 `pinned` splits a fully qualified reference into repository and digest.
 It checks syntax only. A digest alone cannot distinguish an index from a
@@ -135,8 +143,14 @@ and must limit aggregate storage and concurrent work.
 ## Shared local layout acquisition
 
 `LayoutPlanner::start(oci_layout, index, platform)` validates one unpinned
-OCI 1.0 layout `index.json`, selects its unique `linux/arm64` root and requests
-only that platform's JSON descriptors through `next_descriptor` and `feed`.
+OCI 1.0 layout `index.json` and selects a unique `linux/arm64` branch.
+When `index.json` lists multiple manifests directly, `layout_index()`
+returns its descriptor. Store the exact `index.json` bytes under that
+descriptor before reading dependencies. The selected descriptor must
+specify the platform. When the layout references a single index blob,
+that blob supplies the root bytes instead. The planner rejects multiple
+index descriptors and layouts that mix index and manifest descriptors.
+Use `next_descriptor` and `feed` to retrieve only the required JSON objects.
 A completed `LayoutPlan` lists the root, manifest, configuration, ordered
 layers and diff IDs. It performs no I/O itself.
 

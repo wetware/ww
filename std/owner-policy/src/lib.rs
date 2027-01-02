@@ -144,7 +144,12 @@ impl Policy {
                 sys::wasm_selection::None(())
             );
             let native = runtime_image.filter(|_| available.has_containers());
-            if !wasm && native.is_none() {
+            let pull = available.get_acquire_containers()
+                && matches!(
+                    available.get_containers()?.which()?,
+                    sys::container_selection::Any(())
+                );
+            if !wasm && native.is_none() && !pull {
                 return Ok(());
             }
             let mut request = params.get_execution()?.runtime_request();
@@ -153,7 +158,12 @@ impl Policy {
                 scope.reborrow().set_wasm(available.get_wasm()?)?;
                 scope.set_acquire_wasm(available.get_acquire_wasm());
             }
-            if let Some(cid) = native {
+            if pull {
+                // PID0 checked the profile pin at registration. Any retains
+                // only that prepared allocation plus authorized sources.
+                scope.set_acquire_containers(true);
+                scope.init_containers().set_any(());
+            } else if let Some(cid) = native {
                 let mut image = scope.init_containers().init_only(1).get(0);
                 image.set_manifest(&cid);
                 image.set_platform("linux/arm64");
@@ -476,6 +486,65 @@ mod tests {
             #[cfg(feature = "glia-source")]
             assert_eq!(extras.get(1).get_name()?.to_str()?, "command.executor");
         }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "glia-source"))]
+    #[test]
+    fn owner_requests_container_pull_on_the_runtime() -> capnp::Result<()> {
+        use capnp::traits::ImbueMut;
+        use std::{cell::Cell, rc::Rc};
+
+        struct PullIssuer(Rc<Cell<usize>>);
+        impl sys::execution_issuer::Server for PullIssuer {
+            async fn runtime(
+                self: capnp::capability::Rc<Self>,
+                params: sys::execution_issuer::RuntimeParams,
+                mut results: sys::execution_issuer::RuntimeResults,
+            ) -> capnp::Result<()> {
+                self.0.set(self.0.get() + 1);
+                let scope = params.get()?.get_scope()?;
+                assert!(scope.get_acquire_containers());
+                assert!(matches!(
+                    scope.get_containers()?.which()?,
+                    sys::container_selection::Any(())
+                ));
+                assert!(!scope.has_wasm() && !scope.get_acquire_wasm());
+                results.get().set_runtime(capnp_rpc::new_client(Stub));
+                Ok(())
+            }
+        }
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]).verifying_key();
+        let host = PublicKey::from(ed25519::PublicKey::try_from_bytes(key.as_bytes()).unwrap())
+            .to_peer_id();
+        let mut message = capnp::message::Builder::new_default();
+        let mut caps = Vec::new();
+        let mut source = message.init_root::<membrane::graft_results::Builder<'_>>();
+        source.imbue_mut(&mut caps);
+        source.set_peer_id(&host.to_bytes());
+        source.set_stat(capnp_rpc::new_client(Stub));
+        let policy: auth_policy::Client =
+            capnp_rpc::new_client(Policy::from_graft(source.into_reader())?);
+        let calls = Rc::new(Cell::new(0));
+        let mut request = policy.authorize_request();
+        request.get().set_verifying_key(key.as_bytes());
+        request
+            .get()
+            .set_execution(capnp_rpc::new_client(PullIssuer(calls.clone())));
+        let mut scope = request.get().init_available_runtime();
+        scope.set_acquire_containers(true);
+        scope.init_containers().set_any(());
+        let reply = futures::executor::block_on(request.send().promise)?;
+        assert_eq!(calls.get(), 1);
+        let auth_policy::decision::Granted(grant) = reply.get()?.get_decision()?.which()? else {
+            panic!("expected owner grant");
+        };
+        let session =
+            futures::executor::block_on(grant.get_session()?.graft_request().send().promise)?;
+        let grant = session.get()?;
+        assert!(grant.has_runtime());
+        assert!(!grant.has_identity() && !grant.has_authority());
         Ok(())
     }
 

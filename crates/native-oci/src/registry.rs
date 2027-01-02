@@ -78,6 +78,19 @@ impl Registry {
     /// Resolve tags afresh. Digest references can reuse a previously verified
     /// branch. Supply a private, caller-owned directory dedicated to OCI pulls.
     pub fn pull(&mut self, path: &Path, input: &str, platform: &str) -> Result<Pull> {
+        self.pull_guarded(path, input, platform, || Ok(()))
+    }
+
+    /// Check admission before fetching each dependency. Hold the returned
+    /// guard across index publication, never across network operations.
+    pub fn pull_guarded<G>(
+        &mut self,
+        path: &Path,
+        input: &str,
+        platform: &str,
+        admit: impl Fn() -> Result<G>,
+    ) -> Result<Pull> {
+        drop(admit()?);
         ensure!(platform == crate::PLATFORM, "unsupported platform");
         let (repo, target, immutable) = reference(input)?;
         let (authority, name) = repository(repo)?;
@@ -120,6 +133,7 @@ impl Registry {
         };
         let pin = format!("{repo}@{}", root.digest);
         let (image, selected) = verify(layout, &root, &pin, |desc| {
+            drop(admit()?);
             if desc.digest == root.digest {
                 return Ok(());
             }
@@ -132,6 +146,7 @@ impl Registry {
             }
             Ok(())
         })?;
+        let _publication = admit()?;
         cache.commit(&root, &selected)?;
         Ok(Pull {
             image,

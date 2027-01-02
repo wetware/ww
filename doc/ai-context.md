@@ -78,7 +78,7 @@ their parent-selected Membrane:
 | peerId | Stable copied node identity metadata |
 | Stat | Current listen addresses and connected-peer count |
 | Network | Grouped nullable stream, vat, and HTTP authority |
-| Runtime | Load WASM binaries, obtain scoped Executors |
+| Runtime | Pull and verify content, load authorized executables and derive narrower Runtime grants |
 | Finder (`routing.finder`) | Bounded, deduplicated Kademlia provider discovery |
 | Announcer (`routing.announcer`) | Announce the Wetware host PeerID for an owner epoch |
 | Identity | Host-side signing (private key never enters WASM) |
@@ -94,8 +94,11 @@ over Identity, Finder without Announcer when observation is sufficient, and a
 capability protocol over bearer tokens in args/env.
 
 Rebuild execution-aware components for the [same execution generation](capabilities.md#execution-generation).
-Keep source access separate from permission to execute. Stock registration issues
-Wasm grants only. [Prepared Native Cells](native-cells.md) require explicit
+Keep source access separate from permission to execute. Stock registration permits
+Wasm execution. A Host built with `native-pull` can also offer OCI acquisition.
+The OCI root CID identifies the [portable image](designs/runtime-pull.md#portable-image-identity).
+The Host selects a platform. Prepared grants and Executors bind the selected manifest.
+[Prepared Native Cells](native-cells.md) require explicit
 operator and policy authorization. [Listener targets](api/wasm-guest.md#listener-targets)
 must resolve to trusted Host-issued Executors. Preserve per-capability
 method guards through delegation and handback.

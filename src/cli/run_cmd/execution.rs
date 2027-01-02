@@ -96,6 +96,15 @@ impl<'a> Execution<'a> {
                         && loaded.get_executable_cid()? == manifest.to_bytes(),
                     "invalid container load outcome"
                 );
+                // Older prepared-only Hosts omit the resolved branch.
+                if loaded.has_resolved_container() {
+                    let resolved = loaded.get_resolved_container()?;
+                    ensure!(
+                        resolved.get_manifest()? == manifest.to_bytes()
+                            && resolved.get_platform()?.to_str()? == native_oci::PLATFORM,
+                        "resolved container differs from the prepared grant"
+                    );
+                }
                 Ok(reply.get_executor()?)
             })
             .await

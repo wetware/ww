@@ -673,25 +673,32 @@ cannot inspect which grants the policy placed inside the session.
    scopes authorize issuance independently. Omitting either scope withholds
    that route. Omitting the ceiling withholds both. Stock PID0 requests
    `wasm.any` and `acquireWasm` on each route and inherits Host fuel limits.
+   With Host support for OCI acquisition, PID0 also requests
+   `acquireContainers` on the Runtime route. The registrar checks any
+   exact prepared profile independently of that request.
    An image-only direct registration cannot issue a Runtime.
 2. After proof verification, Terminal starts one [attempt](../crates/authority/src/execution.rs)
    for the effective ceiling. `AuthPolicy.authorize` receives the verified
    key, optional `execution` issuer and optional named `applications` from
    the same attempt. When Runtime issuance is available,
    `availableRuntime` contains `any` for each eligible backend and the
-   permitted Wasm acquisition flag.
-   This request template never discloses an allowlist. The Host enforces
-   the actual ceiling. Never substitute PID0's Runtime.
+   permitted `acquireWasm` and `acquireContainers` flags.
+   This `ExecutionScope` describes what the policy can request from
+   `ExecutionIssuer.runtime`. The same descriptor lets a holder attenuate
+   a Runtime through `Runtime.withLimits`. The template grants no rights
+   and never discloses an allowlist. The Host enforces the actual ceiling.
+   Never substitute PID0's Runtime.
 3. `ExecutionIssuer.runtime(scope, limits)` requires an explicit nonempty
    [scope](api/wasm-guest.md#runtime).
    `ExecutionIssuer.executor(executable, limits, singleUse, acquire)`
    binds inline bytes with `acquire = false` or
    a canonical raw Wasm CID with `acquire = true` and separate authority to
    retrieve that identity. A container grant binds an authorized selected
-   manifest and platform with `acquire = false`. Reject unresolved locators. The issuer performs
-   no provider reads or compilation during login. Each attempt can stage
-   16 grants and retain 16 MiB including selections and descriptors. Each
-   component is limited to 8 MiB. Dropping references does not refund usage.
+   manifest and platform with `acquire = false`. Reject unresolved locators.
+   The issuer performs no provider reads or compilation during login.
+   Each attempt can stage 16 grants and retain 16 MiB including selections
+   and descriptors. Each component is limited to 8 MiB. Dropping references
+   does not refund usage.
 4. Policy must await the requested grants before returning its decision.
    Call `attempt.seal()` immediately on reply. All aliases then lose issuance
    authority. Move the resulting `ExecutionCommitment` into `SessionGrant`
@@ -721,6 +728,36 @@ forwards the original spawn parameters to preserve invocation provenance.
 Epoch retirement blocks new admission and stale handoffs. Existing owning
 Process references retain their normal lifetime semantics.
 
+### Runtime acquisition
+
+`Runtime.pull` verifies content and returns its immutable identity.
+`Runtime.load` checks execution rights and binds an Executor.
+`Executor.spawn` runs the bound executable. Acquiring content never
+changes the grant's execution rights. The Host attributes a session pull
+to the Runtime's committed `UserId`, including on a shared cache hit.
+A pending grant cannot pull. Epoch retirement blocks further pulls.
+
+- `acquireWasm @2` retains authorized access to file sources. A Runtime
+  restricted to exact raw BLAKE3 CIDs can retrieve those CIDs only with
+  the flag set. An unresolved UnixFS path also needs traversal rights.
+- `acquireContainers @3` retains access to supported registry and IPFS
+  layout sources. Request `containers.any` to retain this flag during
+  issuance or attenuation. `containers.only` selects a prepared identity
+  and cannot authorize resolution of an unknown manifest. Leave the flag
+  false for that selection.
+
+The target Host selects a platform during OCI acquisition.
+`ContainerAcquisition.root` identifies the portable image. A grant for
+the selected manifest and platform gives no authority over other branches
+of the same index. The prepared execution path requires
+`Executable.container` and rejects `Executable.containerRoot`.
+
+A direct Executor carries no Runtime. For an authorized raw Wasm binding,
+spawn can fetch and verify that one CID on demand. A direct prepared
+container needs no retrieval. Neither accepts a replacement source.
+See the [wire contract](api/wasm-guest.md#runtime) and
+[acquisition design](designs/runtime-pull.md).
+
 ### Stock policy Cell
 
 The Host checks for `/boot/auth.wasm` in the same verified directory as
@@ -743,8 +780,9 @@ admission uses the user Terminal and the active policy selected by the FHS.
 
 Stock PID0 uses the registrar's presence as the Host's selection result.
 PID0 reads `$WW_ROOT/boot/auth.wasm`, calls `Runtime.load` and spawns an
-ordinary Cell with argument zero `auth`. PID0 passes only
-`WW_ROOT=/ipfs/<effective-root-cid>` in the environment. The policy can
+ordinary Cell with argument zero `auth`. PID0 passes
+`WW_ROOT=/ipfs/<effective-root-cid>` and any selected
+[`WW_NATIVE_PROFILE`](native-cells.md#policy-and-lifetime). The policy can
 read files such as `$WW_ROOT/etc/users` through the existing verified WASI
 file path. A separate mount can supply these files. The policy defines
 their names and format. Keep private keys out of the FHS.
@@ -775,11 +813,11 @@ PeerID plays no role in the decision. No enrollment file is required.
 
 Each successful authorization creates a fresh session with Host peer
 metadata, `Stat`, available networking and routing capabilities, and
-`Authority.guard`. After matching the owner, the default policy requests only the Wasm
-portion of `availableRuntime`, including permitted Wasm acquisition.
-An [operator profile](native-cells.md#policy-and-lifetime) can add one
-manifest to that request or select an exact direct Executor without Runtime.
-A container offer alone does not enable execution. Terminal binds the
+`Authority.guard`. After matching the owner, the default policy requests
+the offered Wasm rights and permitted acquisition flags through Runtime.
+An [operator profile](native-cells.md#policy-and-lifetime) can authorize
+one prepared manifest or select an exact direct Executor without Runtime.
+A direct-only session cannot call `Runtime.pull`. Terminal binds the
 resulting capability to the owner's `UserId` at login commitment.
 A failed issuance request fails login.
 The session omits `Identity`. Keep the persistent identity outside the image

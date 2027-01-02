@@ -527,7 +527,7 @@ async fn wasm_single_use_is_shared_only_by_restricted_descendants() {
 
 #[tokio::test]
 async fn source_permissions_precede_provider_cache_directory_and_compilation() {
-    use super::super::content_tests::{load, serve, Store};
+    use super::super::content_tests::{load, pull, serve, Store};
     use cell::executable::{Executable, LoadOutcome};
     use std::sync::Mutex;
     tokio::task::LocalSet::new()
@@ -555,10 +555,10 @@ async fn source_permissions_precede_provider_cache_directory_and_compilation() {
         let request = scope::Request {
             wasm: scope::Selection::Only(&[id]),
             acquire_wasm: true,
+            #[cfg(native_pull)]
+            acquire_native: false,
             #[cfg(native_cells)]
             native: scope::Selection::None,
-            #[cfg(native_cells)]
-            acquire_native: false,
         };
         let (attempt, issuer_client) = internal_attempt(&issuer);
         let pending = issuer_client
@@ -598,6 +598,7 @@ async fn source_permissions_precede_provider_cache_directory_and_compilation() {
                 path("app"),
                 path("missing"),
             ] {
+                assert!(pull(&raw, &input).await.is_err());
                 assert!(load(&raw, input).await.is_err());
             }
             assert_eq!(reads(), before);
@@ -1442,7 +1443,9 @@ async fn runtime_template_and_independent_backend_limits_never_expand_rights() {
             )
             .is_err());
     }
-    assert!(matches!(template.native, scope::Selection::Any) && !template.acquire_native);
+    assert!(matches!(template.native, scope::Selection::Any));
+    #[cfg(native_pull)]
+    assert!(!template.acquire_native);
     assert!(native.prepared(id, "linux/amd64").is_err());
     assert!(native
         .prepared(cell::routing_key::derive(b"a"), "linux/arm64")
@@ -1532,6 +1535,41 @@ async fn runtime_template_and_independent_backend_limits_never_expand_rights() {
 
 #[cfg(native_cells)]
 #[tokio::test]
+async fn portable_root_cannot_replace_the_prepared_direct_binding() {
+    let allocation = crate::native::Trial::allocation();
+    let manifest = allocation.identity().unwrap().to_bytes();
+    let issuer = factory(
+        EpochGuard::fixed(Epoch::zero()),
+        ExecutionCeiling::default(),
+        None,
+    )
+    .with_native_direct(allocation);
+    let attempt = issuer.begin().unwrap();
+    // Even a direct manifest root requires resolution on the portable route.
+    let mut portable = attempt.issuer.executor_request();
+    portable
+        .get()
+        .init_executable()
+        .set_container_root(&manifest);
+    assert!(portable.send().promise.await.is_err());
+    let mut exact = attempt.issuer.executor_request();
+    let mut branch = exact.get().init_executable().init_container();
+    branch.set_manifest(&manifest);
+    branch.set_platform("linux/arm64");
+    let reply = exact.send().promise.await.unwrap();
+    let executor = reply.get().unwrap().get_executor().unwrap();
+    attempt.seal().commit_for_test(owner(), || Ok(())).unwrap();
+    let reply = executor
+        .executable_cid_request()
+        .send()
+        .promise
+        .await
+        .unwrap();
+    assert_eq!(reply.get().unwrap().get_cid().unwrap(), manifest);
+}
+
+#[cfg(native_cells)]
+#[tokio::test]
 async fn mixed_runtime_narrows_each_backend_and_retires_loaded_containers() {
     let allocation = crate::native::Trial::allocation();
     let cid = allocation.identity().unwrap().to_bytes();
@@ -1584,6 +1622,11 @@ async fn mixed_runtime_narrows_each_backend_and_retires_loaded_containers() {
     };
     assert!(load(&r, &cid).await.is_err());
     attempt.seal().commit_for_test(owner(), || Ok(())).unwrap();
+    // Even identical digest bytes cannot turn the portable arm into a
+    // prepared selector or bypass the target Host's resolution step.
+    let mut portable = r.load_request();
+    portable.get().init_executable().set_container_root(&cid);
+    assert!(portable.send().promise.await.is_err());
     let mut q = r.with_limits_request();
     q.get().init_scope().init_wasm().set_any(());
     let w = q
@@ -1635,6 +1678,12 @@ async fn mixed_runtime_narrows_each_backend_and_retires_loaded_containers() {
     };
     assert!(!loaded.has_source_file());
     assert_eq!(loaded.get_executable_cid().unwrap(), cid);
+    let resolved = loaded.get_resolved_container().unwrap();
+    assert_eq!(resolved.get_manifest().unwrap(), cid);
+    assert_eq!(
+        resolved.get_platform().unwrap().to_str().unwrap(),
+        "linux/arm64"
+    );
     let e = reply.get_executor().unwrap();
     assert_eq!(
         e.executable_cid_request()
@@ -1651,4 +1700,124 @@ async fn mixed_runtime_narrows_each_backend_and_retires_loaded_containers() {
     epoch.send_modify(|e| e.seq += 1);
     assert!(load(&n, &cid).await.is_err());
     assert!(e.executable_cid_request().send().promise.await.is_err());
+}
+
+#[cfg(native_pull)]
+#[tokio::test]
+async fn runtime_container_pull_requires_activation_and_cannot_be_restored() {
+    let (epoch, receiver) = watch::channel(Epoch::zero());
+    let guard = EpochGuard {
+        issued_seq: 0,
+        receiver,
+    };
+    let issuer = factory(guard, ExecutionCeiling::general(Default::default()), None);
+    let issue = |issuer: &execution_issuer::Client| {
+        let mut request = issuer.runtime_request();
+        let mut scope = request.get().init_scope();
+        scope.reborrow().init_wasm().set_any(());
+        scope.set_acquire_containers(true);
+        scope.init_containers().set_any(());
+        request.send().promise
+    };
+    let denied = issuer.begin().unwrap();
+    assert!(!denied.acquire_containers);
+    assert!(issue(&denied.issuer).await.is_err());
+    let issuer = issuer.with_container_pull(crate::container_pull::Settings::new(
+        None,
+        "docker.io".to_owned(),
+        None,
+    ));
+    let attempt = issuer.begin().unwrap();
+    assert!(attempt.container_runtime && attempt.acquire_containers);
+    let mut invalid = attempt.issuer.runtime_request();
+    invalid.get().init_scope().set_acquire_containers(true);
+    assert!(invalid.send().promise.await.is_err());
+    let reply = issue(&attempt.issuer).await.unwrap();
+    let runtime = reply.get().unwrap().get_runtime().unwrap();
+    let pull = |runtime: &runtime::Client| {
+        let mut request = runtime.pull_request();
+        let mut source = request.get().init_source().init_container();
+        source.set_platform("linux/amd64"); // stop before filesystem or network I/O
+        source.set_registry("rust:bookworm");
+        request.send().promise
+    };
+    let error = pull(&runtime).await.err().unwrap().to_string();
+    assert!(error.contains("inactive"), "{error}");
+    let retained = attempt.issuer.clone();
+    let sealed = attempt.seal();
+    sealed.commit_for_test(owner(), || Ok(())).unwrap();
+    assert!(issue(&retained).await.is_err());
+    let inherited = runtime
+        .with_limits_request()
+        .send()
+        .promise
+        .await
+        .unwrap()
+        .get()
+        .unwrap()
+        .get_runtime()
+        .unwrap();
+    let error = pull(&inherited).await.err().unwrap().to_string();
+    assert!(error.contains("container retrieval failed"), "{error}");
+    let mut request = runtime.with_limits_request();
+    request.get().init_scope().init_wasm().set_any(());
+    let narrowed = request
+        .send()
+        .promise
+        .await
+        .unwrap()
+        .get()
+        .unwrap()
+        .get_runtime()
+        .unwrap();
+    let error = pull(&narrowed).await.err().unwrap().to_string();
+    assert!(error.contains("container acquisition denied"), "{error}");
+    let mut request = narrowed.with_limits_request();
+    let mut scope = request.get().init_scope();
+    scope.set_acquire_containers(true);
+    scope.init_containers().set_any(());
+    assert!(request.send().promise.await.is_err());
+    epoch.send_modify(|e| e.seq += 1);
+    for grant in [&runtime, &inherited] {
+        assert!(pull(grant)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("epoch"));
+    }
+}
+
+#[cfg(all(native_pull, native_cells))]
+#[tokio::test]
+async fn exact_prepared_profile_can_drop_but_never_restore_source_rights() {
+    let allocation = crate::native::Trial::allocation();
+    let manifest = allocation.identity().unwrap();
+    let issuer = factory(
+        EpochGuard::fixed(Epoch::zero()),
+        ExecutionCeiling::default(),
+        None,
+    )
+    .with_native_runtime(allocation)
+    .with_container_pull(crate::container_pull::Settings::new(
+        None,
+        "docker.io".into(),
+        None,
+    ));
+    let rights = issuer.0.rights();
+    let broad = rights.template().unwrap();
+    let grant = rights.restrict(Some(&broad), Default::default()).unwrap();
+    assert!(grant.container_pull.is_some());
+    let only = [(manifest, "linux/arm64")];
+    let mut exact = scope::Request {
+        native: scope::Selection::Only(&only),
+        acquire_native: true,
+        ..Default::default()
+    };
+    assert!(grant.restrict(Some(&exact), Default::default()).is_err());
+    exact.acquire_native = false;
+    let child = grant.restrict(Some(&exact), Default::default()).unwrap();
+    assert!(child.container_pull.is_none());
+    assert!(child.prepared(manifest, "linux/arm64").is_ok());
+    assert!(child.restrict(Some(&broad), Default::default()).is_err());
 }

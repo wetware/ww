@@ -3,11 +3,19 @@ use crate::{digest_hex, DescriptorRecord, VerifiedImage};
 use anyhow::{ensure, Context, Result};
 use cid::{multihash::Multihash, Cid, Version};
 
-pub(crate) const PLATFORM: &str = "linux/arm64";
+pub const PLATFORM: &str = "linux/arm64";
 const RAW: u64 = 0x55;
 const SHA2_256: u64 = 0x12;
 
-/// Executable identity only. The Host resolves one approved profile within
+/// Encode the digest of exact OCI object bytes without rehashing it.
+/// The descriptor graph establishes whether the object is an index or manifest.
+pub fn digest_cid(digest: &str) -> Result<Cid> {
+    let bytes = hex::decode(digest_hex(digest)?)?;
+    let hash = Multihash::wrap(SHA2_256, &bytes).context("invalid SHA-256 digest")?;
+    Ok(Cid::new_v1(RAW, hash))
+}
+
+/// Prepared branch identity only. The Host resolves one approved profile within
 /// the grant and separately checks its distribution and prepared store pins.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ContainerImage {
@@ -19,10 +27,8 @@ impl ContainerImage {
     /// The caller must establish that it identifies a manifest, not an index.
     pub fn from_digest(manifest_digest: &str, platform: &str) -> Result<Self> {
         ensure!(platform == PLATFORM, "unsupported platform");
-        let bytes = hex::decode(digest_hex(manifest_digest)?)?;
-        let hash = Multihash::wrap(SHA2_256, &bytes).context("invalid SHA-256 digest")?;
         Ok(Self {
-            manifest: Cid::new_v1(RAW, hash),
+            manifest: digest_cid(manifest_digest)?,
         })
     }
 

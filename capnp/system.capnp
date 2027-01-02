@@ -94,13 +94,16 @@ struct ContainerSelection {
 }
 
 struct ExecutionScope {
+  # AuthPolicy requests Runtime rights from the private ExecutionIssuer.
+  # Runtime.withLimits can only reduce those rights. The descriptor itself
+  # grants nothing. Source access never expands the execution ceiling.
   wasm       @0 :WasmSelection;
   containers @1 :ContainerSelection;
   # Each flag can retain only the source rights of this particular grant.
   # Authorize provider access, cache hits, directories and missing edges
   # independently of final execution. Unknown file identity needs authorized
   # traversal or a verified mapping. Recheck final identity before compilation,
-  # cache publication and handoff. No general retrieval or registry access.
+  # cache publication and handoff. No general retrieval authority.
   acquireWasm       @2 :Bool = false;
   acquireContainers @3 :Bool = false;
 }
@@ -168,7 +171,7 @@ struct ContainerImage {
   # Canonical platform, initially linux/arm64. No implicit Host default.
   # Resolve one approved profile within this grant. Reject ambiguity.
   # Separate grants may designate different profiles of the same manifest.
-  # Neither the index nor configuration digest identifies the executable.
+  # This is the prepared branch selector. It does not represent an index.
 }
 
 struct Executable @0xf936f3348f3397c2 {
@@ -176,7 +179,57 @@ struct Executable @0xf936f3348f3397c2 {
     bytecode  @0 :Data; # Nonempty Wasm component.
     cid       @1 :CID;  # Wasm raw block or UnixFS locator.
     unixfs    @2 :UnixFSPath;
-    container @3 :ContainerImage;
+    container @3 :ContainerImage; # Exact prepared branch, as before.
+    containerRoot @4 :CID;
+    # Portable OCI identity. CIDv1/raw/SHA2-256 of the exact root index
+    # or a direct manifest. Never a UnixFS directory CID. Requires Host
+    # resolution and authorization before binding. Prepared-only Hosts
+    # reject this arm, including for a known manifest.
+  }
+}
+
+struct ContainerSource @0x9f1d2c3b4a5e6f70 {
+  platform @2 :Text;
+  # Omit on pull. Only the target Host selects the platform. A nonempty
+  # legacy value must match the Host selection or the request fails.
+  union {
+    registry @0 :Text;
+    # Ordinary registry reference. The Host applies its configured acquisition
+    # boundaries; granular registry/repository allowlists are deferred.
+    ipfs @1 :CID;
+    # One UnixFS directory root containing a standard unpacked OCI layout.
+  }
+}
+
+struct ContainerAcquisition @0xa1b2c3d4e5f60718 {
+  image @0 :ContainerImage;
+  # Selected manifest and platform, for inspection and prepared grants.
+  reference @1 :Text;
+  # Immutable pinned reference for the acquired top-level descriptor bytes.
+  # The pin must agree with root. An IPFS layout CID is provenance only.
+  downloadedBytes @2 :UInt64;
+  reusedBytes @3 :UInt64;
+  root @4 :CID;
+  # Portable Executable.containerRoot. Equal to image.manifest only for
+  # a direct manifest. The Host verifies the selected branch from root.
+}
+
+struct PullSource {
+  union {
+    wasm @0 :Executable; # Only cid or unixfs. Inline bytes need no retrieval.
+    container @1 :ContainerSource; # A locator, never an execution identity.
+  }
+}
+
+struct WasmAcquisition {
+  executableCid @0 :CID; # Raw BLAKE3 CID of the verified file bytes.
+  sourceFile @1 :CID;    # Original file CID, possibly a UnixFS DAG root.
+}
+
+struct Acquisition {
+  union {
+    wasm @0 :WasmAcquisition;
+    container @1 :ContainerAcquisition;
   }
 }
 
@@ -186,6 +239,9 @@ struct LoadOutcome @0xed54015cbcac7a9e {
     loaded :group {
       executableCid @1 :CID;  # Same identity as Executor.executableCid.
       sourceFile @2 :CID;     # Only Wasm cid and unixfs loads.
+      resolvedContainer @5 :ContainerImage;
+      # Host-selected manifest and platform for container loads. Absent for
+      # Wasm. Older providers can omit this for prepared container loads.
     }
     missing @3 :Void;  # Only a verified missing UnixFS path component.
     directory @4 :CID; # No implicit entry point.
@@ -202,6 +258,12 @@ interface Runtime @0xa7d21406442b16c1 {
   # Absent scope inherits. In a present scope, omitted selections and
   # false flags drop rights. Reject empty results and unauthorized entries.
   # An any selection keeps a restricted parent restricted. No new acquisition.
+
+  pull @2 (source :PullSource) -> (acquisition :Acquisition);
+  # Require source authority on this Runtime, including for cache hits.
+  # Verify content without compilation, preparation or execution. Return
+  # immutable identity and provenance only. Fail by RPC error on denial,
+  # unavailable content, directories, malformed input or verification failure.
 }
 
 struct Limit {
@@ -257,7 +319,9 @@ interface Executor @0xe5581b54d7e0a7a9 {
 
   executableCid @1 () -> (cid :CID);
   # Wasm uses CIDv1/raw/BLAKE3-256 of the exact component bytes.
-  # Containers use ContainerImage.manifest. No acquisition or readiness claim.
+  # A containerRoot binding reports the portable OCI root CID. An exact
+  # container binding retains ContainerImage.manifest. Derived Executors
+  # retain the same public identity. No acquisition or readiness claim.
 
   withLimits @2 (limits :ResourceLimits, singleUse :Bool = false) -> (executor :Executor);
   # Intersect per-Cell limits. True narrows to one shared dispatch across

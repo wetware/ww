@@ -223,20 +223,49 @@ Use the generated interface IDs in method allowlists.
 
 | Method | Signature | Permission |
 |---|---|---|
-| `load @0` | `(executable: Executable) -> (executor: Executor, outcome: LoadOutcome)` | Load a component within the grant's execution and source permissions. |
+| `load @0` | `(executable: Executable) -> (executor: Executor, outcome: LoadOutcome)` | Load an authorized component or a prepared container and return a bound Executor on success. |
 | `withLimits @1` | `(limits: ResourceLimits, scope: ExecutionScope) -> (runtime: Runtime)` | Derive a narrower Runtime. Loading alone grants no permission to derive. |
+| `pull @2` | `(source: PullSource) -> (acquisition: Acquisition)` | Acquire and verify content within the grant's source permissions. |
 
 Omitting `scope` inherits the parent scope. In a supplied scope, omitted
 selections and false acquisition flags drop those rights. `wasm.any` retains
 the parent's selection. `wasm.only` accepts 1–128 distinct, authorized
 executable CIDs. An empty effective scope or an unauthorized request fails.
 
+`ExecutionScope` describes the rights that `AuthPolicy` requests from
+`ExecutionIssuer.runtime` and that `Runtime.withLimits` can retain.
+`availableRuntime` supplies the request template. The Host enforces the
+private ceiling. Holding the descriptor conveys no authority.
+
+`pull` accepts two `PullSource` arms. The corresponding `Acquisition` arm
+returns verified identity data without an Executor.
+
+| Source | Required scope | Result |
+|---|---|---|
+| `wasm` with `Executable.cid` or `Executable.unixfs` | `acquireWasm` and access to the source and final identity | `sourceFile` identifies the selected file. `executableCid` identifies its bytes as CIDv1/raw/BLAKE3-256. |
+| `container` with `registry` text or an `ipfs` layout directory CID | `containers.any` and `acquireContainers` | `root` identifies the portable image. `image` identifies the selected manifest and platform. `reference` pins the root. `downloadedBytes` and `reusedBytes` report transfer accounting. |
+
+Omit `ContainerSource.platform`. The target Host selects `linux/arm64`
+and rejects a conflicting legacy value. `ContainerAcquisition.root @4`
+contains the CIDv1/raw/SHA2-256 of the root OCI index or direct manifest.
+Only a direct manifest has the same root and selected manifest CID.
+The UnixFS directory CID identifies the layout separately.
+
+Pulling a file verifies its bytes without testing whether it is a Wasm
+component. Pulling an image leaves the approved execution profile unchanged.
+Both operations require source rights on cache hits. Denial, missing content,
+a directory in place of a file or failed verification rejects the pull RPC.
+Only `load` returns `LoadOutcome`.
+
+The Host handles each `Executable` arm as follows.
+
 | `Executable` arm | Input |
 |---|---|
 | `bytecode` | Exact component bytes. |
 | `cid` | A raw block or DAG-PB UnixFS object. |
 | `unixfs` | A directory CID and a nonempty relative UTF-8 path. |
-| `container` | Exact selected manifest CID and explicit `linux/arm64` within a [prepared grant](../native-cells.md). Acquisition is unavailable. |
+| `container` | Exact selected manifest CID and explicit `linux/arm64` within a [prepared grant](../native-cells.md). No acquisition or preparation during container load. |
+| `containerRoot @4` | Portable OCI root CID. The prepared-only Host rejects this arm in `Runtime.load` and `ExecutionIssuer.executor`, even when the root is a known manifest. |
 
 `CID` is a `Data` alias for one canonical binary CID. Preserve CIDv0 and CIDv1
 without converting between versions. Reject trailing bytes. Split paths
@@ -252,9 +281,9 @@ UnixFS traversal, SHA-256 lookup, or disclosure of directories or missing
 entries. The Host checks the final executable CID before compilation, cache
 publication or handoff. A provider without a Kubo client rejects retrieval.
 
-Each content load acquires Host logical I/O and
+Each Wasm file pull or load acquires Host logical I/O and
 foreground capacity without queuing. The provider verifies blocks on every
-load, including Kubo cache hits. Standalone raw objects support SHA-256 and
+request, including Kubo cache hits. Standalone raw objects support SHA-256 and
 BLAKE3-256 up to 8 MiB. UnixFS files use the [Composer v1](../composer-v1.md)
 profile and must assemble to at most 8 MiB. A selected directory requires
 verification of its own block and path, without fetching its descendants.
@@ -267,10 +296,25 @@ Each grant retains its own Executors, administrative owner and fuel limits.
 
 | `LoadOutcome` arm | Meaning |
 |---|---|
-| `loaded` | The provider sets `executor`. `executableCid` identifies Wasm bytes with CIDv1/raw/BLAKE3-256 or the selected manifest with CIDv1/raw/SHA2-256. `sourceFile` identifies the selected raw block or UnixFS file and is absent for supplied bytes and containers. |
+| `loaded` | The provider sets `executor`. `executableCid` matches `Executor.executableCid()`. |
 | `missing` | A verified directory lacks a requested path component. Only this result permits trying another search directory. |
 | `directory` | The selected immutable directory CID. The caller chooses any entry point. |
 | `invalid` | Uninitialized result. Reject the reply. |
+
+For Wasm, `executableCid` identifies the component bytes with
+CIDv1/raw/BLAKE3-256. Only file loads set `sourceFile`. Wasm loads
+must omit `resolvedContainer`.
+
+For containers, `resolvedContainer @5` reports the Host-selected manifest
+CID and platform. The provider omits `sourceFile`. An exact `container`
+binding reports the manifest CID as its public identity. Older providers
+can omit the resolved field on this route. If present, both fields must
+match the exact request.
+
+For a future `containerRoot` binding, the public CID is the portable OCI
+root. Require `resolvedContainer` even for a direct manifest. The Host
+must verify the selected branch and check execution rights before binding.
+Never retry a rejected portable load as a prepared load.
 
 Unreachable roots, unavailable linked blocks, verification errors, exhausted
 budgets, denials and compilation failures reject the RPC. Never infer absence
@@ -316,8 +360,9 @@ For both derivation methods, `ResourceLimits.wasm` carries `lifetime` and
 `perInterval` fuel limits per Cell. Omission and `inherit` preserve a ceiling.
 `restrictTo(n)` takes the smaller of the ceiling and `n`. A zero lifetime
 permits preparation but runs no guest code. A zero interval limit is invalid.
-A Wasm-only grant rejects even an empty `native` field. A container-only
-grant rejects `wasm`. A mixed Runtime accepts both. Each backend validates
+A Runtime without a prepared profile rejects even an empty `native` field.
+A container-only grant rejects `wasm`. A Runtime with both execution
+backends accepts both fields. Each backend validates
 its units before intersecting limits. Native CPU quota can decrease at
 the fixed period. Memory bytes, PID count, open files and wall milliseconds
 can decrease independently. `containers.any` preserves an authorized profile.

@@ -1,6 +1,6 @@
 //! Immutable input selection for the explicitly provisioned RuntimeImpl provider.
 use super::{current_epoch, RuntimeImpl};
-use crate::system_capnp::runtime;
+use crate::system_capnp::{pull_source, runtime};
 use capnp::capability::Rc;
 use cell::executable::Executable;
 use cell::image::{select_executable, ExecutableSelection};
@@ -77,17 +77,19 @@ impl Binding {
     }
 }
 
+fn admit(host: &Arc<cache::HostResources>) -> capnp::Result<cache::ForegroundTransaction> {
+    let busy = |_| capnp::Error::overloaded("executable retrieval unavailable".into());
+    let logical = host.try_logical_io().map_err(busy)?;
+    host.try_foreground_transaction(logical, &[]).map_err(busy)
+}
+
 async fn retrieve(
     host: &Arc<cache::HostResources>,
     client: &ipfs::HttpClient,
     root: Cid,
     path: &[String],
 ) -> capnp::Result<ExecutableSelection> {
-    let busy = |_| capnp::Error::overloaded("executable retrieval unavailable".into());
-    let logical = host.try_logical_io().map_err(busy)?;
-    let _transaction = host
-        .try_foreground_transaction(logical, &[])
-        .map_err(busy)?;
+    let _transaction = admit(host)?;
     // Keep the entire traversal in the call future. Dropping the call drops
     // the HTTP body and the Host permits, including on epoch retirement.
     select_executable(client, root, path)
@@ -104,6 +106,71 @@ impl RuntimeImpl {
             .as_ref()
             .ok_or_else(|| capnp::Error::failed("executable retrieval not provisioned".into()))?;
         retrieve(host, client, root, path).await
+    }
+
+    async fn acquire(
+        &self,
+        owner: &str,
+        source: pull_source::Reader<'_>,
+        mut results: runtime::PullResults,
+    ) -> capnp::Result<()> {
+        match source.which()? {
+            pull_source::Wasm(input) => {
+                let input = Executable::read(input?)
+                    .map_err(|error| capnp::Error::failed(error.to_string()))?;
+                let selection = match input {
+                    Executable::Cid(cid) => self.select(cid, &[]).await?,
+                    Executable::Unixfs { root, components } => {
+                        self.select(root, &components).await?
+                    }
+                    Executable::Bytecode(_) => {
+                        return Err(capnp::Error::failed("expected a content locator".into()))
+                    }
+                };
+                let ExecutableSelection::File { source_file, bytes } = selection else {
+                    return Err(capnp::Error::failed("expected a file".into()));
+                };
+                let identity = cell::routing_key::derive(&bytes);
+                self.rights.wasm.execute(&identity)?;
+                let _current = current_epoch(&self.guard)?;
+                tracing::debug!(%owner, %identity, %source_file, bytes = bytes.len(), "Runtime.pull verified file");
+                let mut out = results.get().init_acquisition().init_wasm();
+                out.set_executable_cid(&identity.to_bytes());
+                out.set_source_file(&source_file.to_bytes());
+                Ok(())
+            }
+            #[cfg(native_pull)]
+            pull_source::Container(input) => {
+                let settings =
+                    self.rights.container_pull.as_ref().ok_or_else(|| {
+                        capnp::Error::failed("container acquisition denied".into())
+                    })?;
+                let image = settings
+                    .acquire(
+                        input?,
+                        self.content_client.as_ref(),
+                        &self.guard,
+                        admit(&self.filesystem_resources)?,
+                    )
+                    .await
+                    .map_err(|error| {
+                        tracing::debug!(%owner, %error, "container retrieval failed");
+                        capnp::Error::failed("container retrieval failed".into())
+                    })?;
+                let _current = current_epoch(&self.guard)?;
+                tracing::debug!(%owner, reference = %image.reference, root = %image.root_digest, manifest = %image.manifest_digest, platform = %image.platform,
+                    downloaded_bytes = image.downloaded_bytes, reused_bytes = image.reused_bytes,
+                    "Runtime.pull verified container");
+                crate::container_pull::write_result(
+                    &image,
+                    results.get().init_acquisition().init_container(),
+                )
+            }
+            #[cfg(not(native_pull))]
+            pull_source::Container(_) => Err(capnp::Error::failed(
+                "container acquisition unavailable".into(),
+            )),
+        }
     }
 
     async fn load_input(
@@ -155,6 +222,33 @@ impl RuntimeImpl {
 }
 
 impl runtime::Server for RuntimeImpl {
+    async fn pull(
+        self: Rc<Self>,
+        params: runtime::PullParams,
+        results: runtime::PullResults,
+    ) -> capnp::Result<()> {
+        let owner = self
+            .owner
+            .ok_or_else(|| capnp::Error::failed("missing acquisition owner".into()))?;
+        let owner = hex::encode(owner.to_bytes());
+        tracing::debug!(%owner, "Runtime.pull started");
+        let mut epoch = self.guard.receiver.clone();
+        let result = tokio::select! {
+            biased;
+            Ok(_) = epoch.wait_for(|e| e.seq != self.guard.issued_seq) =>
+                Err(authority::stale_epoch_error("execution epoch expired")),
+            result = async {
+                self.check_epoch()?;
+                self.acquire(&owner, params.get()?.get_source()?, results).await
+            } => result,
+        };
+        match &result {
+            Ok(()) => tracing::debug!(%owner, "Runtime.pull completed"),
+            Err(error) => tracing::debug!(%owner, %error, "Runtime.pull failed"),
+        }
+        result
+    }
+
     async fn with_limits(
         self: Rc<Self>,
         params: runtime::WithLimitsParams,
@@ -215,11 +309,7 @@ impl runtime::Server for RuntimeImpl {
             let _current = current_epoch(&self.guard)?;
             let mut results = results;
             let mut reply = results.get();
-            reply
-                .reborrow()
-                .init_outcome()
-                .init_loaded()
-                .set_executable_cid(&cid.to_bytes());
+            grant.write_loaded(reply.reborrow().init_outcome().init_loaded())?;
             reply.set_executor(capnp_rpc::new_client(grant));
             return Ok(());
         }

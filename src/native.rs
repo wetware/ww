@@ -219,12 +219,13 @@ impl Job {
         }
     }
 
+    fn image(&self) -> capnp::Result<native_oci::ContainerImage> {
+        native_oci::ContainerImage::from_digest(&self.manifest_digest, native_oci::PLATFORM)
+            .map_err(failed)
+    }
+
     fn identity(&self) -> capnp::Result<cid::Cid> {
-        Ok(
-            native_oci::ContainerImage::from_digest(&self.manifest_digest, "linux/arm64")
-                .map_err(failed)?
-                .manifest(),
-        )
+        Ok(self.image()?.manifest())
     }
 
     fn validate(&self) -> Result<&str> {
@@ -298,6 +299,9 @@ impl Job {
 #[derive(Clone)]
 pub(crate) struct Grant {
     allocation: Allocation,
+    // A portable identity belongs to the grant, never to a shared allocation.
+    // Only exact prepared bindings are issuable today.
+    portable_root: Option<cid::Cid>,
     guard: EpochGuard,
     owner: UserId,
     registry: OutboundRegistry,
@@ -321,11 +325,32 @@ impl Grant {
         Self {
             limits,
             allocation,
+            portable_root: None,
             guard,
             owner,
             registry,
             dispatch: Dispatch::default(),
         }
+    }
+
+    fn identity(&self) -> capnp::Result<(cid::Cid, native_oci::ContainerImage)> {
+        let image = self.allocation.0.job.image()?;
+        Ok((
+            self.portable_root.unwrap_or_else(|| image.manifest()),
+            image,
+        ))
+    }
+
+    pub(crate) fn write_loaded(
+        &self,
+        mut loaded: crate::system_capnp::load_outcome::loaded::Builder<'_>,
+    ) -> capnp::Result<()> {
+        let (cid, image) = self.identity()?;
+        loaded.reborrow().set_executable_cid(&cid.to_bytes());
+        let mut resolved = loaded.init_resolved_container();
+        resolved.set_manifest(&image.manifest().to_bytes());
+        resolved.set_platform(image.platform());
+        Ok(())
     }
 }
 
@@ -337,7 +362,7 @@ impl executor::Server for Grant {
         mut results: executor::ExecutableCidResults,
     ) -> Promise<(), capnp::Error> {
         capnp_rpc::pry!(self.guard.check());
-        let cid = capnp_rpc::pry!(self.allocation.identity());
+        let (cid, _) = capnp_rpc::pry!(self.identity());
         results.get().set_cid(&cid.to_bytes());
         Promise::ok(())
     }
@@ -428,6 +453,17 @@ type Spawned = (CellInstanceId, rpc::ProcessImpl);
 type Deferred = tokio::sync::oneshot::Sender<(rpc::CleanupPublisher, i32)>;
 
 impl Grant {
+    fn reservation_detail(&self) -> capnp::Result<serde_json::Value> {
+        let (cid, image) = self.identity()?;
+        Ok(json!({
+            "owner": hex::encode(self.owner.to_bytes()),
+            "manifest": self.allocation.0.job.manifest_digest,
+            "executable_cid": cid.to_string(),
+            "manifest_cid": image.manifest().to_string(),
+            "platform": image.platform(),
+        }))
+    }
+
     // An owning task spans private dispatch through launcher reap. Abandoning
     // the public spawn cannot abandon the transaction or release its slot.
     async fn launch(
@@ -436,21 +472,18 @@ impl Grant {
         call: Invocation,
         permit: OwnedSemaphorePermit,
     ) -> capnp::Result<Spawned> {
+        let detail = self.reservation_detail()?;
         let reservation = Reservation(Some(permit));
         let (reply, result) = tokio::sync::oneshot::channel();
         let mut grant = (**self).clone();
         let mut job = grant.allocation.0.job.clone();
-        let owner = hex::encode(self.owner.to_bytes());
         let task = tokio::task::spawn_local(async move {
             if reply.is_closed() || grant.guard.check().is_err() {
                 reservation.release();
                 return;
             }
             let receipt = Receipt::new(op.clone());
-            receipt.note(
-                "reserved",
-                json!({"owner":owner,"manifest":job.manifest_digest}),
-            );
+            receipt.note("reserved", detail);
             job.receipt = Some(receipt.clone());
             let (finish, mut deferred) = tokio::sync::oneshot::channel();
             let outcome = op
@@ -800,6 +833,61 @@ impl Trial {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn portable_identity_stays_with_each_grant_and_its_descendants() -> anyhow::Result<()> {
+        use crate::system_capnp::load_outcome;
+        let allocation = Trial::allocation();
+        let manifest = allocation.identity()?;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let prepared = Grant::new(
+            allocation.clone(),
+            allocation.limits(),
+            EpochGuard::fixed(authority::Epoch::zero()),
+            UserId::from_public_key(&key.verifying_key())?,
+            OutboundRegistry::default(),
+        );
+        // Model already verified bindings only in this test. No resolver or
+        // issuance path accepts these roots and no supervisor is reachable.
+        let root = native_oci::digest_cid(native_oci::pinned(&allocation.0.job.reference)?.1)?;
+        assert_ne!(root, manifest);
+        let other = native_oci::digest_cid(&format!("sha256:{}", "ab".repeat(32)))?;
+        for portable_root in [Some(root), Some(other), Some(manifest), None] {
+            let grant = Grant {
+                portable_root,
+                ..prepared.clone()
+            };
+            let public = portable_root.unwrap_or(manifest);
+            let expected = public.to_bytes();
+            let detail = grant.reservation_detail()?;
+            assert_eq!(detail["executable_cid"], public.to_string());
+            assert_eq!(detail["manifest_cid"], manifest.to_string());
+            assert_eq!(detail["platform"], "linux/arm64");
+            assert_eq!(detail["manifest"], allocation.0.job.manifest_digest);
+            assert_eq!(detail["owner"], hex::encode(prepared.owner.to_bytes()));
+            let mut message = capnp::message::Builder::new_default();
+            grant.write_loaded(message.init_root::<load_outcome::Builder>().init_loaded())?;
+            let load_outcome::Loaded(loaded) = message
+                .get_root_as_reader::<load_outcome::Reader>()?
+                .which()?
+            else {
+                panic!("expected a loaded container");
+            };
+            assert_eq!(loaded.get_executable_cid()?, expected);
+            let resolved = loaded.get_resolved_container()?;
+            assert_eq!(resolved.get_manifest()?, manifest.to_bytes());
+            assert_eq!(resolved.get_platform()?.to_str()?, "linux/arm64");
+            let executor: executor::Client = capnp_rpc::new_client(grant);
+            let mut narrow = executor.with_limits_request();
+            narrow.get().set_single_use(true);
+            let child = narrow.send().promise.await?.get()?.get_executor()?;
+            for binding in [executor, child] {
+                let reply = binding.executable_cid_request().send().promise.await?;
+                assert_eq!(reply.get()?.get_cid()?, expected);
+            }
+        }
+        Ok(())
+    }
 
     const LIMITS: Limits = Limits {
         memory_bytes: 64 << 20,

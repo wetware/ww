@@ -48,7 +48,7 @@ impl Kubo {
             .output()
             .expect("WW_TEST_REQUIRE_KUBO requires ipfs on PATH");
         success(&version);
-        assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), "0.33.0");
+        assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), "0.43.2");
         let repository = tempfile::tempdir().unwrap();
         for args in [
             vec!["init", "--profile=test"],

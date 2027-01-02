@@ -1,165 +1,217 @@
-//! Local OCI acquisition into a private layout. No Host login or execution.
-use crate::auth_cmd::LocalHost;
-use anyhow::{anyhow, ensure, Context, Result};
-use std::path::PathBuf;
-use ww::oci_images::{self, AcquireOptions, Reference};
+//! Acquire and verify content without preparing or executing it.
+use crate::auth_cmd::{interruptible, LocalHost};
+use anyhow::{bail, ensure, Context, Result};
+use cell::{image::ExecutableSelection, resource::ComponentSource, routing_key};
+use cid::Cid;
+use ipfs::cid_identity::decode_cid;
+#[cfg(native_pull)]
+use ww::oci_images::{self, Reference};
+use ww::system_capnp::{acquisition, runtime};
 
 #[derive(clap::Args)]
-#[command(override_usage = "ww pull [--host <HOST>] --container <REFERENCE>")]
+#[command(override_usage = "ww pull [--host <HOST>] [--container] <REFERENCE>")]
 pub(super) struct PullArgs {
-    /// Host selection reserved for future remote acquisition through its Terminal.
-    #[command(flatten)]
-    host: LocalHost,
-    /// Acquire an OCI container image reference.
+    /// Authenticate to this Host (profile, PeerID, or multiaddr with terminal /p2p).
+    #[arg(long)]
+    host: Option<String>,
+    /// Kubo HTTP API for local IPFS acquisition or remote Host discovery.
+    #[arg(long, default_value_t = LocalHost::default().ipfs_url, env = "IPFS_API", hide_env_values = true)]
+    ipfs_url: String,
+    /// Acquire an OCI image from a registry or /ipfs/<cid> layout. Requires native-pull.
     #[arg(long)]
     container: bool,
-    /// Registry reference or /ipfs/<cid> OCI layout reference.
+    /// File CID or /ipfs/<cid>[/path], or an image reference with --container.
     #[arg(required = true, value_name = "REFERENCE")]
     reference: String,
 }
 
-fn env_value(name: &str) -> Result<Option<String>> {
-    match std::env::var(name) {
-        Ok(value) => {
-            let value = value.trim();
-            Ok((!value.is_empty()).then(|| value.to_owned()))
-        }
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(error) => Err(anyhow!("{name}: {error}")),
-    }
+enum Source {
+    File {
+        root: Cid,
+        components: Vec<String>,
+    },
+    #[cfg(native_pull)]
+    Container(Container),
+}
+
+#[cfg(native_pull)]
+enum Container {
+    Registry(String),
+    Layout(Cid),
 }
 
 impl PullArgs {
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            self.container,
-            "ww pull requires --container; no other content types are available"
-        );
-        ensure!(
-            self.host.host.is_none(),
-            "remote Host acquisition is not available yet; omit --host to acquire into the local OCI layout"
-        );
-        ensure!(
-            self.host.port.get() == 2025,
-            "--port selects a Host; remote Host acquisition is not available yet"
-        );
-        Ok(())
+    fn source(&self) -> Result<Source> {
+        if self.container {
+            #[cfg(not(native_pull))]
+            bail!("container acquisition is unavailable in this build");
+            #[cfg(native_pull)]
+            return Ok(Source::Container(
+                match Reference::parse(&self.reference, oci_images::DEFAULT_REGISTRY)? {
+                    // Preserve short names for the selected Host's default registry.
+                    Reference::Registry(_) => Container::Registry(self.reference.clone()),
+                    Reference::Ipfs(cid) => Container::Layout(cid),
+                },
+            ));
+        }
+        let ComponentSource::Immutable { root, components } =
+            cell::resource::classify_operand(&self.reference)?
+        else {
+            bail!("expected a file CID or /ipfs/<cid>[/path]. Use --container for OCI images");
+        };
+        Ok(Source::File { root, components })
     }
 
     pub(super) async fn run(self) -> Result<()> {
-        self.validate()?;
-        let options = AcquireOptions {
-            default_registry: env_value("WW_DEFAULT_REGISTRY")?
-                .unwrap_or_else(|| oci_images::DEFAULT_REGISTRY.to_owned()),
-            endpoint: env_value("WW_REGISTRY_ENDPOINT")?,
-        };
-        let reference = Reference::parse(&self.reference, &options.default_registry)?;
-        let layout = match std::env::var_os("WW_OCI_LAYOUT") {
-            Some(value) if !value.is_empty() => {
-                let path = PathBuf::from(value);
-                ensure!(path.is_absolute(), "WW_OCI_LAYOUT must be absolute");
-                path
+        let source = self.source()?;
+        let report = if self.host.is_some() {
+            LocalHost {
+                host: self.host,
+                ipfs_url: self.ipfs_url,
+                ..LocalHost::default()
             }
-            _ => {
-                let home = PathBuf::from(
-                    std::env::var_os("HOME").context("set HOME to locate ~/.ww/oci")?,
+            .with_session(tokio::signal::ctrl_c(), async move |session| {
+                ensure!(
+                    session.grant.has_runtime(),
+                    "acquisition denied: authenticated session lacks Runtime"
                 );
-                oci_images::local_layout(&home)?
-            }
+                let runtime = session.grant.get_runtime()?;
+                interruptible(session.interrupt, source.remote(&runtime)).await
+            })
+            .await?
+        } else {
+            source.local(self.ipfs_url).await?
         };
-        let report = match reference {
-            Reference::Registry(_) => {
-                let input = self.reference;
-                let layout = layout.clone();
-                tokio::task::spawn_blocking(move || {
-                    oci_images::acquire_local(&input, &layout, &options)
-                })
-                .await
-                .context("OCI acquisition worker failed")??
-            }
-            Reference::Ipfs(cid) => {
-                oci_images::acquire_ipfs(&cid, &layout, &self.host.ipfs_url).await?
-            }
-        };
-        println!("Pulled: {}", report.reference);
-        println!("Manifest: {}", report.manifest_digest);
-        println!("Platform: {}", report.platform);
-        println!("Layout: {}", report.layout.display());
-        println!("Downloaded: {} bytes", report.downloaded_bytes);
-        println!("Reused: {} bytes", report.reused_bytes);
+        println!("{report}");
         Ok(())
+    }
+}
+
+fn file_report(source: Cid, identity: Cid) -> String {
+    format!("Pulled: {source}\nContent: {identity}")
+}
+
+impl Source {
+    async fn local(self, ipfs_url: String) -> Result<String> {
+        match self {
+            Self::File { root, components } => {
+                let client = ipfs::HttpClient::new(ipfs_url);
+                match cell::image::select_executable(&client, root, &components).await? {
+                    ExecutableSelection::File { source_file, bytes } => {
+                        Ok(file_report(source_file, routing_key::derive(&bytes)))
+                    }
+                    ExecutableSelection::Missing => bail!("UnixFS path not found"),
+                    ExecutableSelection::Directory(_) => {
+                        bail!("expected a file, found a directory")
+                    }
+                }
+            }
+            #[cfg(native_pull)]
+            Self::Container(container) => {
+                let settings = ww::container_pull::Settings::from_env()?;
+                let layout = settings.resolve_layout()?;
+                let report = match container {
+                    Container::Registry(input) => {
+                        let options = settings.options();
+                        tokio::task::spawn_blocking(move || {
+                            oci_images::acquire_local(&input, &layout, &options)
+                        })
+                        .await
+                        .context("OCI acquisition worker failed")??
+                    }
+                    Container::Layout(cid) => {
+                        oci_images::acquire_ipfs(&cid, &layout, &ipfs_url).await?
+                    }
+                };
+                Ok(format!(
+                    "Pulled: {}\nRoot CID: {}\nManifest CID: {}\nManifest: {}\nPlatform: {}\nLayout: {}\nDownloaded: {} bytes\nReused: {} bytes",
+                    report.reference, native_oci::digest_cid(&report.root_digest)?,
+                    native_oci::digest_cid(&report.manifest_digest)?, report.manifest_digest,
+                    report.platform, report.layout.display(),
+                    report.downloaded_bytes, report.reused_bytes
+                ))
+            }
+        }
+    }
+
+    async fn remote(&self, runtime: &runtime::Client) -> Result<String> {
+        let mut request = runtime.pull_request();
+        let source = request.get().init_source();
+        match self {
+            Self::File { root, components } => {
+                let mut input = source.init_wasm();
+                if components.is_empty() {
+                    input.set_cid(&root.to_bytes());
+                } else {
+                    let mut path = input.init_unixfs();
+                    path.reborrow().set_root(&root.to_bytes());
+                    path.set_path(components.join("/"));
+                }
+            }
+            #[cfg(native_pull)]
+            Self::Container(container) => {
+                let mut input = source.init_container();
+                match container {
+                    Container::Registry(reference) => input.set_registry(reference),
+                    Container::Layout(cid) => input.set_ipfs(&cid.to_bytes()),
+                }
+            }
+        }
+        let response = tokio::time::timeout(ipfs::transfer::TOTAL_TIMEOUT, request.send().promise)
+            .await
+            .context("Host acquisition timed out")?
+            .context("Host refused acquisition")?;
+        match (self, response.get()?.get_acquisition()?.which()?) {
+            (Self::File { root, components }, acquisition::Wasm(file)) => {
+                let file = file?;
+                let source = decode_cid(file.get_source_file()?)?;
+                let identity = decode_cid(file.get_executable_cid()?)?;
+                ensure!(
+                    matches!(source.codec(), 0x55 | 0x70)
+                        && (!components.is_empty() || source == *root)
+                        && routing_key::is_canonical(&identity)
+                        && (!routing_key::is_canonical(&source) || source == identity),
+                    "inconsistent file identity from Host"
+                );
+                Ok(file_report(source, identity))
+            }
+            #[cfg(native_pull)]
+            (Self::Container(container), acquisition::Container(image)) => {
+                let image = image?;
+                let reference = image.get_reference()?.to_str()?;
+                let (repo, pin) = native_oci::pinned(reference)?;
+                let root = native_oci::digest_cid(pin)?;
+                ensure!(
+                    image.get_root()? == root.to_bytes(),
+                    "inconsistent OCI root from Host"
+                );
+                match container {
+                    Container::Registry(input) => {
+                        if let Some((_, requested)) = input.split_once('@') {
+                            ensure!(requested == pin, "inconsistent registry pin from Host");
+                        }
+                    }
+                    Container::Layout(cid) => ensure!(
+                        repo == format!("ipfs/{}", hex::encode(cid.to_bytes())),
+                        "inconsistent layout root from Host"
+                    ),
+                }
+                let wire = image.get_image()?;
+                let selected = native_oci::ContainerImage::from_wire(
+                    wire.get_manifest()?,
+                    wire.get_platform()?.to_str()?,
+                )?;
+                Ok(format!(
+                    "Pulled: {}\nRoot CID: {root}\nManifest CID: {}\nManifest: sha256:{}\nPlatform: {}\nDownloaded: {} bytes\nReused: {} bytes",
+                    reference, selected.manifest(),
+                    hex::encode(selected.manifest().hash().digest()),
+                    selected.platform(), image.get_downloaded_bytes(), image.get_reused_bytes()
+                ))
+            }
+            _ => bail!("Host returned the wrong acquisition type"),
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use clap::Parser;
-
-    fn parse(args: &[&str]) -> super::PullArgs {
-        let cli = crate::Cli::try_parse_from(args).unwrap();
-        let crate::Commands::Pull(args) = cli.command else {
-            panic!("expected pull");
-        };
-        args
-    }
-
-    #[test]
-    fn pull_accepts_ratified_container_syntax_and_host_selection() {
-        let local = parse(&["ww", "pull", "--container", "rust:bookworm"]);
-        assert!(local.container);
-        assert_eq!(local.reference, "rust:bookworm");
-        assert!(local.validate().is_ok());
-
-        let remote = parse(&[
-            "ww",
-            "pull",
-            "--host",
-            "mikel",
-            "--container",
-            "rust:bookworm",
-        ]);
-        assert_eq!(remote.host.host.as_deref(), Some("mikel"));
-        assert!(remote
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("remote Host"));
-
-        let ipfs = parse(&[
-            "ww",
-            "pull",
-            "--container",
-            "/ipfs/bafybeiczsscdsbs7ffqz55asqdf3smv6klcw3gofszvwlyarci47bgf354",
-        ]);
-        assert!(ipfs.validate().is_ok());
-    }
-
-    #[test]
-    fn pull_requires_container_and_rejects_other_content_flags() {
-        let missing = parse(&["ww", "pull", "rust:bookworm"]);
-        assert!(missing
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("requires --container"));
-        for flag in ["--wasm", "--glia"] {
-            assert!(crate::Cli::try_parse_from([
-                "ww",
-                "pull",
-                "--container",
-                flag,
-                "rust:bookworm",
-            ])
-            .is_err());
-        }
-        let port = parse(&[
-            "ww",
-            "pull",
-            "--port",
-            "2026",
-            "--container",
-            "rust:bookworm",
-        ]);
-        assert!(port.validate().unwrap_err().to_string().contains("--port"));
-    }
-}
+mod tests;

@@ -55,6 +55,7 @@ impl<'a> Executable<'a> {
                 );
                 Self::Bytecode(bytes)
             }
+            executable::ContainerRoot(_) => bail!("portable OCI root requires Host resolution"),
             executable::Container(_) => bail!("container execution withheld"),
             executable::Cid(value) => Self::Cid(locator(value?)?),
             executable::Unixfs(value) => {
@@ -76,6 +77,10 @@ impl<'a> Executable<'a> {
     pub fn read_outcome(&self, reply: runtime::load_results::Reader<'_>) -> Result<LoadOutcome> {
         match reply.get_outcome()?.which()? {
             load_outcome::Loaded(loaded) => {
+                ensure!(
+                    !loaded.has_resolved_container(),
+                    "unexpected container metadata"
+                );
                 let executor = reply.get_executor()?;
                 let bytecode_cid = decode_cid(loaded.get_executable_cid()?)?;
                 ensure!(

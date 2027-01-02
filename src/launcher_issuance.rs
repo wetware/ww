@@ -96,7 +96,9 @@ impl ExecutionCeiling {
         let runtime = scope::read_scope(wire.get_runtime()?)?;
         let direct = scope::read_scope(wire.get_direct()?)?;
         #[cfg(native_cells)]
-        if !matches!(runtime.request().native, scope::Selection::None)
+        if !(matches!(runtime.request().native, scope::Selection::None)
+            || (matches!(runtime.request().native, scope::Selection::Any)
+                && wire.get_runtime()?.get_acquire_containers()))
             || !matches!(direct.request().native, scope::Selection::None)
         {
             return Err(capnp::Error::failed("container execution withheld".into()));
@@ -157,6 +159,12 @@ impl ExecutionCeiling {
         limits: FuelLimits,
         restricted: bool,
     ) -> capnp::Result<Self> {
+        #[cfg(native_pull)]
+        if direct.acquire_native {
+            return Err(capnp::Error::failed(
+                "direct container acquisition withheld".into(),
+            ));
+        }
         let ceiling = Self {
             runtime: runtime.images()?,
             direct: direct.images()?,
@@ -200,6 +208,8 @@ struct Resources {
     native: Option<Allocation>,
     #[cfg(native_cells)]
     native_direct: Option<Allocation>,
+    #[cfg(native_pull)]
+    container_pull: Option<crate::container_pull::Settings>,
     applications: Option<Arc<Applications>>,
     content_client: Option<ipfs::HttpClient>,
     wasm_debug: bool,
@@ -237,6 +247,13 @@ impl ExecutionFactory {
         self
     }
 
+    /// Offer container acquisition within the registered Runtime ceiling.
+    #[cfg(native_pull)]
+    pub fn with_container_pull(mut self, settings: crate::container_pull::Settings) -> Self {
+        Rc::make_mut(&mut self.0).container_pull = Some(settings);
+        self
+    }
+
     /// Supply the Host's immutable retrieval facility to general Runtime grants.
     pub fn with_content_client(mut self, client: ipfs::HttpClient) -> Self {
         Rc::make_mut(&mut self.0).content_client = Some(client);
@@ -260,6 +277,8 @@ impl ExecutionFactory {
             native: None,
             #[cfg(native_cells)]
             native_direct: None,
+            #[cfg(native_pull)]
+            container_pull: None,
             applications: None,
             content_client: None,
             wasm_debug,
@@ -285,6 +304,8 @@ impl Resources {
                 self.content_client.is_some() && self.ceiling.acquire_runtime,
             ),
             fuel: self.ceiling.limits,
+            #[cfg(native_pull)]
+            container_pull: self.container_pull.clone(),
             #[cfg(native_cells)]
             native: self.native.clone().map(|profile| {
                 let limits = profile.limits();
@@ -341,6 +362,8 @@ impl ExecutionFactory {
         let enabled = !self.0.ceiling.is_disabled();
         #[cfg(native_cells)]
         let enabled = enabled || self.0.native.is_some() || self.0.native_direct.is_some();
+        #[cfg(native_pull)]
+        let enabled = enabled || self.0.container_pull.is_some();
         if !enabled {
             return Err(capnp::Error::failed("execution disabled".into()));
         }
@@ -366,6 +389,11 @@ impl ExecutionFactory {
         #[cfg(native_cells)]
         {
             attempt.container_runtime = rights.native.is_some();
+        }
+        #[cfg(native_pull)]
+        {
+            attempt.acquire_containers = rights.container_pull.is_some();
+            attempt.container_runtime |= attempt.acquire_containers;
         }
         Ok(attempt)
     }
@@ -672,6 +700,14 @@ impl runtime::Server for Deferred<RuntimeImpl> {
         results: runtime::LoadResults,
     ) -> Promise<(), capnp::Error> {
         Promise::from_future(runtime::Server::load(pry!(self.active()), params, results))
+    }
+
+    fn pull(
+        self: Rc<Self>,
+        params: runtime::PullParams,
+        results: runtime::PullResults,
+    ) -> Promise<(), capnp::Error> {
+        Promise::from_future(runtime::Server::pull(pry!(self.active()), params, results))
     }
 }
 

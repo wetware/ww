@@ -63,6 +63,9 @@ struct Calls {
 enum Container {
     Direct,
     Runtime,
+    LegacyRuntime,
+    WrongManifest,
+    WrongPlatform,
     Refused,
     WrongOutcome,
     WrongExecutor,
@@ -225,6 +228,27 @@ impl runtime::Server for RuntimeProbe {
                 (case == Container::WasmSource).then(bytecode),
                 make_executor(reported, self.calls.clone(), self.peer),
             );
+            if case != Container::LegacyRuntime {
+                let ww::system_capnp::load_outcome::Loaded(outcome) =
+                    results.get().get_outcome()?.which()?
+                else {
+                    unreachable!()
+                };
+                let mut resolved = outcome.init_resolved_container();
+                resolved.set_manifest(
+                    &manifest(if case == Container::WrongManifest {
+                        8
+                    } else {
+                        7
+                    })
+                    .to_bytes(),
+                );
+                resolved.set_platform(if case == Container::WrongPlatform {
+                    "linux/amd64"
+                } else {
+                    "linux/arm64"
+                });
+            }
             return Ok(());
         }
         let input = LoadInput::from_params(params)?;
@@ -683,7 +707,10 @@ impl Case {
             #[cfg(native_cells)]
             Case::Container(case) => {
                 assert_eq!(calls.loads.get(), usize::from(case != Container::Direct));
-                if matches!(case, Container::Direct | Container::Runtime) {
+                if matches!(
+                    case,
+                    Container::Direct | Container::Runtime | Container::LegacyRuntime
+                ) {
                     assert_eq!(result.unwrap(), ExitCode::from(7));
                     assert_eq!(calls.inspections.get(), 1);
                     assert_eq!(calls.spawns.get(), 1);
@@ -904,6 +931,9 @@ async fn container_requires_exact_manifest_and_never_falls_back() {
     for case in [
         Container::Direct,
         Container::Runtime,
+        Container::LegacyRuntime,
+        Container::WrongManifest,
+        Container::WrongPlatform,
         Container::WrongOutcome,
         Container::WrongExecutor,
         Container::WasmSource,

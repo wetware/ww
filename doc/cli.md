@@ -312,33 +312,66 @@ With Kubo and the pinned WASI toolchain installed, run
 
 ## ww pull
 
-On Linux and macOS builds with `--features native-pull`, acquire one verified
-`linux/arm64` OCI layout into the private local store `~/.ww/oci`.
+`ww pull [--host HOST] [--container] REFERENCE` acquires and verifies
+content. It does not compile, prepare or execute anything.
 
 ```sh
+ww pull "$CID"
+ww pull "/ipfs/$ROOT/bin/worker.wasm"
+ww pull --host mikel "/ipfs/$ROOT/bin/worker.wasm"
 ww pull --container rust:bookworm
+ww pull --host mikel --container rust:bookworm
+ww pull --container "/ipfs/$LAYOUT"
 ```
 
-`--container` selects OCI content. No `--wasm` or `--glia` flags are accepted.
-Registry references accept ordinary shorthand with a configurable default
-registry. `WW_DEFAULT_REGISTRY` defaults to `docker.io`; `WW_REGISTRY_ENDPOINT`
-overrides the selected registry origin; `WW_OCI_LAYOUT` overrides the private
-layout path. The command prints the immutable pinned reference, selected
-manifest digest, platform and layout path. It acquires and verifies bytes only.
-It does not prepare an archive, grant execution or log in to a Host.
+Without `--host`, the CLI acquires content locally. With `--host`, the CLI
+logs in through the selected Host's user Terminal and calls
+[`Runtime.pull`](api/wasm-guest.md#runtime) on the session Runtime. The
+Host uses its own Kubo and registry settings. The client uses `--ipfs-url`
+or `IPFS_API` for local IPFS reads and Host PeerID resolution. A failed
+remote request never falls back to local acquisition. The command rejects
+`--port`, `--wasm` and `--glia`.
 
-Registry origins require HTTPS. Loopback IP literals may use HTTP for a local
-registry. `/ipfs/<cid>` references use Kubo at `--ipfs-url` (or `IPFS_API`)
-and identify one UnixFS directory root containing a standard OCI layout:
-`oci-layout`, `index.json` and `blobs/sha256`. Acquisition selects one unique
-`linux/arm64` layout root and manifest, retrieves only that platform's JSON
-objects and layer blobs, preserves exact compressed layer bytes, and stores
-them in the same private layout as registry pulls. Missing or malformed
-layouts, platform mismatches, altered blobs and diff-ID mismatches fail
-without publishing a selectable index entry. An interrupted pull leaves only
-a reserved partial object, which retry removes while reusing verified blobs.
-`--host` is reserved for future remote Host acquisition and is refused
-locally. IPFS acquisition does not prepare or execute an image.
+### File content
+
+Supply a file CID or `/ipfs/<cid>[/path]`. The command verifies a raw block
+or UnixFS file up to 8 MiB through Kubo, regardless of file type. A directory
+or missing path fails. The command prints the selected file CID and the raw BLAKE3 CID
+of the verified bytes. Kubo can reuse fetched blocks. The command neither
+pins them nor writes a copy to the working directory. Remote acquisition
+requires `acquireWasm` and source access within the Runtime grant.
+
+### Container images
+
+On Linux and macOS, build with `--features native-pull` for `--container`.
+Remote acquisition requires `acquireContainers` on the session Runtime.
+The Host can grant execution of a prepared image without acquisition rights.
+
+Registry references accept shorthand such as `rust:bookworm`.
+`WW_DEFAULT_REGISTRY` defaults to `docker.io`. `WW_REGISTRY_ENDPOINT`
+overrides the selected registry origin. Registry origins require HTTPS
+except for loopback IP literals, which can use HTTP for a local registry.
+
+With `--container`, `/ipfs/<cid>` identifies a UnixFS directory containing
+a standard OCI layout with `oci-layout`, `index.json` and `blobs/sha256`.
+Use one index descriptor or direct manifest descriptors in `index.json`.
+For multiple manifests, exactly one must match the target platform.
+The target Host selects one `linux/arm64` manifest and retrieves only
+the selected branch. Registry and IPFS pulls share the private OCI layout at
+`~/.ww/oci` or `WW_OCI_LAYOUT` on the machine that acquires the image.
+Both preserve compressed layer bytes and verify descriptors, digests and
+expanded layer diff IDs before publishing a selectable index entry.
+A retry removes an interrupted partial object and reuses verified blobs.
+
+Read `Root CID` as the [portable image identity](designs/runtime-pull.md#portable-image-identity).
+It identifies the OCI index for a multi-platform image. The CID in
+`/ipfs/<cid>` identifies the UnixFS directory. `Manifest CID` identifies
+the Host-selected manifest. For a direct manifest, both OCI CIDs match.
+
+The command also prints the pinned reference, manifest digest, platform
+and byte counts for downloads and reuse. Only local pulls print the
+layout path. Use the **selected manifest digest** from `Manifest` for
+[`ww run --container`](#ww-run) with an approved prepared profile.
 
 ## ww boot
 
