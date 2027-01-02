@@ -284,6 +284,39 @@ The policy awaits issuance before returning. The Host binds the committed
 mode pairings fail closed. This fixture uses test keys and is not a production
 configuration format.
 
+The fixture also supplies `Runtime.pull` roles without exposing a separate
+acquisition capability. Modes `pull` and `pull-swapped` issue only a Runtime
+with `acquireWasm`/`acquireContainers` and no prepared native execution:
+
+- `pull` gives keys 3 and 4 (Alice's `UserId`) the Runtime plus Stat and
+  Service, gives key 5 (Bob) an authenticated read-only Service session without
+  Runtime, and denies key 6.
+- `pull-swapped` removes key 3, gives key 4 only an authenticated read-only
+  Service session, gives key 5 (Bob) the Runtime plus Stat and Service, and
+  denies key 6.
+
+Modes `native-pull` and `native-swapped-pull` combine the prepared native
+execution role with an independent pull role. `native-pull` gives keys 3 and 4
+the prepared native grant without pull rights and gives key 5 (Bob) a Runtime
+with both acquisition flags. `native-swapped-pull` removes key 3, gives key 4
+only the pull Runtime, and gives key 5 (Bob) the prepared native grant without
+pull rights. A pull Runtime requests `containers.any` with
+`acquireContainers`; a prepared exact container grant leaves both acquisition
+flags false.
+
+The ignored tests in
+[the stock Host tests](../../pid0_e2e/auth/runtime_pull.rs) qualify the stock
+owner policy, the restricted pull roles, and the runtime and direct prepared
+routes with signed IPNS policy replacement. Set
+`WW_TEST_NATIVE_PROFILE_RUNTIME` and `WW_TEST_NATIVE_PROFILE_DIRECT` to
+disposable operator profiles using observer Alpine assets and
+`WW_TEST_KUBO_ADDR` to an isolated Kubo instance. The tests also check local
+and remote acquisition identity, distinct portable OCI root and selected
+manifest identities, exact prepared `resolvedContainer` metadata,
+manifest-bound derived Executor identity, receipt identity fields, cache
+reuse, independent per-user denial, epoch retirement, retained Process
+cleanup and the second principal after replacement.
+
 The ignored test
 `stock_auth::rust_pid0_native_restricted_two_principals` in
 [the stock Host tests](../../pid0_e2e/auth.rs) qualifies direct and runtime
