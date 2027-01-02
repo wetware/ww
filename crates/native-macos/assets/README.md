@@ -28,11 +28,13 @@ python3 -B "$A/package.py" "$OUT/vzlauncher" "$IMAGE" "$GUEST/initramfs.cpio" "$
 The second command requires the matching `initramfs.json` beside the cpio.
 Before writing either inventory, the packager rejects diagnostic observer
 images and verifies the fixed newc member metadata, ownership, padding and
-embedded init, supervisor and adapter digests against that receipt. Build a
-separate guest for each approved store. Omit diagnostic observers for
-distribution. The packager writes a single gzip member with no filename and a
-zero timestamp. Compare both compressed and expanded bytes on rebuild. A
-different compressor or signing timestamp can change the release hash.
+embedded init, supervisor and adapter digests against that receipt. The Linux
+pair packager also rejects non-AArch64 or dynamically linked ELF before creating
+output paths. Build a separate guest for each approved store. Omit diagnostic
+observers for distribution. The packager writes a single gzip member with no
+filename and a zero timestamp. Compare both compressed and expanded bytes on
+rebuild. A different compressor or signing timestamp can change the release
+hash.
 
 | Host | Paths under the native FHS root | Materialized files |
 | --- | --- | --- |
@@ -46,6 +48,22 @@ release against independent trusted keys. Separately authorize the inventory
 SHA-256, supervisor and adapter SHA-256, and the prepared archive SHA-256.
 Bind the image and effective Host policy to this approval. A package's own
 printed checksums are insufficient. Keep the OCI archive outside the FHS.
+
+## Optional acquisition
+
+[The optional acquisition crate](../acquisition/README.md) can retrieve the
+approved native FHS subset from a signed release manifest through an explicitly
+configured Kubo HTTP API. It runs only with operator-supplied keys, manifest,
+signature, inventory, supervisor, adapter, archive pins, CID and cache. A
+client or Wasm-only installation calls nothing and acquires no guest files.
+The crate has no installer or background-process integration and is not called
+by the ordinary CLI.
+
+A populated private cache satisfies Host materialization offline. The profile's
+`fhs` may point to the installed `$HOME/.ww/fhs`; the operator does not manage a
+VM or separately stage native guest assets. Keep the release decision,
+revocation, trusted metadata delivery and optional retrieval wiring separate
+from Host profile selection.
 
 ## Host contract
 
@@ -106,6 +124,7 @@ removal with the same digest. Never reuse quarantined state as a cache.
 
 ```sh
 cargo test --locked --manifest-path "$A/Cargo.toml" --features host
+cargo test --locked --offline --manifest-path "$A/../acquisition/Cargo.toml"
 python3 -B crates/native-macos/assets/test_package.py
 mkdir -m 700 "$CACHE"
 cargo run --locked --manifest-path "$A/Cargo.toml" --example verify -- \
@@ -123,27 +142,44 @@ contains `fhs` and `fhs-inventory.json`. Use an absent destination. A combined
 payload tests installer permissions only. Keep the application mount free
 of native assets during execution.
 
+For an installed-native profile fixture,
+`qualify_native_install.py HOST SHA256 BASELINE NATIVE_FHS STORE_TAR DESCRIPTOR
+DESTINATION` installs a disposable signed payload containing the native subset,
+verifies 0600 installation, points a private profile at the installed
+`$HOME/.ww/fhs`, runs the installed `ww doctor --native-profile`, verifies
+private cache modes and pins, withholds the native FHS copy to check offline
+cache reuse and corrupts the cache to require fail-closed refusal. It uses no
+VM and no production keys. `NATIVE_FHS` is a packaged `fhs` root such as the
+plain packager output; `DESCRIPTOR` is the prepared OCI descriptor JSON.
+
 ## Release gates
 
-1. Review the provenance, license inventory and vulnerability response plan.
-   Prepare corresponding Linux source, configuration and build scripts.
-   Review static libseccomp redistribution and relinking requirements, Rust
-   dependencies, notices and image redistribution rights before release.
-2. Obtain owner approval for Developer ID Application signing, the expected
-   team and designated requirement. Sign the final launcher with hardened
-   runtime, secure timestamp and only the
-   [virtualization entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.virtualization).
-   Enforce signer policy in addition to the existing digest checks.
-3. With separate authorization, use the approved Apple credentials and
-   [notarization workflow](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
-   Review the result and staple a supported carrier. Test Gatekeeper online
-   and offline after actual transfer and cache materialization. Check the
-   final distributed bytes again before signing release metadata.
-4. Verify first launch, offline reuse, update, rollback and removal on a
-   standard account without developer tools, Rosetta or a separate runtime.
-   Preserve quarantine attributes and system security settings. Validate the
-   supported OS range and disk, permission and signing failure paths.
-5. Approve release keys, rotation, freshness, revocation and platform selection.
-   Integrate optional retrieval separately from the Host profile. Retain the
-   [release holds](../../../doc/release-publication.md#qualification-and-holds).
-   A development signature or a passing fixture grants no publication authority.
+Maintainer inputs required before distribution qualification can complete:
+
+1. **Provenance, licensing and vulnerability response.** Approval of the
+   license inventory, notices, corresponding source/relinking materials for the
+   Linux supervisor (Youki, static libseccomp and Rust dependencies), guest
+   kernel source/configuration/build scripts and image redistribution rights.
+   Name the vulnerability response owner and contact.
+2. **Developer ID.** Owner approval and provisioning of the Apple Developer
+   team, signing identity/certificate and private key in an approved signing
+   environment. Approve hardened runtime, secure timestamp, only the
+   [virtualization entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.virtualization),
+   signer policy and the designated requirement. Sign the final launcher with
+   that identity before computing hashes and binding release metadata.
+3. **Notarization.** Approved Apple notarization credentials/profile, notarized
+   launcher submission, review of the result, stapling carrier and online plus
+   offline Gatekeeper transfer checks. Recheck final distributed bytes before
+   signing release metadata.
+4. **Standard-account operation.** Disposable clean standard macOS account(s)
+   without developer tools, Rosetta or a separate runtime on the supported OS
+   range and Apple silicon. Exercise quarantine-preserving transfer, first
+   launch prompts, privileges, disk use, reuse, crash recovery, upgrade,
+   rollback and removal, plus client-only zero-native operation.
+5. **Release trust and delivery.** Approved release keyring and rotation,
+   freshness, revocation and platform-selection policy; exact independent
+   inventory, supervisor, adapter and archive approvals per guest; signed
+   release manifest coverage of every `fhs/native` path and compressed/expanded
+   pins; decision on optional acquisition delivery and installer wiring. Retain
+   the [release holds](../../../doc/release-publication.md#qualification-and-holds).
+   A development signature or passing fixture grants no publication authority.

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import plistlib
+import struct
 import subprocess
 from pathlib import Path
 
@@ -163,15 +164,30 @@ def publish(folder, receipt):
     print(f"{digest(raw)}  fhs/native/{folder.name}/inventory")
 
 
+def static_arm64_elf(data, label):
+    if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\xb7\x00":
+        raise ValueError(f"{label}: expected little-endian Linux ARM64 ELF64")
+    start = struct.unpack_from("<Q", data, 32)[0]
+    size, count = struct.unpack_from("<HH", data, 54)
+    if size != 56 or not count or start + count * size > len(data):
+        raise ValueError(f"{label}: invalid ELF program headers")
+    types = {struct.unpack_from("<I", data, start + i * size)[0] for i in range(count)}
+    if 1 not in types or 3 in types:
+        raise ValueError(f"{label}: expected a static executable")
+    return data
+
+
 def linux_pair(supervisor, adapter, output):
+    pairs = []
+    for name, source in [("ww-native-supervisor", supervisor), ("native-cell", adapter)]:
+        data = read(source)
+        static_arm64_elf(data, str(source))
+        pairs.append((name, data))
     folder = output / "fhs/native/linux-arm64"
     output.mkdir(mode=0o700)
     folder.mkdir(parents=True)
     receipt = "ww-native-v1 native/linux-arm64\n"
-    for name, source in [("ww-native-supervisor", supervisor), ("native-cell", adapter)]:
-        data = read(source)
-        if data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\xb7\x00":
-            raise ValueError("expected little-endian Linux ARM64 ELF64")
+    for name, data in pairs:
         receipt += compressed(folder, name, data)
     publish(folder, receipt)
 
